@@ -3,7 +3,7 @@
 > 日期：2026-11-27
 > 基线：v0.1.96 · HEAD `6727111`
 > 关联提交：`6727111`（退役 query_combo）、`688a4b4`（六项候选修复）
-> 状态：query_combo 已退役并通过回归；主要垃圾来源已定位；治理方案待实施
+> 状态：query_combo 已退役并通过回归；**P1 英文前缀闸门（类型 A）已实施并通过全量回归**；类型 B/C/D 待分项治理
 > 原始诉求（用户）：候选首屏/次屏出现「莫名奇妙的垃圾组词」；并想确认 combo 能否完全退役
 
 ---
@@ -31,7 +31,7 @@
 | 退役后首屏垃圾是否消失 | **没有**。`releas` / `succe` / `funct` 的垃圾与 query_combo 无关 |
 | 垃圾真实来源 | **整句解码 `char_graph`**：把拉丁串当混拼/简拼，逐段拼出中文短语 |
 | 「每音节至少 2 字母」约束能否治 | **不能**。实测几乎无效（见第六节 T5），主路径来自简拼索引而非该递归 |
-| 「英文前缀闸门」 | **待实施**。把「精确英文词跳过整句」扩成「英文前缀跳过」，需处理 `chang`/`change` 冲突 |
+| 「英文前缀闸门」 | **已实施（类型 A 清零）**。`english::is_strong_prefix`（`len >= 4` / 覆盖率 `>= 0.5` / `rank <= 5000`）+ `!is_complete` + `mix_mode_enabled` + 无隔音符；A/B 实测 44 基线仅 5 条目标词变化，24 条正负例零误伤，`chang`/`women`/`langu` 天然豁免 |
 
 ---
 
@@ -216,6 +216,31 @@
 
 **结果**：闸门只拦「与输入等值的英文词」。`releas` / `succe` / `funct` 都不是完整英文词，全部放行。这是类型 A 垃圾能进入整句解码的直接原因。
 
+### T6 英文前缀闸门 A/B 与全词典冲突审计 —— 结论：类型 A 清零、正例零误伤
+
+**实现**：
+- `engine/src/english.rs` 新增 `is_strong_prefix(input, min_ratio=0.5, max_rank=5000)`：判定输入是否为常用英文词（`rank <= 5000`）的严格长前缀（`len(input) / len(word) >= 0.5`）。
+- `engine/src/lib.rs`（`apply_sentence_candidates`）在精确英文闸门后追加前置准入条件：`self.mix_mode_enabled && !self.ascii_mode && boundaries.is_empty() && !is_complete && pinyin_str.len() >= 4 && crate::english::is_strong_prefix(pinyin_str, 0.5, 5000)`，命中则跳过中文整句解码。
+
+**离线全词典冲突审计（5,760 个新增拦截前缀）**：
+- `exam-cases.tsv`（301 条）：**0 冲突**。
+- `common_dict.txt`（≥3 音节词的简拼/混拼）：仅 1 条（`elem`→饿了么，本身仅 4 字母含元音不进入混拼整句，且词库直出不受影响）。
+- `system_dict.db`（`freq >= 1500`）4+ 字母纯声母简拼：**0 冲突**（全部 19 个纯辅音强前缀均为纯英文前缀，如 `pyth`/`syst`/`psych`/`mysq`）。
+- `system_dict.db`（`freq >= 1500`）混拼：仅 5 条（`alab`/`alas` 不进入整句；`datab`/`perma` 清除垃圾整句「打他不」「平儿吗」，词库/纠错正例「大踏步」「帕尔马」保留）。
+
+**单次编译双遍 A/B 实测（`TAISHEN_NO_ENG_PREFIX_GATE=1` vs 默认开启）**：
+
+| 指标 | 结果 |
+|---|---|
+| 44 条基线输入（与 T1 同集） | 仅 **5/44** 变化，且全为目标类型 A 垃圾：`releas`、`succe`、`succes`、`funct`、`pyth`；其余 39 条完全不变 |
+| 24 条扩展正负例 | 仅 **6/24** 变化，且全为英文前缀整句垃圾清除：`handl`（含大量/汉地理/韩道路）、`syst`（所以身体/生态/试图）、`datab`（打他不）、`perma`（平儿吗）、`psych`（拍摄一场）、`machin`（马池内/吗吃奶） |
+| 正例保护（18/24 完全不变） | `chang` / `women` / `langu` / `nihao` / `danshi` / `zhongguo` / `relea` / `gxuqiu` / `kzhibo` / `mkafei` / `jtws` / `zhrmghg` / `haisyouxi` / `elem` / `asdfg` / `ghjkl` 零误伤 |
+| 首屏形态说明 | `releas`/`succe`/`succes`/`funct` 清除全部类型 A 垃圾整句（并连带消除 `PREFIX_WORD` 误挂的「热泪/俗称/赋能」），保持「中文前 2 位 + 英文补全第 3 位」；`pyth` 无有效中文候选，直接由 `Python` 居首位 |
+| `exam`（301 条） | OFF / ON 均为 **290/290（100.0%）+ 已知缺陷 11/11（100.0%）** |
+| 全量测试与格式化 | `cargo test --release --lib --tests -- --test-threads=1` **459 单元 + 21 集成通过（0 失败）**；`cargo fmt --check` / `npx biome check .` 通过 |
+
+> 附注：独立核验确认 `asdfg` / `ghjkl`（以及 `asdfgh` / `qwerty` / `zxcvbn`）在引擎主链路中已被 `is_keyboard_run` 拦截，仅输出原样英文，不存在垃圾整句泄漏。
+
 ---
 
 ## 六、测试记录（失败）
@@ -252,26 +277,14 @@
 
 ## 七、待办与建议方案
 
-### P1 英文前缀闸门（首选，待实施）
+### P1 英文前缀闸门（✅ 已实施，见 T6）
 
-在 `lib.rs:2347` 把「精确英文词」扩为「英文词前缀」：
+已在 `engine/src/english.rs` 新增 `is_strong_prefix(input, 0.5, 5000)` 并在 `engine/src/lib.rs`（`apply_sentence_candidates`）落地准入闸门：
 
-```rust
-// 现状
-if crate::english::query(pinyin_str).iter().any(|e| e.eq_ignore_ascii_case(pinyin_str)) {
-    return;
-}
-// 拟改为：英文词典中存在以 input 开头的词（len >= 4）时跳过整句解码
-```
-
-**覆盖范围**：`releas` / `succe` / `succes` / `funct` / `pyth` / `depl` 一次性挡掉。
-
-**已知风险**：`chang` 是 `change` 的前缀，但它是完整拼音（用户要「常 / 长 / 场」）。必须加限定条件，候选判据：
-
-- 输入不是完整拼音，**或**
-- 拼音切分碎片化（音节数 ≥ 3 且平均音节长度 ≤ 2.2）
-
-**验证集**：44 输入基线 + 负例 `chang` / `nihao` / `danshi` / `women` / `zhongguo`。
+- 限定条件：`mix_mode_enabled && !ascii_mode && boundaries.is_empty() && !is_complete && pinyin_str.len() >= 4` + `is_strong_prefix(pinyin_str, 0.5, 5000)`。
+- 效果：`releas` / `succe` / `succes` / `funct` / `pyth` / `handl` / `syst` / `psych` / `machin` / `datab` / `perma` 的类型 A 垃圾整句全部清除；完整拼音（`chang` / `women` / `langu`）与正常混拼/简拼零误伤。
+- 回归保护：已补入 `english::tests` 单元测试与 `engine/tests/candidate_quality_20261126.rs`（第 12d 节，含 `pyth` 首位直出 `Python`、垃圾整句禁用断言、`mix_mode=false` 行为校验与中文正例保护）。
+- 注：`depl` 的「德平路 / 得普利麻」来自 `Combo`（领域库），非整句通道，归属下方 P3 治理。
 
 ### P2 词库长句治理（数据侧）
 

@@ -1110,15 +1110,16 @@ fn candidate_quality_and_learning_regressions() {
             "wmy 前 3 不应出现 万美元：{wmy:?}"
         );
 
-        // 12d. 英文长前缀补全上首屏（relea/releas/succe/succes/funct/pyth/depl）与 key 英文限额收紧
-        for (py, prefix) in [
-            ("relea", "release"),
-            ("releas", "release"),
-            ("succe", "success"),
-            ("succes", "success"),
-            ("funct", "funct"),
-            ("pyth", "python"),
-            ("depl", "depl"),
+        // 12d. 英文长前缀补全上首屏（relea/releas/succe/succes/funct/pyth/depl）、
+        // 英文前缀闸门清除类型 A 整句垃圾（人类按时/苏猜测/俗称测试/妇女传统/朋友挺好）与 key 英文限额收紧
+        for (py, prefix, expect_cn_first) in [
+            ("relea", "release", true),
+            ("releas", "release", true),
+            ("succe", "success", true),
+            ("succes", "success", true),
+            ("funct", "funct", true),
+            ("pyth", "python", false),
+            ("depl", "depl", true),
         ] {
             let cands = top_candidates(&mut e, py, 6);
             assert!(
@@ -1127,13 +1128,67 @@ fn candidate_quality_and_learning_regressions() {
                     .any(|w| w.to_ascii_lowercase().starts_with(prefix)),
                 "{py} 首屏应上屏英文补全 {prefix}*：{cands:?}"
             );
+            if expect_cn_first {
+                assert!(
+                    cands
+                        .first()
+                        .is_some_and(|w| w.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))),
+                    "{py} 首屏首位仍保持中文优先：{cands:?}"
+                );
+            } else {
+                assert!(
+                    cands
+                        .first()
+                        .is_some_and(|w| w.to_ascii_lowercase().starts_with(prefix)),
+                    "纯辅音英文前缀 {py} 无有效中文词，首位应直接出英文 {prefix}*：{cands:?}"
+                );
+            }
+        }
+        // 类型 A 英文前缀整句垃圾清零回归（含纯声母 pyth/syst/psych 与混拼形态 releas/succe/succes/funct/handl/machin）
+        for (py, forbidden_garbage) in [
+            ("releas", &["人类按时", "人类阿三", "人类阿萨"][..]),
+            ("succe", &["苏猜测", "素猜测", "俗称测"][..]),
+            ("succes", &["俗称测试", "素材测试", "素菜测试"][..]),
+            ("funct", &["妇女传统", "妇女词条", "妇女冲突"][..]),
+            ("pyth", &["朋友挺好", "朋友谈话", "朋友太好"][..]),
+            ("handl", &["含大量", "汉地理", "韩道路"][..]),
+            ("syst", &["所以身体", "所以生态", "所以试图"][..]),
+            ("psych", &["拍摄一场"][..]),
+            ("machin", &["马池内", "吗吃奶", "吗吃你"][..]),
+        ] {
+            let cands = top_candidates(&mut e, py, 9);
+            for bad in forbidden_garbage {
+                assert!(
+                    !cands.iter().any(|w| w == bad),
+                    "英文前缀闸门应清除 {py} 的垃圾整句 {bad}：{cands:?}"
+                );
+            }
+        }
+        // 正例保护：完整拼音（chang/women/langu）及常见混拼/纯声母简拼不受英文前缀闸门误伤
+        for (py, must_have) in [
+            ("langu", "兰谷"),
+            ("kzhibo", "看直播"),
+            ("mkafei", "买咖啡"),
+            ("shurus", "输入是"),
+            ("jtws", "今天晚上"),
+            ("zhrmghg", "中华人民共和国"),
+            ("haisyouxi", "还是游戏"),
+            ("elem", "饿了么"),
+        ] {
+            let cands = top_candidates(&mut e, py, 9);
             assert!(
-                cands
-                    .first()
-                    .is_some_and(|w| w.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))),
-                "{py} 首屏首位仍保持中文优先：{cands:?}"
+                cands.iter().any(|w| w == must_have),
+                "中文正例 {py} 不应被英文前缀闸门误伤，需保留 {must_have}：{cands:?}"
             );
         }
+        // 关闭中英混输后，英文前缀闸门不再按英文拦截整句通道
+        e.set_mix_mode(false);
+        let pyth_no_mix = top_candidates(&mut e, "pyth", 6);
+        assert!(
+            pyth_no_mix.iter().any(|w| w == "朋友挺好"),
+            "关闭 mix_mode 后 pyth 不应再被英文前缀闸门拦截：{pyth_no_mix:?}"
+        );
+        e.set_mix_mode(true);
         let key_cands = top_candidates(&mut e, "key", 6);
         let pos_ky = key_cands
             .iter()

@@ -2350,6 +2350,19 @@ impl Engine {
         {
             return;
         }
+        // 英文前缀闸门（P1，治类型 A 拉丁前缀整句垃圾）：
+        // 开启中英混输、无显式隔音符、非完整拼音、长度 ≥ 4 且命中常用英文词长前缀时
+        // （releas→release、succe/succes→success、funct→function、pyth→Python），
+        // 跳过中文整句猜测；完整拼音（chang/women/langu）不受影响。
+        if self.mix_mode_enabled
+            && !self.ascii_mode
+            && boundaries.is_empty()
+            && !is_complete
+            && pinyin_str.len() >= 4
+            && crate::english::is_strong_prefix(pinyin_str, 0.5, 5000)
+        {
+            return;
+        }
         let prev = prev_override.or(if self.last_committed.is_empty() {
             None
         } else {

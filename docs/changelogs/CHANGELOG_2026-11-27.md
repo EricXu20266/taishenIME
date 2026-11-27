@@ -82,3 +82,28 @@
 | `ctest --test-dir platform/windows/build -LE gui --output-on-failure` | **13/13 通过**（含 `test_ascii_mode` `STEP15` 全量场景） |
 | `npx biome check .` | 通过（0 错误） |
 
+---
+
+## 整句准入英文前缀闸门（类型 A 拉丁前缀垃圾清零）
+
+详细排查、全词典冲突审计与 A/B 对照记录见 [`bugs/BUG_2026-11-27_candidate_garbage_source_and_combo_retire.md`](../bugs/BUG_2026-11-27_candidate_garbage_source_and_combo_retire.md)（T6）。
+
+### 背景
+
+`query_combo` 退役（`6727111`）后，`releas`（人类按时/人类阿三）、`succe`（苏猜测/素猜测）、`succes`（俗称测试/素材测试）、`funct`（妇女传统/妇女词条）、`pyth`（朋友挺好/朋友谈话）等拉丁前缀仍进入整句 `char_graph` 拼出中文短语。
+
+### 改动
+
+- **`engine/src/english.rs`**：新增 `is_strong_prefix(input, min_ratio, max_rank)` 及边界单测（覆盖率、词频排名、严格前缀与中文混拼负例）。
+- **`engine/src/lib.rs`**：`apply_sentence_candidates` 在精确英文闸门后追加英文强前缀闸门（`mix_mode_enabled && !ascii_mode && boundaries.is_empty() && !is_complete && pinyin_str.len() >= 4 && english::is_strong_prefix(pinyin_str, 0.5, 5000)`），跳过中文整句猜测，天然豁免完整拼音（`chang`/`women`/`langu`）。
+- **`engine/tests/candidate_quality_20261126.rs`**：更新第 12d 节断言（`pyth` 无有效中文候选后首位直出 `Python`），补入类型 A 垃圾整句清零断言、正例保护与 `mix_mode=false` 切换校验。
+
+### 验证
+
+| 检查 | 结果 |
+|---|---|
+| 44 基线 + 24 正负例 A/B | 基线仅 5/44 变化（全为 `releas`/`succe`/`succes`/`funct`/`pyth`）；扩展仅 6/24 变化（`handl`/`syst`/`datab`/`perma`/`psych`/`machin`）；中文正例零误伤 |
+| `cargo test --release --lib --tests -- --test-threads=1` | **459 单元 + 21 集成通过，0 失败** |
+| `exam`（301 条） | **290/290 + 11/11（100.0%）** |
+| `cargo fmt --check` / `npx biome check .` | 通过 / 0 错误 |
+

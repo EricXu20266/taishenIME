@@ -59,6 +59,25 @@ pub fn query(prefix: &str) -> Vec<String> {
     out
 }
 
+/// 英文强前缀判定：输入是否为某常用英文词（`rank <= max_rank`）的严格前缀，
+/// 且覆盖率 `len(input) / len(word) >= min_ratio`。
+///
+/// 供整句解码准入层过滤拉丁前缀（如 `releas`→release、`funct`→function、
+/// `succe`→success、`pyth`→Python），避免把正在输入的英文词硬拼成中文垃圾短语。
+pub fn is_strong_prefix(input: &str, min_ratio: f64, max_rank: u32) -> bool {
+    if input.is_empty() || !input.is_ascii() {
+        return false;
+    }
+    let p = input.to_ascii_lowercase();
+    let p_len = p.len();
+    words().iter().any(|(code, _, rank)| {
+        *rank <= max_rank
+            && code.len() > p_len
+            && code.starts_with(&p)
+            && (p_len as f64 / code.len() as f64) >= min_ratio
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +146,51 @@ mod tests {
         let and_pos = r2.iter().position(|w| w == "and").unwrap_or(99);
         assert!(the_pos < 5, "the 应靠前, got {r:?}");
         assert!(and_pos < 5, "and 应靠前, got {r2:?}");
+    }
+
+    #[test]
+    fn test_is_strong_prefix_matches_common_english_prefixes() {
+        for s in [
+            "releas", "succe", "succes", "funct", "pyth", "syst", "handl",
+        ] {
+            assert!(
+                is_strong_prefix(s, 0.5, 5000),
+                "{s} 应命中常用英文强前缀（ratio>=0.5, rank<=5000）"
+            );
+        }
+        // 大小写无关
+        assert!(is_strong_prefix("PYTH", 0.5, 5000));
+        assert!(is_strong_prefix("Releas", 0.5, 5000));
+    }
+
+    #[test]
+    fn test_is_strong_prefix_filters_ratio_rank_and_non_english() {
+        // 空串与非 ASCII 不触发
+        assert!(!is_strong_prefix("", 0.5, 5000));
+        assert!(!is_strong_prefix("中文测试", 0.5, 5000));
+        // 覆盖率不足（avai 仅命中 available(9)/availability(12)，4/9 < 0.5；多打一位 avail 为 5/9 >= 0.5）
+        assert!(!is_strong_prefix("avai", 0.5, 5000));
+        assert!(is_strong_prefix("avail", 0.5, 5000));
+        // 完整词无更长常用派生词时，严格前缀判定返回 false（完整词由精确英文闸门处理）
+        assert!(!is_strong_prefix("python", 0.5, 5000));
+        // 低频/超 rank 阈值不触发（deployment rank 6278，deepmind rank 10026）
+        assert!(!is_strong_prefix("depl", 0.5, 5000));
+        assert!(!is_strong_prefix("deepm", 0.5, 5000));
+        // 正常中文混拼与简拼不误命中
+        for cn in [
+            "gxuqiu",
+            "kzhibo",
+            "mkafei",
+            "nimzai",
+            "shurus",
+            "jtws",
+            "zhrmghg",
+            "haisyouxi",
+        ] {
+            assert!(
+                !is_strong_prefix(cn, 0.5, 5000),
+                "中文混拼/简拼 {cn} 不应误命中英文强前缀"
+            );
+        }
     }
 }
