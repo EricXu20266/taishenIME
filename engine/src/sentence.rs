@@ -190,6 +190,11 @@ struct Node {
 pub struct SentenceEntry {
     pub text: String,
     pub score: f64,
+    /// 同一次解码路径图中的最高得分（包含因 `words < min_words` 被词级通道接管的单块精确词路径），
+    /// 供调用方计算真实 LM 分差 `δ = max(top_score, ref_score) - score`，防止精确词被过滤后基准分虚低。
+    pub ref_score: f64,
+    /// 词边界位置位图（按汉字下标记录内部切分点，用于区分同边界同音替换与异边界结构歧义，如「他|回来」vs「他会|来」）。
+    pub seg_mask: u64,
     /// 整句内部拼接的词块数（用于 `segment_rank`，词级=1，整句>=2）。
     pub segment_count: u8,
     /// 是否全部由精确拼音边覆盖（无容错编辑/无混拼伪段惩罚）。
@@ -444,6 +449,8 @@ pub fn decode_two_syllables(
                         SentenceEntry {
                             text: format!("{w1}{w2}"),
                             score: total,
+                            ref_score: total,
+                            seg_mask: 1u64 << (w1.chars().count().min(63)),
                             segment_count: 2,
                             clean_coverage: true,
                             strong_bigram: direct_hit && total >= TWO_CHAR_STRONG_SCORE,
@@ -853,7 +860,7 @@ fn viterbi(
     if std::env::var("TS_SENTENCE_DEBUG").is_ok() {
         eprintln!("[sentence] n={n}");
         for (index, node) in nodes[n].iter().take(8).enumerate() {
-            let (text, _, words, _) = backtrack(&nodes, n, index);
+            let (text, _, words, _, _) = backtrack(&nodes, n, index);
             eprintln!(
                 "   {:>8.3} start={} word={} -> {text} ({words}词) [{}]",
                 node.score,
@@ -864,11 +871,15 @@ fn viterbi(
         }
     }
     let mut out: Vec<SentenceEntry> = Vec::new();
+    let best_all_score = nodes[n]
+        .first()
+        .map(|node| node.score)
+        .unwrap_or(f64::NEG_INFINITY);
     for index in 0..nodes[n].len() {
         if out.len() >= limit {
             break;
         }
-        let (text, score, words, clean) = backtrack(&nodes, n, index);
+        let (text, score, words, clean, seg_mask) = backtrack(&nodes, n, index);
         // 整段读成一个词交给词级候选，这里只出自造的整句
         if words < 2 {
             continue;
@@ -877,6 +888,8 @@ fn viterbi(
             out.push(SentenceEntry {
                 text,
                 score,
+                ref_score: best_all_score.max(score),
+                seg_mask,
                 segment_count: words.min(u8::MAX as usize) as u8,
                 clean_coverage: clean,
                 strong_bigram: false,
@@ -886,12 +899,12 @@ fn viterbi(
     out
 }
 
-/// 从一个末尾节点回溯整条路径，返回 (整句文本, 得分, 词数, 是否全精确覆盖)。
+/// 从一个末尾节点回溯整条路径，返回 (整句文本, 得分, 词数, 是否全精确覆盖, 词边界位图)。
 fn backtrack(
     nodes: &[Vec<Node>],
     mut position: usize,
     mut index: usize,
-) -> (String, f64, usize, bool) {
+) -> (String, f64, usize, bool, u64) {
     let score = nodes[position][index].score;
     let mut words: Vec<&str> = Vec::new();
     let mut clean = true;
@@ -904,7 +917,15 @@ fn backtrack(
     }
     words.reverse();
     let count = words.len();
-    (words.concat(), score, count, clean)
+    let mut seg_mask = 0u64;
+    let mut char_pos = 0usize;
+    for w in words.iter().take(count.saturating_sub(1)) {
+        char_pos += w.chars().count();
+        if char_pos < 64 {
+            seg_mask |= 1u64 << char_pos;
+        }
+    }
+    (words.concat(), score, count, clean, seg_mask)
 }
 
 /// 回溯出一条路径的分词序列（诊断用，只在 TS_SENTENCE_DEBUG 下调用）。
@@ -1234,9 +1255,13 @@ fn char_graph(
         );
     }
     let mut out: Vec<SentenceEntry> = Vec::new();
+    let best_all_score = nodes[n]
+        .first()
+        .map(|node| node.score)
+        .unwrap_or(f64::NEG_INFINITY);
     let min_words = if pure_initials && n >= 6 { 1 } else { 2 };
     for index in 0..nodes[n].len() {
-        let (text, score, words, clean) = backtrack(&nodes, n, index);
+        let (text, score, words, clean, seg_mask) = backtrack(&nodes, n, index);
         // 整段全拼只出一词时交给词级候选；6–8 字母纯声母词级往往未覆整词，允许 1 词直出。
         if words < min_words {
             continue;
@@ -1245,6 +1270,8 @@ fn char_graph(
             out.push(SentenceEntry {
                 text,
                 score,
+                ref_score: best_all_score.max(score),
+                seg_mask,
                 segment_count: words.min(u8::MAX as usize) as u8,
                 clean_coverage: clean,
                 strong_bigram: false,

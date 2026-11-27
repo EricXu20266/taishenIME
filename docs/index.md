@@ -28,6 +28,7 @@
 | 输入法考试 | 分级考试：正向/反向/来源/多字词/总数/窗宽断言，L1-L5 通过率矩阵 | `cargo run --release --manifest-path engine/Cargo.toml --example exam`（用例：[engine/tests/exam-cases.tsv](../engine/tests/exam-cases.tsv)；规范 [SPEC](modules/exam/SPEC.md)；报告 [REPORT](modules/exam/REPORT.md)；修复记录 [FIX-A2-SCAN](modules/exam/FIX-A2-SCAN.md)、[FIX-COMBO-SHORT](modules/exam/FIX-COMBO-SHORT.md)） |
 | 文章模式考试 | 真实文章逐词模拟输入：排名分布 + 上下文生效 + 简拼/混拼/手误命中率 | `cargo run --release --manifest-path engine/Cargo.toml --example article_exam -- --article engine/tests/article-real-2026-11-19.json`（说明 [ARTICLE-MODE](modules/exam/ARTICLE-MODE.md)；自测样例 [article-sample.json](../engine/tests/article-sample.json)） |
 | 打字基准 | 全拼 + 双拼首选/top5 命中率与单键延迟 P50/P95 | `cargo run --release --manifest-path engine/Cargo.toml --example typing_test` |
+| 自动组词审计探针 | 6 维探针（500 句分差帕累托、精确词污染、OOV 翻页成本、拆组消融、组词态与 2 音节对照） | `cargo run --release --manifest-path engine/Cargo.toml --example probe_compose_audit` |
 | 容器探针 | AppContainer 内词库可达性与加载状态码 | `tmp/probe-appcontainer.cpp` |
 
 ## 变更日志
@@ -48,6 +49,8 @@
 
 | 文件 | 日期 |
 |------|------|
+| [bugs/BUG_2026-11-27_compose_sentence_crowding.md](bugs/BUG_2026-11-27_compose_sentence_crowding.md) | 2026-11-27 自动组词/整句拼凑挤占候选窗：6 探针实测 + M1–M4 调优（精确词首屏整句 86.8%→4.2%、STITCHED 清零、500 句提速 31.8%） |
+| [bugs/BUG_2026-11-22_user_freq_ranking.md](bugs/BUG_2026-11-22_user_freq_ranking.md) | 2026-11-22 用户学习频次未进入排序权重 — 判据与实测分析报告 |
 | [bugs/DICT-GAP-2026-11-19.md](bugs/DICT-GAP-2026-11-19.md) | 2026-11-19 词库缺口补齐 13 词 + 日期简码不再独占候选池（article_exam miss 7→3，exam 248/291） |
 | [bugs/DICT-DROP-2026-11-19.md](bugs/DICT-DROP-2026-11-19.md) | 2026-11-19 第二批审计落地：删字 1128 条 + 删候选 5599 词（软降权，保护 11 条真用字 + 4 条合法干支） |
 | [bugs/BUG_2026-11-17.md](bugs/BUG_2026-11-17.md) | 2026-11-17 QQ 内切换输入法崩溃（宿主自带旧版 MSVCP140 → 改静态 CRT，四产物零动态 CRT 依赖） |

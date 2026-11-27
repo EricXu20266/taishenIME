@@ -595,7 +595,18 @@ const CORR_TAKE: usize = 3;
 /// 确保 5 词与 9 词页宽下的 Top-5 候选集合与排序严格一致。
 const GEN_SUFFICIENT_COUNT: usize = 9;
 const GEN_POOL_CAP: usize = 72;
-const GEN_SENTENCE_LIMIT: usize = 6;
+/// 整句解码上限（P1 500 句盲测实测：#4~#6 合计仅救回 1.8% 却每句白占 3 格，收敛至 3 条）。
+const GEN_SENTENCE_LIMIT: usize = 3;
+/// 全拼整句 K-best 次优候选取舍分差门槛（自然对数 nats，激进档 2.0）：
+/// P1 实测 δ<=2.0 保留 80.6% 的有效 #2~#3 同音歧义召回（的/地/得、在/再、泼天富贵/躺平摆烂），
+/// 同时砍掉 80.9% 的低分同音垃圾（jitoubailian δ=3.18、woshizhongguoren δ=4.70 自动收敛）。
+const SENTENCE_DELTA_LIMIT: f64 = 2.0;
+/// 简拼/混拼整句（!clean_coverage）次优分差门槛：缩略段（如 nihaoshj 的 shj→时间/世界/手机，
+/// shurus 的 s→是/时）合法高频词间的自然词频跨度略宽于全拼，取 2.8 nats 兼顾召回与去噪。
+const SENTENCE_ABBREV_DELTA_LIMIT: f64 = 2.8;
+/// 等段数异边界结构歧义（如 tahuilai 的「他|回来」vs「他会|来」，词数未增但切分点不同）
+/// 在 #2 位的分差宽限上限（不放行同边界换同音词如「鸡头|白脸→机头|白脸」，也不放行拆碎单字）。
+const SENTENCE_ALT_SPLIT_DELTA_LIMIT: f64 = 3.8;
 
 /// 对 `Match::Exact` 的 `<= 401` 扁平低频桶与无词频领域词做 `lm::unigram` 辅助破平与轻量校准：
 /// - `<= 401` 桶映射在 `[f, 499]` 内，严格低于 `LOW_FREQ_EXACT_WORD_THRESHOLD (500)`，只破 UTF-8 字典序平局；
@@ -2340,44 +2351,115 @@ impl Engine {
         } else {
             Some(self.last_committed.as_str())
         });
-        let sentence_limit = GEN_SENTENCE_LIMIT;
+        // 短混拼（如 shurus）内部多取 1 条供共识破平后仍截断回 GEN_SENTENCE_LIMIT(3)
+        let decode_limit = if !is_complete && pinyin_str.len() <= 8 {
+            GEN_SENTENCE_LIMIT + 1
+        } else {
+            GEN_SENTENCE_LIMIT
+        };
         let mut is_two_syl_fallback = false;
         let mut sentences = crate::sentence::decode_meta_with_boundaries(
             pinyin_str,
             prev,
-            sentence_limit,
+            decode_limit,
             boundaries,
         );
         if sentences.is_empty() && is_complete {
-            sentences =
-                crate::sentence::decode_two_syllables(pinyin_str, prev, sentence_limit, boundaries);
+            sentences = crate::sentence::decode_two_syllables(
+                pinyin_str,
+                prev,
+                GEN_SENTENCE_LIMIT,
+                boundaries,
+            );
             is_two_syl_fallback = !sentences.is_empty();
         }
         if sentences.is_empty() {
             return;
         }
-        // 双通道共识轻量破平：对非精确混拼整句（clean_coverage == false），若同一词条同时命中
-        // phrase_group_guess 前 2 条高置信拆组推荐（如 shurus 的 输入是/输入时），给予 +0.6 nats
-        // 破平增益并重排，避免单声母无 bigram 竞争时由一元字频把「输入说/输入上」排在「输入时」之前。
-        if !is_two_syl_fallback {
-            let mut adjusted = false;
-            for entry in &mut sentences {
-                if !entry.clean_coverage
-                    && candidates
-                        .iter()
-                        .any(|c| c.is_phrase_group && c.text == entry.text)
-                {
-                    entry.score += 0.6;
-                    adjusted = true;
+        // 短混拼（!is_complete && len<=8，如 shurus 的 输入是/输入时）保留只读共识破平，
+        // 绝不向候选池注入任何 phrase_group_guess 拼凑词。
+        if !is_two_syl_fallback && !is_complete && pinyin_str.len() <= 8 {
+            dictionary::set_group_limits(400, Some(10));
+            let pg_top2: Vec<String> = dictionary::phrase_group_guess(pinyin_str)
+                .into_iter()
+                .take(2)
+                .collect();
+            dictionary::set_group_limits(0, None);
+            if !pg_top2.is_empty() {
+                let mut adjusted = false;
+                for entry in &mut sentences {
+                    if !entry.clean_coverage && pg_top2.iter().any(|w| w == &entry.text) {
+                        entry.score += 0.6;
+                        adjusted = true;
+                    }
+                }
+                if adjusted {
+                    sentences.sort_by(|a, b| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.text.cmp(&b.text))
+                    });
                 }
             }
-            if adjusted {
-                sentences.sort_by(|a, b| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.text.cmp(&b.text))
-                });
+        }
+        sentences.truncate(GEN_SENTENCE_LIMIT);
+        // 以同次路径图最高分为基准（含被 words < min_words 过滤掉的单块精确词路径 ref_score），
+        // 避免 shurufa→[输入法] / xinbanben→[新版本] 被跳过后基准分虚低 4~5 nats。
+        let top_score = sentences
+            .iter()
+            .map(|e| e.score.max(e.ref_score))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let top_seg_mask = sentences.first().map(|e| e.seg_mask).unwrap_or(0);
+        let top_seg_count = sentences.first().map(|e| e.segment_count).unwrap_or(0);
+        let mut kept: Vec<(crate::sentence::SentenceEntry, bool)> = Vec::new();
+        let mut exact_extra_count = 0usize;
+        for (rank, entry) in sentences.into_iter().enumerate() {
+            let already_exists = candidates.iter().any(|c| c.text == entry.text);
+            let delta = (top_score - entry.score).max(0.0);
+            let base_limit = if entry.clean_coverage {
+                SENTENCE_DELTA_LIMIT
+            } else {
+                SENTENCE_ABBREV_DELTA_LIMIT
+            };
+            if is_two_syl_fallback {
+                if exact_has_credible {
+                    // M3：2 音节已有可信精确词（如 xinban→新版 / jitou→机头），仅保留具备强搭配证据的
+                    // 口语短词（如 tailei→太累 / xingle→行了）并归入次优层，清掉「及头/芯板/新办」等硬拼。
+                    if !already_exists && (!entry.strong_bigram || exact_extra_count >= 2) {
+                        continue;
+                    }
+                    if !already_exists {
+                        exact_extra_count += 1;
+                    }
+                    kept.push((entry, true));
+                } else {
+                    // M2：2 音节 OOV 首位必留；#2~#3 仅保留强搭配或分差 <= SENTENCE_DELTA_LIMIT。
+                    if rank >= 1 && !entry.strong_bigram && delta > SENTENCE_DELTA_LIMIT {
+                        continue;
+                    }
+                    kept.push((entry, false));
+                }
+            } else if exact_has_credible {
+                // M3：3+ 音节已有可信精确词时，不向首屏堆砌同音拼词；
+                // 已有词条保留词库身份，异形整句最多保留 1 条且需满足分差 <= SENTENCE_DELTA_LIMIT（归入次优层）。
+                if already_exists {
+                    kept.push((entry, false));
+                } else if exact_extra_count < 1 && delta <= SENTENCE_DELTA_LIMIT {
+                    exact_extra_count += 1;
+                    kept.push((entry, true));
+                }
+            } else {
+                // M2：3+ 音节 OOV 整句最多 3 条；首位必留，#2~#3 按分差严格剪枝；
+                // 对 #2 等段数异边界结构歧义（如 他|回来 vs 他会|来）放宽至 SENTENCE_ALT_SPLIT_DELTA_LIMIT。
+                let alt_split_ok = rank == 1
+                    && entry.seg_mask != top_seg_mask
+                    && entry.segment_count <= top_seg_count
+                    && delta <= SENTENCE_ALT_SPLIT_DELTA_LIMIT;
+                if rank >= 1 && delta > base_limit && !alt_split_ok {
+                    continue;
+                }
+                kept.push((entry, false));
             }
         }
         // 倒序插入：最后插入的那条（得分最高）落在首位。
@@ -2385,25 +2467,8 @@ impl Engine {
         // 整句文本可能已经在词级候选里（「中/国」两段拼出的「中国」就是这种）。
         // 这种情况下只把它挪到首位，**不改来源**：来源一改，选词时的学习与
         // 上下文记录就会按「整句」跳过，普通词条被错当成整句。
-        let top_score = sentences
-            .first()
-            .map(|e| e.score)
-            .unwrap_or(f64::NEG_INFINITY);
-        for (rank, entry) in sentences.into_iter().enumerate().rev() {
+        for (entry, secondary) in kept.into_iter().rev() {
             let text = entry.text;
-            // 2 音节未登录组合：
-            // - 词库已有可信精确词（如 zhongguo/tailei/xingle）时全部标为次优（tier 5, extent=10），
-            //   绝不抢占精确词与常规常用扩展，同时仍位于冷门扩展与 Combo 之前；
-            // - 词库无精确可信词时（如 henlei/taikuai/shuati/zhaota）：首条进入 tier 4 主槽位，
-            //   第 2–3 条仅当本身具备强搭配或与首条分差 <= 3.0 nats 时才保留在 tier 4，避免
-            //   「你哈」后的「尼哈/你蛤」、「很累」后的「狠累/很类」等低分硬拼污染首屏槽位。
-            let secondary = if is_two_syl_fallback {
-                exact_has_credible
-                    || rank >= 3
-                    || (rank >= 1 && !entry.strong_bigram && (top_score - entry.score) > 3.0)
-            } else {
-                rank >= 3
-            };
             if let Some(position) = candidates.iter().position(|c| c.text == text) {
                 let mut existing = candidates.remove(position);
                 if existing.source == Source::Combo && (existing.reasons & reason::STITCHED != 0) {
@@ -3638,16 +3703,10 @@ impl Engine {
                 }
             }
         }
-        // 逐音节组合联想（V0.4，Eric 反馈：nimzai/ganshm/yaowoquz 混合输入无候选）：
-        // 输入 = 音节前缀/声母 任意混插（ni+m+zai → 你们在、gan+sh+m → 干什么、
-        // rgshni → 如果是你、yaowoquz → 要我去做）。
-        // 两步：先整词匹配（query_combo），无整词再逐音节拼接（combo_guess）。
-        // 对标搜狗逐音节智能切分；仅在候选不足时补充（性能可控）。
-        // V0.4.1：仅非完整拼音触发——xiexie/zhongguo 等完整拼音 query 已出整词，
-        // combo 的宽松拼接（下嗯下嗯）会污染候选并挤掉 emoji/精准词。
-        // 联想段起点：后面拆组结果要插到它之前（见 phrase_group_guess 分支）
-        let combo_start = candidates.len();
-        // 门槛在简拼补充处已计算（见上方 combo_gate / combo_common_only）。
+        // 逐音节整词匹配（query_combo）：简拼/混拼命中词库整词（nh→你好、zg→中国、xinbanb→新版本）。
+        // M1（P4 705 串实测）：无语言模型的启发式笛卡尔拼接（phrase_group_guess / combo_guess）
+        // 在 char_graph + TSLM 整句解码成熟后独占命中率为 0 / 765 (0.00%)，已彻底退出主候选链，
+        // 避免「机头百辆 / 数乳房 / 我是中果仁 / 心板鼻」等尾部垃圾污染候选池并消耗每键 DFS 耗时。
         if !is_full_pinyin && !suppress_pinyin_correction && candidates.len() < GEN_POOL_CAP {
             for w in dictionary::query_combo(&pinyin_str) {
                 if combo_common_only
@@ -3659,88 +3718,6 @@ impl Engine {
                 if cand_seen.insert(w.clone()) {
                     let mut c = Candidate::new(w, Source::Combo);
                     c.is_loose_combo = true;
-                    candidates.push(c);
-                }
-            }
-        }
-        // 词库锚定拆分组词（V0.4.5，Eric 设计）：优先于 combo_guess 逐字硬拼，
-        // 确保 shurus→输入是/输入时、danshiw→但是我 等词组搭接排在逐字死拼之前。
-        // 完整 1-2 音节输入若已有词库精确整词（如 tanchuang→弹窗），跳过自由拆组，
-        // 避免低频整词被拆成噪声拼接（他暗疮 / 弹出昂贵）。
-        let target_counts = complete_syllable_counts(&norm_str)
-            .or_else(|| mixed_syllable_count(&norm_str).map(|n| vec![n]));
-        let has_target_len_common = target_counts.as_ref().is_some_and(|tcounts| {
-            candidates.iter().take(6).any(|c| {
-                c.source != Source::Correction
-                    && dictionary::is_common_word(&c.text)
-                    && tcounts.contains(&c.text.chars().filter(|ch| is_hanzi(*ch)).count())
-            })
-        });
-        let is_exact_short_full_word = is_full_pinyin
-            && exact_len > 0
-            && target_counts
-                .as_ref()
-                .is_some_and(|tcounts| tcounts.iter().any(|&n| n <= 2));
-        let need_group = !suppress_pinyin_correction
-            && !is_exact_short_full_word
-            && (candidates.len() < GEN_SUFFICIENT_COUNT
-                || (!exact_has_credible && !has_target_len_common));
-        if need_group {
-            // 引擎每键路径：组词展开限 1500 节点 / 60ms（长输入组合爆炸，
-            // 实测 13 字符不设限要 349ms）。直接 API 调用不受此限。
-            dictionary::set_group_limits(1500, Some(30));
-            let prepend = candidates.len() >= GEN_SUFFICIENT_COUNT;
-            let mut inserted = 0usize;
-            for w in dictionary::phrase_group_guess(&pinyin_str) {
-                if combo_common_only
-                    && !dictionary::is_common_word(&w)
-                    && !dictionary::is_user_word(&w)
-                {
-                    continue;
-                }
-                if !cand_seen.insert(w.clone()) {
-                    continue;
-                }
-                let segs = w
-                    .chars()
-                    .filter(|ch| is_hanzi(*ch))
-                    .count()
-                    .clamp(2, u8::MAX as usize) as u8;
-                let mut cand = Candidate::with_reason(w, Source::Combo, reason::STITCHED);
-                // 词库锚定拆组（phrase_group_guess）：前 2 条高置信 bigram 搭接进入 tier 6，
-                // 其余退回 tier 8（让 PREFIX_WORD 在首屏第 3 位可达）。
-                cand.segment_count = segs;
-                cand.is_phrase_group = inserted < 2;
-                cand.dict_freq = Some(1000u32.saturating_sub(inserted as u32));
-                if prepend && inserted < 2 {
-                    let at = inserted.min(candidates.len());
-                    candidates.insert(at, cand);
-                } else if combo_start < candidates.len() {
-                    let at = (combo_start + inserted).min(candidates.len());
-                    candidates.insert(at, cand);
-                } else {
-                    candidates.push(cand);
-                }
-                inserted += 1;
-            }
-            dictionary::set_group_limits(0, None);
-        }
-        if !is_full_pinyin && !suppress_pinyin_correction && candidates.len() < GEN_POOL_CAP {
-            for w in dictionary::combo_guess(&pinyin_str) {
-                if combo_common_only
-                    && !dictionary::is_common_word(&w)
-                    && !dictionary::is_user_word(&w)
-                {
-                    continue;
-                }
-                if cand_seen.insert(w.clone()) {
-                    let segs = w
-                        .chars()
-                        .filter(|ch| is_hanzi(*ch))
-                        .count()
-                        .clamp(2, u8::MAX as usize) as u8;
-                    let mut c = Candidate::with_reason(w, Source::Combo, reason::STITCHED);
-                    c.segment_count = segs;
                     candidates.push(c);
                 }
             }
@@ -3826,14 +3803,20 @@ impl Engine {
             }
         }
         // 整句解码（长输入及 2 音节未登录短词）：把整串音节读成最可能的词序列，送入统一排序管线。
-        self.apply_sentence_candidates(
-            &mut candidates,
-            &mut cand_seen,
-            &norm_str,
-            prev_override,
-            &boundaries,
-            exact_has_credible,
-        );
+        // M4：用户连续翻页 3 次主动切入单字优先增量组词态（compose_char_first && 未选前段）时，
+        // 说明已否决整串整句猜测，不再把相同的整句重新塞回组词前两页。
+        let skip_sentence_in_char_compose =
+            in_compose && self.compose_char_first && self.compose_chars.is_empty();
+        if !skip_sentence_in_char_compose {
+            self.apply_sentence_candidates(
+                &mut candidates,
+                &mut cand_seen,
+                &norm_str,
+                prev_override,
+                &boundaries,
+                exact_has_credible,
+            );
+        }
         // 显式隔音符全候选过滤：确保后续补入的补全/模糊/纠错/拆组候选同样满足隔音边界
         if !delim_syls.is_empty() {
             let check_refs: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();

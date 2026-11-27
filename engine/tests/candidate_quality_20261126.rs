@@ -852,4 +852,112 @@ fn candidate_quality_and_learning_regressions() {
             "moban 第一页应包含 模板：{moban:?}"
         );
     }
+
+    // ── 11. M1–M4：冗余拆组退场 + 整句分差剪枝 + 精确词净屏 + 组词态去整句 ────
+    load_user_rows(db.path(), &[]);
+    {
+        let mut e = Engine::new();
+        e.set_candidate_limit(20);
+        e.set_sort_mode(1);
+        e.set_fuzzy_enabled(false);
+
+        // 11a. M1 + M2：OOV 四字词 jitoubailian 只保留 1 条整句，无 STITCHED 垃圾，「急」前移至前 8
+        let jtbl = top_candidates(&mut e, "jitoubailian", 20);
+        let jtbl_sent = (0..e.candidate_count())
+            .filter(|&i| e.candidate_source(i) == Some(taishen_engine::Source::Sentence))
+            .count();
+        let jtbl_stitched = (0..e.candidate_count())
+            .filter(|&i| {
+                e.candidate_source(i) == Some(taishen_engine::Source::Combo)
+                    && e.candidate_explain(i)
+                        .is_some_and(|m| m.reasons & taishen_engine::reason::STITCHED != 0)
+            })
+            .count();
+        assert_eq!(jtbl_sent, 1, "jitoubailian 应按分差剪枝仅留 1 条整句：{jtbl:?}");
+        assert_eq!(jtbl_stitched, 0, "jitoubailian 不应残留 STITCHED 垃圾：{jtbl:?}");
+        assert!(
+            jtbl.iter().take(8).any(|w| w == "急"),
+            "jitoubailian 首音节单字「急」应前移至前 8（P2 内）：{jtbl:?}"
+        );
+
+        // 11b. M2 近分歧义保留：potianfugui（泼天富贵 δ=0.32）与 tangpingbailan（躺平摆烂 δ=0.34）仍进前 2
+        let ptfg = top_candidates(&mut e, "potianfugui", 5);
+        assert!(
+            ptfg.iter().take(2).any(|w| w == "泼天富贵"),
+            "近分 OOV potianfugui 前 2 应保留 泼天富贵：{ptfg:?}"
+        );
+        let tpbl = top_candidates(&mut e, "tangpingbailan", 5);
+        assert!(
+            tpbl.iter().take(2).any(|w| w == "躺平摆烂"),
+            "近分 OOV tangpingbailan 前 2 应保留 躺平摆烂：{tpbl:?}"
+        );
+
+        // 11c. M3：已有精确整词时首屏不再塞满垃圾整句（3+ 音节与 2 音节统一收口）
+        for (py, exact) in [
+            ("woshizhongguoren", "我是中国人"),
+            ("shurufa", "输入法"),
+            ("houxuanchuangkou", "候选窗口"),
+            ("xinbanben", "新版本"),
+            ("xinban", "新版"),
+            ("jitou", "机头"),
+        ] {
+            let cands = top_candidates(&mut e, py, 20);
+            assert_eq!(
+                cands.first().map(String::as_str),
+                Some(exact),
+                "{py} 首位应为 {exact}：{cands:?}"
+            );
+            let p1_sent = (0..e.candidate_count().min(5))
+                .filter(|&i| e.candidate_source(i) == Some(taishen_engine::Source::Sentence))
+                .count();
+            assert_eq!(
+                p1_sent, 0,
+                "精确词 {py} 首屏 5 格不应混入整句拼词：{:?}",
+                &cands[..cands.len().min(5)]
+            );
+            let stitched = (0..e.candidate_count())
+                .filter(|&i| {
+                    e.candidate_source(i) == Some(taishen_engine::Source::Combo)
+                        && e.candidate_explain(i)
+                            .is_some_and(|m| m.reasons & taishen_engine::reason::STITCHED != 0)
+                })
+                .count();
+            assert_eq!(stitched, 0, "精确词 {py} 不应残留 STITCHED 垃圾：{cands:?}");
+        }
+
+        // 11d. M3 用户刚学会的 OOV 词（jitoubailian→急头白脸）居首且首屏不再堆满 4 条垃圾整句
+        dictionary::learn("jitoubailian", "急头白脸");
+        let jtbl_learned = top_candidates(&mut e, "jitoubailian", 5);
+        assert_eq!(
+            jtbl_learned.first().map(String::as_str),
+            Some("急头白脸"),
+            "学入用户词后 jitoubailian 首位应为 急头白脸：{jtbl_learned:?}"
+        );
+        let learned_p1_sent = (0..e.candidate_count().min(5))
+            .filter(|&i| e.candidate_source(i) == Some(taishen_engine::Source::Sentence))
+            .count();
+        assert!(
+            learned_p1_sent <= 1,
+            "学入用户词后 jitoubailian 首屏至多 1 条次优整句：{jtbl_learned:?}"
+        );
+        dictionary::clear_user_words();
+
+        // 11e. M4：连续翻页 3 次进入单字优先组词态时，不再重复塞入已否决的整句
+        e.set_candidate_limit(5);
+        e.reset();
+        for ch in "jitoubailian".chars() {
+            e.process_key(ch);
+        }
+        e.page(1);
+        e.page(1);
+        e.page(1);
+        assert!(e.compose_active(), "翻 3 页应进入增量组词态");
+        let compose_p1_sent = (0..e.candidate_count())
+            .filter(|&i| e.candidate_source(i) == Some(taishen_engine::Source::Sentence))
+            .count();
+        assert_eq!(
+            compose_p1_sent, 0,
+            "翻页进入组词态后首屏不应重复出现已否决的整句"
+        );
+    }
 }

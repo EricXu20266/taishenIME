@@ -698,7 +698,11 @@ impl Attestation {
         match self.match_level {
             Match::Exact => {
                 if self.is_sentence {
-                    if self.is_secondary_sentence { 5 } else { 4 }
+                    if self.is_secondary_sentence {
+                        if exact_has_credible { 6 } else { 5 }
+                    } else {
+                        4
+                    }
                 } else if self.user_boosted || self.is_common || self.context_lift >= 2 {
                     0
                 } else if self.char_count >= 2 && cred {
