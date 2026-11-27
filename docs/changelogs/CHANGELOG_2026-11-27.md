@@ -41,3 +41,44 @@
 ### 后续词库跟进
 
 「急头白脸」「电子榨菜」「双向奔赴」等口语/新词缺口属词库覆盖问题，按双仓库边界在 `taishen-dict` 侧补录并单向同步，本仓库不手改词库产物。
+
+---
+
+## 候选细节六项根因修复与数字后半角标点稳定性整改（`688a4b4`）
+
+详细实测对照与排查记录见 [`bugs/BUG_2026-11-27_candidate_ranking_learning_and_digit_punct.md`](../bugs/BUG_2026-11-27_candidate_ranking_learning_and_digit_punct.md)。
+
+### 背景
+
+- 纯 2 字母英文（`ok`/`on`/`of`）混出冷门地名/低频中文组词（`欧坑`/`哦开机可`/`欧空局`/`鸥鸟`/`偶发`）；
+- 2 音节口语/OOV（`niye`/`taye`/`taqu`/`woqu`/`niqu`/`xuya`）残余大比分差拆分、错纠及超长删字前缀；
+- 简拼（`zhx`/`chx`/`shx`/`zhs`）常用词受跨读音误标（`重写`）与 `common_dict` 追加行序倒挂压制，导致「这些 / 出现 / 实行 / 正式 / 知识」靠后；
+- 英文长前缀补全（`relea`/`succe`）直到打满全词才显现，`key` 首屏占用 3 个英文槽位；
+- 全拼、简拼（`ds`）、完整声母简拼（`shh`）及混拼（`shurf`/`dshi`/`shhou`/`zhx`）热词学习与拥挤词库提权不统一；
+- Windows 宿主重入 `OnTestKeyDown` 或虚键干扰导致数字后小数点（`1.23.6. 6.2`）退回全角。
+
+### 根因
+
+1. `query_short_meta` 等未传递本键常用身份与真实系统词频；`common_order` 未对 200+ 名次多字简拼归平，且 2 字母领域简拼拉入了前缀扩展与无门控纯英文词下的低频噪音。
+2. `apply_sentence_candidates` 在 2 音节 fallback 放过了超分差 `strong_bigram` 且未向已有 `Dictionary` 候选传播 `strong_two_char`；`Match::Inferred`/`Truncation`/`Extension` 对可信 `Shape` 及超低频 4+ 字长缀缺少门控。
+3. 英文前缀在未精确命中时直接落入 `tier 9`，且 `has_credible_chinese` 未过滤 `freq=1` 非完整拼音别名。
+4. 用户词库缺少 `user_short_full_index` 与 `user_word_readings`，线性历史计数与 `>=15` 拥挤阈值导致 `ds`/`shh`/混拼无法顺畅升位。
+5. `OnTestKeyDown` / `ImeProcessKey` 在预判阶段消费 `g_lastCommitEndsWithDigit`，在宿注重入时过早清零标志。
+
+### 改动
+
+- **词库索引与衰减弱化重构**（`engine/src/dictionary/mod.rs`）：新增 `ComboMetaEntry`、`user_short_full_index`（同步至增删改/迁移/清理/重载）、`user_word_readings`、`effective_user_decay` 对数压缩+30分钟冲刺+6小时热身，`batch_word_facts` 统一全/简/完整声母/混拼最高衰减分并保持单音节隔离，2 字母领域跳过前缀扩展。
+- **排序与候选通道收敛**（`engine/src/lib.rs`、`engine/src/ranking.rs`）：新增 `is_two_letter_pure_eng`、`promote_english_prefix`、`is_credible_user_cn`、`combo_common_checked`、`has_credible_shape`；收敛 2 音节 fallback 分差与 `Correction` 噪音、按音节数过滤删字无精确命中前缀、多字简拼 200+ `common_order` 归并系统词频并配合 TSLM unigram 校准、统一多字符简拼/混拼提权门槛、`key` 首屏英文收紧至 2 个、`query_combo` 接入键盘连打过滤；`ranking.rs` 补充 `has_credible_shape` 避让与超低频 4+ 字长缀降级。
+- **Windows 数字后半角标点原子化**（`platform/windows/src/tsf_key_sink.cpp`、`tsf_keyevent.cpp`、`tsf_text_service.h`、`imm32/imm32_ime.cpp`）：移除 `OnTestKeyDown` / `ImeProcessKey` 消费逻辑与 `m_lastDigitPunct*`，改为在 `HandleKeyDown` / `tryHandleRemotePunct` / `tryPunct` 依据 `hadDigitBefore && !hasActiveInput` 原子上屏半角 `, . :`。
+- **回归测试补强**（`engine/tests/candidate_quality_20261126.rs`、`platform/windows/test/test_ascii_mode.cpp`）：新增第 12 节（12a–12e）引擎综合回归与 `STEP15` `1.23.6. 6.2` / `ShouldEatKey` 3 次重入幂等校验。
+
+### 验证
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --manifest-path engine/Cargo.toml` | 通过 |
+| `cargo test --manifest-path engine/Cargo.toml -- --test-threads=1` | 457 单元 + 21 集成通过，0 失败（7 ignored） |
+| `exam`（301 条） | **290/290 + 11/11（100.0%）** |
+| `ctest --test-dir platform/windows/build -LE gui --output-on-failure` | **13/13 通过**（含 `test_ascii_mode` `STEP15` 全量场景） |
+| `npx biome check .` | 通过（0 错误） |
+

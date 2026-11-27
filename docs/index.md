@@ -35,7 +35,7 @@
 
 | 文件 | 日期 |
 |------|------|
-| [changelogs/CHANGELOG_2026-11-27.md](changelogs/CHANGELOG_2026-11-27.md) | 2026-11-27 v0.1.96 自动组词退场 + 整句分差剪枝（M1–M4），精确词首屏整句 86.8%→4.2%、STITCHED 清零、`sentence_blind_eval` Top-1 316/500 / Top-3 394/500 |
+| [changelogs/CHANGELOG_2026-11-27.md](changelogs/CHANGELOG_2026-11-27.md) | 2026-11-27 v0.1.96 自动组词退场 + 整句分差剪枝（M1–M4）及后续候选六项整改（2 字母纯英文、2 音节 OOV 净屏、简拼词序校准、英文长前缀补全、全简混热词统一学习、`1.23.6. 6.2` 数字标点稳定性，提交 `688a4b4`） |
 | [changelogs/CHANGELOG_2026-11-16.md](changelogs/CHANGELOG_2026-11-16.md) | 2026-11-16 长句整句解码（词图 Viterbi + 束搜索）+ 同日审计修复 |
 | [changelogs/CHANGELOG_2026-11-15.md](changelogs/CHANGELOG_2026-11-15.md) | 2026-11-15 纠错漏打字母 + 组词候选重写 + 组合串收敛 + bigram 加载优化 |
 | [changelogs/CHANGELOG_2026-10-31.md](changelogs/CHANGELOG_2026-10-31.md) | 2026-10-31 引擎审计优化 A/B/C/D 四批（去重/分区/来源表/分发表/参数外置/词库路径收敛） |
@@ -50,6 +50,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [bugs/BUG_2026-11-27_candidate_ranking_learning_and_digit_punct.md](bugs/BUG_2026-11-27_candidate_ranking_learning_and_digit_punct.md) | 2026-11-27 候选细节六项优化：2 字母英文（`ok`/`on`/`of`）、2 音节 OOV 净屏（`niye`）、简拼词序校准（`zhx`/`zhs`）、英文长前缀补全（`relea`/`succe`）、全简混学习（`ds`/`shh`/`shurf`）及数字半角标点 `1.23.6. 6.2` 原子提交（`688a4b4`） |
 | [bugs/BUG_2026-11-27_compose_sentence_crowding.md](bugs/BUG_2026-11-27_compose_sentence_crowding.md) | 2026-11-27 自动组词/整句拼凑挤占候选窗：6 探针实测 + M1–M4 调优（精确词首屏整句 86.8%→4.2%、STITCHED 清零、500 句提速 31.8%） |
 | [bugs/BUG_2026-11-22_user_freq_ranking.md](bugs/BUG_2026-11-22_user_freq_ranking.md) | 2026-11-22 用户学习频次未进入排序权重 — 判据与实测分析报告 |
 | [bugs/DICT-GAP-2026-11-19.md](bugs/DICT-GAP-2026-11-19.md) | 2026-11-19 词库缺口补齐 13 词 + 日期简码不再独占候选池（article_exam miss 7→3，exam 248/291） |
