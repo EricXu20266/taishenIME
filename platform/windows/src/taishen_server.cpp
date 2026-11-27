@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "candidate_context_menu.h"
 #include "candidate_window.h"
 #include "config_apply.h"
 #include "config_reader.h"
@@ -75,8 +76,22 @@ constexpr DWORD kMidFrameTimeoutMs = 1000;
 constexpr DWORD kServerWriteTimeoutMs = 200;
 constexpr ULONGLONG kRateLimitLogMs = 5000;
 
+struct PendingContextMenu {
+    uint64_t sessionId = 0;
+    int index = -1;
+    std::string rawWord;
+    std::string word;
+    bool pinned = false;
+    bool demoted = false;
+};
+
+constexpr uint32_t kMenuCmdPin = 1001;
+constexpr uint32_t kMenuCmdDemote = 1002;
+constexpr uint32_t kMenuCmdDelete = 1003;
+
 struct ServerState {
     taishen::CCandidateWindow candidateWindow;
+    taishen::CCandidateContextMenu contextMenu;
     std::wstring exeDir;
     std::wstring dictDir;
     std::wstring configDir;
@@ -90,6 +105,8 @@ struct ServerState {
     taishen::ipc::RenderCommand lastShow;
     bool hasLastShow = false;
     bool rightClickMenuOpen = false;
+    PendingContextMenu pendingMenu;
+    ULONGLONG suppressCandidateClickUntilTick = 0;
 
     // 引擎互斥锁与活跃输入会话（管道工作线程 + 维护定时器共用）
     std::mutex engineMutex;
@@ -109,87 +126,61 @@ struct ServerState {
 ServerState* g_state = nullptr;
 HHOOK g_rightClickMouseHook = nullptr;
 
+std::string StripCandidateCommentUtf8(const std::string& raw)
+{
+    const size_t tab = raw.find('\t');
+    return (tab != std::string::npos) ? raw.substr(0, tab) : raw;
+}
+
+void SyncContextMenuStyle(ServerState& st)
+{
+    st.contextMenu.SetTheme(st.candidateWindow.Theme());
+    st.contextMenu.SetFont(st.candidateWindow.FontFace(), st.candidateWindow.FontSize());
+    st.contextMenu.SetRadii(st.candidateWindow.CornerRadius(), st.candidateWindow.HiliteRadius());
+}
+
+void HideContextMenu(ServerState& st)
+{
+    if (g_rightClickMouseHook != nullptr) {
+        UnhookWindowsHookEx(g_rightClickMouseHook);
+        g_rightClickMouseHook = nullptr;
+    }
+    st.rightClickMenuOpen = false;
+    st.pendingMenu = {};
+    st.contextMenu.Hide();
+}
+
 LRESULT CALLBACK RightClickMenuMouseHook(int code, WPARAM wp, LPARAM lp)
 {
     if (code == HC_ACTION && g_state != nullptr && g_state->rightClickMenuOpen &&
-        (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN ||
-         wp == WM_NCLBUTTONDOWN || wp == WM_NCRBUTTONDOWN)) {
+        (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN ||
+         wp == WM_NCLBUTTONDOWN || wp == WM_NCRBUTTONDOWN || wp == WM_MOUSEWHEEL)) {
         const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
         if (ms != nullptr) {
-            HWND hit = WindowFromPoint(ms->pt);
-            wchar_t cls[32] = {0};
-            const int clsCap = static_cast<int>(sizeof(cls) / sizeof(cls[0]));
-            if (hit == nullptr ||
-                GetClassNameW(hit, cls, clsCap) == 0 ||
-                wcscmp(cls, L"#32768") != 0) {
-                if (g_state->msgHwnd != nullptr) {
-                    PostMessageW(g_state->msgHwnd, WM_APP_CANCEL_MENU, 0, 0);
+            if (!g_state->contextMenu.ScreenPointInMenu(ms->pt) &&
+                g_state->msgHwnd != nullptr) {
+                WPARAM suppressClick = 0;
+                if (wp == WM_LBUTTONDOWN) {
+                    const HWND candHwnd = g_state->candidateWindow.Hwnd();
+                    RECT candRc{};
+                    if (candHwnd != nullptr && g_state->candidateWindow.IsVisible() &&
+                        GetWindowRect(candHwnd, &candRc) && PtInRect(&candRc, ms->pt)) {
+                        suppressClick = 1;
+                    }
                 }
+                PostMessageW(g_state->msgHwnd, WM_APP_CANCEL_MENU, suppressClick, 0);
             }
         }
     }
     return CallNextHookEx(g_rightClickMouseHook, code, wp, lp);
 }
 
-/// 进程外候选窗右键菜单：置顶 / 取消置顶 / 降权 / 恢复候选 / 删除该词。
-/// 不调用 SetForegroundWindow（避免宿主失焦中止组合态），通过临时 WH_MOUSE_LL 与
-/// RenderOp::Hide → EndMenu() 确保点击菜单外或取消输入时立即收起菜单。
-void HandleCandidateRightClick(ServerState& st, int index)
+void ExecuteCandidateMenuCommand(ServerState& st, uint32_t cmd)
 {
-    if (st.rightClickMenuOpen || !st.hasLastShow) {
-        return;
-    }
-    if (index < 0 || static_cast<size_t>(index) >= st.lastShow.candidates.size()) {
-        return;
-    }
-    const std::string word = st.lastShow.candidates[static_cast<size_t>(index)];
-    if (word.empty()) {
-        return;
-    }
-    const uint64_t expectedSessionId = st.activeSessionId;
+    const PendingContextMenu ctx = st.pendingMenu;
+    HideContextMenu(st);
 
-    bool pinned = false;
-    bool demoted = false;
-    {
-        std::lock_guard<std::mutex> lock(st.engineMutex);
-        if (!st.engineReady.load()) {
-            return;
-        }
-        pinned = (engine_is_pinned_scoped(nullptr, word.c_str()) == 1);
-        demoted = (engine_is_demoted_scoped(nullptr, word.c_str()) == 1);
-    }
-
-    HMENU menu = CreatePopupMenu();
-    if (menu == nullptr) {
-        return;
-    }
-    AppendMenuW(menu, MF_STRING, 1001, pinned ? L"取消置顶" : L"置顶");
-    AppendMenuW(menu, MF_STRING, 1002, demoted ? L"恢复候选" : L"降权（移出前两屏）");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 1003, L"删除该词");
-
-    POINT pt{};
-    GetCursorPos(&pt);
-
-    st.rightClickMenuOpen = true;
-    g_rightClickMouseHook = SetWindowsHookExW(
-        WH_MOUSE_LL, RightClickMenuMouseHook, GetModuleHandleW(nullptr), 0);
-
-    const HWND owner = (st.candidateWindow.Hwnd() != nullptr)
-                           ? st.candidateWindow.Hwnd()
-                           : st.msgHwnd;
-    const UINT cmd = TrackPopupMenu(
-        menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-        pt.x, pt.y, 0, owner, nullptr);
-
-    if (g_rightClickMouseHook != nullptr) {
-        UnhookWindowsHookEx(g_rightClickMouseHook);
-        g_rightClickMouseHook = nullptr;
-    }
-    st.rightClickMenuOpen = false;
-    DestroyMenu(menu);
-
-    if (cmd == 0) {
+    if (cmd == 0 || ctx.word.empty()) {
         return;
     }
 
@@ -199,39 +190,41 @@ void HandleCandidateRightClick(ServerState& st, int index)
     bool mutated = false;
     {
         std::lock_guard<std::mutex> lock(st.engineMutex);
-        if (!st.engineReady.load()) {
+        if (!st.engineReady.load() || st.activeInputSessionId != ctx.sessionId) {
             return;
         }
         switch (cmd) {
-        case 1001:
-            if (pinned) {
-                engine_unpin_word_scoped(nullptr, word.c_str());
+        case kMenuCmdPin:
+            if (ctx.pinned) {
+                engine_unpin_word_scoped(nullptr, ctx.word.c_str());
             } else {
-                engine_pin_word_scoped(nullptr, word.c_str());
+                engine_pin_word_scoped(nullptr, ctx.word.c_str());
             }
             mutated = true;
             break;
-        case 1002:
-            if (demoted) {
-                engine_undemote_word_scoped(nullptr, word.c_str());
+        case kMenuCmdDemote:
+            if (ctx.demoted) {
+                engine_undemote_word_scoped(nullptr, ctx.word.c_str());
             } else {
-                engine_demote_word_scoped(nullptr, word.c_str());
+                engine_demote_word_scoped(nullptr, ctx.word.c_str());
             }
             mutated = true;
             break;
-        case 1003: {
+        case kMenuCmdDelete: {
             int delIdx = -1;
             const int count = engine_get_candidate_count();
-            if (index >= 0 && index < count) {
+            if (ctx.index >= 0 && ctx.index < count) {
                 std::string cur;
-                if (taishen::ReadEngineCandidate(index, cur) && cur == word) {
-                    delIdx = index;
+                if (taishen::ReadEngineCandidate(ctx.index, cur) &&
+                    (cur == ctx.rawWord || StripCandidateCommentUtf8(cur) == ctx.word)) {
+                    delIdx = ctx.index;
                 }
             }
             if (delIdx < 0) {
                 for (int i = 0; i < count; ++i) {
                     std::string cur;
-                    if (taishen::ReadEngineCandidate(i, cur) && cur == word) {
+                    if (taishen::ReadEngineCandidate(i, cur) &&
+                        (cur == ctx.rawWord || StripCandidateCommentUtf8(cur) == ctx.word)) {
                         delIdx = i;
                         break;
                     }
@@ -247,7 +240,7 @@ void HandleCandidateRightClick(ServerState& st, int index)
             return;
         }
 
-        if (mutated && st.activeInputSessionId == expectedSessionId) {
+        if (mutated && st.activeInputSessionId == ctx.sessionId) {
             refreshedPage = engine_get_current_page();
             refreshedTotalPages = engine_get_total_pages();
             const int count = engine_get_candidate_count();
@@ -267,9 +260,9 @@ void HandleCandidateRightClick(ServerState& st, int index)
 
     taishen::ForceLog(
         "taishen_server: right-click cmd=" + std::to_string(cmd) +
-        " word=" + word + " cands=" + std::to_string(refreshedCands.size()));
+        " word=" + ctx.word + " cands=" + std::to_string(refreshedCands.size()));
 
-    if (st.hasLastShow && st.activeSessionId == expectedSessionId &&
+    if (st.hasLastShow && st.activeSessionId == ctx.sessionId &&
         st.candidateWindow.IsVisible()) {
         st.lastShow.candidates = std::move(refreshedCands);
         st.lastShow.page = refreshedPage;
@@ -287,6 +280,92 @@ void HandleCandidateRightClick(ServerState& st, int index)
                 st.lastShow.totalPages);
         }
     }
+}
+
+/// 进程外候选窗自绘右键菜单：置顶 / 取消置顶 / 降权 / 恢复候选 / 删除该词。
+/// 采用非模态 WS_EX_NOACTIVATE + ZBID_UIACCESS 自绘菜单窗口，与候选窗保持一致主题与圆角，
+/// 点击全程不抢宿主焦点、不触发 TSF OnSetFocus(nullptr) 失焦隐藏。
+void HandleCandidateRightClick(ServerState& st, int index)
+{
+    HideContextMenu(st);
+    st.suppressCandidateClickUntilTick = 0;
+
+    if (!st.hasLastShow) {
+        return;
+    }
+    if (index < 0 || static_cast<size_t>(index) >= st.lastShow.candidates.size()) {
+        return;
+    }
+    const std::string rawWord = st.lastShow.candidates[static_cast<size_t>(index)];
+    const std::string word = StripCandidateCommentUtf8(rawWord);
+    if (word.empty()) {
+        return;
+    }
+    const uint64_t expectedSessionId = st.activeSessionId;
+
+    bool pinned = false;
+    bool demoted = false;
+    {
+        std::lock_guard<std::mutex> lock(st.engineMutex);
+        if (!st.engineReady.load() || st.activeInputSessionId != expectedSessionId) {
+            return;
+        }
+        pinned = (engine_is_pinned_scoped(nullptr, word.c_str()) == 1);
+        demoted = (engine_is_demoted_scoped(nullptr, word.c_str()) == 1);
+    }
+
+    SyncContextMenuStyle(st);
+
+    std::vector<taishen::CandidateMenuItem> items;
+    items.reserve(4);
+    items.push_back(taishen::CandidateMenuItem{
+        kMenuCmdPin,
+        pinned ? L"取消置顶" : L"置顶",
+        L"",
+        pinned ? taishen::CandidateMenuIcon::Unpin : taishen::CandidateMenuIcon::Pin,
+        false,
+        true,
+    });
+    items.push_back(taishen::CandidateMenuItem{
+        kMenuCmdDemote,
+        demoted ? L"恢复候选" : L"降权",
+        demoted ? L"恢复原排序" : L"移出前两屏",
+        demoted ? taishen::CandidateMenuIcon::Restore : taishen::CandidateMenuIcon::Demote,
+        false,
+        true,
+    });
+    items.push_back(taishen::CandidateMenuItem::Separator());
+    items.push_back(taishen::CandidateMenuItem{
+        kMenuCmdDelete,
+        L"删除该词",
+        L"",
+        taishen::CandidateMenuIcon::Delete,
+        false,
+        true,
+    });
+
+    POINT pt{};
+    GetCursorPos(&pt);
+
+    st.pendingMenu = PendingContextMenu{
+        expectedSessionId,
+        index,
+        rawWord,
+        word,
+        pinned,
+        demoted,
+    };
+
+    if (!st.contextMenu.ShowAt(pt, items, [&st](uint32_t cmd) {
+            ExecuteCandidateMenuCommand(st, cmd);
+        })) {
+        st.pendingMenu = {};
+        return;
+    }
+
+    st.rightClickMenuOpen = true;
+    g_rightClickMouseHook = SetWindowsHookExW(
+        WH_MOUSE_LL, RightClickMenuMouseHook, GetModuleHandleW(nullptr), 0);
 }
 
 bool FileExistsW(const std::wstring& path)
@@ -566,13 +645,16 @@ void SendVirtualKey(WORD vk)
 void ApplyServerUiConfig(ServerState& st, const taishen::ImeConfig& cfg)
 {
     taishen::SetDebugLogEnabled(cfg.debug_log);
-    st.candidateWindow.SetTheme(cfg.theme);
-    st.candidateWindow.SetFollowSystemTheme(!cfg.userThemeExplicit);
+    taishen::CandidateTheme resolvedTheme;
+    const bool followSystem = taishen::ApplyThemeWithSystem(resolvedTheme, cfg);
+    st.candidateWindow.SetTheme(resolvedTheme);
+    st.candidateWindow.SetFollowSystemTheme(followSystem);
     st.candidateWindow.SetFont(cfg.font_face, cfg.font_size);
     st.candidateWindow.SetLabelFormat(cfg.label_format);
     st.candidateWindow.SetLayout(cfg.corner_radius, cfg.hilite_corner_radius, cfg.padding, cfg.candidate_spacing);
     st.candidateWindow.SetInlinePreedit(cfg.inline_preedit);
     st.candidateWindow.SetVerticalLayout(cfg.vertical_candidates);
+    SyncContextMenuStyle(st);
 }
 
 void ApplyServerEngineConfig(ServerState& st, const taishen::ImeConfig& cfg)
@@ -1270,6 +1352,9 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                     std::to_string(fgPid) + ")");
                 break;
             }
+            if (g_state->rightClickMenuOpen) {
+                HideContextMenu(*g_state);
+            }
             const bool wasVisible = g_state->candidateWindow.IsVisible();
             const uint64_t prevSid = g_state->activeSessionId;
             g_state->activeSessionId = cmd->sessionId;
@@ -1314,6 +1399,10 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 g_state->candidateWindow.IsVisible() &&
                 (g_state->activeOwnerPid == 0 || cmd->hostPid == 0 ||
                  cmd->hostPid == g_state->activeOwnerPid)) {
+                if (g_state->rightClickMenuOpen &&
+                    !EqualRect(&g_state->lastShow.caret, &cmd->caret)) {
+                    HideContextMenu(*g_state);
+                }
                 g_state->lastShow.caret = cmd->caret;
                 g_state->candidateWindow.UpdateState(
                     g_state->lastShow.pinyin,
@@ -1327,9 +1416,7 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             if ((cmd->sessionId == 0 || g_state->activeSessionId == cmd->sessionId) &&
                 (g_state->activeOwnerPid == 0 || cmd->hostPid == 0 ||
                  cmd->hostPid == g_state->activeOwnerPid)) {
-                if (g_state->rightClickMenuOpen) {
-                    EndMenu();
-                }
+                HideContextMenu(*g_state);
                 g_state->hasLastShow = false;
                 g_state->activeOwnerPid = 0;
                 g_state->candidateWindow.Hide();
@@ -1343,8 +1430,11 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         }
         return 0;
     }
-    if (msg == WM_APP_CANCEL_MENU) {
-        EndMenu();
+    if (msg == WM_APP_CANCEL_MENU && g_state != nullptr) {
+        if (wParam != 0) {
+            g_state->suppressCandidateClickUntilTick = GetTickCount64() + 500;
+        }
+        HideContextMenu(*g_state);
         return 0;
     }
     if (msg == WM_TIMER && wParam == kTimerMaintenanceId && g_state != nullptr) {
@@ -1354,9 +1444,13 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     }
     if (msg == WM_SETTINGCHANGE && g_state != nullptr) {
         g_state->candidateWindow.OnSystemThemeChanged();
+        SyncContextMenuStyle(*g_state);
         return 0;
     }
     if (msg == WM_DESTROY) {
+        if (g_state != nullptr) {
+            HideContextMenu(*g_state);
+        }
         KillTimer(hwnd, kTimerMaintenanceId);
         PostQuitMessage(0);
         return 0;
@@ -1900,13 +1994,28 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         state.windowBand.store(static_cast<uint32_t>(state.candidateWindow.WindowBand()));
     }
     // P1-4：进程外候选窗绑定鼠标点击选词、右键提降权菜单与滚轮翻页
-    state.candidateWindow.SetClickCallback([](int index) {
+    state.candidateWindow.SetClickCallback([&state](int index) {
+        if (state.rightClickMenuOpen) {
+            HideContextMenu(state);
+            return;
+        }
+        if (state.suppressCandidateClickUntilTick != 0) {
+            const ULONGLONG now = GetTickCount64();
+            const bool suppressed = (now <= state.suppressCandidateClickUntilTick);
+            state.suppressCandidateClickUntilTick = 0;
+            if (suppressed) {
+                return;
+            }
+        }
         if (index >= 0 && index < 9) SendVirtualKey(static_cast<WORD>('1' + index));
     });
     state.candidateWindow.SetRightClickCallback([&state](int index) {
         HandleCandidateRightClick(state, index);
     });
-    state.candidateWindow.SetPageCallback([](int delta) {
+    state.candidateWindow.SetPageCallback([&state](int delta) {
+        if (state.rightClickMenuOpen) {
+            HideContextMenu(state);
+        }
         SendVirtualKey(delta < 0 ? VK_NEXT : VK_PRIOR);
     });
     SetTimer(state.msgHwnd, kTimerMaintenanceId, kTimerMaintenanceMs, nullptr);
@@ -1929,6 +2038,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
     }
 
     state.shuttingDown.store(true);
+    HideContextMenu(state);
     taishen::VoiceManager::Instance().Stop();
     state.candidateWindow.Hide();
     {

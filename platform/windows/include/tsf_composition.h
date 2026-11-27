@@ -57,11 +57,14 @@ public:
                               int cursorChars = -1);
 
     /// 在编辑会话中提交组合（选词/ESC 时调用）
-    /// @param text 要上屏的文本（UTF-8，选词时为汉字，ESC 时为空=撤销）
-    /// @param caretOffset 提交后光标定位偏移（配对符号=开符号后字符数）。-1 = 不处理
+    /// @param text            要上屏的文本（UTF-8，选词时为汉字，ESC 时为空=撤销）
+    /// @param caretOffset     提交后光标定位偏移（配对符号=开符号后字符数）。-1 = 不处理
+    /// @param digitFollowText 非空且无活跃组合时，若光标前 1 个文档字符为 ASCII 数字（0-9），
+    ///                        优先提交该半角标点（如 . , :），防止内存标志位丢失导致 1.9 变 1。9
     HRESULT CommitComposition(TfEditCookie ec, ITfContext* pic,
                               const std::string& text,
-                              int caretOffset = -1);
+                              int caretOffset = -1,
+                              const std::string& digitFollowText = "");
 
     /// 组合是否活跃
     bool IsActive() const { return m_pComposition != nullptr; }

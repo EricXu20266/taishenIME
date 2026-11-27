@@ -43,11 +43,11 @@ int MapRawCursorToDisplayChars(const std::string& displayUtf8, int rawCursor)
 CTextService::CEditSessionComposition::CEditSessionComposition(
     CTextService* owner, ITfContext* pic, Op op, const std::string& text,
     taishen::CTsfComposition* comp, int caretOffset, LONG convertedChars,
-    bool forceStart, int cursorChars)
+    bool forceStart, int cursorChars, const std::string& digitFollowText)
     : m_cRef(1), m_pOwner(owner), m_pic(pic), m_op(op), m_text(text),
       m_pComp(comp), m_caretOffset(caretOffset),
       m_convertedChars(convertedChars), m_forceStart(forceStart),
-      m_cursorChars(cursorChars)
+      m_cursorChars(cursorChars), m_digitFollowText(digitFollowText)
 {
     if (m_pOwner != nullptr) {
         m_pOwner->AddRef();
@@ -115,7 +115,8 @@ STDMETHODIMP CTextService::CEditSessionComposition::DoEditSession(TfEditCookie e
         return m_pComp->UpdateComposition(ec, m_pic, m_text,
                                           m_convertedChars, m_cursorChars);
     case Op::Commit:
-        return m_pComp->CommitComposition(ec, m_pic, m_text, m_caretOffset);
+        return m_pComp->CommitComposition(ec, m_pic, m_text, m_caretOffset,
+                                          m_digitFollowText);
     }
     return E_FAIL;
 }
@@ -265,7 +266,8 @@ HRESULT CTextService::RunCompositionOp(ITfContext* pic,
                                        int caretOffset,
                                        LONG convertedChars,
                                        bool forceStart,
-                                       int cursorChars)
+                                       int cursorChars,
+                                       const std::string& digitFollowText)
 {
     if (pic == nullptr) {
         return E_POINTER;
@@ -274,7 +276,7 @@ HRESULT CTextService::RunCompositionOp(ITfContext* pic,
     CEditSessionComposition* pSession =
         new (std::nothrow) CEditSessionComposition(
             this, pic, op, text, &m_composition, caretOffset, convertedChars,
-            forceStart, cursorChars);
+            forceStart, cursorChars, digitFollowText);
     if (pSession == nullptr) {
         return E_OUTOFMEMORY;
     }

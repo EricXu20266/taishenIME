@@ -77,8 +77,10 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam,
     const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
     const ULONGLONG nowTick = GetTickCount64();
-    if (eat && effVk == m_lastDigitPunctVk && lParam == m_lastDigitPunctLParam &&
-        (nowTick - m_lastDigitPunctTick) <= 50ULL) {
+    const bool dupDigitPunctTest =
+        (effVk == m_lastDigitPunctVk && lParam == m_lastDigitPunctLParam &&
+         (nowTick - m_lastDigitPunctTick) <= 50ULL);
+    if (eat && dupDigitPunctTest) {
         eat = false;
     }
     if (!eat) {
@@ -86,9 +88,13 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam,
             m_lastDigitPunctVk = effVk;
             m_lastDigitPunctLParam = lParam;
             m_lastDigitPunctTick = nowTick;
+            // TSF OnTestKeyDown 放行后不会再进入 OnKeyDown，必须在此处消费一次尾随状态，
+            // 同一次按键的重复 OnTestKeyDown 由上方 dupDigitPunctTest（同 vk+lParam+≤50ms）兜住。
+            taishen::g_lastCommitEndsWithDigit = false;
+        } else if (!dupDigitPunctTest) {
+            taishen::UpdateDigitFollowOnPassthrough(
+                effVk, static_cast<int>(wParam), shiftDown, ctrlDown, altDown);
         }
-        taishen::UpdateDigitFollowOnPassthrough(
-            effVk, static_cast<int>(wParam), shiftDown, ctrlDown, altDown);
     }
     taishen::DebugLog("OnTestKeyDown vk=" + std::to_string(wParam) +
                       " eat=" + (eat ? "T" : "F"));
@@ -210,7 +216,8 @@ void CTextService::ApplyRemoteResponse(
 
 void CTextService::CommitRemoteText(ITfContext* pic,
                                     const std::wstring& wideText,
-                                    int caretOffset)
+                                    int caretOffset,
+                                    const std::string& digitFollowText)
 {
     // 全角转换已在 tsf_composition.cpp 提交路径内统一执行
     taishen::g_lastCommitEndsWithDigit = false;
@@ -222,7 +229,8 @@ void CTextService::CommitRemoteText(ITfContext* pic,
     }
     m_committedText = wideText;
     const std::string utf8 = taishen::WideToUtf8(wideText);
-    RunCompositionOp(pic, CEditSessionComposition::Op::Commit, utf8, caretOffset);
+    RunCompositionOp(pic, CEditSessionComposition::Op::Commit, utf8, caretOffset,
+                     0, false, -1, digitFollowText);
 }
 
 // ---------------------------------------------------------------------------
@@ -456,11 +464,29 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         if (punct != nullptr) {
             std::string prefix;
             consumePrefixForPunct(prefix);
+            const char* digitHalfPunct =
+                taishen::DigitFollowHalfWidthPunct(effVk, shiftDown);
+            // 候选前缀本身以 ASCII 数字结尾（如日期/计算器候选后紧跟 . , :）→ 直接接半角
+            if (digitHalfPunct != nullptr && !prefix.empty() &&
+                prefix.back() >= '0' && prefix.back() <= '9') {
+                const std::wstring committed =
+                    taishen::Utf8ToWide(prefix) + taishen::Utf8ToWide(digitHalfPunct);
+                CommitRemoteText(pic, committed, -1);
+                HideCandidateUi();
+                m_shiftTapArmed = false;
+                return true;
+            }
             std::wstring pair;
             int caretOffset = -1;
             taishen::ExpandPairPunct(std::wstring(punct), pair, caretOffset);
             const std::wstring committed = taishen::Utf8ToWide(prefix) + pair;
-            CommitRemoteText(pic, committed, caretOffset);
+            // 无拼音前缀的 , . : 传入半角兜底串，由编辑会话实时核对宿主光标前真实字符，
+            // 解决 Chromium/Electron 或退格/点选后内存标志位失效导致 1.9 变 1。9 的问题。
+            const std::string digitFallback =
+                (prefix.empty() && digitHalfPunct != nullptr)
+                    ? std::string(digitHalfPunct)
+                    : std::string();
+            CommitRemoteText(pic, committed, caretOffset, digitFallback);
             HideCandidateUi();
             m_shiftTapArmed = false;
             return true;
@@ -603,12 +629,16 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
                 m_remoteState.inCompose) {
                 routeToServer = true;
             } else {
+                taishen::UpdateDigitFollowOnPassthrough(
+                    effVk, rawVk, shiftDown, ctrlDown, altDown);
                 return finish(false);
             }
         } else if (effVk >= '0' && effVk <= '9') {
             if (!m_remoteState.rawPinyin.empty() || m_remoteState.inCompose) {
                 return finish(true);
             }
+            taishen::UpdateDigitFollowOnPassthrough(
+                effVk, rawVk, shiftDown, ctrlDown, altDown);
             return finish(false);
         } else if (effVk == VK_BACK) {
             if (!m_remoteState.rawPinyin.empty() || m_remoteState.inCompose) {
@@ -639,11 +669,15 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
                 return finish(false);
             }
         } else {
+            taishen::UpdateDigitFollowOnPassthrough(
+                effVk, rawVk, shiftDown, ctrlDown, altDown);
             return finish(false);
         }
     }
 
     if (!routeToServer) {
+        taishen::UpdateDigitFollowOnPassthrough(
+            effVk, rawVk, shiftDown, ctrlDown, altDown);
         return finish(false);
     }
 

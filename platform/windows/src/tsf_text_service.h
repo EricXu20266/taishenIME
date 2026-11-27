@@ -118,7 +118,8 @@ private:
     void SyncRemoteModesFromPong();
     void ApplyRemoteResponse(const taishen::ipc::CandidateListResponse& resp);
     void CommitRemoteText(ITfContext* pic, const std::wstring& wideText,
-                          int caretOffset = -1);
+                          int caretOffset = -1,
+                          const std::string& digitFollowText = "");
     HRESULT HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam,
                                 BOOL* pfEaten);
 
@@ -172,7 +173,8 @@ private:
                                 int caretOffset = -1,
                                 LONG convertedChars = 0,
                                 bool forceStart = false,
-                                int cursorChars = -1);
+                                int cursorChars = -1,
+                                const std::string& digitFollowText = "");
         ~CEditSessionComposition();
 
         STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -191,12 +193,14 @@ private:
         LONG m_convertedChars;
         bool m_forceStart;
         int m_cursorChars;
+        std::string m_digitFollowText;
     };
 
     HRESULT RunCompositionOp(ITfContext* pic, CEditSessionComposition::Op op,
                              const std::string& text, int caretOffset = -1,
                              LONG convertedChars = 0, bool forceStart = false,
-                             int cursorChars = -1);
+                             int cursorChars = -1,
+                             const std::string& digitFollowText = "");
 
     // 内部编辑会话：获取光标屏幕坐标（异步安全）
     class CEditSessionGetCaret final : public ITfEditSession

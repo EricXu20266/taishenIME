@@ -174,15 +174,60 @@ HRESULT CTsfComposition::UpdateComposition(TfEditCookie ec, ITfContext* pic,
     return ReplaceCompositionText(ec, pic, Utf8ToWide(pinyin), convertedChars, true, cursorChars);
 }
 
+namespace {
+
+/// 在有效读锁/读写锁内探测宿主文档当前光标前 1 个字符是否为 ASCII 数字（0-9）。
+/// 选区非空（用户选中了一段文本准备替换）时不视作「紧跟数字后输入」。
+bool IsCharBeforeCaretAsciiDigit(TfEditCookie ec, ITfContext* pic)
+{
+    if (pic == nullptr) {
+        return false;
+    }
+    TF_SELECTION sel = {};
+    ULONG fetched = 0;
+    if (FAILED(pic->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) ||
+        fetched == 0 || sel.range == nullptr) {
+        return false;
+    }
+    bool isDigit = false;
+    BOOL selEmpty = FALSE;
+    if (SUCCEEDED(sel.range->IsEmpty(ec, &selEmpty)) && selEmpty) {
+        ITfRange* pProbe = nullptr;
+        if (SUCCEEDED(sel.range->Clone(&pProbe)) && pProbe != nullptr) {
+            LONG shifted = 0;
+            if (SUCCEEDED(pProbe->Collapse(ec, TF_ANCHOR_START)) &&
+                SUCCEEDED(pProbe->ShiftStart(ec, -1, &shifted, nullptr)) &&
+                shifted == -1) {
+                wchar_t ch[2] = {0};
+                ULONG got = 0;
+                if (SUCCEEDED(pProbe->GetText(ec, 0, ch, 1, &got)) && got == 1) {
+                    isDigit = (ch[0] >= L'0' && ch[0] <= L'9');
+                }
+            }
+            pProbe->Release();
+        }
+    }
+    sel.range->Release();
+    return isDigit;
+}
+
+} // namespace
+
 HRESULT CTsfComposition::CommitComposition(TfEditCookie ec, ITfContext* pic,
                                            const std::string& text,
-                                           int caretOffset)
+                                           int caretOffset,
+                                           const std::string& digitFollowText)
 {
+    std::string effectiveText = text;
+    if (!digitFollowText.empty() && m_pComposition == nullptr &&
+        IsCharBeforeCaretAsciiDigit(ec, pic)) {
+        effectiveText = digitFollowText;
+    }
     // 0.1.49 全/半角：全角模式把 ASCII 提交文本转全角（中文原样）
     const std::string outText =
         taishen::IsFullWidthMode()
-            ? taishen::WideToUtf8(taishen::ToFullWidth(Utf8ToWide(text)))
-            : text;
+            ? taishen::WideToUtf8(taishen::ToFullWidth(Utf8ToWide(effectiveText)))
+            : effectiveText;
     if (m_pComposition == nullptr) {
         if (outText.empty()) {
             return S_OK;
@@ -203,7 +248,7 @@ HRESULT CTsfComposition::CommitComposition(TfEditCookie ec, ITfContext* pic,
             if (SUCCEEDED(hr)) {
                 SendLeftArrow(caretOffset, true);
             }
-            taishen::DebugLog("CommitComposition(direct): text=" + text +
+            taishen::DebugLog("CommitComposition(direct): text=" + effectiveText +
                               " caretOffset=" + std::to_string(caretOffset) +
                               " hr=" + (SUCCEEDED(hr) ? "OK" : "FAIL"));
             return hr;
@@ -245,7 +290,7 @@ HRESULT CTsfComposition::CommitComposition(TfEditCookie ec, ITfContext* pic,
         SendLeftArrow(caretOffset, true);
     }
 
-    taishen::DebugLog("CommitComposition: text=" + text +
+    taishen::DebugLog("CommitComposition: text=" + effectiveText +
                       " caretOffset=" + std::to_string(caretOffset) +
                       " hr=" + (SUCCEEDED(hr) ? "OK" : "FAIL"));
     return hr;

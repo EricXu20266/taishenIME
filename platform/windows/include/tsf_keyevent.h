@@ -137,6 +137,9 @@ bool KeypadShiftEquivalent(int rawVk);
 /// 定义于 tsf_keyevent.cpp，提交文本及数字/非数字透传后由 tsf_module 更新。
 extern bool g_lastCommitEndsWithDigit;
 
+/// S2.3 若键位属于「数字后应直通半角」的三类标点（, . :），返回对应 ASCII 串，否则 nullptr
+const char* DigitFollowHalfWidthPunct(int vk, bool shift);
+
 /// S2.3 当前键是否为「数字后应直通半角」的分隔标点（, . :）
 bool IsDigitFollowPunctKey(int vk, bool shift);
 

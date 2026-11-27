@@ -582,11 +582,27 @@ int wmain(int argc, wchar_t** argv)
             printf("STEP15 FAIL: period/comma after digit should pass through\n");
             return 1;
         }
-        // 纯修饰键 Shift 按下准备打冒号，不得清除尾随数字状态
+        // 纯修饰键与系统/合成键（Shift / VK_PROCESSKEY / VK_PACKET / 0 / 0xFF）不得清除尾随数字状态
         taishen::UpdateDigitFollowOnPassthrough(VK_SHIFT, VK_SHIFT, true, false, false);
+        taishen::UpdateDigitFollowOnPassthrough(VK_PROCESSKEY, VK_PROCESSKEY, false, false, false);
+        taishen::UpdateDigitFollowOnPassthrough(VK_PACKET, VK_PACKET, false, false, false);
+        taishen::UpdateDigitFollowOnPassthrough(0, 0, false, false, false);
+        taishen::UpdateDigitFollowOnPassthrough(0xFF, 0xFF, false, false, false);
         if (!taishen::g_lastCommitEndsWithDigit ||
             !taishen::IsDigitFollowPunctKey(VK_OEM_1, true)) {
-            printf("STEP15 FAIL: shift modifier cleared state or ':' not matched\n");
+            printf("STEP15 FAIL: modifier/synthetic vk cleared state or ':' not matched\n");
+            return 1;
+        }
+        // DigitFollowHalfWidthPunct 单一真源映射校验
+        const char* pDot = taishen::DigitFollowHalfWidthPunct(VK_OEM_PERIOD, false);
+        const char* pComma = taishen::DigitFollowHalfWidthPunct(VK_OEM_COMMA, false);
+        const char* pColon = taishen::DigitFollowHalfWidthPunct(VK_OEM_1, true);
+        if (pDot == nullptr || std::string(pDot) != "." ||
+            pComma == nullptr || std::string(pComma) != "," ||
+            pColon == nullptr || std::string(pColon) != ":" ||
+            taishen::DigitFollowHalfWidthPunct(VK_OEM_PERIOD, true) != nullptr ||
+            taishen::DigitFollowHalfWidthPunct(VK_OEM_1, false) != nullptr) {
+            printf("STEP15 FAIL: DigitFollowHalfWidthPunct mapping mismatch\n");
             return 1;
         }
         // 非数字直通（例如空格）复位尾随状态

@@ -23,26 +23,35 @@ bool g_lastCommitEndsWithDigit = false;
 
 static bool IsPureModifierVk(int vk)
 {
-    return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+    return vk == 0 ||
+           vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
            vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
            vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
-           vk == VK_CAPITAL || vk == VK_NUMLOCK ||
-           vk == VK_LWIN || vk == VK_RWIN;
+           vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL ||
+           vk == VK_LWIN || vk == VK_RWIN ||
+           vk == VK_PROCESSKEY || vk == VK_PACKET ||
+           vk == VK_NONAME || vk == 0xFF;
+}
+
+const char* DigitFollowHalfWidthPunct(int vk, bool shift)
+{
+    if (!shift && vk == VK_OEM_PERIOD) {
+        return ".";
+    }
+    if (!shift && vk == VK_OEM_COMMA) {
+        return ",";
+    }
+    // S2.3：支持数字后半角冒号（如 14:30）
+    if (shift && vk == VK_OEM_1) {
+        return ":";
+    }
+    return nullptr;
 }
 
 bool IsDigitFollowPunctKey(int vk, bool shift)
 {
-    if (!g_lastCommitEndsWithDigit) {
-        return false;
-    }
-    if (!shift && (vk == VK_OEM_COMMA || vk == VK_OEM_PERIOD)) {
-        return true;
-    }
-    // S2.3：支持数字后半角冒号（如 14:30）
-    if (shift && vk == VK_OEM_1) {
-        return true;
-    }
-    return false;
+    return g_lastCommitEndsWithDigit &&
+           DigitFollowHalfWidthPunct(vk, shift) != nullptr;
 }
 
 void UpdateDigitFollowOnPassthrough(int effVk, int rawVk, bool shiftDown,

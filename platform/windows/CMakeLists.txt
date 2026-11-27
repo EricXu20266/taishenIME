@@ -331,6 +331,7 @@ target_link_libraries(test_ui_controls PRIVATE
 # 内嵌 Rust 引擎静态库（启动加载词库、处理 KeyInput/Commit）+ 候选窗渲染，供所有 32/64 位及 AppContainer 宿主共用。
     add_executable(taishen_server WIN32
         src/taishen_server.cpp
+        src/candidate_context_menu.cpp
         src/candidate_window.cpp
         src/candidate_uia.cpp
         src/server_reconvert.cpp
@@ -416,13 +417,24 @@ target_link_libraries(test_ui_controls PRIVATE
         advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32
     )
 
-foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache)
+    # 自绘候选窗右键菜单冒烟测试（布局命中 / 不抢焦点 MA_NOACTIVATE / 多屏定位 / 真实点击回调）
+    add_executable(test_candidate_context_menu test/test_candidate_context_menu.cpp
+        src/candidate_context_menu.cpp src/candidate_window.cpp src/candidate_uia.cpp
+        src/config_reader.cpp src/debug_log.cpp src/theme.cpp src/ui_theme.cpp
+        src/ui_render.cpp src/ui_control.cpp src/ui_layout.cpp src/ui_window.cpp)
+    target_include_directories(test_candidate_context_menu PRIVATE ${ENGINE_INCLUDE_DIR})
+    target_link_libraries(test_candidate_context_menu PRIVATE
+        d2d1 dwrite
+        advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32
+    )
+
+foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
     set_target_properties(${t} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     )
 endforeach()
 
-foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache)
+foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
     add_test(NAME ${t}
         COMMAND "${CMAKE_SOURCE_DIR}/out/${t}.exe"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/out"

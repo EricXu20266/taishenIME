@@ -93,6 +93,7 @@ bool UIWindow::Create(const std::wstring& title, int w, int h,
     // DPI 换算：自绘坐标系是 DIP（D2D 按窗口 DPI 缩放），窗口物理尺寸必须同步放大，
     // 否则 125% 下客户区 DIP 尺寸缩小 20% → 内容溢出（设置界面显示不全/按键错位）。
     m_dpiScaled = dpiScale;
+    m_noActivate = noActivate;
     float scale = 1.0f;
     if (dpiScale) {
         const UINT sysDpi = GetDpiForSystem();   // unaware 进程返回 96，无需再缩放
@@ -375,6 +376,12 @@ LRESULT UIWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp)
         Invalidate();
         return 0;
     }
+
+    case WM_MOUSEACTIVATE:
+        if (m_noActivate) {
+            return MA_NOACTIVATE;
+        }
+        return DefWindowProcW(m_hwnd, msg, wp, lp);
 
     case WM_NCHITTEST:
         // 自绘标题栏拖动

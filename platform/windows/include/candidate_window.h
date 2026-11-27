@@ -120,11 +120,18 @@ public:
     /// 查询当前是否可见（冒烟测试用）
     bool IsVisible() const { return m_visible; }
 
-    /// 窗口句柄（V0.5.7：右键菜单 TrackPopupMenu owner 用；未创建时返回 nullptr）
+    /// 窗口句柄（未创建时返回 nullptr）
     HWND Hwnd() const { return m_window.Hwnd(); }
 
     /// 窗口当前桌面 Band（ZBID_UIACCESS=2, ZBID_DESKTOP=1）
     DWORD WindowBand() const { return m_window.WindowBand(); }
+
+    /// 当前候选窗视觉样式只读访问器（供自定义右键菜单保持风格严格一致）
+    const CandidateTheme& Theme() const { return m_theme; }
+    const std::wstring& FontFace() const { return m_fontFace; }
+    float FontSize() const { return m_fontSize; }
+    float CornerRadius() const { return m_cornerRadius; }
+    float HiliteRadius() const { return m_hiliteRadius; }
 
     /// Q3.1 无头测试辅助：获取候选窗根 UIA Provider
     HRESULT GetUiaProviderForTest(IRawElementProviderSimple** ppOut);

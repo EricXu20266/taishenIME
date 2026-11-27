@@ -139,6 +139,7 @@ protected:
     int m_modalResult = 0;
     int m_titleBarHeight = 0;
     bool m_dpiScaled = false;   // Create 时按 DPI 换算过物理尺寸（Relayout 需按 DIP 计算）
+    bool m_noActivate = false;  // 创建时启用 WS_EX_NOACTIVATE（WM_MOUSEACTIVATE 返回 MA_NOACTIVATE）
 
     /// 鼠标位置（窗口内坐标，WM_MOUSEMOVE 缓存）
     POINT m_mousePos{};
