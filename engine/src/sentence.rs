@@ -47,7 +47,7 @@ fn beam_width() -> usize {
 ///
 /// 字符级图里一次编辑只影响它覆盖的那几个字母，粒度细；代价取 8——够高到
 /// 「打错一个字仍能纠正」，够低到不会为了省一次编辑而重组输入。
-const EDIT_COST: f64 = 8.0;
+pub(crate) const EDIT_COST: f64 = 8.0;
 /// 系统词库 frequency 列的对数缩放系数：`system_dict.db` 的 `frequency`
 /// 存储的是 `round(365.0 * ln(raw_count))`（实测 count=2→253、3→401、4→506、
 /// 8→759、9→802，精确吻合），本身已是自然对数尺度。
@@ -86,8 +86,8 @@ fn use_legacy_scoring() -> bool {
 }
 /// 低频词阈值与额外扣分：raw_count ≤ 2（freq ≤ 253）多是偶发专名或噪声组合。
 /// 注意不能设高于 400（raw_count = 3），否则会把「组词」(401) 这类真实短词误伤。
-const LOW_FREQ_CUTOFF: u32 = 260;
-const LOW_FREQ_PENALTY: f64 = 1.0;
+pub(crate) const LOW_FREQ_CUTOFF: u32 = 260;
+pub(crate) const LOW_FREQ_PENALTY: f64 = 1.0;
 /// 常用词人工优先级的加分幅度与指数衰减尺度（nats）。
 /// 常用词表行序代表口语常用度，用来纠正书面语词频偏差（如「想」rank 22 词频 4029
 /// 低于介词「向」rank 490 词频 4103，真实对数差 0.203 nats）。
@@ -107,7 +107,7 @@ const COMMON_MULTI_DECAY: f64 = 800.0;
 const BIGRAM_W: f64 = 1.2;
 /// 搭配档位的证据门槛。档位 1 = 只共现过一次，实测占 bigram.db 的 98.6%，
 /// 1 档视为无证据，2 档起按相对增量计分。
-const BIGRAM_MIN_COUNT: u32 = 2;
+pub(crate) const BIGRAM_MIN_COUNT: u32 = 2;
 /// 用户词层级加成（自然对数尺度，仅给多字用户词）：
 /// 日常打字几乎把所有常用单字都学成了用户词（实测用户词库 675 个单字，
 /// 会 176 次、到 160 次、与 11 次），单字也加成时「会 + 与 + 到」吃三份加成
@@ -169,7 +169,7 @@ const ABBREV_MARK: char = '^';
 /// 实测：音节图时代 2.5 不够（`renz` 被读成「认真」，抢掉「人+在」的切分），
 /// 需要与「少切一个词」的常数惩罚（约 17.9）同量级才压得住；字符级图里每条边
 /// 精确消耗自己的字母，不会跨段重组，4 就足够让有全拼解释的边优先。
-const ABBREV_PENALTY: f64 = 4.0;
+pub(crate) const ABBREV_PENALTY: f64 = 4.0;
 
 /// 一条部分路径的末尾节点。
 struct Node {
@@ -323,6 +323,11 @@ pub fn decode_meta_with_boundaries(
     out
 }
 
+/// 2 音节解码强二元搭配默认得分门槛（nats，可由 `tuning.json` 覆盖）。
+pub(crate) const TWO_CHAR_STRONG_SCORE: f64 = -15.6;
+/// 2 音节解码领先次优时的强搭配默认兜底分门槛（nats，可由 `tuning.json` 覆盖）。
+pub(crate) const TWO_CHAR_MARGIN_SCORE: f64 = -17.6;
+
 /// 2 音节未登录短词的轻量 TSLM 二元解码：
 ///
 /// 整句主通道（[`decode_meta_with_boundaries`]）要求至少 3 音节，导致词库里未收录的
@@ -377,9 +382,11 @@ pub fn decode_two_syllables(
     }
 
     const TWO_CHAR_TAKE: usize = 12;
-    const TWO_CHAR_STRONG_SCORE: f64 = -15.6;
-    const TWO_CHAR_MARGIN_SCORE: f64 = -17.6;
     const TWO_CHAR_STRONG_MARGIN: f64 = 2.0;
+    let t = crate::tuning::tuning();
+    let two_char_strong_score = t.two_char_strong_score;
+    let two_char_margin_score = t.two_char_margin_score;
+    let bigram_min_count = t.bigram_min_count;
     let prev_lm = prev.and_then(crate::lm::prepare_context);
     let mut scored: Vec<(SentenceEntry, bool)> = Vec::new();
 
@@ -401,7 +408,7 @@ pub fn decode_two_syllables(
             let c1_prep: Vec<(String, f64, Option<crate::lm::ContextKey>, bool)> = c1_raw
                 .into_iter()
                 .map(|(w, freq, layer)| {
-                    let (prior, wk) = compute_word_prior_and_lm(Some(s1), &w, freq, layer);
+                    let (prior, wk) = compute_word_prior_and_lm(Some(s1), &w, freq, layer, t);
                     let s1_score = conditional_edge_score_fast(
                         prev,
                         prev_lm.as_ref(),
@@ -409,6 +416,7 @@ pub fn decode_two_syllables(
                         wk.as_ref(),
                         &prior,
                         bg_idx,
+                        t,
                     );
                     let ctx = if prior.primary {
                         crate::lm::prepare_context(&w)
@@ -421,7 +429,7 @@ pub fn decode_two_syllables(
             let c2_prep: Vec<(String, WordPrior, Option<crate::lm::WordKey>)> = c2_raw
                 .into_iter()
                 .map(|(w, freq, layer)| {
-                    let (prior, wk) = compute_word_prior_and_lm(Some(s2), &w, freq, layer);
+                    let (prior, wk) = compute_word_prior_and_lm(Some(s2), &w, freq, layer, t);
                     (w, prior, wk)
                 })
                 .collect();
@@ -435,6 +443,7 @@ pub fn decode_two_syllables(
                         wk2.as_ref(),
                         prior2,
                         bg_idx,
+                        t,
                     );
                     let total = sc1 + sc2;
                     let direct_hit = *prim1
@@ -444,7 +453,7 @@ pub fn decode_two_syllables(
                                 crate::lm::lookup_edge(ctx, wk),
                                 Some(crate::lm::EdgeLm::DirectProb(_))
                             )
-                        }) || dictionary::bigram_score_in(bg_idx, w1, w2) >= BIGRAM_MIN_COUNT);
+                        }) || dictionary::bigram_score_in(bg_idx, w1, w2) >= bigram_min_count);
                     scored.push((
                         SentenceEntry {
                             text: format!("{w1}{w2}"),
@@ -453,7 +462,7 @@ pub fn decode_two_syllables(
                             seg_mask: 1u64 << (w1.chars().count().min(63)),
                             segment_count: 2,
                             clean_coverage: true,
-                            strong_bigram: direct_hit && total >= TWO_CHAR_STRONG_SCORE,
+                            strong_bigram: direct_hit && total >= two_char_strong_score,
                         },
                         direct_hit,
                     ));
@@ -486,7 +495,7 @@ pub fn decode_two_syllables(
     // 拼错串（如 zhonggou 的 中狗 -17.70 / zongguo 的 总国 -16.60）无强转移或分差微弱，不误升强搭配。
     if out.len() >= 2
         && out_direct[0]
-        && out[0].score >= TWO_CHAR_MARGIN_SCORE
+        && out[0].score >= two_char_margin_score
         && (out[0].score - out[1].score) >= TWO_CHAR_STRONG_MARGIN
     {
         out[0].strong_bigram = true;
@@ -761,6 +770,9 @@ fn viterbi(
     limit: usize,
     cache: &mut SpanWordCache,
 ) -> Vec<SentenceEntry> {
+    let t = crate::tuning::tuning();
+    let edit_cost = t.edit_cost;
+    let abbrev_penalty = t.abbrev_penalty;
     let n = syls.len();
     let mut nodes: Vec<Vec<Node>> = (0..=n).map(|_| Vec::new()).collect();
     nodes[0].push(Node {
@@ -822,7 +834,7 @@ fn viterbi(
                 continue;
             };
             let penalty =
-                f64::from(edits) * EDIT_COST + if abbrev { ABBREV_PENALTY * 0.5 } else { 0.0 };
+                f64::from(edits) * edit_cost + if abbrev { abbrev_penalty * 0.5 } else { 0.0 };
             for (word, freq, layer) in hits.iter() {
                 // 用户词的拼音键可能是早期学进去的半截别名（实测 ta→他们、da→到、
                 // e→哦）：字数和这段音节数对不上就不是这段的读音，跳过。
@@ -845,6 +857,7 @@ fn viterbi(
                     edits == 0 && !abbrev,
                     n >= 4,
                     false,
+                    t,
                 );
             }
         }
@@ -1001,6 +1014,9 @@ fn char_graph(
     boundaries: &[usize],
     cache: &mut SpanWordCache,
 ) -> Vec<SentenceEntry> {
+    let t = crate::tuning::tuning();
+    let abbrev_penalty = t.abbrev_penalty;
+    let edit_cost = t.edit_cost;
     let prof = std::env::var("TS_SENTENCE_PROFILE").is_ok();
     let prof_t0 = std::time::Instant::now();
     let prof_near0 = (
@@ -1073,6 +1089,7 @@ fn char_graph(
                         false,
                         true,
                         false,
+                        t,
                     );
                 }
             }
@@ -1091,9 +1108,9 @@ fn char_graph(
                 if is_pure_initials(seg) && (1..=ABBREV_PURE_INITIALS_MAX_LEN).contains(&seg.len())
                 {
                     let base_penalty = if seg.len() == 1 {
-                        ABBREV_PENALTY * 0.65
+                        abbrev_penalty * 0.65
                     } else {
-                        ABBREV_PENALTY * 0.5
+                        abbrev_penalty * 0.5
                     };
                     for (word, freq, layer) in seg_pure_initial_words(cache, seg).iter() {
                         let penalty = base_penalty + pure_initial_drop_penalty(seg.len(), word);
@@ -1115,9 +1132,9 @@ fn char_graph(
                             abbrev_budget = abbrev_budget.saturating_sub(1);
                         }
                         let penalty = if seg.len() == 1 {
-                            ABBREV_PENALTY * 0.65
+                            abbrev_penalty * 0.65
                         } else {
-                            ABBREV_PENALTY * 0.5
+                            abbrev_penalty * 0.5
                         };
                         for (word, freq, layer) in mixed.iter() {
                             sources.push((word.clone(), *freq, *layer, penalty, seg.to_string()));
@@ -1145,7 +1162,7 @@ fn char_graph(
                     if !was_cached {
                         abbrev_budget = abbrev_budget.saturating_sub(1);
                     }
-                    let penalty = ABBREV_PENALTY * 0.5;
+                    let penalty = abbrev_penalty * 0.5;
                     for (word, freq, layer) in mixed.iter() {
                         if word.chars().count() <= max_exact_chars
                             && !sources.iter().any(|(w, _, _, _, _)| w == word)
@@ -1166,7 +1183,7 @@ fn char_graph(
                         continue;
                     }
                     for (word, freq, layer) in seg_words(cache, syl, false).iter() {
-                        sources.push((word.clone(), *freq, *layer, EDIT_COST, syl.clone()));
+                        sources.push((word.clone(), *freq, *layer, edit_cost, syl.clone()));
                     }
                 }
             }
@@ -1215,6 +1232,7 @@ fn char_graph(
                     penalty == 0.0,
                     true,
                     exact_clean && n < 11,
+                    t,
                 );
             }
         }
@@ -1491,18 +1509,19 @@ fn push_top_two_preds(
     clean_edge: bool,
     allow_second: bool,
     dedup_pronoun_alt: bool,
+    t: &crate::tuning::Tuning,
 ) {
     let prof_t = std::time::Instant::now();
     let legacy = use_legacy_scoring();
     let (legacy_base, legacy_primary) = if legacy {
-        word_base_score_legacy(edge_seg, word, freq, layer)
+        word_base_score_legacy(edge_seg, word, freq, layer, t)
     } else {
         (0.0, false)
     };
     let (prior, word_lm) = if legacy {
         (None, None)
     } else {
-        let (p, wk) = compute_word_prior_and_lm(edge_seg, word, freq, layer);
+        let (p, wk) = compute_word_prior_and_lm(edge_seg, word, freq, layer, t);
         (Some(p), wk)
     };
     let mut b1 = (f64::NEG_INFINITY, 0usize);
@@ -1520,10 +1539,10 @@ fn push_top_two_preds(
             let ctx_lm = pred_lms.get(index).and_then(|k| k.as_ref());
             let edge_score = match (prior.as_ref(), bg_idx) {
                 (Some(p), Some(bg)) => {
-                    conditional_edge_score_fast(context, ctx_lm, word, word_lm.as_ref(), p, bg)
+                    conditional_edge_score_fast(context, ctx_lm, word, word_lm.as_ref(), p, bg, t)
                 }
                 (Some(p), None) => p.uni_log_prob + p.extra_bonus,
-                (None, _) => legacy_base + transition_score_legacy(context, word, legacy_primary),
+                (None, _) => legacy_base + transition_score_legacy(context, word, legacy_primary, t),
             };
             let score = pred_score + edge_score - penalty;
             if start > 0
@@ -1646,10 +1665,11 @@ fn common_and_layer_bonus(
     layer: u8,
     has_lm_u: bool,
     common_rank: Option<u32>,
+    t: &crate::tuning::Tuning,
 ) -> f64 {
     let mut bonus = 0.0;
-    if freq < LOW_FREQ_CUTOFF && !has_lm_u {
-        bonus -= LOW_FREQ_PENALTY;
+    if freq < t.low_freq_cutoff && !has_lm_u {
+        bonus -= t.low_freq_penalty;
     }
     if layer == 2 && char_len >= 2 {
         bonus += USER_BONUS;
@@ -1677,6 +1697,7 @@ fn compute_word_prior_and_lm(
     word: &str,
     freq: u32,
     layer: u8,
+    t: &crate::tuning::Tuning,
 ) -> (WordPrior, Option<crate::lm::WordKey>) {
     let sys_uni = f64::from(freq) / FREQ_LOG_SCALE - LN_RAW_TOTAL;
     let char_len = word.chars().count();
@@ -1709,7 +1730,8 @@ fn compute_word_prior_and_lm(
         },
         None => sys_uni,
     };
-    let extra_bonus = common_and_layer_bonus(char_len, freq, layer, lm_u.is_some(), common_rank);
+    let extra_bonus =
+        common_and_layer_bonus(char_len, freq, layer, lm_u.is_some(), common_rank, t);
     (
         WordPrior {
             uni_log_prob,
@@ -1743,6 +1765,7 @@ fn conditional_edge_score_fast(
     word_lm: Option<&crate::lm::WordKey>,
     prior: &WordPrior,
     bg_idx: &dictionary::mapped::MappedIndex,
+    t: &crate::tuning::Tuning,
 ) -> f64 {
     if !prior.primary {
         return prior.uni_log_prob + prior.extra_bonus;
@@ -1792,7 +1815,7 @@ fn conditional_edge_score_fast(
     };
 
     let count = dictionary::bigram_score_in(bg_idx, previous, word);
-    if count >= BIGRAM_MIN_COUNT {
+    if count >= t.bigram_min_count {
         let db_bonus = BIGRAM_W * ((1.0 + f64::from(count)).ln() - 2f64.ln());
         let eff_bo = if lm_ready {
             DB_RESCUE_BACKOFF_SCALE * bo_nats
@@ -1811,7 +1834,13 @@ fn conditional_edge_score_fast(
 }
 
 /// 旧版单词自身得分（`sentence_legacy` 编译开关与 `TS_SENTENCE_LEGACY` 对照回归用）。
-fn word_base_score_legacy(seg: Option<&str>, word: &str, freq: u32, layer: u8) -> (f64, bool) {
+fn word_base_score_legacy(
+    seg: Option<&str>,
+    word: &str,
+    freq: u32,
+    layer: u8,
+    t: &crate::tuning::Tuning,
+) -> (f64, bool) {
     let sys_s = f64::from(freq) / FREQ_LOG_SCALE - LN_RAW_TOTAL;
     let char_len = word.chars().count();
     let (primary, common_rank) = match seg {
@@ -1842,12 +1871,17 @@ fn word_base_score_legacy(seg: Option<&str>, word: &str, freq: u32, layer: u8) -
         },
         None => sys_s,
     };
-    score += common_and_layer_bonus(char_len, freq, layer, lm_u.is_some(), common_rank);
+    score += common_and_layer_bonus(char_len, freq, layer, lm_u.is_some(), common_rank, t);
     (score, primary)
 }
 
 /// 旧版转移搭配得分（`sentence_legacy` 编译开关与 `TS_SENTENCE_LEGACY` 对照回归用）。
-fn transition_score_legacy(context: Option<&str>, word: &str, primary: bool) -> f64 {
+fn transition_score_legacy(
+    context: Option<&str>,
+    word: &str,
+    primary: bool,
+    t: &crate::tuning::Tuning,
+) -> f64 {
     if !primary {
         return 0.0;
     }
@@ -1857,7 +1891,7 @@ fn transition_score_legacy(context: Option<&str>, word: &str, primary: bool) -> 
                 (f64::from(lift) * std::f64::consts::LN_10).clamp(-3.5, 9.0)
             } else {
                 let count = dictionary::bigram_score(previous, word);
-                if count >= BIGRAM_MIN_COUNT {
+                if count >= t.bigram_min_count {
                     BIGRAM_W * ((1.0 + f64::from(count)).ln() - 2f64.ln())
                 } else {
                     0.0

@@ -673,13 +673,19 @@ impl Default for Attestation {
 }
 
 impl Attestation {
-    /// 可信中文词判定（B2）：非整句 且（提权用户词 ∪ 常用词 ∪ 精确键词频 >= CREDIBLE_EXACT_FREQ）。
+    /// 可信中文词判定（B2）：非整句 且（提权用户词 ∪ 常用词 ∪ 精确键词频 >= credible_exact_freq）。
     #[inline]
-    pub fn credible(&self) -> bool {
+    pub(crate) fn credible_with(&self, credible_exact_freq: u32) -> bool {
         !self.is_sentence
             && (self.user_boosted
                 || self.is_common
-                || self.freq.is_some_and(|f| f >= crate::CREDIBLE_EXACT_FREQ))
+                || self.freq.is_some_and(|f| f >= credible_exact_freq))
+    }
+
+    /// 可信中文词判定（B2）：非整句 且（提权用户词 ∪ 常用词 ∪ 精确键词频 >= CREDIBLE_EXACT_FREQ）。
+    #[inline]
+    pub fn credible(&self) -> bool {
+        self.credible_with(crate::tuning::tuning().credible_exact_freq)
     }
 
     /// 单字高频可信（用于区分常见单字与罕见单字 瘊/垕，不影响 B2 精确阻断）。
@@ -697,7 +703,20 @@ impl Attestation {
     /// 单调、统一的有效匹配层（0..=9，越小越优）。
     #[inline]
     pub fn effective_match_tier(&self, exact_has_credible: bool) -> u8 {
-        let cred = self.credible();
+        self.effective_match_tier_with(
+            exact_has_credible,
+            crate::tuning::tuning().credible_exact_freq,
+        )
+    }
+
+    /// 单调、统一的有效匹配层（带显式 `credible_exact_freq`，避免热路径重复读取 `tuning()`）。
+    #[inline]
+    pub(crate) fn effective_match_tier_with(
+        &self,
+        exact_has_credible: bool,
+        credible_exact_freq: u32,
+    ) -> u8 {
+        let cred = self.credible_with(credible_exact_freq);
         match self.match_level {
             Match::Exact => {
                 if self.is_sentence {
@@ -828,11 +847,28 @@ impl Attestation {
     /// 计算全序排序键（13 元组，纯函数，无 I/O）。
     #[inline]
     pub fn rank_key(&self, pref_rank: u8, form: Form, exact_has_credible: bool) -> RankKey {
+        self.rank_key_with(
+            pref_rank,
+            form,
+            exact_has_credible,
+            crate::tuning::tuning().credible_exact_freq,
+        )
+    }
+
+    /// 计算全序排序键（带显式 `credible_exact_freq`，避免热路径重复读取 `tuning()`）。
+    #[inline]
+    pub(crate) fn rank_key_with(
+        &self,
+        pref_rank: u8,
+        form: Form,
+        exact_has_credible: bool,
+        credible_exact_freq: u32,
+    ) -> RankKey {
         RankKey(
             self.explicit_rank,
             u8::from(self.demoted),
             u8::from(self.rare_demoted()),
-            self.effective_match_tier(exact_has_credible),
+            self.effective_match_tier_with(exact_has_credible, credible_exact_freq),
             pref_rank,
             self.extent_rank,
             self.user_tier,

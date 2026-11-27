@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// 影响候选顺序的可调参数。默认值与改造前的编译期常量逐项一致。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tuning {
     /// 上下文权重上限（单个后词最多前移多少位）
     pub context_weight_cap: u32,
@@ -33,6 +33,26 @@ pub struct Tuning {
     pub demote_position: usize,
     /// 同簇形态变体坑位上限（默认 2：文本本体 + 1 个变体，范围 1..=5）
     pub cluster_slot_limit: usize,
+    /// 全拼整句 K-best 次优候选取舍分差门槛（nats，v2）
+    pub sentence_delta_limit: f64,
+    /// 简拼/混拼整句次优分差门槛（nats，v2）
+    pub sentence_abbrev_delta_limit: f64,
+    /// 伪段候选的固定降权（nats，v2）
+    pub abbrev_penalty: f64,
+    /// 一次编辑（多打 / 打错 / 漏打）的代价（nats，v2）
+    pub edit_cost: f64,
+    /// 低频词额外扣分（nats，v2）
+    pub low_freq_penalty: f64,
+    /// 2 音节解码强二元搭配绝对得分门槛（nats，v2）
+    pub two_char_strong_score: f64,
+    /// 2 音节解码领先次优时的强搭配兜底分门槛（nats，v2）
+    pub two_char_margin_score: f64,
+    /// 精确键可信词频门槛（v2）
+    pub credible_exact_freq: u32,
+    /// 低频词判定门槛（v2）
+    pub low_freq_cutoff: u32,
+    /// 搭配档位的最低共现证据门槛（v2）
+    pub bigram_min_count: u32,
 }
 
 impl Default for Tuning {
@@ -45,60 +65,173 @@ impl Default for Tuning {
             learned_context_cap: 8,
             demote_position: 10,
             cluster_slot_limit: 2,
+            sentence_delta_limit: crate::SENTENCE_DELTA_LIMIT,
+            sentence_abbrev_delta_limit: crate::SENTENCE_ABBREV_DELTA_LIMIT,
+            abbrev_penalty: crate::sentence::ABBREV_PENALTY,
+            edit_cost: crate::sentence::EDIT_COST,
+            low_freq_penalty: crate::sentence::LOW_FREQ_PENALTY,
+            two_char_strong_score: crate::sentence::TWO_CHAR_STRONG_SCORE,
+            two_char_margin_score: crate::sentence::TWO_CHAR_MARGIN_SCORE,
+            credible_exact_freq: crate::CREDIBLE_EXACT_FREQ,
+            low_freq_cutoff: crate::sentence::LOW_FREQ_CUTOFF,
+            bigram_min_count: crate::sentence::BIGRAM_MIN_COUNT,
         }
     }
 }
 
-/// 单个字段的取值区间与默认值。
+/// 字段解析类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldKind {
+    Int,
+    Float,
+}
+
+/// 单个字段的取值区间、最低 schema 版本与默认值。
 struct FieldSpec {
     key: &'static str,
-    min: u64,
-    max: u64,
-    default: u64,
+    kind: FieldKind,
+    min_schema: u64,
+    min: f64,
+    max: f64,
+    default: f64,
 }
 
 const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "context_weight_cap",
-        min: 1,
-        max: 100,
-        default: 20,
+        kind: FieldKind::Int,
+        min_schema: 1,
+        min: 1.0,
+        max: 100.0,
+        default: 20.0,
     },
     FieldSpec {
         key: "context_builtin_weight",
-        min: 0,
-        max: 1000,
-        default: 32,
+        kind: FieldKind::Int,
+        min_schema: 1,
+        min: 0.0,
+        max: 1000.0,
+        default: 32.0,
     },
     FieldSpec {
         key: "context_file_weight",
-        min: 0,
-        max: 1000,
-        default: 12,
+        kind: FieldKind::Int,
+        min_schema: 1,
+        min: 0.0,
+        max: 1000.0,
+        default: 12.0,
     },
     FieldSpec {
         key: "context_prior_max_weight",
-        min: 0,
-        max: 1000,
-        default: 6,
+        kind: FieldKind::Int,
+        min_schema: 1,
+        min: 0.0,
+        max: 1000.0,
+        default: 6.0,
     },
     FieldSpec {
         key: "learned_context_cap",
-        min: 1,
-        max: 1000,
-        default: 8,
+        kind: FieldKind::Int,
+        min_schema: 1,
+        min: 1.0,
+        max: 1000.0,
+        default: 8.0,
     },
     FieldSpec {
         key: "demote_position",
-        min: 1,
-        max: 100,
-        default: 10,
+        kind: FieldKind::Int,
+        min_schema: 1,
+        min: 1.0,
+        max: 100.0,
+        default: 10.0,
     },
     FieldSpec {
         key: "cluster_slot_limit",
-        min: 1,
-        max: 5,
-        default: 2,
+        kind: FieldKind::Int,
+        min_schema: 1,
+        min: 1.0,
+        max: 5.0,
+        default: 2.0,
+    },
+    FieldSpec {
+        key: "sentence_delta_limit",
+        kind: FieldKind::Float,
+        min_schema: 2,
+        min: 0.0,
+        max: 20.0,
+        default: crate::SENTENCE_DELTA_LIMIT,
+    },
+    FieldSpec {
+        key: "sentence_abbrev_delta_limit",
+        kind: FieldKind::Float,
+        min_schema: 2,
+        min: 0.0,
+        max: 20.0,
+        default: crate::SENTENCE_ABBREV_DELTA_LIMIT,
+    },
+    FieldSpec {
+        key: "abbrev_penalty",
+        kind: FieldKind::Float,
+        min_schema: 2,
+        min: 0.0,
+        max: 30.0,
+        default: crate::sentence::ABBREV_PENALTY,
+    },
+    FieldSpec {
+        key: "edit_cost",
+        kind: FieldKind::Float,
+        min_schema: 2,
+        min: 0.0,
+        max: 30.0,
+        default: crate::sentence::EDIT_COST,
+    },
+    FieldSpec {
+        key: "low_freq_penalty",
+        kind: FieldKind::Float,
+        min_schema: 2,
+        min: 0.0,
+        max: 20.0,
+        default: crate::sentence::LOW_FREQ_PENALTY,
+    },
+    FieldSpec {
+        key: "two_char_strong_score",
+        kind: FieldKind::Float,
+        min_schema: 2,
+        min: -40.0,
+        max: 0.0,
+        default: crate::sentence::TWO_CHAR_STRONG_SCORE,
+    },
+    FieldSpec {
+        key: "two_char_margin_score",
+        kind: FieldKind::Float,
+        min_schema: 2,
+        min: -40.0,
+        max: 0.0,
+        default: crate::sentence::TWO_CHAR_MARGIN_SCORE,
+    },
+    FieldSpec {
+        key: "credible_exact_freq",
+        kind: FieldKind::Int,
+        min_schema: 2,
+        min: 0.0,
+        max: 10000.0,
+        default: crate::CREDIBLE_EXACT_FREQ as f64,
+    },
+    FieldSpec {
+        key: "low_freq_cutoff",
+        kind: FieldKind::Int,
+        min_schema: 2,
+        min: 0.0,
+        max: 5000.0,
+        default: crate::sentence::LOW_FREQ_CUTOFF as f64,
+    },
+    FieldSpec {
+        key: "bigram_min_count",
+        kind: FieldKind::Int,
+        min_schema: 2,
+        min: 1.0,
+        max: 100.0,
+        default: crate::sentence::BIGRAM_MIN_COUNT as f64,
     },
 ];
 
@@ -123,41 +256,93 @@ impl Tuning {
                 return (tuning, warnings);
             }
         };
-        if let Some(v) = map.get("schema_version")
-            && v.as_u64() != Some(1)
-        {
-            warnings.push(format!("schema_version={v} 非当前支持的 1，仍按 1 解析"));
-        }
+        let effective_schema = match map.get("schema_version") {
+            None => 2,
+            Some(v) if v.as_u64() == Some(2) => 2,
+            Some(v) if v.as_u64() == Some(1) => {
+                warnings.push(
+                    "schema_version=1 为旧版格式，仅按 7 个 v1 字段解析，建议升级到 schema_version=2"
+                        .to_string(),
+                );
+                1
+            }
+            Some(v) => {
+                warnings.push(format!("schema_version={v} 非当前支持的 2，仍按 2 解析"));
+                2
+            }
+        };
 
         for spec in FIELDS {
+            if spec.min_schema > effective_schema {
+                continue;
+            }
             let raw = match map.get(spec.key) {
                 None => continue,
                 Some(v) => v,
             };
-            let Some(n) = raw.as_u64() else {
-                warnings.push(format!(
-                    "{}={} 不是非负整数，回退默认值 {}",
-                    spec.key, raw, spec.default
-                ));
-                continue;
-            };
-            let clamped = n.clamp(spec.min, spec.max);
-            if clamped != n {
-                warnings.push(format!(
-                    "{}={} 越界（允许 {}..={}），已钳制为 {}",
-                    spec.key, n, spec.min, spec.max, clamped
-                ));
-            }
-            let clamped = clamped as usize;
-            match spec.key {
-                "context_weight_cap" => tuning.context_weight_cap = clamped as u32,
-                "context_builtin_weight" => tuning.context_builtin_weight = clamped as u32,
-                "context_file_weight" => tuning.context_file_weight = clamped as u32,
-                "context_prior_max_weight" => tuning.context_prior_max_weight = clamped as u32,
-                "learned_context_cap" => tuning.learned_context_cap = clamped,
-                "demote_position" => tuning.demote_position = clamped,
-                "cluster_slot_limit" => tuning.cluster_slot_limit = clamped,
-                _ => {}
+            match spec.kind {
+                FieldKind::Int => {
+                    let Some(n) = raw.as_u64() else {
+                        warnings.push(format!(
+                            "{}={} 不是非负整数，回退默认值 {}",
+                            spec.key, raw, spec.default as u64
+                        ));
+                        continue;
+                    };
+                    let min = spec.min as u64;
+                    let max = spec.max as u64;
+                    let clamped = n.clamp(min, max);
+                    if clamped != n {
+                        warnings.push(format!(
+                            "{}={} 越界（允许 {}..={}），已钳制为 {}",
+                            spec.key, n, min, max, clamped
+                        ));
+                    }
+                    let clamped = clamped as usize;
+                    match spec.key {
+                        "context_weight_cap" => tuning.context_weight_cap = clamped as u32,
+                        "context_builtin_weight" => tuning.context_builtin_weight = clamped as u32,
+                        "context_file_weight" => tuning.context_file_weight = clamped as u32,
+                        "context_prior_max_weight" => {
+                            tuning.context_prior_max_weight = clamped as u32
+                        }
+                        "learned_context_cap" => tuning.learned_context_cap = clamped,
+                        "demote_position" => tuning.demote_position = clamped,
+                        "cluster_slot_limit" => tuning.cluster_slot_limit = clamped,
+                        "credible_exact_freq" => tuning.credible_exact_freq = clamped as u32,
+                        "low_freq_cutoff" => tuning.low_freq_cutoff = clamped as u32,
+                        "bigram_min_count" => tuning.bigram_min_count = clamped as u32,
+                        _ => {}
+                    }
+                }
+                FieldKind::Float => {
+                    let Some(v) = raw.as_f64().filter(|x| x.is_finite()) else {
+                        warnings.push(format!(
+                            "{}={} 不是合法浮点数，回退默认值 {}",
+                            spec.key, raw, spec.default
+                        ));
+                        continue;
+                    };
+                    let clamped = v.clamp(spec.min, spec.max);
+                    if clamped != v {
+                        warnings.push(format!(
+                            "{}={} 越界（允许 {}..={}），已钳制为 {}",
+                            spec.key, v, spec.min, spec.max, clamped
+                        ));
+                    }
+                    match spec.key {
+                        "sentence_delta_limit" => tuning.sentence_delta_limit = clamped,
+                        "sentence_abbrev_delta_limit" => {
+                            tuning.sentence_abbrev_delta_limit = clamped
+                        }
+                        "abbrev_penalty" => tuning.abbrev_penalty = clamped,
+                        "edit_cost" => tuning.edit_cost = clamped,
+                        "low_freq_penalty" => tuning.low_freq_penalty = clamped,
+                        "two_char_strong_score" => tuning.two_char_strong_score = clamped,
+                        "two_char_margin_score" => tuning.two_char_margin_score = clamped,
+                        _ => {}
+                    }
+                }
             }
         }
         (tuning, warnings)
@@ -176,10 +361,14 @@ impl Tuning {
                 }
                 if tuning != Self::default() {
                     crate::log::info(&format!(
-                        "[tuning] 已加载 {}（context_weight_cap={} demote_position={}）",
+                        "[tuning] 已加载 {}（context_weight_cap={} demote_position={} sentence_delta_limit={} abbrev_penalty={} edit_cost={} credible_exact_freq={}）",
                         path.display(),
                         tuning.context_weight_cap,
-                        tuning.demote_position
+                        tuning.demote_position,
+                        tuning.sentence_delta_limit,
+                        tuning.abbrev_penalty,
+                        tuning.edit_cost,
+                        tuning.credible_exact_freq
                     ));
                 }
                 tuning
@@ -232,19 +421,76 @@ mod tests {
         assert_eq!(t.learned_context_cap, 8);
         assert_eq!(t.demote_position, 10);
         assert_eq!(t.cluster_slot_limit, 2);
+        assert_eq!(t.sentence_delta_limit, 2.0);
+        assert_eq!(t.sentence_abbrev_delta_limit, 2.8);
+        assert_eq!(t.abbrev_penalty, 4.0);
+        assert_eq!(t.edit_cost, 8.0);
+        assert_eq!(t.low_freq_penalty, 1.0);
+        assert_eq!(t.two_char_strong_score, -15.6);
+        assert_eq!(t.two_char_margin_score, -17.6);
+        assert_eq!(t.credible_exact_freq, 1600);
+        assert_eq!(t.low_freq_cutoff, 260);
+        assert_eq!(t.bigram_min_count, 2);
     }
 
     #[test]
     fn parse_overrides_fields() {
         let (t, w) = Tuning::parse(
-            r#"{"schema_version":1,"context_weight_cap":50,"demote_position":4,"cluster_slot_limit":3}"#,
+            r#"{
+                "schema_version": 2,
+                "context_weight_cap": 50,
+                "demote_position": 4,
+                "cluster_slot_limit": 3,
+                "sentence_delta_limit": 1.5,
+                "sentence_abbrev_delta_limit": 3.2,
+                "abbrev_penalty": 2,
+                "edit_cost": 6.5,
+                "low_freq_penalty": 0.75,
+                "two_char_strong_score": -14.5,
+                "two_char_margin_score": -18.2,
+                "credible_exact_freq": 1200,
+                "low_freq_cutoff": 300,
+                "bigram_min_count": 3
+            }"#,
         );
         assert_eq!(t.context_weight_cap, 50);
         assert_eq!(t.demote_position, 4);
         assert_eq!(t.cluster_slot_limit, 3);
+        assert_eq!(t.sentence_delta_limit, 1.5);
+        assert_eq!(t.sentence_abbrev_delta_limit, 3.2);
+        assert_eq!(t.abbrev_penalty, 2.0);
+        assert_eq!(t.edit_cost, 6.5);
+        assert_eq!(t.low_freq_penalty, 0.75);
+        assert_eq!(t.two_char_strong_score, -14.5);
+        assert_eq!(t.two_char_margin_score, -18.2);
+        assert_eq!(t.credible_exact_freq, 1200);
+        assert_eq!(t.low_freq_cutoff, 300);
+        assert_eq!(t.bigram_min_count, 3);
         // 未给出的字段保持默认
         assert_eq!(t.context_builtin_weight, 32);
         assert!(w.is_empty(), "合法配置不应有告警: {w:?}");
+    }
+
+    #[test]
+    fn parse_v1_compat_warns_and_ignores_v2_fields() {
+        let (t, w) = Tuning::parse(
+            r#"{"schema_version":1,"context_weight_cap":50,"abbrev_penalty":2.0,"credible_exact_freq":800}"#,
+        );
+        assert_eq!(t.context_weight_cap, 50);
+        assert_eq!(t.abbrev_penalty, 4.0, "schema_version=1 不应启用 v2 字段");
+        assert_eq!(
+            t.credible_exact_freq, 1600,
+            "schema_version=1 不应启用 v2 字段"
+        );
+        assert_eq!(w.len(), 1, "v1 应提示升级到 schema_version=2: {w:?}");
+        assert!(w[0].contains("schema_version=2"), "告警应提示升级: {w:?}");
+    }
+
+    #[test]
+    fn parse_unknown_schema_version_warns() {
+        let (t, w) = Tuning::parse(r#"{"schema_version":3,"abbrev_penalty":2.5}"#);
+        assert_eq!(t.abbrev_penalty, 2.5);
+        assert_eq!(w.len(), 1, "未知 schema_version 应告警: {w:?}");
     }
 
     #[test]
@@ -253,6 +499,19 @@ mod tests {
         assert_eq!(t.context_weight_cap, 100, "应钳制到上限");
         assert_eq!(t.demote_position, 1, "应钳制到下限");
         assert_eq!(w.len(), 2, "越界应逐条告警: {w:?}");
+    }
+
+    #[test]
+    fn parse_clamps_float_out_of_range() {
+        let (t, w) = Tuning::parse(
+            r#"{"schema_version":2,"abbrev_penalty":-1.0,"edit_cost":99.0,"two_char_strong_score":-99.0,"two_char_margin_score":5.0,"bigram_min_count":0}"#,
+        );
+        assert_eq!(t.abbrev_penalty, 0.0);
+        assert_eq!(t.edit_cost, 30.0);
+        assert_eq!(t.two_char_strong_score, -40.0);
+        assert_eq!(t.two_char_margin_score, 0.0);
+        assert_eq!(t.bigram_min_count, 1);
+        assert_eq!(w.len(), 5, "浮点与整数越界应逐条告警: {w:?}");
     }
 
     #[test]
@@ -265,6 +524,18 @@ mod tests {
         assert_eq!(w2.len(), 1);
         let (t3, _) = Tuning::parse("{}");
         assert_eq!(t3, Tuning::default());
+    }
+
+    #[test]
+    fn parse_invalid_float_and_int_types_fall_back() {
+        let (t, w) = Tuning::parse(
+            r#"{"schema_version":2,"edit_cost":"high","abbrev_penalty":true,"credible_exact_freq":1600.5,"low_freq_cutoff":-10}"#,
+        );
+        assert_eq!(t.edit_cost, 8.0);
+        assert_eq!(t.abbrev_penalty, 4.0);
+        assert_eq!(t.credible_exact_freq, 1600);
+        assert_eq!(t.low_freq_cutoff, 260);
+        assert_eq!(w.len(), 4, "非法类型应逐条回退并告警: {w:?}");
     }
 
     #[test]

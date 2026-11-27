@@ -88,7 +88,7 @@ impl Source {
 /// system_dict 2 字词总计 114,985 条，P50=759 / P75=1529 / P90=2113。
 /// 正例：算法=2235、候选=1769、张扬=2041；
 /// 反例（错拼撞词）：zhonggou→重构=1381、xilashi→希腊式=907、nihafan→尼哈番=401。
-/// 取 1600 落在清晰空档内：精确高频词可信（纠错不得抢位），错拼低频撞词不挡纠错。
+/// 取 1600 落在清晰空档内：精确高频词可信（纠错不得抢位），错拼低频撞词不挡纠错（默认值，可由 `tuning.json` 覆盖）。
 pub(crate) const CREDIBLE_EXACT_FREQ: u32 = 1600;
 
 /// 候选裁决层级（越小越优先，供统一裁决 `arbitrate` 与诊断探针共用）。
@@ -601,13 +601,13 @@ const GEN_SUFFICIENT_COUNT: usize = 9;
 const GEN_POOL_CAP: usize = 72;
 /// 整句解码上限（P1 500 句盲测实测：#4~#6 合计仅救回 1.8% 却每句白占 3 格，收敛至 3 条）。
 const GEN_SENTENCE_LIMIT: usize = 3;
-/// 全拼整句 K-best 次优候选取舍分差门槛（自然对数 nats，激进档 2.0）：
+/// 全拼整句 K-best 次优候选取舍分差门槛（自然对数 nats，激进档 2.0，可由 `tuning.json` 覆盖）：
 /// P1 实测 δ<=2.0 保留 80.6% 的有效 #2~#3 同音歧义召回（的/地/得、在/再、泼天富贵/躺平摆烂），
 /// 同时砍掉 80.9% 的低分同音垃圾（jitoubailian δ=3.18、woshizhongguoren δ=4.70 自动收敛）。
-const SENTENCE_DELTA_LIMIT: f64 = 2.0;
+pub(crate) const SENTENCE_DELTA_LIMIT: f64 = 2.0;
 /// 简拼/混拼整句（!clean_coverage）次优分差门槛：缩略段（如 nihaoshj 的 shj→时间/世界/手机，
-/// shurus 的 s→是/时）合法高频词间的自然词频跨度略宽于全拼，取 2.8 nats 兼顾召回与去噪。
-const SENTENCE_ABBREV_DELTA_LIMIT: f64 = 2.8;
+/// shurus 的 s→是/时）合法高频词间的自然词频跨度略宽于全拼，取 2.8 nats 兼顾召回与去噪（可由 `tuning.json` 覆盖）。
+pub(crate) const SENTENCE_ABBREV_DELTA_LIMIT: f64 = 2.8;
 /// 等段数异边界结构歧义（如 tahuilai 的「他|回来」vs「他会|来」，词数未增但切分点不同）
 /// 在 #2 位的分差宽限上限（不放行同边界换同音词如「鸡头|白脸→机头|白脸」，也不放行拆碎单字）。
 const SENTENCE_ALT_SPLIT_DELTA_LIMIT: f64 = 3.8;
@@ -2431,13 +2431,16 @@ impl Engine {
         let top_seg_count = sentences.first().map(|e| e.segment_count).unwrap_or(0);
         let mut kept: Vec<(crate::sentence::SentenceEntry, bool)> = Vec::new();
         let mut exact_extra_count = 0usize;
+        let t = crate::tuning::tuning();
+        let sentence_delta_limit = t.sentence_delta_limit;
+        let sentence_abbrev_delta_limit = t.sentence_abbrev_delta_limit;
         for (rank, entry) in sentences.into_iter().enumerate() {
             let already_exists = candidates.iter().any(|c| c.text == entry.text);
             let delta = (top_score - entry.score).max(0.0);
             let base_limit = if entry.clean_coverage {
-                SENTENCE_DELTA_LIMIT
+                sentence_delta_limit
             } else {
-                SENTENCE_ABBREV_DELTA_LIMIT
+                sentence_abbrev_delta_limit
             };
             if is_two_syl_fallback {
                 if exact_has_credible {
@@ -2445,7 +2448,7 @@ impl Engine {
                     // 分差不越界的口语短词（如 tailei→太累 / xingle→行了）并归入次优层，清掉「及头/芯板/新办」等硬拼。
                     if !already_exists
                         && (!entry.strong_bigram
-                            || delta > SENTENCE_DELTA_LIMIT
+                            || delta > sentence_delta_limit
                             || exact_extra_count >= 2)
                     {
                         continue;
@@ -2457,7 +2460,7 @@ impl Engine {
                 } else {
                     // M2：2 音节 OOV 首位必留；#2~#3 严格受 SENTENCE_DELTA_LIMIT 约束（不再让 strong_bigram
                     // 豁免大比分差垃圾拆分，如 niye→你耶/你野）。
-                    if rank >= 1 && delta > SENTENCE_DELTA_LIMIT {
+                    if rank >= 1 && delta > sentence_delta_limit {
                         continue;
                     }
                     kept.push((entry, false));
@@ -2467,7 +2470,7 @@ impl Engine {
                 // 已有词条保留词库身份，异形整句最多保留 1 条且需满足分差 <= SENTENCE_DELTA_LIMIT（归入次优层）。
                 if already_exists {
                     kept.push((entry, false));
-                } else if exact_extra_count < 1 && delta <= SENTENCE_DELTA_LIMIT {
+                } else if exact_extra_count < 1 && delta <= sentence_delta_limit {
                     exact_extra_count += 1;
                     kept.push((entry, true));
                 }
@@ -3128,6 +3131,7 @@ impl Engine {
         compose_syls: Option<&[String]>,
         prev_override: Option<&str>,
     ) {
+        let credible_exact_freq = crate::tuning::tuning().credible_exact_freq;
         let in_compose = compose_syls.is_some();
         let (pinyin_str, boundaries) = crate::pinyin::parse_delimited(active_pinyin);
         let has_delims = !boundaries.is_empty();
@@ -3269,7 +3273,7 @@ impl Engine {
             for (c, freq_opt) in candidates.iter_mut().take(exact_len).zip(freqs) {
                 let is_user = dictionary::is_user_word(&c.text);
                 let is_common = dictionary::is_common_word(&c.text);
-                let is_high_freq = freq_opt.is_some_and(|f| f >= CREDIBLE_EXACT_FREQ);
+                let is_high_freq = freq_opt.is_some_and(|f| f >= credible_exact_freq);
                 if is_user {
                     c.reasons |= reason::USER_WORD;
                 }
@@ -3591,7 +3595,7 @@ impl Engine {
                     }
                     if cand_seen.insert(w.clone()) {
                         let mut r = 0u32;
-                        if fopt.is_some_and(|f| f >= CREDIBLE_EXACT_FREQ) {
+                        if fopt.is_some_and(|f| f >= credible_exact_freq) {
                             r |= reason::HIGH_FREQ;
                         }
                         let mut c = Candidate::with_reason(w.clone(), Source::Correction, r)
@@ -3795,7 +3799,7 @@ impl Engine {
                     Source::Dictionary | Source::Completion | Source::Combo
                 ) && c.text.chars().count() >= 2
                     && c.text.chars().any(is_hanzi)
-                    && (c.dict_freq.is_some_and(|f| f >= CREDIBLE_EXACT_FREQ)
+                    && (c.dict_freq.is_some_and(|f| f >= credible_exact_freq)
                         || is_common_scoped(c)
                         || is_credible_user_cn(c))
             });
@@ -3821,7 +3825,7 @@ impl Engine {
                             || (matches!(
                                 c.source,
                                 Source::Dictionary | Source::Completion | Source::Combo
-                            ) && (c.dict_freq.is_some_and(|f| f >= CREDIBLE_EXACT_FREQ)
+                            ) && (c.dict_freq.is_some_and(|f| f >= credible_exact_freq)
                                 || is_common_scoped(c)
                                 || is_credible_user_cn(c)))
                     });
@@ -4423,6 +4427,7 @@ impl Engine {
         if candidates.is_empty() {
             return;
         }
+        let credible_exact_freq = crate::tuning::tuning().credible_exact_freq;
         // 1. 批量取词库事实（单次锁）
         let query_items: Vec<(&str, Option<&str>)> = candidates
             .iter()
@@ -4730,7 +4735,7 @@ impl Engine {
                 if c.source == Source::Combo
                     && match_level == ranking::Match::Shape
                     && char_count > 0
-                    && (user_boosted || is_common || freq.is_some_and(|f| f >= CREDIBLE_EXACT_FREQ))
+                    && (user_boosted || is_common || freq.is_some_and(|f| f >= credible_exact_freq))
                 {
                     has_credible_shape = true;
                 }
@@ -4883,10 +4888,13 @@ impl Engine {
 
     /// Layer 3 · 单次裁决：返回按 v2 `RankKey`（含形态簇锚定）全序排列后的候选下标序列。
     fn rank_v2_order(&self, candidates: &[Candidate]) -> Vec<usize> {
+        let credible_exact_freq = crate::tuning::tuning().credible_exact_freq;
         let exact_has_credible = candidates.iter().any(|c| {
             c.source == Source::Dictionary
                 && c.attest.as_ref().is_some_and(|a| {
-                    a.match_level == ranking::Match::Exact && a.credible() && a.char_count > 0
+                    a.match_level == ranking::Match::Exact
+                        && a.credible_with(credible_exact_freq)
+                        && a.char_count > 0
                 })
         });
         let sort_mode = self.sort_mode.clamp(0, 2) as u8;
@@ -4899,19 +4907,22 @@ impl Engine {
                 c.text.as_str(),
                 c.cluster_key(),
                 c.form,
-                a.rank_key(pref, c.form, exact_has_credible),
+                a.rank_key_with(pref, c.form, exact_has_credible, credible_exact_freq),
             )
         })
     }
 
     /// 影子模式对比：对当前输入快照产出排序对照与逐条维度归因（零副作用）。
     pub fn shadow_diff_current(&self) -> Option<ranking::RankDiff> {
+        let credible_exact_freq = crate::tuning::tuning().credible_exact_freq;
         let (shape, cands) = self.shadow_snapshot.as_ref()?;
         let old_order: Vec<String> = cands.iter().map(|c| c.text.clone()).collect();
         let exact_has_credible = cands.iter().any(|c| {
             c.source == Source::Dictionary
                 && c.attest.as_ref().is_some_and(|a| {
-                    a.match_level == ranking::Match::Exact && a.credible() && a.char_count > 0
+                    a.match_level == ranking::Match::Exact
+                        && a.credible_with(credible_exact_freq)
+                        && a.char_count > 0
                 })
         });
         let sort_mode = self.sort_mode.clamp(0, 2) as u8;
@@ -4920,7 +4931,7 @@ impl Engine {
             .map(|c| {
                 let a = c.attest.unwrap_or_default();
                 let pref = ranking::pref_rank(sort_mode, a.char_count, c.source == Source::English);
-                a.rank_key(pref, c.form, exact_has_credible)
+                a.rank_key_with(pref, c.form, exact_has_credible, credible_exact_freq)
             })
             .collect();
         let order = self.rank_v2_order(cands);
