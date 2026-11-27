@@ -1,0 +1,532 @@
+//! 引擎质量语料评测器（P0 测量基建）。
+//!
+//! 用途：给引擎改动提供"能测出细微退化"的指标。现有 `exam` 已 290/290 全绿，
+//! 只能测崩溃式退化；本工具补正例变体与负例集两类样本。
+//!
+//! 用法：
+//!   cargo run --release --manifest-path engine/Cargo.toml --example corpus_eval
+//!   corpus_eval.exe [--top 5] [--dump <dir>] [--only positive|negative] [--limit N]
+//!
+//! 数据源（全部运行时构建，不落静态样本文件，避免词库更新后数据漂移）：
+//!   A. 整句正例：`engine/tests/sentence-blind-500.tsv`（pinyin → expected）
+//!   B. 词级正例：`resources/common_dict.txt`（pinyin<TAB>word）→ 全拼/简拼/混拼变体
+//!   C. 英文负例：`resources/english_words.txt`（code<TAB>display<TAB>rank，rank<=2000）前缀
+//!   D. 代码标识符负例：内置列表（kubectl / reqwest / useState …）前缀
+//!   E. 键盘滑行负例：内置列表，另用 `pinyin::is_keyboard_run` 过滤
+//!
+//! 指标：
+//!   正例 —— Top-1 / Top-3 / Top-5 命中率、平均命中位次（越小越好）
+//!   负例 —— Top-1 中文侵入率、Top-5 中文侵入率（越低越好）
+//!
+//! 口径说明：
+//!   - "负例中文侵入" = 该输入下 Top-N 出现中文候选的比例。负例语义是"用户不想打中文"，
+//!     故任何中文候选都算侵入，不区分候选是否在词库内（比"词库外"更客观、可复现）。
+//!   - "平均击键数"需模拟退格与选词交互，不是纯引擎指标，暂以"平均命中位次"替代。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use taishen_engine::Engine;
+
+/// 单条评测用例。
+struct Case {
+    group: String,
+    input: String,
+    expected: Option<String>,
+}
+
+/// 单组统计。
+#[derive(Default, Clone, Copy)]
+struct Stats {
+    total: usize,
+    top1: usize,
+    top3: usize,
+    top5: usize,
+    rank_sum: usize,
+    rank_hits: usize,
+    /// 负例：Top-1 / Top-N 出现中文的次数
+    cn_top1: usize,
+    cn_topn: usize,
+}
+
+impl Stats {
+    fn merge(&mut self, other: Stats) {
+        self.total += other.total;
+        self.top1 += other.top1;
+        self.top3 += other.top3;
+        self.top5 += other.top5;
+        self.rank_sum += other.rank_sum;
+        self.rank_hits += other.rank_hits;
+        self.cn_top1 += other.cn_top1;
+        self.cn_topn += other.cn_topn;
+    }
+
+    fn pct(n: usize, d: usize) -> f64 {
+        if d == 0 {
+            0.0
+        } else {
+            n as f64 * 100.0 / d as f64
+        }
+    }
+
+    fn mean_rank(&self) -> f64 {
+        if self.rank_hits == 0 {
+            0.0
+        } else {
+            self.rank_sum as f64 / self.rank_hits as f64
+        }
+    }
+}
+
+/// 候选是否含中文（CJK 统一表意文字）。
+fn has_cjk(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF))
+}
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn resources_dir() -> PathBuf {
+    manifest_dir()
+        .parent()
+        .expect("engine 上级目录")
+        .join("resources")
+}
+
+/// 读 TSV，跳过空行与 `#` 注释。
+fn read_rows(path: &Path) -> Result<Vec<Vec<String>>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split('\t').map(str::to_string).collect())
+        .collect())
+}
+
+/// A. 整句正例。
+fn load_sentence_cases() -> Result<Vec<Case>, String> {
+    let path = manifest_dir().join("tests/sentence-blind-500.tsv");
+    let rows = read_rows(&path)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        if r.len() < 4 {
+            continue;
+        }
+        out.push(Case {
+            group: format!("sentence/{}", r[1]),
+            input: r[2].clone(),
+            expected: Some(r[3].clone()),
+        });
+    }
+    Ok(out)
+}
+
+/// 把无分隔全拼拆成音节；拆不出唯一解时返回 None（只保留全拼变体会失真，故跳过）。
+fn syllables_of(pinyin: &str) -> Option<Vec<String>> {
+    use taishen_engine::pinyin;
+    let variants = pinyin::syllable_split_variants(pinyin, 2);
+    if variants.len() != 1 {
+        return None;
+    }
+    Some(variants.into_iter().next().unwrap())
+}
+
+/// B. 词级正例：全拼 / 简拼 / 混拼（首音节全拼 + 其余声母）。
+fn load_word_cases() -> Result<Vec<Case>, String> {
+    let path = resources_dir().join("common_dict.txt");
+    let rows = read_rows(&path)?;
+    let mut out = Vec::new();
+    for r in rows {
+        if r.len() < 2 {
+            continue;
+        }
+        let (pinyin, word) = (&r[0], &r[1]);
+        if pinyin.is_empty() || word.is_empty() || !has_cjk(word) {
+            continue;
+        }
+        let Some(syls) = syllables_of(pinyin) else {
+            continue;
+        };
+        if syls.is_empty() {
+            continue;
+        }
+        // 全拼
+        out.push(Case {
+            group: "word/full".to_string(),
+            input: syls.concat(),
+            expected: Some(word.clone()),
+        });
+        if syls.len() < 2 {
+            continue;
+        }
+        // 简拼
+        let initials: String = syls.iter().map(|s| s.chars().next().unwrap()).collect();
+        out.push(Case {
+            group: "word/initial".to_string(),
+            input: initials,
+            expected: Some(word.clone()),
+        });
+        // 混拼：首音节全拼 + 其余声母
+        let mut mixed = syls[0].clone();
+        for s in &syls[1..] {
+            mixed.push(s.chars().next().unwrap());
+        }
+        out.push(Case {
+            group: "word/mixed".to_string(),
+            input: mixed,
+            expected: Some(word.clone()),
+        });
+    }
+    Ok(out)
+}
+
+/// C. 英文负例：rank<=2000 且长度>=4 的词，取 4..len-1 的前缀。
+fn load_english_negative(max_rank: u32) -> Result<Vec<Case>, String> {
+    let path = resources_dir().join("english_words.txt");
+    let rows = read_rows(&path)?;
+    let mut out = Vec::new();
+    for r in rows {
+        if r.len() < 3 {
+            continue;
+        }
+        let code = &r[0];
+        let Ok(rank) = r[2].parse::<u32>() else {
+            continue;
+        };
+        if rank > max_rank || code.len() < 5 {
+            continue;
+        }
+        for cut in 4..code.len() {
+            out.push(Case {
+                group: "neg/english_prefix".to_string(),
+                input: code[..cut].to_string(),
+                expected: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// D. 代码标识符负例：标识符与其前缀。
+const CODE_IDENTS: &[&str] = &[
+    "kubectl",
+    "reqwest",
+    "serde",
+    "unwrap",
+    "impl",
+    "typeof",
+    "usestate",
+    "useeffect",
+    "usememo",
+    "webpack",
+    "vite",
+    "pnpm",
+    "biome",
+    "tsconfig",
+    "package",
+    "dockerfile",
+    "kubernetes",
+    "middleware",
+    "controller",
+    "repository",
+    "serialize",
+    "deserialize",
+    "stringify",
+    "parseint",
+    "settimeout",
+    "addEventListener",
+    "queryselector",
+    "innerhtml",
+];
+
+fn load_code_negative() -> Vec<Case> {
+    let mut out = Vec::new();
+    for ident in CODE_IDENTS {
+        for cut in 3..=ident.len() {
+            out.push(Case {
+                group: "neg/code_ident".to_string(),
+                input: ident[..cut].to_string(),
+                expected: None,
+            });
+        }
+    }
+    out
+}
+
+/// E. 键盘滑行负例：内置序列 + 引擎自身判定补充。
+const KEYBOARD_RUNS: &[&str] = &[
+    "qwerty",
+    "asdfgh",
+    "zxcvbn",
+    "qwertyuiop",
+    "asdfghjkl",
+    "zxcvbnm",
+    "qazwsx",
+    "wsxedc",
+    "edcrfv",
+    "rfvtgb",
+    "tgbnhy",
+    "yhnujm",
+    "qweasdzxc",
+    "poiuytrewq",
+];
+
+fn load_keyboard_negative() -> Vec<Case> {
+    let mut out = Vec::new();
+    for run in KEYBOARD_RUNS {
+        for cut in 3..=run.len() {
+            let s = &run[..cut];
+            if !taishen_engine::pinyin::is_keyboard_run(s) {
+                continue;
+            }
+            out.push(Case {
+                group: "neg/keyboard_run".to_string(),
+                input: s.to_string(),
+                expected: None,
+            });
+        }
+    }
+    out
+}
+
+/// 跑单条正例：返回命中位次（0-based）。
+fn eval_positive(engine: &mut Engine, c: &Case, top: usize) -> Option<usize> {
+    let expected = c.expected.as_deref()?;
+    engine.reset();
+    for ch in c.input.chars() {
+        engine.process_key(ch);
+    }
+    let n = engine.candidate_count().min(top);
+    (0..n).position(|i| engine.candidate(i).as_deref() == Some(expected))
+}
+
+/// 跑单条负例：返回 (Top-1 是否中文, Top-N 是否出现中文)。
+fn eval_negative(engine: &mut Engine, c: &Case, top: usize) -> (bool, bool) {
+    engine.reset();
+    for ch in c.input.chars() {
+        engine.process_key(ch);
+    }
+    let n = engine.candidate_count().min(top);
+    let mut cn_top1 = false;
+    let mut cn_any = false;
+    for i in 0..n {
+        if let Some(cand) = engine.candidate(i)
+            && has_cjk(&cand)
+        {
+            cn_any = true;
+            if i == 0 {
+                cn_top1 = true;
+            }
+        }
+    }
+    (cn_top1, cn_any)
+}
+
+fn print_positive_row(label: &str, st: &Stats) {
+    println!(
+        "{label:<26} | {:>6} | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>6.2}",
+        st.total,
+        Stats::pct(st.top1, st.total),
+        Stats::pct(st.top3, st.total),
+        Stats::pct(st.top5, st.total),
+        st.mean_rank()
+    );
+}
+
+fn print_negative_row(label: &str, st: &Stats) {
+    println!(
+        "{label:<26} | {:>6} | {:>6.1}% | {:>6.1}% |",
+        st.total,
+        Stats::pct(st.cn_top1, st.total),
+        Stats::pct(st.cn_topn, st.total)
+    );
+}
+
+fn main() {
+    let mut top = 5usize;
+    let mut dump_dir: Option<PathBuf> = None;
+    let mut only: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--top" => {
+                top = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--top 需要整数");
+                    std::process::exit(2);
+                });
+            }
+            "--dump" => {
+                dump_dir = Some(PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("--dump 需要目录");
+                    std::process::exit(2);
+                })));
+            }
+            "--only" => only = args.next(),
+            "--limit" => {
+                limit = args.next().and_then(|v| v.parse().ok());
+            }
+            other => {
+                eprintln!("未知参数: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let mut positives = Vec::new();
+    let mut negatives = Vec::new();
+    if only.as_deref() != Some("negative") {
+        match load_sentence_cases() {
+            Ok(v) => positives.extend(v),
+            Err(e) => {
+                eprintln!("整句正例加载失败: {e}");
+                std::process::exit(2);
+            }
+        }
+        match load_word_cases() {
+            Ok(v) => positives.extend(v),
+            Err(e) => {
+                eprintln!("词级正例加载失败: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if only.as_deref() != Some("positive") {
+        match load_english_negative(2000) {
+            Ok(v) => negatives.extend(v),
+            Err(e) => {
+                eprintln!("英文负例加载失败: {e}");
+                std::process::exit(2);
+            }
+        }
+        negatives.extend(load_code_negative());
+        negatives.extend(load_keyboard_negative());
+    }
+    if let Some(n) = limit {
+        /// 每个分组各取前 n 条（冒烟用，保证覆盖所有分组而非只测第一组）。
+        fn cap_by_group(cases: Vec<Case>, n: usize) -> Vec<Case> {
+            let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+            cases
+                .into_iter()
+                .filter(|c| {
+                    let e = seen.entry(c.group.clone()).or_insert(0);
+                    *e += 1;
+                    *e <= n
+                })
+                .collect()
+        }
+        positives = cap_by_group(positives, n);
+        negatives = cap_by_group(negatives, n);
+    }
+
+    let dict = resources_dir().join("system_dict.db");
+    if !dict.exists() {
+        eprintln!("词库不存在: {}", dict.display());
+        std::process::exit(2);
+    }
+    let t_init = Instant::now();
+    taishen_engine::dictionary::init_blocking(Some(dict.as_path()));
+    let bigram = dict.with_file_name("bigram.db");
+    if bigram.exists() {
+        taishen_engine::dictionary::set_bigram(&bigram, 1, usize::MAX);
+    }
+    eprintln!(
+        "词库就绪 {}ms | 正例 {} | 负例 {} | top={}",
+        t_init.elapsed().as_millis(),
+        positives.len(),
+        negatives.len(),
+        top
+    );
+
+    let mut engine = Engine::new();
+    let mut pos_by_group: BTreeMap<String, Stats> = BTreeMap::new();
+    let mut pos_total = Stats::default();
+    let t_pos = Instant::now();
+    for c in &positives {
+        let rank = eval_positive(&mut engine, c, top);
+        let mut one = Stats {
+            total: 1,
+            ..Default::default()
+        };
+        if let Some(r) = rank {
+            one.top1 = usize::from(r == 0);
+            one.top3 = usize::from(r < 3);
+            one.top5 = usize::from(r < 5);
+            one.rank_sum = r + 1;
+            one.rank_hits = 1;
+        }
+        pos_by_group.entry(c.group.clone()).or_default().merge(one);
+        pos_total.merge(one);
+    }
+    let pos_ms = t_pos.elapsed().as_millis();
+
+    let mut neg_by_group: BTreeMap<String, Stats> = BTreeMap::new();
+    let mut neg_total = Stats::default();
+    let t_neg = Instant::now();
+    for c in &negatives {
+        let (cn1, cnn) = eval_negative(&mut engine, c, top);
+        let one = Stats {
+            total: 1,
+            cn_top1: usize::from(cn1),
+            cn_topn: usize::from(cnn),
+            ..Default::default()
+        };
+        neg_by_group.entry(c.group.clone()).or_default().merge(one);
+        neg_total.merge(one);
+    }
+    let neg_ms = t_neg.elapsed().as_millis();
+
+    println!();
+    println!("=== 正例（越接近 100% 越好，平均位次越小越好）===");
+    println!(
+        "{:<26} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6}",
+        "分组", "N", "Top-1", "Top-3", "Top-5", "均位次"
+    );
+    println!("{}", "-".repeat(80));
+    for (g, st) in &pos_by_group {
+        print_positive_row(g, st);
+    }
+    println!("{}", "-".repeat(80));
+    print_positive_row("STOTAL", &pos_total);
+
+    println!();
+    println!("=== 负例（越低越好）===");
+    println!(
+        "{:<26} | {:>6} | {:>7} | {:>7} |",
+        "分组", "N", "Top-1侵", "Top-5侵"
+    );
+    println!("{}", "-".repeat(60));
+    for (g, st) in &neg_by_group {
+        print_negative_row(g, st);
+    }
+    println!("{}", "-".repeat(60));
+    print_negative_row("STOTAL", &neg_total);
+    println!();
+    println!("耗时 正例 {pos_ms}ms / 负例 {neg_ms}ms | 退出码 0");
+
+    if let Some(dir) = dump_dir {
+        let _ = std::fs::create_dir_all(&dir);
+        let mut out = String::from("kind\tgroup\tinput\texpected\n");
+        for c in &positives {
+            out.push_str(&format!(
+                "pos\t{}\t{}\t{}\n",
+                c.group,
+                c.input,
+                c.expected.as_deref().unwrap_or("")
+            ));
+        }
+        for c in &negatives {
+            out.push_str(&format!("neg\t{}\t{}\t\n", c.group, c.input));
+        }
+        let path = dir.join("corpus-dump.tsv");
+        if let Err(e) = std::fs::write(&path, out) {
+            eprintln!("dump 写入失败: {e}");
+        } else {
+            println!("已导出 {}", path.display());
+        }
+    }
+}
