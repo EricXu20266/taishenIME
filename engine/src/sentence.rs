@@ -1542,7 +1542,9 @@ fn push_top_two_preds(
                     conditional_edge_score_fast(context, ctx_lm, word, word_lm.as_ref(), p, bg, t)
                 }
                 (Some(p), None) => p.uni_log_prob + p.extra_bonus,
-                (None, _) => legacy_base + transition_score_legacy(context, word, legacy_primary, t),
+                (None, _) => {
+                    legacy_base + transition_score_legacy(context, word, legacy_primary, t)
+                }
             };
             let score = pred_score + edge_score - penalty;
             if start > 0
@@ -1730,8 +1732,7 @@ fn compute_word_prior_and_lm(
         },
         None => sys_uni,
     };
-    let extra_bonus =
-        common_and_layer_bonus(char_len, freq, layer, lm_u.is_some(), common_rank, t);
+    let extra_bonus = common_and_layer_bonus(char_len, freq, layer, lm_u.is_some(), common_rank, t);
     (
         WordPrior {
             uni_log_prob,

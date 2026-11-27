@@ -5,7 +5,7 @@
 //!
 //! 用法：
 //!   cargo run --release --manifest-path engine/Cargo.toml --example corpus_eval
-//!   corpus_eval.exe [--top 5] [--dump <dir>] [--only positive|negative] [--limit N]
+//!   corpus_eval.exe [--top 5] [--dump <dir>] [--dump-failures <dir>] [--only positive|negative] [--limit N]
 //!
 //! 数据源（全部运行时构建，不落静态样本文件，避免词库更新后数据漂移）：
 //!   A. 整句正例：`engine/tests/sentence-blind-500.tsv`（pinyin → expected）
@@ -326,6 +326,35 @@ fn eval_negative(engine: &mut Engine, c: &Case, top: usize) -> (bool, bool) {
     (cn_top1, cn_any)
 }
 
+/// 格式化前 5 个候选：`文本[来源:T层级]`；空槽位为空串。
+fn format_top_candidates(engine: &Engine) -> [String; 5] {
+    std::array::from_fn(|i| match engine.candidate(i) {
+        Some(text) => {
+            let clean = text.replace(['\t', '\r', '\n'], " ");
+            let src = engine.candidate_source_name(i).unwrap_or("?");
+            match engine.candidate_explain(i).map(|m| m.tier) {
+                Some(tier) => format!("{clean}[{src}:T{tier}]"),
+                None => format!("{clean}[{src}:-]"),
+            }
+        }
+        None => String::new(),
+    })
+}
+
+fn format_failure_row(
+    kind: &str,
+    group: &str,
+    input: &str,
+    expected: &str,
+    rank: &str,
+    tops: &[String; 5],
+) -> String {
+    format!(
+        "{kind}\t{group}\t{input}\t{expected}\t{rank}\t{}\t{}\t{}\t{}\t{}\n",
+        tops[0], tops[1], tops[2], tops[3], tops[4]
+    )
+}
+
 fn print_positive_row(label: &str, st: &Stats) {
     println!(
         "{label:<26} | {:>6} | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>6.2}",
@@ -349,6 +378,7 @@ fn print_negative_row(label: &str, st: &Stats) {
 fn main() {
     let mut top = 5usize;
     let mut dump_dir: Option<PathBuf> = None;
+    let mut dump_failures_dir: Option<PathBuf> = None;
     let mut only: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut args = std::env::args().skip(1);
@@ -363,6 +393,12 @@ fn main() {
             "--dump" => {
                 dump_dir = Some(PathBuf::from(args.next().unwrap_or_else(|| {
                     eprintln!("--dump 需要目录");
+                    std::process::exit(2);
+                })));
+            }
+            "--dump-failures" => {
+                dump_failures_dir = Some(PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("--dump-failures 需要目录");
                     std::process::exit(2);
                 })));
             }
@@ -443,6 +479,13 @@ fn main() {
     );
 
     let mut engine = Engine::new();
+    let collect_failures = dump_failures_dir.is_some();
+    let failure_header = "kind\tgroup\tinput\texpected\trank\ttop1\ttop2\ttop3\ttop4\ttop5\n";
+    let mut failures_out = String::from(failure_header);
+    let mut failures_top1_out = String::from(failure_header);
+    let mut failures_count = 0usize;
+    let mut failures_top1_count = 0usize;
+
     let mut pos_by_group: BTreeMap<String, Stats> = BTreeMap::new();
     let mut pos_total = Stats::default();
     let t_pos = Instant::now();
@@ -458,6 +501,29 @@ fn main() {
             one.top5 = usize::from(r < 5);
             one.rank_sum = r + 1;
             one.rank_hits = 1;
+        }
+        if collect_failures {
+            let global_rank = (0..engine.total_candidate_count())
+                .position(|i| engine.candidate_global(i) == c.expected.as_deref())
+                .map(|i| i + 1);
+            let miss_top = rank.is_none();
+            let miss_top1 = global_rank != Some(1);
+            if miss_top || miss_top1 {
+                let rank_str = global_rank
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "None".to_string());
+                let expected = c.expected.as_deref().unwrap_or("");
+                let tops = format_top_candidates(&engine);
+                let row = format_failure_row("pos", &c.group, &c.input, expected, &rank_str, &tops);
+                if miss_top {
+                    failures_out.push_str(&row);
+                    failures_count += 1;
+                }
+                if miss_top1 {
+                    failures_top1_out.push_str(&row);
+                    failures_top1_count += 1;
+                }
+            }
         }
         pos_by_group.entry(c.group.clone()).or_default().merge(one);
         pos_total.merge(one);
@@ -475,6 +541,22 @@ fn main() {
             cn_topn: usize::from(cnn),
             ..Default::default()
         };
+        if collect_failures && cnn {
+            let n = engine.candidate_count().min(top);
+            let first_cn_rank = (0..n)
+                .find(|&i| engine.candidate(i).is_some_and(has_cjk))
+                .map(|i| i + 1)
+                .expect("cnn 为 true 时必存在中文候选");
+            let rank_str = first_cn_rank.to_string();
+            let tops = format_top_candidates(&engine);
+            let row = format_failure_row("neg", &c.group, &c.input, "", &rank_str, &tops);
+            failures_out.push_str(&row);
+            failures_count += 1;
+            if cn1 {
+                failures_top1_out.push_str(&row);
+                failures_top1_count += 1;
+            }
+        }
         neg_by_group.entry(c.group.clone()).or_default().merge(one);
         neg_total.merge(one);
     }
@@ -527,6 +609,24 @@ fn main() {
             eprintln!("dump 写入失败: {e}");
         } else {
             println!("已导出 {}", path.display());
+        }
+    }
+
+    if let Some(dir) = dump_failures_dir {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("dump-failures 创建目录失败: {e}");
+            std::process::exit(2);
+        }
+        for (filename, content, count) in [
+            ("failures.tsv", &failures_out, failures_count),
+            ("failures-top1.tsv", &failures_top1_out, failures_top1_count),
+        ] {
+            let path = dir.join(filename);
+            if let Err(e) = std::fs::write(&path, content) {
+                eprintln!("dump-failures 写入失败 {}: {e}", path.display());
+            } else {
+                println!("已导出 {} ({count} 条)", path.display());
+            }
         }
     }
 }

@@ -18,6 +18,7 @@
 | [engine/ENGINE_ARCHITECTURE_REVIEW_2026-11-27.md](engine/ENGINE_ARCHITECTURE_REVIEW_2026-11-27.md) | **核心引擎深度审阅与商业化对标演进方案**：基于 v0.1.96 代码基线确认六大基础设施、首屏垃圾闭环解法、对标商业输入法的六项结构性差距与四阶段路线图 | 📋 审阅与演进规划 |
 | [engine/ENGINE_ROADMAP_2026-11-28.md](engine/ENGINE_ROADMAP_2026-11-28.md) | **引擎改进执行路线图**：基于 tier 移出实验（exam 290→260）与「exam 已全绿失判别力」两条实证，定 P0 测量基建 → P1 参数外置 → P2 特征出口 → P3 输入模型连续化 → P4 tier 降维 → P5 语言侧增强 的顺序；含最小路径（只做三件）与每阶段停止条件 | 📋 待执行（从 P0.1 起） |
 | [engine/HANDOFF-P0-to-P1.md](engine/HANDOFF-P0-to-P1.md) | **P0→P1 交接说明**：P0 产物用法、基线数字、P1 参数外置任务书（Tuning v2 字段清单与代码位置）、六条硬约束、已踩过的七个坑 | 📋 交接给开发会话 |
+| [engine/P5.0-FAILURE-ATTRIBUTION-2026-11-28.md](engine/P5.0-FAILURE-ATTRIBUTION-2026-11-28.md) | **P5.0 失败归因报告**：负例 49.7% 侵入中 Dictionary:T3 46.7% + Correction:T3 34.2% 合占 80.9%，Sentence 仅 14.3%；83.1% 的侵入里英文已在 Top-3。据此下调 P3.1 优先级、新增 P3.0（英文前缀下 T3 准入收紧） | 📋 已完成，指导 P3.0 |
 | [baseline/v0.1.96-corpus/baseline.md](baseline/v0.1.96-corpus/baseline.md) | **语料评测基线**：正例 3496 条（Top-1 71.4% / Top-3 88.4% / Top-5 93.3%）、负例 4313 条（Top-1 中文侵入 49.7%），含 11 个分组明细与口径说明 | ✅ 基准 |
 | [baseline/v0.1.90/baseline.md](baseline/v0.1.90/baseline.md) | **v0.1.90 实测基线**：体积/依赖/规模/词库/考试/性能/内存/确定性/测试；后续版本用 `tools/baseline/collect_baseline.py` 复测对比 | ✅ 基准 |
 | [baseline/v0.1.91-audit/baseline.md](baseline/v0.1.91-audit/baseline.md) | **v0.1.91 审计基线**：打薄后状态快照（ime.dll 0.71 MB、内存 10.89 MB、exam 284/289），作为后续版本回归对照 | ✅ 基准 |
