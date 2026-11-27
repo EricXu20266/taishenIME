@@ -3419,7 +3419,6 @@ impl Engine {
         // 本质区别：Combo 系是「把输入串硬拼成音节」（纯声母拼出来的是垃圾，
         // 如 sdfg→宋代法规），简拼系是「按声母前缀取词」（纯声母正是合法输入方式）。
         let combo_gate = crate::pinyin::is_combo_syllable_plausible(&pinyin_str);
-        let combo_common_only = !combo_gate;
         let short_common_only = crate::pinyin::is_keyboard_run(&pinyin_str);
         let short_keep = |w: &str| -> bool {
             if short_common_only && !dictionary::is_common_word(w) && !dictionary::is_user_word(w) {
@@ -3718,25 +3717,13 @@ impl Engine {
                 }
             }
         }
-        // 逐音节整词匹配（query_combo）：简拼/混拼命中词库整词（nh→你好、zg→中国、xinbanb→新版本）。
-        // M1（P4 705 串实测）：无语言模型的启发式笛卡尔拼接（phrase_group_guess / combo_guess）
-        // 在 char_graph + TSLM 整句解码成熟后独占命中率为 0 / 765 (0.00%)，已彻底退出主候选链，
-        // 避免「机头百辆 / 数乳房 / 我是中果仁 / 心板鼻」等尾部垃圾污染候选池并消耗每键 DFS 耗时。
-        if !is_full_pinyin && !suppress_pinyin_correction && candidates.len() < GEN_POOL_CAP {
-            for w in dictionary::query_combo(&pinyin_str) {
-                if (combo_common_only || short_common_only)
-                    && !dictionary::is_common_word(&w)
-                    && !dictionary::is_user_word(&w)
-                {
-                    continue;
-                }
-                if cand_seen.insert(w.clone()) {
-                    let mut c = Candidate::new(w, Source::Combo);
-                    c.is_loose_combo = true;
-                    candidates.push(c);
-                }
-            }
-        }
+        // query_combo 已退役（2026-11-27 A/B 实测）：
+        // 44 输入 × 3 屏 + 组词态对照显示，它的独占可见贡献只有 29 条噪声候选
+        // （depl→得票率/德佩罗/得普利麻、wert→维尔特等人名、json→解送/夹送、heshenm→和圣玛、
+        // shurf→双人房/属人法、ganshm→刚什么/甘似蜜/赶时髦），正例零掉词，
+        // exam 290/290 与已知缺陷 11/11 保持不变；其覆盖的混拼场景由 query_mixed /
+        // query_abbrev_full / query_short 与整句解码承接。函数体保留以便回退。
+        // 真正的首屏垃圾（releas→人类按时 等）来自整句 char_graph 的混拼边，与本路径无关。
         const RANKING_CANDIDATE_BUDGET: usize = 4096;
         if candidates.len() > RANKING_CANDIDATE_BUDGET {
             candidates.truncate(RANKING_CANDIDATE_BUDGET);
