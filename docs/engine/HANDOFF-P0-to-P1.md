@@ -129,6 +129,7 @@ $env:TAISHEN_TUNING = "tmp\tuning-test.json"
 | 坑 | 说明 |
 |---|---|
 | 编译耗时 | 改 `engine/src/*.rs` 触发全量重编约 80s；只改 `examples/*.rs` 约 40s。不要因为慢就跳过重编验证。 |
+| 测试耗时 | 完整 `cargo test` 约 179s（lib 459 例 + 13 个集成测试文件）；`cargo test --lib` 约 36s，日常迭代可只跑它。 |
 | 后台命令无中间输出 | `cargo build ... \| Select-Object -Last N` 会缓冲到结束。不要靠 poll 判断进度，直接看 `target/release/examples/*.exe` 是否生成。 |
 | `--limit` 语义 | 每分组各取 N 条，用于冒烟。不是全局前 N 条。 |
 | 负例侵入率口径 | 「Top-N 出现中文」即算侵入，不区分是否在词库内。不要改成"词库外候选"，那个需要查库、不可复现。 |
