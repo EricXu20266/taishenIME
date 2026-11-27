@@ -455,7 +455,6 @@ STDMETHODIMP CTextService::Deactivate()
     m_lastInputScopeContext = nullptr;
     m_hasLastCaretRect = false;
     ++m_caretSeq;
-    EndCandidateUiElement();
     HideCandidateUi();
     m_renderClient.Disconnect();
     m_composition.Reset();

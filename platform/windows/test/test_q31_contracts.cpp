@@ -333,7 +333,63 @@ private:
     std::map<GUID, MockCompartment*, GuidLess> m_map;
 };
 
-class MockContext final : public ITfContext, public ITfCompartmentMgr {
+class MockComposition final : public ITfComposition {
+public:
+    MockComposition(MockRange* range, int* endCount)
+        : m_cRef(1), m_range(range), m_endCount(endCount)
+    {
+        if (m_range) m_range->AddRef();
+    }
+    ~MockComposition()
+    {
+        if (m_range) m_range->Release();
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfComposition)) {
+            *ppv = static_cast<ITfComposition*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_cRef); }
+    STDMETHODIMP_(ULONG) Release() override
+    {
+        ULONG r = InterlockedDecrement(&m_cRef);
+        if (r == 0) delete this;
+        return r;
+    }
+
+    STDMETHODIMP GetRange(ITfRange** ppRange) override
+    {
+        if (!ppRange) return E_POINTER;
+        *ppRange = m_range;
+        if (m_range) m_range->AddRef();
+        return m_range ? S_OK : E_FAIL;
+    }
+    STDMETHODIMP ShiftStart(TfEditCookie, ITfRange*) override { return S_OK; }
+    STDMETHODIMP ShiftEnd(TfEditCookie, ITfRange*) override { return S_OK; }
+    STDMETHODIMP EndComposition(TfEditCookie) override
+    {
+        if (m_endCount) {
+            ++(*m_endCount);
+        }
+        return S_OK;
+    }
+
+private:
+    LONG m_cRef;
+    MockRange* m_range;
+    int* m_endCount;
+};
+
+class MockContext final : public ITfContext,
+                          public ITfCompartmentMgr,
+                          public ITfContextComposition {
 public:
     explicit MockContext(InputScope scope)
         : m_cRef(1), m_range(new MockRange(this, L"")),
@@ -347,6 +403,8 @@ public:
     }
     void SetScope(InputScope s) { m_prop->SetScope(s); }
     MockCompartment* Compartment(REFGUID g) { return m_comps.Get(g); }
+    MockRange* Range() const { return m_range; }
+    int CompEndCount() const { return m_compEndCount; }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override
     {
@@ -356,6 +414,8 @@ public:
             *ppv = static_cast<ITfContext*>(this);
         } else if (IsEqualIID(riid, IID_ITfCompartmentMgr)) {
             *ppv = static_cast<ITfCompartmentMgr*>(this);
+        } else if (IsEqualIID(riid, IID_ITfContextComposition)) {
+            *ppv = static_cast<ITfContextComposition*>(this);
         } else {
             return E_NOINTERFACE;
         }
@@ -420,11 +480,24 @@ public:
     STDMETHODIMP ClearCompartment(TfClientId, REFGUID) override { return S_OK; }
     STDMETHODIMP EnumCompartments(IEnumGUID**) override { return E_NOTIMPL; }
 
+    // ITfContextComposition
+    STDMETHODIMP StartComposition(TfEditCookie, ITfRange*, ITfCompositionSink*,
+                                  ITfComposition** ppComposition) override
+    {
+        if (!ppComposition) return E_POINTER;
+        *ppComposition = new MockComposition(m_range, &m_compEndCount);
+        return S_OK;
+    }
+    STDMETHODIMP EnumCompositions(IEnumITfCompositionView**) override { return E_NOTIMPL; }
+    STDMETHODIMP FindComposition(TfEditCookie, ITfRange*, IEnumITfCompositionView**) override { return E_NOTIMPL; }
+    STDMETHODIMP TakeOwnership(TfEditCookie, ITfCompositionView*, ITfCompositionSink*, ITfComposition**) override { return E_NOTIMPL; }
+
 private:
     LONG m_cRef;
     MockRange* m_range;
     MockProperty* m_prop;
     MockCompartmentStore m_comps;
+    int m_compEndCount = 0;
 };
 
 class MockDocumentMgr final : public ITfDocumentMgr {
@@ -477,14 +550,21 @@ class MockThreadMgr final : public ITfThreadMgr,
                             public ITfCompartmentMgr,
                             public ITfSource,
                             public ITfSourceSingle,
-                            public ITfKeystrokeMgr {
+                            public ITfKeystrokeMgr,
+                            public ITfUIElementMgr {
 public:
-    MockThreadMgr() : m_cRef(1), m_doc(nullptr), m_funcProv(nullptr), m_keySink(nullptr) {}
+    MockThreadMgr()
+        : m_cRef(1), m_doc(nullptr), m_funcProv(nullptr), m_keySink(nullptr),
+          m_activeUiElement(nullptr), m_lastUiElement(nullptr)
+    {
+    }
     ~MockThreadMgr()
     {
         if (m_doc) m_doc->Release();
         if (m_funcProv) m_funcProv->Release();
         if (m_keySink) m_keySink->Release();
+        if (m_activeUiElement) m_activeUiElement->Release();
+        if (m_lastUiElement) m_lastUiElement->Release();
         for (auto& kv : m_tmSinks) kv.second->Release();
     }
     void SetDocMgr(MockDocumentMgr* d)
@@ -497,6 +577,22 @@ public:
     MockCompartment* FindCompartment(REFGUID g) const { return m_comps.Find(g); }
     ITfFunctionProvider* AdvisedFunctionProvider() const { return m_funcProv; }
     size_t TmSinkCount() const { return m_tmSinks.size(); }
+    int UiBeginCount() const { return m_uiBeginCount; }
+    int UiUpdateCount() const { return m_uiUpdateCount; }
+    int UiEndCount() const { return m_uiEndCount; }
+    int UiActiveCount() const { return m_uiActiveCount; }
+    UINT LastCandCount() const { return m_lastCandCount; }
+    const std::wstring& LastFirstCandidate() const { return m_lastFirstCandidate; }
+    bool LastFlagsMatch() const { return m_lastFlagsMatch; }
+    bool LastBeginShow() const { return m_lastBeginShow != FALSE; }
+    bool LastUpdateValid() const { return m_lastUpdateValid; }
+    bool LastEndValid() const { return m_lastEndValid; }
+    UINT LastEndCountSnapshot() const { return m_lastEndCountSnapshot; }
+    ITfUIElement* RetainLastUiElement() const
+    {
+        if (m_lastUiElement) m_lastUiElement->AddRef();
+        return m_lastUiElement;
+    }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override
     {
@@ -512,6 +608,8 @@ public:
             *ppv = static_cast<ITfSourceSingle*>(this);
         } else if (IsEqualIID(riid, IID_ITfKeystrokeMgr)) {
             *ppv = static_cast<ITfKeystrokeMgr*>(this);
+        } else if (IsEqualIID(riid, IID_ITfUIElementMgr)) {
+            *ppv = static_cast<ITfUIElementMgr*>(this);
         } else {
             return E_NOINTERFACE;
         }
@@ -626,6 +724,109 @@ public:
     STDMETHODIMP GetPreservedKeyDescription(REFGUID, BSTR*) override { return E_NOTIMPL; }
     STDMETHODIMP SimulatePreservedKey(ITfContext*, REFGUID, BOOL*) override { return E_NOTIMPL; }
 
+    // ITfUIElementMgr
+    STDMETHODIMP BeginUIElement(ITfUIElement* pElement, BOOL* pbShow, DWORD* pdwUIElementId) override
+    {
+        if (!pElement || !pbShow || !pdwUIElementId) return E_POINTER;
+        if (m_activeUiElement) {
+            m_activeUiElement->Release();
+            m_activeUiElement = nullptr;
+        }
+        *pbShow = FALSE;
+        m_lastBeginShow = *pbShow;
+        const DWORD id = ++m_nextUiElementId;
+        *pdwUIElementId = id;
+        m_activeUiElementId = id;
+        m_activeUiElement = pElement;
+        m_activeUiElement->AddRef();
+        if (m_lastUiElement) {
+            m_lastUiElement->Release();
+        }
+        m_lastUiElement = pElement;
+        m_lastUiElement->AddRef();
+        ++m_uiBeginCount;
+        ++m_uiActiveCount;
+
+        ITfCandidateListUIElement* pCand = nullptr;
+        if (SUCCEEDED(pElement->QueryInterface(IID_ITfCandidateListUIElement,
+                                               reinterpret_cast<void**>(&pCand))) && pCand) {
+            UINT cnt = 0;
+            if (SUCCEEDED(pCand->GetCount(&cnt))) {
+                m_lastCandCount = cnt;
+            }
+            pCand->Release();
+        }
+        return S_OK;
+    }
+    STDMETHODIMP UpdateUIElement(DWORD dwUIElementId) override
+    {
+        ++m_uiUpdateCount;
+        if (dwUIElementId != m_activeUiElementId || !m_activeUiElement) {
+            m_lastUpdateValid = false;
+            return E_INVALIDARG;
+        }
+        ITfCandidateListUIElement* pCand = nullptr;
+        if (SUCCEEDED(m_activeUiElement->QueryInterface(IID_ITfCandidateListUIElement,
+                                                        reinterpret_cast<void**>(&pCand))) && pCand) {
+            DWORD flags1 = 0;
+            DWORD flags2 = 0;
+            const HRESULT hr1 = pCand->GetUpdatedFlags(&flags1);
+            const HRESULT hr2 = pCand->GetUpdatedFlags(&flags2);
+            if (FAILED(hr1) || FAILED(hr2) || flags1 == 0 || flags1 != flags2) {
+                m_lastFlagsMatch = false;
+            }
+            UINT cnt = 0;
+            if (SUCCEEDED(pCand->GetCount(&cnt))) {
+                m_lastCandCount = cnt;
+            }
+            BSTR first = nullptr;
+            if (cnt > 0 && SUCCEEDED(pCand->GetString(0, &first)) && first != nullptr) {
+                m_lastFirstCandidate.assign(first, SysStringLen(first));
+                SysFreeString(first);
+            } else {
+                m_lastFirstCandidate.clear();
+            }
+            pCand->Release();
+        }
+        return S_OK;
+    }
+    STDMETHODIMP EndUIElement(DWORD dwUIElementId) override
+    {
+        ++m_uiEndCount;
+        if (dwUIElementId != m_activeUiElementId || m_uiActiveCount <= 0 || !m_activeUiElement) {
+            m_lastEndValid = false;
+            return E_INVALIDARG;
+        }
+        ITfCandidateListUIElement* pCand = nullptr;
+        if (SUCCEEDED(m_activeUiElement->QueryInterface(IID_ITfCandidateListUIElement,
+                                                        reinterpret_cast<void**>(&pCand))) && pCand) {
+            UINT cnt = 999;
+            if (SUCCEEDED(pCand->GetCount(&cnt))) {
+                m_lastEndCountSnapshot = cnt;
+            } else {
+                m_lastEndCountSnapshot = 999;
+            }
+            pCand->Release();
+        }
+        --m_uiActiveCount;
+        m_activeUiElement->Release();
+        m_activeUiElement = nullptr;
+        m_activeUiElementId = 0;
+        return S_OK;
+    }
+    STDMETHODIMP GetUIElement(DWORD dwUIElementId, ITfUIElement** ppElement) override
+    {
+        if (!ppElement) return E_POINTER;
+        *ppElement = nullptr;
+        if (dwUIElementId == m_activeUiElementId && m_activeUiElement) {
+            *ppElement = m_activeUiElement;
+            m_activeUiElement->AddRef();
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
+    STDMETHODIMP EnumUIElements(IEnumTfUIElements**) override { return E_NOTIMPL; }
+
 private:
     LONG m_cRef;
     MockDocumentMgr* m_doc;
@@ -634,6 +835,21 @@ private:
     std::map<DWORD, IUnknown*> m_tmSinks;
     ITfFunctionProvider* m_funcProv;
     ITfKeyEventSink* m_keySink;
+    ITfUIElement* m_activeUiElement;
+    ITfUIElement* m_lastUiElement;
+    DWORD m_nextUiElementId = 0;
+    DWORD m_activeUiElementId = 0;
+    int m_uiBeginCount = 0;
+    int m_uiUpdateCount = 0;
+    int m_uiEndCount = 0;
+    int m_uiActiveCount = 0;
+    UINT m_lastCandCount = 0;
+    std::wstring m_lastFirstCandidate;
+    bool m_lastFlagsMatch = true;
+    BOOL m_lastBeginShow = TRUE;
+    bool m_lastUpdateValid = true;
+    bool m_lastEndValid = true;
+    UINT m_lastEndCountSnapshot = 0;
 };
 
 LONG ReadCompInt(MockCompartment* comp, LONG fallback = -1)
@@ -657,6 +873,34 @@ void WriteCompInt(MockCompartment* comp, LONG val)
     v.lVal = val;
     comp->SetValue(99, &v);
     VariantClear(&v);
+}
+
+bool WaitForServerDictReady(DWORD maxWaitMs)
+{
+    const ULONGLONG deadline = GetTickCount64() + maxWaitMs;
+    while (GetTickCount64() <= deadline) {
+        HANDLE hPipe = CreateFileW(
+            taishen::ipc::kRenderPipeName,
+            GENERIC_READ | GENERIC_WRITE,
+            0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hPipe != INVALID_HANDLE_VALUE) {
+            const std::string ping = taishen::ipc::EncodePingCommand(0, GetCurrentProcessId());
+            std::string reply;
+            taishen::ipc::PongInfo pong;
+            const bool ok = taishen::ipc::WritePipeFrame(hPipe, ping) &&
+                            taishen::ipc::ReadPipeFrame(hPipe, reply) &&
+                            taishen::ipc::DecodePong(reply, pong) &&
+                            pong.ok && pong.dictReady;
+            CloseHandle(hPipe);
+            if (ok) {
+                return true;
+            }
+        } else if (GetLastError() == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(taishen::ipc::kRenderPipeName, 50);
+        }
+        Sleep(25);
+    }
+    return false;
 }
 
 void TestStep1PureHelpers()
@@ -848,6 +1092,162 @@ void TestStep2And3ComContracts()
         ctx->Release();
         tm->Release();
         pTip->Release();
+    }
+
+    // C) UILess 模式（TF_TMAE_UIELEMENTENABLEDONLY / LOL 回归）
+    {
+        ITfTextInputProcessorEx* pTip = nullptr;
+        Check(SUCCEEDED(pFactory->CreateInstance(nullptr, IID_ITfTextInputProcessorEx,
+                                                 reinterpret_cast<void**>(&pTip))) && pTip,
+              "CreateInstance #3 (UILess)");
+        auto* tm = new MockThreadMgr();
+        auto* ctx = new MockContext(IS_DEFAULT);
+        auto* doc = new MockDocumentMgr(ctx);
+        tm->SetDocMgr(doc);
+
+        Check(SUCCEEDED(pTip->ActivateEx(tm, 9, TF_TMAE_UIELEMENTENABLEDONLY)),
+              "ActivateEx(TF_TMAE_UIELEMENTENABLEDONLY)");
+        Check(WaitForServerDictReady(4000),
+              "Server pipe dictReady before UILess key regression");
+
+        MockCompartment* conv = tm->Compartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION);
+        WriteCompInt(conv, 1025);
+
+        ITfKeyEventSink* pKey = nullptr;
+        ITfThreadMgrEventSink* pTmSink = nullptr;
+        Check(SUCCEEDED(pTip->QueryInterface(IID_ITfKeyEventSink, reinterpret_cast<void**>(&pKey))) && pKey,
+              "UILess QI ITfKeyEventSink");
+        Check(SUCCEEDED(pTip->QueryInterface(IID_ITfThreadMgrEventSink, reinterpret_cast<void**>(&pTmSink))) && pTmSink,
+              "UILess QI ITfThreadMgrEventSink");
+
+        auto sendEatenKey = [&](WPARAM vk) -> bool {
+            BOOL testEaten = FALSE;
+            BOOL keyEaten = FALSE;
+            const HRESULT hrTest = pKey->OnTestKeyDown(ctx, vk, 0, &testEaten);
+            const HRESULT hrKey = pKey->OnKeyDown(ctx, vk, 0, &keyEaten);
+            return SUCCEEDED(hrTest) && SUCCEEDED(hrKey) && testEaten == TRUE && keyEaten == TRUE;
+        };
+
+        // 1. 输入 ni -> 校验 UIElement 开启与多 Sink flags 一致；空格选词 -> EndUIElement
+        Check(sendEatenKey('N') && sendEatenKey('I'), "UILess type N+I eaten");
+        Check(tm->UiBeginCount() == 1 && tm->UiActiveCount() == 1 && tm->UiUpdateCount() >= 2,
+              "UILess N+I began and updated UIElement");
+        Check(!tm->LastBeginShow() && tm->LastUpdateValid() && tm->LastFlagsMatch() &&
+              tm->LastCandCount() >= 1 && !tm->LastFirstCandidate().empty(),
+              "UILess BeginUIElement pbShow=FALSE, multi-sink flags consistent, candidates non-empty");
+        const int prevCompEnds = ctx->CompEndCount();
+        Check(sendEatenKey(VK_SPACE), "UILess Space commit eaten");
+        Check(!ctx->Range()->Text().empty() && ctx->CompEndCount() == prevCompEnds + 1,
+              "UILess Space committed text and ended composition");
+        Check(tm->UiEndCount() == 1 && tm->UiActiveCount() == 0 && tm->LastEndValid() &&
+              tm->LastEndCountSnapshot() == 0,
+              "UILess Space ended UIElement (endCount=1, active=0)");
+
+        // 2. 输入 ni -> 数字 '1' 选词 -> EndUIElement
+        Check(sendEatenKey('N') && sendEatenKey('I'), "UILess #2 type N+I eaten");
+        Check(tm->UiBeginCount() == 2 && tm->UiActiveCount() == 1,
+              "UILess #2 began UIElement");
+        Check(sendEatenKey('1'), "UILess '1' commit eaten");
+        Check(!ctx->Range()->Text().empty() && tm->UiEndCount() == 2 && tm->UiActiveCount() == 0 &&
+              tm->LastEndValid() && tm->LastEndCountSnapshot() == 0,
+              "UILess '1' ended UIElement (endCount=2, active=0)");
+
+        // 3. 输入 ni -> Esc 取消 -> EndUIElement
+        Check(sendEatenKey('N') && sendEatenKey('I'), "UILess #3 type N+I eaten");
+        Check(tm->UiBeginCount() == 3 && tm->UiActiveCount() == 1,
+              "UILess #3 began UIElement");
+        {
+            BOOL testEsc = TRUE;
+            BOOL keyEsc = TRUE;
+            Check(SUCCEEDED(pKey->OnTestKeyDown(ctx, VK_ESCAPE, 0, &testEsc)) && testEsc == FALSE,
+                  "UILess Esc OnTestKeyDown -> FALSE");
+            Check(SUCCEEDED(pKey->OnKeyDown(ctx, VK_ESCAPE, 0, &keyEsc)) && keyEsc == FALSE,
+                  "UILess Esc OnKeyDown -> FALSE");
+        }
+        Check(tm->UiEndCount() == 3 && tm->UiActiveCount() == 0 && tm->LastEndValid() &&
+              tm->LastEndCountSnapshot() == 0,
+              "UILess Esc ended UIElement (endCount=3, active=0)");
+
+        // 4. 输入 ni -> Return 提交拼音 -> EndUIElement
+        Check(sendEatenKey('N') && sendEatenKey('I'), "UILess #4 type N+I eaten");
+        Check(tm->UiBeginCount() == 4 && tm->UiActiveCount() == 1,
+              "UILess #4 began UIElement");
+        Check(sendEatenKey(VK_RETURN), "UILess Return commit eaten");
+        Check(ctx->Range()->Text() == L"ni" && tm->UiEndCount() == 4 && tm->UiActiveCount() == 0 &&
+              tm->LastEndValid() && tm->LastEndCountSnapshot() == 0,
+              "UILess Return ended UIElement (endCount=4, active=0)");
+
+        // 5. 输入 n -> Backspace 清空 -> EndUIElement
+        Check(sendEatenKey('N'), "UILess #5 type N eaten");
+        Check(tm->UiBeginCount() == 5 && tm->UiActiveCount() == 1,
+              "UILess #5 began UIElement");
+        Check(sendEatenKey(VK_BACK), "UILess Backspace eaten");
+        Check(tm->UiEndCount() == 5 && tm->UiActiveCount() == 0 && tm->LastEndValid() &&
+              tm->LastEndCountSnapshot() == 0,
+              "UILess Backspace empty ended UIElement (endCount=5, active=0)");
+
+        // 6. 输入 ni -> '\' (VK_OEM_5) 提交前缀+顿号 -> EndUIElement
+        Check(sendEatenKey('N') && sendEatenKey('I'), "UILess #6 type N+I eaten");
+        Check(tm->UiBeginCount() == 6 && tm->UiActiveCount() == 1,
+              "UILess #6 began UIElement");
+        Check(sendEatenKey(VK_OEM_5), "UILess VK_OEM_5 punct commit eaten");
+        Check(ctx->Range()->Text().find(L"\x3001") != std::wstring::npos &&
+              tm->UiEndCount() == 6 && tm->UiActiveCount() == 0 &&
+              tm->LastEndValid() && tm->LastEndCountSnapshot() == 0,
+              "UILess punct commit ended UIElement (endCount=6, active=0)");
+
+        // 7a. 输入 ni -> KeyEventSink::OnSetFocus(FALSE) -> EndUIElement
+        Check(sendEatenKey('N') && sendEatenKey('I'), "UILess #7a type N+I eaten");
+        Check(tm->UiBeginCount() == 7 && tm->UiActiveCount() == 1,
+              "UILess #7a began UIElement");
+        Check(SUCCEEDED(pKey->OnSetFocus(FALSE)), "UILess OnSetFocus(FALSE)");
+        Check(tm->UiEndCount() == 7 && tm->UiActiveCount() == 0 && tm->LastEndValid() &&
+              tm->LastEndCountSnapshot() == 0,
+              "UILess KeyEventSink::OnSetFocus(FALSE) ended UIElement (endCount=7, active=0)");
+
+        // 7b. 重新输入 ni -> ThreadMgrEventSink::OnSetFocus(nullptr, doc) -> EndUIElement
+        Check(SUCCEEDED(pKey->OnSetFocus(TRUE)), "UILess OnSetFocus(TRUE)");
+        Check(sendEatenKey('N') && sendEatenKey('I'), "UILess #7b type N+I eaten");
+        Check(tm->UiBeginCount() == 8 && tm->UiActiveCount() == 1,
+              "UILess #7b began UIElement");
+        Check(SUCCEEDED(pTmSink->OnSetFocus(nullptr, doc)), "UILess ThreadMgr::OnSetFocus(nullptr)");
+        Check(tm->UiEndCount() == 8 && tm->UiActiveCount() == 0 && tm->LastEndValid() &&
+              tm->LastEndCountSnapshot() == 0,
+              "UILess ThreadMgr::OnSetFocus(nullptr) ended UIElement (endCount=8, active=0)");
+
+        // 8. 恢复焦点并激活 UIElement，额外 AddRef 保留 ITfUIElement*；Deactivate 并释放 pTip 后 GetCount() 仍安全返回 S_OK 且为 0
+        Check(SUCCEEDED(pTmSink->OnSetFocus(doc, nullptr)), "UILess restore doc focus");
+        Check(sendEatenKey('N') && sendEatenKey('I'), "UILess #8 type N+I eaten");
+        Check(tm->UiBeginCount() == 9 && tm->UiActiveCount() == 1,
+              "UILess #8 began UIElement");
+        ITfUIElement* retainedElem = tm->RetainLastUiElement();
+        Check(retainedElem != nullptr, "Retained last ITfUIElement*");
+
+        conv->Release();
+        pTmSink->Release();
+        pKey->Release();
+        Check(SUCCEEDED(pTip->Deactivate()), "UILess Deactivate");
+        Check(tm->UiEndCount() == 9 && tm->UiActiveCount() == 0 && tm->LastEndValid() &&
+              tm->LastEndCountSnapshot() == 0,
+              "UILess Deactivate ended active UIElement (endCount=9, active=0)");
+        pTip->Release();
+        doc->Release();
+        ctx->Release();
+        tm->Release();
+
+        if (retainedElem) {
+            ITfCandidateListUIElement* retainedCand = nullptr;
+            Check(SUCCEEDED(retainedElem->QueryInterface(IID_ITfCandidateListUIElement,
+                                                         reinterpret_cast<void**>(&retainedCand))) && retainedCand,
+                  "Retained UIElement QI ITfCandidateListUIElement");
+            if (retainedCand) {
+                UINT staleCnt = 999;
+                Check(retainedCand->GetCount(&staleCnt) == S_OK && staleCnt == 0,
+                      "Detached UIElement GetCount() returns S_OK with 0 after pTip destroyed");
+                retainedCand->Release();
+            }
+            retainedElem->Release();
+        }
     }
 
     pFactory->Release();

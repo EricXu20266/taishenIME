@@ -140,7 +140,6 @@ STDMETHODIMP CTextService::CCandidateListUIElement::GetUpdatedFlags(
         return E_POINTER;
     }
     *pdwFlags = m_updatedFlags;
-    m_updatedFlags = 0;
     return S_OK;
 }
 
@@ -278,6 +277,21 @@ void CTextService::CCandidateListUIElement::MarkUpdated(DWORD flags)
     m_updatedFlags |= flags;
 }
 
+void CTextService::CCandidateListUIElement::ClearUpdatedFlags()
+{
+    m_updatedFlags = 0;
+}
+
+void CTextService::CCandidateListUIElement::SetShown(BOOL show)
+{
+    m_shown = show ? TRUE : FALSE;
+}
+
+void CTextService::CCandidateListUIElement::DetachOwner()
+{
+    m_owner = nullptr;
+}
+
 HRESULT CTextService::EnsureCandidateUiElement()
 {
     if (m_candidateUiElement != nullptr && m_pUIElementMgr != nullptr) {
@@ -317,9 +331,11 @@ HRESULT CTextService::EnsureCandidateUiElement()
     m_candidateUiElement = element;
     m_candidateUiElementId = elementId;
     m_candidateUiSuppressed = (show == FALSE);
-    if (m_candidateUiSuppressed && !ShouldSelfDrawWhileSuppressed() &&
-        !taishen::IsAppContainerProcess()) {
-        HideCandidateUi();
+    element->SetShown(show);
+    if (m_candidateUiSuppressed &&
+        (IsUiElementOnlyMode() || !ShouldSelfDrawWhileSuppressed()) &&
+        (!taishen::IsAppContainerProcess() || IsUiElementOnlyMode())) {
+        HideRemoteCandidateWindow();
     }
     taishen::DebugLog("EnsureCandidateUiElement: begun id=" +
                       std::to_string(elementId) + " show=" +
@@ -329,18 +345,27 @@ HRESULT CTextService::EnsureCandidateUiElement()
 
 void CTextService::EndCandidateUiElement()
 {
-    if (m_pUIElementMgr != nullptr) {
-        const HRESULT hr = m_pUIElementMgr->EndUIElement(m_candidateUiElementId);
-        taishen::DebugLogHr("EndCandidateUiElement", hr);
-        m_pUIElementMgr->Release();
-        m_pUIElementMgr = nullptr;
-    }
-    if (m_candidateUiElement != nullptr) {
-        m_candidateUiElement->Release();
-        m_candidateUiElement = nullptr;
-    }
+    ITfUIElementMgr* uiMgr = m_pUIElementMgr;
+    CCandidateListUIElement* element = m_candidateUiElement;
+    const DWORD elementId = m_candidateUiElementId;
+    m_pUIElementMgr = nullptr;
+    m_candidateUiElement = nullptr;
     m_candidateUiElementId = 0;
     m_candidateUiSuppressed = false;
+    InterlockedExchange(&m_uiElementDataRead, 0);
+
+    // 先断开 owner，防止 EndUIElement 回调或析构期间产生重入/悬垂访问
+    if (element != nullptr) {
+        element->DetachOwner();
+    }
+    if (uiMgr != nullptr) {
+        const HRESULT hr = uiMgr->EndUIElement(elementId);
+        taishen::DebugLogHr("EndCandidateUiElement", hr);
+        uiMgr->Release();
+    }
+    if (element != nullptr) {
+        element->Release();
+    }
 }
 
 bool CTextService::ShouldSelfDrawWhileSuppressed()
@@ -352,9 +377,10 @@ bool CTextService::ShouldSelfDrawWhileSuppressed()
 void CTextService::OnCandidateUiElementShow(BOOL show)
 {
     m_candidateUiSuppressed = (show == FALSE);
-    if (m_candidateUiSuppressed && !ShouldSelfDrawWhileSuppressed() &&
-        !taishen::IsAppContainerProcess()) {
-        HideCandidateUi();
+    if (m_candidateUiSuppressed &&
+        (IsUiElementOnlyMode() || !ShouldSelfDrawWhileSuppressed()) &&
+        (!taishen::IsAppContainerProcess() || IsUiElementOnlyMode())) {
+        HideRemoteCandidateWindow();
     }
 }
 
@@ -434,9 +460,15 @@ STDMETHODIMP CTextService::OnPopContext(ITfContext* /*pic*/)
 // 光标获取与候选窗口显示/隐藏
 // ---------------------------------------------------------------------------
 
-void CTextService::HideCandidateUi()
+void CTextService::HideRemoteCandidateWindow()
 {
     m_renderClient.SendHide(m_renderSessionId);
+}
+
+void CTextService::HideCandidateUi()
+{
+    EndCandidateUiElement();
+    HideRemoteCandidateWindow();
 }
 
 void CTextService::OnCaretRectResolved(uint64_t seq, const RECT& rect)
@@ -485,17 +517,14 @@ HRESULT CTextService::GetCaretRectFromContext(ITfContext* pic, RECT* pRect)
 void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
 {
     if (IsSecureMode()) {
-        EndCandidateUiElement();
         HideCandidateUi();
         return;
     }
     if (m_pinyin.empty() && m_candidates.empty()) {
-        EndCandidateUiElement();
         HideCandidateUi();
         return;
     }
     if (m_candidates.empty()) {
-        EndCandidateUiElement();
         HideCandidateUi();
         return;
     }
@@ -506,13 +535,16 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
     } else if (m_pUIElementMgr != nullptr) {
         const HRESULT updateHr = m_pUIElementMgr->UpdateUIElement(m_candidateUiElementId);
         taishen::DebugLogHr("UpdateCandidateWindow: UpdateUIElement", updateHr);
+        if (m_candidateUiElement != nullptr) {
+            m_candidateUiElement->ClearUpdatedFlags();
+        }
     }
 
     const bool isContainer = taishen::IsAppContainerProcess();
     if (m_candidateUiSuppressed &&
         (IsUiElementOnlyMode() || !ShouldSelfDrawWhileSuppressed())) {
         if (!isContainer || IsUiElementOnlyMode()) {
-            HideCandidateUi();
+            HideRemoteCandidateWindow();
             return;
         }
         taishen::ForceLog("UpdateCandidateWindow(AC): suppressed=1 read=" +

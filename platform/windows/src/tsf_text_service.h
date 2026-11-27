@@ -109,7 +109,10 @@ private:
     void UpdateCandidateWindow(ITfContext* caretContext = nullptr);
     HRESULT GetCaretRectFromContext(ITfContext* pic, RECT* pRect);
     void OnCaretRectResolved(uint64_t seq, const RECT& rect);
+    // 关闭全部候选 UI：结束宿主托管的 ITfUIElement 并隐藏进程外候选窗
     void HideCandidateUi();
+    // 仅隐藏进程外自绘候选窗，保留宿主托管的 ITfUIElement（用于宿主接管绘制时避免误关）
+    void HideRemoteCandidateWindow();
 
     // 服务端引擎镜像清理/同步/异步提交与远端按键主流程
     void ClearRemoteState();
@@ -147,6 +150,9 @@ private:
         STDMETHODIMP GetCurrentPage(UINT* puPage) override;
 
         void MarkUpdated(DWORD flags);
+        void ClearUpdatedFlags();
+        void SetShown(BOOL show);
+        void DetachOwner();
 
     private:
         LONG m_cRef;
