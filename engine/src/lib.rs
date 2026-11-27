@@ -4564,11 +4564,37 @@ impl Engine {
         let mut has_credible_shape = false;
 
         // 4. 第二遍：逐条写入 Attestation
+        // P3.0（英文强前缀准入，实验开关 Tuning.english_prefix_demote_t3）：
+        // P5.0 归因显示负例首位侵入 80.9% 来自词库截断层（Dictionary:T3）与纠错推断层
+        // （Correction:T3），且 83.1% 的样本里英文候选已在 Top-3 —— 属准入顺序问题。
+        // 开关开启时把这两层压入 Foreign（tier 9），让 English 排到其前。
+        // demote_mode: 0=关闭，1=按英文强前缀条件启用，2=无条件强制（仅诊断用）。
+        let demote_mode = crate::tuning::tuning().english_prefix_demote_t3;
+        let demote_t3 = match demote_mode {
+            0 => false,
+            1 => {
+                self.mix_mode_enabled
+                    && shape.norm.len() >= 4
+                    && !shape.splits_clean
+                    && crate::english::is_strong_prefix(&shape.norm, 0.5, 5000)
+            }
+            _ => true,
+        };
+
         for (i, (c, fact)) in candidates.iter_mut().zip(facts.iter()).enumerate() {
             let ctx_lift = context_lifts[i];
             let char_count = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
             let total_chars = c.text.chars().count();
-            let match_level = match_levels[i];
+            let match_level = if demote_t3
+                && matches!(c.source, Source::Dictionary | Source::Correction)
+                && !matches!(
+                    match_levels[i],
+                    ranking::Match::Exact | ranking::Match::Shape
+                ) {
+                ranking::Match::Foreign
+            } else {
+                match_levels[i]
+            };
             let is_sentence = sentence_flags[i];
             let is_prefix_word = c.reasons & reason::PREFIX_WORD != 0;
             let is_prefix_char = c.reasons & reason::PREFIX_CHAR != 0;

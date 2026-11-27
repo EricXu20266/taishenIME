@@ -53,6 +53,9 @@ pub struct Tuning {
     pub low_freq_cutoff: u32,
     /// 搭配档位的最低共现证据门槛（v2）
     pub bigram_min_count: u32,
+    /// P3.0 实验开关（v2，0/1）：英文强前缀输入下把词库截断层与纠错推断层压入 Foreign，
+    /// 让 English 候选排到其前。默认 0（关闭）。
+    pub english_prefix_demote_t3: u32,
 }
 
 impl Default for Tuning {
@@ -75,6 +78,7 @@ impl Default for Tuning {
             credible_exact_freq: crate::CREDIBLE_EXACT_FREQ,
             low_freq_cutoff: crate::sentence::LOW_FREQ_CUTOFF,
             bigram_min_count: crate::sentence::BIGRAM_MIN_COUNT,
+            english_prefix_demote_t3: 0,
         }
     }
 }
@@ -233,6 +237,14 @@ const FIELDS: &[FieldSpec] = &[
         max: 100.0,
         default: crate::sentence::BIGRAM_MIN_COUNT as f64,
     },
+    FieldSpec {
+        key: "english_prefix_demote_t3",
+        kind: FieldKind::Int,
+        min_schema: 2,
+        min: 0.0,
+        max: 2.0,
+        default: 0.0,
+    },
 ];
 
 impl Tuning {
@@ -312,6 +324,9 @@ impl Tuning {
                         "credible_exact_freq" => tuning.credible_exact_freq = clamped as u32,
                         "low_freq_cutoff" => tuning.low_freq_cutoff = clamped as u32,
                         "bigram_min_count" => tuning.bigram_min_count = clamped as u32,
+                        "english_prefix_demote_t3" => {
+                            tuning.english_prefix_demote_t3 = clamped as u32
+                        }
                         _ => {}
                     }
                 }
