@@ -35,6 +35,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [changelogs/CHANGELOG_2026-11-27.md](changelogs/CHANGELOG_2026-11-27.md) | 2026-11-27 v0.1.96 自动组词退场 + 整句分差剪枝（M1–M4），精确词首屏整句 86.8%→4.2%、STITCHED 清零、`sentence_blind_eval` Top-1 316/500 / Top-3 394/500 |
 | [changelogs/CHANGELOG_2026-11-16.md](changelogs/CHANGELOG_2026-11-16.md) | 2026-11-16 长句整句解码（词图 Viterbi + 束搜索）+ 同日审计修复 |
 | [changelogs/CHANGELOG_2026-11-15.md](changelogs/CHANGELOG_2026-11-15.md) | 2026-11-15 纠错漏打字母 + 组词候选重写 + 组合串收敛 + bigram 加载优化 |
 | [changelogs/CHANGELOG_2026-10-31.md](changelogs/CHANGELOG_2026-10-31.md) | 2026-10-31 引擎审计优化 A/B/C/D 四批（去重/分区/来源表/分发表/参数外置/词库路径收敛） |

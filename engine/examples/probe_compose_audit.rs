@@ -356,7 +356,10 @@ fn load_article_words() -> Vec<(String, String)> {
 
 fn run_probe1(blind: &[BlindCase]) {
     println!("\n================================================================================");
-    println!("[P1] Sentence K-best 收益 vs 噪声分差审计（sentence-blind-500.tsv，N={}）", blind.len());
+    println!(
+        "[P1] Sentence K-best 收益 vs 噪声分差审计（sentence-blind-500.tsv，N={}）",
+        blind.len()
+    );
     println!("================================================================================");
 
     let mut rank_counts_full = [0usize; 7]; // 0..5 = rank 1..6, 6 = miss
@@ -392,7 +395,10 @@ fn run_probe1(blind: &[BlindCase]) {
     for c in blind {
         let is_abbr = c.category == "abbrev_mixed";
         let entries = sentence::decode_meta(&c.pinyin, None, 6);
-        let top_score = entries.first().map(|e| e.score).unwrap_or(f64::NEG_INFINITY);
+        let top_score = entries
+            .first()
+            .map(|e| e.score)
+            .unwrap_or(f64::NEG_INFINITY);
         let top1_text = entries.first().map(|e| e.text.clone()).unwrap_or_default();
 
         let hit_pos = entries.iter().position(|e| e.text == c.expected);
@@ -501,7 +507,10 @@ fn run_probe1(blind: &[BlindCase]) {
         let mut total_slots = 0usize;
         let mut garbage_slots = 0usize;
         for (is_abbr, c, entries) in &all_decoded {
-            let top_sc = entries.first().map(|e| e.score).unwrap_or(f64::NEG_INFINITY);
+            let top_sc = entries
+                .first()
+                .map(|e| e.score)
+                .unwrap_or(f64::NEG_INFINITY);
             let mut kept = Vec::new();
             for (r, e) in entries.iter().enumerate() {
                 if r >= *max_k {
@@ -712,7 +721,9 @@ fn run_probe2() {
 
 fn run_probe3() {
     println!("\n================================================================================");
-    println!("[P3] 60 个真实未登录词（OOV）自动命中 vs 手动组词翻页成本模拟（page_size=5, sort_mode=1）");
+    println!(
+        "[P3] 60 个真实未登录词（OOV）自动命中 vs 手动组词翻页成本模拟（page_size=5, sort_mode=1）"
+    );
     println!("================================================================================");
 
     let mut eng = Engine::new();
@@ -823,7 +834,10 @@ fn run_probe3() {
             }
         };
 
-        let sent_cnt = cands.iter().filter(|c| c.source == Source::Sentence).count();
+        let sent_cnt = cands
+            .iter()
+            .filter(|c| c.source == Source::Sentence)
+            .count();
         manual_rows.push(format!(
             "  {:<18} {:<6} | 整句={:<1} 错占P1={}/5 尾STITCH={:<2} | 首有效段「{}」: 现行 {:<14} -> 仅Top1整句 {}",
             py, word, sent_cnt, wrong_p1_sent, stitched_cnt, matched_pre, cur_page_str, sim_page_str
@@ -972,7 +986,9 @@ fn run_probe4(blind: &[BlindCase], exam: &[(String, String, usize)], article: &[
                     }
                 }
             }
-            if !excl_noise_for_py.is_empty() && pg_noise_samples.len() < 12 && !sent_entries.is_empty()
+            if !excl_noise_for_py.is_empty()
+                && pg_noise_samples.len() < 12
+                && !sent_entries.is_empty()
             {
                 pg_noise_samples.push(format!(
                     "  {} (sent#1={}) -> PG残留({}): {:?}",
@@ -1148,7 +1164,15 @@ fn run_probe5() {
             if s == Source::Sentence {
                 p1_sent += 1;
             }
-            p1.push(format!("{}({})", w, if s == Source::Sentence { "Sent" } else { s.as_str() }));
+            p1.push(format!(
+                "{}({})",
+                w,
+                if s == Source::Sentence {
+                    "Sent"
+                } else {
+                    s.as_str()
+                }
+            ));
         }
         eng.page(1);
         let mut p2 = Vec::new();
@@ -1159,7 +1183,15 @@ fn run_probe5() {
             if s == Source::Sentence {
                 p2_sent += 1;
             }
-            p2.push(format!("{}({})", w, if s == Source::Sentence { "Sent" } else { s.as_str() }));
+            p2.push(format!(
+                "{}({})",
+                w,
+                if s == Source::Sentence {
+                    "Sent"
+                } else {
+                    s.as_str()
+                }
+            ));
         }
         println!(
             "  {:<16} ({}) 组词态占整句 P1={}/5 P2={}/5\n    组词P1: {}\n    组词P2: {}",
@@ -1223,7 +1255,10 @@ fn run_probe6() {
 
     for &(py, word) in TWO_SYL_OOV {
         let entries = sentence::decode_two_syllables(py, None, 6, &[]);
-        let top_sc = entries.first().map(|e| e.score).unwrap_or(f64::NEG_INFINITY);
+        let top_sc = entries
+            .first()
+            .map(|e| e.score)
+            .unwrap_or(f64::NEG_INFINITY);
         for (r, e) in entries.iter().enumerate().skip(1) {
             let d = (top_sc - e.score).max(0.0);
             if e.text == word {
@@ -1239,7 +1274,11 @@ fn run_probe6() {
         } else if pos.is_some_and(|p| p < 3) {
             r23_hit += 1;
         }
-        p1_sent_slots += cands.iter().take(5).filter(|c| c.source == Source::Sentence).count();
+        p1_sent_slots += cands
+            .iter()
+            .take(5)
+            .filter(|c| c.source == Source::Sentence)
+            .count();
     }
 
     let n = TWO_SYL_OOV.len();
@@ -1283,7 +1322,10 @@ fn main() {
     let bigram = dict.with_file_name("bigram.db");
     if bigram.exists() {
         let pairs = dictionary::set_bigram(&bigram, 1, usize::MAX);
-        eprintln!("字典就绪 | bigram={pairs} 对 | init={}ms", t_all.elapsed().as_millis());
+        eprintln!(
+            "字典就绪 | bigram={pairs} 对 | init={}ms",
+            t_all.elapsed().as_millis()
+        );
     }
 
     let blind = load_blind500();

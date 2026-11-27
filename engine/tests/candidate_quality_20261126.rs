@@ -790,17 +790,23 @@ fn candidate_quality_and_learning_regressions() {
 
         // 10a. 内置全局置顶（的/吗/嘛）不得在多音节词下把 PREFIX_CHAR 顶到首位
         assert_eq!(
-            top_candidates(&mut e, "deguo", 3).first().map(String::as_str),
+            top_candidates(&mut e, "deguo", 3)
+                .first()
+                .map(String::as_str),
             Some("德国"),
             "deguo 首位不得被内置置顶「的」劫持"
         );
         assert_eq!(
-            top_candidates(&mut e, "mashang", 3).first().map(String::as_str),
+            top_candidates(&mut e, "mashang", 3)
+                .first()
+                .map(String::as_str),
             Some("马上"),
             "mashang 首位不得被内置置顶「吗/嘛」劫持"
         );
         assert_eq!(
-            top_candidates(&mut e, "mama", 3).first().map(String::as_str),
+            top_candidates(&mut e, "mama", 3)
+                .first()
+                .map(String::as_str),
             Some("妈妈"),
             "mama 首位不得被内置置顶「吗/嘛」劫持"
         );
@@ -873,8 +879,14 @@ fn candidate_quality_and_learning_regressions() {
                         .is_some_and(|m| m.reasons & taishen_engine::reason::STITCHED != 0)
             })
             .count();
-        assert_eq!(jtbl_sent, 1, "jitoubailian 应按分差剪枝仅留 1 条整句：{jtbl:?}");
-        assert_eq!(jtbl_stitched, 0, "jitoubailian 不应残留 STITCHED 垃圾：{jtbl:?}");
+        assert_eq!(
+            jtbl_sent, 1,
+            "jitoubailian 应按分差剪枝仅留 1 条整句：{jtbl:?}"
+        );
+        assert_eq!(
+            jtbl_stitched, 0,
+            "jitoubailian 不应残留 STITCHED 垃圾：{jtbl:?}"
+        );
         assert!(
             jtbl.iter().take(8).any(|w| w == "急"),
             "jitoubailian 首音节单字「急」应前移至前 8（P2 内）：{jtbl:?}"
@@ -911,7 +923,8 @@ fn candidate_quality_and_learning_regressions() {
                 .filter(|&i| e.candidate_source(i) == Some(taishen_engine::Source::Sentence))
                 .count();
             assert_eq!(
-                p1_sent, 0,
+                p1_sent,
+                0,
                 "精确词 {py} 首屏 5 格不应混入整句拼词：{:?}",
                 &cands[..cands.len().min(5)]
             );

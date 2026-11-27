@@ -6994,9 +6994,7 @@ fn load_dict_async(path_str: Option<String>, generation: u64) {
                 && d.user_dict_path
                     .as_deref()
                     .is_some_and(|p| !Dictionary::is_user_dict_healed(p));
-            if need_post_swap_heal
-                && let Some(user_path) = d.user_dict_path.clone()
-            {
+            if need_post_swap_heal && let Some(user_path) = d.user_dict_path.clone() {
                 write_back::flush(true);
                 d.load_user_dict(&user_path);
             } else {
