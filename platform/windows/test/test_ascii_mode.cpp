@@ -24,6 +24,16 @@ static void SetCtrlState(bool down)
     SetKeyboardState(ks);
 }
 
+static void SetShiftState(bool down)
+{
+    BYTE ks[256] = {0};
+    GetKeyboardState(ks);
+    const BYTE val = down ? 0x80 : 0x00;
+    ks[VK_SHIFT] = val;
+    ks[VK_LSHIFT] = val;
+    SetKeyboardState(ks);
+}
+
 static int TestRemoteKeyPolicy()
 {
     // STEP13：协议不兼容（version_mismatch）时无条件透传，不吞键（即使镜像有残留拼音/组词态）
@@ -64,6 +74,17 @@ static int TestRemoteKeyPolicy()
 
 int wmain(int argc, wchar_t** argv)
 {
+    {
+        // 清空当前测试线程的 CapsLock 与修饰键映射（只作用于本进程线程队列，避免受宿主机键盘灯状态影响）
+        BYTE ks[256] = {0};
+        GetKeyboardState(ks);
+        for (int k : {VK_CAPITAL, VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
+                      VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+                      VK_MENU, VK_LMENU, VK_RMENU}) {
+            ks[k] = 0;
+        }
+        SetKeyboardState(ks);
+    }
     if (argc > 1 && wcscmp(argv[1], L"--remote-policy") == 0) {
         return TestRemoteKeyPolicy();
     }
@@ -568,22 +589,43 @@ int wmain(int argc, wchar_t** argv)
         printf("STEP14 OK mid-pinyin insert & cursor navigation\n");
     }
 
-    // STEP15：S2.3 数字后标点半角直通（, . :）与非数字复位
+    // STEP15：S2.3 数字后标点半角上屏（, . :）、重入幂等性与连续场景 1.23.6. 6.2
     {
         engine_reset();
         engine_set_ascii_mode(0);
         engine_set_ascii_punct(0);
         taishen::g_lastCommitEndsWithDigit = false;
 
+        // 模拟宿主 OnTestKeyDown -> OnKeyDown 流程（含 OnTestKeyDown 重复 3 次探测幂等）
+        auto pressDotCommaColon = [&](int vk, bool shift, std::wstring& committed) -> bool {
+            SetShiftState(shift);
+            const bool eat1 = taishen::ShouldEatKey(vk, false, vk);
+            const bool eat2 = taishen::ShouldEatKey(vk, false, vk);
+            const bool eat3 = taishen::ShouldEatKey(vk, false, vk);
+            if (!eat1 || !eat2 || !eat3) {
+                SetShiftState(false);
+                return false;
+            }
+            taishen::KeyEventResult r;
+            const bool handled = taishen::HandleKeyDown(vk, 0, r, vk);
+            SetShiftState(false);
+            committed = r.committed;
+            return handled;
+        };
+
+        // 重复 ShouldEatKey 不得过早清掉尾随数字状态（Chromium msctf 重入根因回归）
         taishen::UpdateDigitFollowOnPassthrough('3', '3', false, false, false);
         if (!taishen::g_lastCommitEndsWithDigit ||
-            taishen::ShouldEatKey(VK_OEM_PERIOD, false, VK_OEM_PERIOD) ||
-            taishen::ShouldEatKey(VK_OEM_COMMA, false, VK_OEM_COMMA)) {
-            printf("STEP15 FAIL: period/comma after digit should pass through\n");
+            !taishen::ShouldEatKey(VK_OEM_PERIOD, false, VK_OEM_PERIOD) ||
+            !taishen::ShouldEatKey(VK_OEM_PERIOD, false, VK_OEM_PERIOD) ||
+            !taishen::ShouldEatKey(VK_OEM_PERIOD, false, VK_OEM_PERIOD) ||
+            !taishen::g_lastCommitEndsWithDigit) {
+            printf("STEP15 FAIL: ShouldEatKey on period must be eaten and idempotent\n");
             return 1;
         }
-        // 纯修饰键与系统/合成键（Shift / VK_PROCESSKEY / VK_PACKET / 0 / 0xFF）不得清除尾随数字状态
+        // 纯修饰键与系统/IME/合成键（Shift / 0x15 / VK_PROCESSKEY / VK_PACKET / 0 / 0xFF）不得清除状态
         taishen::UpdateDigitFollowOnPassthrough(VK_SHIFT, VK_SHIFT, true, false, false);
+        taishen::UpdateDigitFollowOnPassthrough(0x15, 0x15, false, false, false);
         taishen::UpdateDigitFollowOnPassthrough(VK_PROCESSKEY, VK_PROCESSKEY, false, false, false);
         taishen::UpdateDigitFollowOnPassthrough(VK_PACKET, VK_PACKET, false, false, false);
         taishen::UpdateDigitFollowOnPassthrough(0, 0, false, false, false);
@@ -592,6 +634,78 @@ int wmain(int argc, wchar_t** argv)
             !taishen::IsDigitFollowPunctKey(VK_OEM_1, true)) {
             printf("STEP15 FAIL: modifier/synthetic vk cleared state or ':' not matched\n");
             return 1;
+        }
+        // 连续输入 1.23.6. 6.2：每个数字后的点必须严格输出半角 '.'
+        std::wstring seqOut;
+        const char* seq = "1.23.6. 6.2";
+        for (const char* p = seq; *p != 0; ++p) {
+            if (*p >= '0' && *p <= '9') {
+                if (taishen::ShouldEatKey(*p, false, *p)) {
+                    printf("STEP15 FAIL: bare digit '%c' should passthrough\n", *p);
+                    return 1;
+                }
+                taishen::UpdateDigitFollowOnPassthrough(*p, *p, false, false, false);
+                seqOut.push_back(static_cast<wchar_t>(*p));
+            } else if (*p == ' ') {
+                if (taishen::ShouldEatKey(VK_SPACE, false, VK_SPACE)) {
+                    printf("STEP15 FAIL: bare space should passthrough\n");
+                    return 1;
+                }
+                taishen::UpdateDigitFollowOnPassthrough(VK_SPACE, VK_SPACE, false, false, false);
+                seqOut.push_back(L' ');
+            } else if (*p == '.') {
+                std::wstring c;
+                if (!pressDotCommaColon(VK_OEM_PERIOD, false, c) || c != L".") {
+                    printf("STEP15 FAIL: dot in '%s' expected '.', got %ls\n",
+                           seq, c.c_str());
+                    return 1;
+                }
+                seqOut += c;
+            }
+        }
+        if (seqOut != L"1.23.6. 6.2") {
+            printf("STEP15 FAIL: sequence mismatch, got %ls\n", seqOut.c_str());
+            return 1;
+        }
+        // 只跟随一次：第二个连续点恢复全角 '。'
+        {
+            taishen::UpdateDigitFollowOnPassthrough('1', '1', false, false, false);
+            std::wstring c1, c2;
+            if (!pressDotCommaColon(VK_OEM_PERIOD, false, c1) || c1 != L"." ||
+                !pressDotCommaColon(VK_OEM_PERIOD, false, c2) || c2 != L"。") {
+                printf("STEP15 FAIL: double dot expected '.' then '。', got %ls then %ls\n",
+                       c1.c_str(), c2.c_str());
+                return 1;
+            }
+        }
+        // 14:30 半角冒号 & 1,000 半角逗号
+        {
+            taishen::UpdateDigitFollowOnPassthrough('4', '4', false, false, false);
+            std::wstring cColon;
+            if (!pressDotCommaColon(VK_OEM_1, true, cColon) || cColon != L":") {
+                printf("STEP15 FAIL: colon after digit expected ':', got %ls\n", cColon.c_str());
+                return 1;
+            }
+            taishen::UpdateDigitFollowOnPassthrough('1', '1', false, false, false);
+            std::wstring cComma;
+            if (!pressDotCommaColon(VK_OEM_COMMA, false, cComma) || cComma != L",") {
+                printf("STEP15 FAIL: comma after digit expected ',', got %ls\n", cComma.c_str());
+                return 1;
+            }
+        }
+        // 1ni.：数字后先输入拼音选字，末尾句号恢复全角 '。'
+        {
+            taishen::UpdateDigitFollowOnPassthrough('1', '1', false, false, false);
+            taishen::KeyEventResult rn, ri;
+            taishen::HandleKeyDown('N', 0, rn);
+            taishen::HandleKeyDown('I', 0, ri);
+            std::wstring cNiDot;
+            if (!pressDotCommaColon(VK_OEM_PERIOD, false, cNiDot) ||
+                cNiDot.empty() || cNiDot.back() != L'。') {
+                printf("STEP15 FAIL: 1ni. expected trailing '。', got %ls\n", cNiDot.c_str());
+                return 1;
+            }
+            engine_reset();
         }
         // DigitFollowHalfWidthPunct 单一真源映射校验
         const char* pDot = taishen::DigitFollowHalfWidthPunct(VK_OEM_PERIOD, false);
@@ -605,14 +719,16 @@ int wmain(int argc, wchar_t** argv)
             printf("STEP15 FAIL: DigitFollowHalfWidthPunct mapping mismatch\n");
             return 1;
         }
-        // 非数字直通（例如空格）复位尾随状态
+        // 非数字直通（例如空格）复位尾随状态，下一个 '.' 提交 '。'
+        taishen::UpdateDigitFollowOnPassthrough('9', '9', false, false, false);
         taishen::UpdateDigitFollowOnPassthrough(VK_SPACE, VK_SPACE, false, false, false);
+        std::wstring cFull;
         if (taishen::g_lastCommitEndsWithDigit ||
-            !taishen::ShouldEatKey(VK_OEM_PERIOD, false, VK_OEM_PERIOD)) {
-            printf("STEP15 FAIL: non-digit passthrough should reset state\n");
+            !pressDotCommaColon(VK_OEM_PERIOD, false, cFull) || cFull != L"。") {
+            printf("STEP15 FAIL: non-digit passthrough should reset state and commit '。'\n");
             return 1;
         }
-        printf("STEP15 OK digit-followed half-width punctuation (, . :)\n");
+        printf("STEP15 OK digit-followed half-width punctuation (, . :) & 1.23.6. 6.2\n");
     }
 
     if (TestRemoteKeyPolicy() != 0) {

@@ -25,7 +25,6 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground)
         m_hasLastCaretRect = false;
         ++m_caretSeq;
         taishen::g_lastCommitEndsWithDigit = false;
-        m_lastDigitPunctVk = 0;
         if (!m_remoteState.rawPinyin.empty() || m_remoteState.inCompose) {
             if (m_pFocusContext != nullptr && m_composition.IsActive()) {
                 RunCompositionOp(m_pFocusContext,
@@ -69,32 +68,16 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam,
         m_renderClient.IsInHardBackoff() ||
         !m_renderClient.IsServerDictReady() ||
         protocolIncompatible;
-    bool eat = taishen::ShouldEatKeyRemote(
+    const bool eat = taishen::ShouldEatKeyRemote(
         effVk, vimPass, static_cast<int>(wParam),
         m_remoteState, serverUnavailable, protocolIncompatible);
     const bool shiftDown = ((GetKeyState(VK_SHIFT) & 0x8000) != 0) ||
                            taishen::KeypadShiftEquivalent(static_cast<int>(wParam));
     const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
-    const ULONGLONG nowTick = GetTickCount64();
-    const bool dupDigitPunctTest =
-        (effVk == m_lastDigitPunctVk && lParam == m_lastDigitPunctLParam &&
-         (nowTick - m_lastDigitPunctTick) <= 50ULL);
-    if (eat && dupDigitPunctTest) {
-        eat = false;
-    }
     if (!eat) {
-        if (taishen::IsDigitFollowPunctKey(effVk, shiftDown)) {
-            m_lastDigitPunctVk = effVk;
-            m_lastDigitPunctLParam = lParam;
-            m_lastDigitPunctTick = nowTick;
-            // TSF OnTestKeyDown 放行后不会再进入 OnKeyDown，必须在此处消费一次尾随状态，
-            // 同一次按键的重复 OnTestKeyDown 由上方 dupDigitPunctTest（同 vk+lParam+≤50ms）兜住。
-            taishen::g_lastCommitEndsWithDigit = false;
-        } else if (!dupDigitPunctTest) {
-            taishen::UpdateDigitFollowOnPassthrough(
-                effVk, static_cast<int>(wParam), shiftDown, ctrlDown, altDown);
-        }
+        taishen::UpdateDigitFollowOnPassthrough(
+            effVk, static_cast<int>(wParam), shiftDown, ctrlDown, altDown);
     }
     taishen::DebugLog("OnTestKeyDown vk=" + std::to_string(wParam) +
                       " eat=" + (eat ? "T" : "F"));
@@ -435,11 +418,10 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             ctrlDown || altDown) {
             return false;
         }
-        if (taishen::IsDigitFollowPunctKey(effVk, shiftDown)) {
-            // 只跟随一个标点：消费掉状态，随后连续标点恢复全角
-            taishen::g_lastCommitEndsWithDigit = false;
-            return false;
-        }
+        const bool hadDigitBefore = taishen::g_lastCommitEndsWithDigit;
+        const bool hasActiveInput = !m_remoteState.rawPinyin.empty() ||
+                                    m_remoteState.inCompose ||
+                                    !m_remoteState.candidates.empty();
         if (effVk == VK_OEM_7) {
             std::string prefix;
             consumePrefixForPunct(prefix);
@@ -462,10 +444,18 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         }
         const wchar_t* punct = taishen::MapFullWidthPunctForKey(effVk, shiftDown);
         if (punct != nullptr) {
-            std::string prefix;
-            consumePrefixForPunct(prefix);
             const char* digitHalfPunct =
                 taishen::DigitFollowHalfWidthPunct(effVk, shiftDown);
+            if (!hasActiveInput && hadDigitBefore && digitHalfPunct != nullptr) {
+                // OnTestKeyDown 无副作用放行后在此原子提交半角符号并清除尾随数字标记，
+                // 避免 Chrome/Electron 等宿主重入 OnTestKeyDown 过早消费导致 1。23。6。
+                CommitRemoteText(pic, taishen::Utf8ToWide(digitHalfPunct), -1);
+                HideCandidateUi();
+                m_shiftTapArmed = false;
+                return true;
+            }
+            std::string prefix;
+            consumePrefixForPunct(prefix);
             // 候选前缀本身以 ASCII 数字结尾（如日期/计算器候选后紧跟 . , :）→ 直接接半角
             if (digitHalfPunct != nullptr && !prefix.empty() &&
                 prefix.back() >= '0' && prefix.back() <= '9') {
@@ -585,6 +575,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
                 m_shiftTapArmed = false;
                 return finish(true);
             }
+            taishen::g_lastCommitEndsWithDigit = false;
             routeToServer = true;
             collapseMultiRow = true;
         } else if (effVk == VK_UP || effVk == VK_DOWN) {

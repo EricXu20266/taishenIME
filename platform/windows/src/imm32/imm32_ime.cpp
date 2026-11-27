@@ -733,15 +733,8 @@ BOOL WINAPI ImeProcessKey(HIMC /*hIMC*/, UINT uVirKey, LPARAM /*lParam*/,
         effVk, vimPass, rawVk, g_remote, Client().IsInHardBackoff(),
         Client().IsProtocolIncompatible());
     if (!eat) {
-        // IMM32 的透传是「ImeProcessKey 返回 FALSE，键直接交给宿主」，
-        // 不会再进 ImeToAsciiEx —— 所以「数字后标点」的状态必须在这里消费，
-        // 不能指望 ImeToAsciiEx 里的 tryPunct（那里只有 eat=TRUE 的键才可达）。
-        if (taishen::IsDigitFollowPunctKey(effVk, shiftDown)) {
-            taishen::g_lastCommitEndsWithDigit = false;
-        } else {
-            taishen::UpdateDigitFollowOnPassthrough(effVk, rawVk, shiftDown,
-                                                    ctrlDown, altDown);
-        }
+        taishen::UpdateDigitFollowOnPassthrough(effVk, rawVk, shiftDown,
+                                                ctrlDown, altDown);
     }
     return eat ? TRUE : FALSE;
 }
@@ -974,12 +967,12 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                     altDown) {
                     return false;
                 }
-                if (taishen::IsDigitFollowPunctKey(effVk, shiftDown)) {
-                    // 只跟随一个标点：消费掉状态，随后连续标点恢复全角
-                    taishen::g_lastCommitEndsWithDigit = false;
-                    return false;
-                }
+                const bool hadDigitBefore = taishen::g_lastCommitEndsWithDigit;
+                const bool hasActiveInput = !g_remote.rawPinyin.empty() ||
+                                            g_remote.inCompose ||
+                                            !g_remote.candidates.empty();
                 if (effVk == VK_OEM_7) {
+                    taishen::g_lastCommitEndsWithDigit = false;
                     std::string prefix;
                     ConsumePrefixForPunctLocked(prefix);
                     std::wstring pair;
@@ -1000,8 +993,24 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                 const wchar_t* punct =
                     taishen::MapFullWidthPunctForKey(effVk, shiftDown);
                 if (punct != nullptr) {
+                    const char* digitHalfPunct =
+                        taishen::DigitFollowHalfWidthPunct(effVk, shiftDown);
+                    if (!hasActiveInput && hadDigitBefore &&
+                        digitHalfPunct != nullptr) {
+                        taishen::g_lastCommitEndsWithDigit = false;
+                        scheduleCommit(taishen::Utf8ToWide(digitHalfPunct));
+                        return true;
+                    }
                     std::string prefix;
                     ConsumePrefixForPunctLocked(prefix);
+                    if (digitHalfPunct != nullptr && !prefix.empty() &&
+                        prefix.back() >= '0' && prefix.back() <= '9') {
+                        taishen::g_lastCommitEndsWithDigit = false;
+                        scheduleCommit(taishen::Utf8ToWide(prefix) +
+                                       taishen::Utf8ToWide(digitHalfPunct));
+                        return true;
+                    }
+                    taishen::g_lastCommitEndsWithDigit = false;
                     std::wstring pair;
                     int caretOffset = -1;
                     taishen::ExpandPairPunct(std::wstring(punct), pair,
@@ -1029,6 +1038,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                             scheduleCommit(out);
                             doneLocally = true;
                         } else {
+                            taishen::g_lastCommitEndsWithDigit = false;
                             routeToServer = true;
                             collapseMultiRow = true;
                         }

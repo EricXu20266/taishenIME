@@ -30,6 +30,7 @@ static bool IsPureModifierVk(int vk)
            vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL ||
            vk == VK_LWIN || vk == VK_RWIN ||
            vk == VK_PROCESSKEY || vk == VK_PACKET ||
+           (vk >= 0x15 && vk <= 0x1F) ||
            vk == VK_NONAME || vk == 0xFF;
 }
 
@@ -58,13 +59,6 @@ void UpdateDigitFollowOnPassthrough(int effVk, int rawVk, bool shiftDown,
                                     bool ctrlDown, bool altDown)
 {
     if (IsPureModifierVk(rawVk) || IsPureModifierVk(effVk)) {
-        return;
-    }
-    // 数字跟随标点（, . :）：本键正是「数字后透传半角标点」的那一次按键。
-    // OnTestKeyDown 会先于 OnKeyDown 执行，若在这里把它当普通透传清掉状态，
-    // OnKeyDown 再判 IsDigitFollowPunctKey 已为 false，就会退回全角「1。」。
-    // 状态改由执行阶段（真正透传的那一次）消费清除。
-    if (IsDigitFollowPunctKey(effVk, shiftDown)) {
         return;
     }
     const bool isNumpadDigit = (rawVk >= VK_NUMPAD0 && rawVk <= VK_NUMPAD9);
@@ -343,12 +337,9 @@ static bool EvalEngineKeyEat(int vk, int rawVk, const KeyEvalSnapshot& s)
         }
     }
 
-    // 中文模式标点全角化
+    // 中文模式标点全角化（含数字后 , . : 半角直通——在 KeyDown 提交阶段原子消费尾随数字状态）
     if (!s.asciiMode && !s.asciiPunct) {
         const bool shift = shiftDown || keypadShift;
-        if (IsDigitFollowPunctKey(vk, shift)) {
-            return false;
-        }
         if (MapFullWidthPunct(vk, shift) != nullptr || vk == VK_OEM_7) {
             return true;
         }
@@ -640,14 +631,13 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
     if (engine_get_ascii_mode() == 0 && engine_get_ascii_punct() == 0) {
         // 复用顶部 shiftDown（已含小键盘 +/* 的 Shift 等价语义）
         const bool shift = shiftDown;
-        // P1-2 / S2.3 数字分隔符：最近输入/提交以数字结尾 → , . : 直通半角（不吞键）
-        if (IsDigitFollowPunctKey(vk, shift)) {
-            // 只跟随一个标点：消费掉状态，随后连续标点恢复全角
-            g_lastCommitEndsWithDigit = false;
-            return false;
-        }
+        const bool hadDigitBefore = g_lastCommitEndsWithDigit;
+        const bool hasActiveInput = (engine_in_compose() == 1) ||
+                                    (engine_get_candidate_count() > 0) ||
+                                    (engine_get_pinyin_str(nullptr, 0) > 1);
         // 配对引号（0.2.28）：' 单引号（‘’）/" 双引号（“”），开闭交替
         if (vk == VK_OEM_7) {
+            g_lastCommitEndsWithDigit = false;
             // 组词态（B-22 修复）：不消费候选——按引号是想结束当前词，
             // 不是要选掉第 0 个候选。提交已选前缀后结束组词，剩余拼音丢弃。
             if (engine_in_compose() == 1) {
@@ -670,9 +660,18 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
             out.state_changed = true;
             return true;
         }
-        // 单值标点：有候选 → 先上屏默认候选，再接标点
+        // 单值标点：有候选 → 先上屏默认候选，再接标点；数字紧跟后接半角 , . :
         const wchar_t* punct = MapFullWidthPunct(vk, shift);
         if (punct != nullptr) {
+            const char* digitHalfPunct = DigitFollowHalfWidthPunct(vk, shift);
+            if (!hasActiveInput && hadDigitBefore && digitHalfPunct != nullptr) {
+                // 只跟随一个标点：原子提交半角符号并清除状态，随后连续标点恢复全角
+                g_lastCommitEndsWithDigit = false;
+                out.committed = Utf8ToWide(digitHalfPunct);
+                out.eaten = true;
+                out.state_changed = true;
+                return true;
+            }
             std::wstring commit;
             // 组词态（B-22 修复）：不消费候选，提交已选前缀 + 本标点并结束组词。
             // 原实现会先选掉第 0 个候选，平台层再按「组词中间态」吞掉标点，
@@ -690,6 +689,16 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
             } else if (engine_get_pinyin_str(nullptr, 0) > 1) {
                 engine_reset(); // 丢弃未完成拼音（与 Enter 行为一致）
             }
+            if (digitHalfPunct != nullptr && !commit.empty() &&
+                commit.back() >= L'0' && commit.back() <= L'9') {
+                commit += Utf8ToWide(digitHalfPunct);
+                g_lastCommitEndsWithDigit = false;
+                out.committed = commit;
+                out.eaten = true;
+                out.state_changed = true;
+                return true;
+            }
+            g_lastCommitEndsWithDigit = false;
             // V0.4.x 配对符号成对上屏：开符号补闭符号 + 光标居中偏移。
             // caret_offset 是从提交末尾向左移动的 UTF-16 单元数，不能传入
             // 候选文本开头到光标的绝对偏移。
@@ -783,6 +792,7 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
                 }
             }
             commit += static_cast<wchar_t>(vk); // 大写字母（vk 即大写）
+            g_lastCommitEndsWithDigit = false;
             out.committed = commit;
             out.eaten = true;
             out.state_changed = true;
@@ -790,6 +800,7 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
             return true;
         }
         // 中文模式：累积拼音
+        g_lastCommitEndsWithDigit = false;
         const char ch = static_cast<char>(vk + ('a' - 'A')); // 转小写
         const int count = engine_process_key(static_cast<int>(ch));
         out.eaten = true;

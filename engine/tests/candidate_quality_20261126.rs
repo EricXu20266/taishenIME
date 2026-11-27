@@ -60,14 +60,10 @@ fn init_real_dict() {
     );
 }
 
-fn load_user_rows(db_path: &Path, rows: &[(&str, &str, u32)]) {
+fn load_user_rows_at(db_path: &Path, rows: &[(&str, &str, u32, i64)]) {
     dictionary::write_back::flush(true);
     dictionary::set_user_dict_path(None);
     cleanup_db_files(db_path);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
     {
         let conn = Connection::open(db_path).expect("创建临时用户词库失败");
         conn.execute_batch(
@@ -80,15 +76,24 @@ fn load_user_rows(db_path: &Path, rows: &[(&str, &str, u32)]) {
             );",
         )
         .expect("建表 user_dict 失败");
-        for &(py, word, freq) in rows {
+        for &(py, word, freq, ts) in rows {
             conn.execute(
                 "INSERT OR REPLACE INTO user_dict (pinyin, word, frequency, last_used) VALUES (?1, ?2, ?3, ?4)",
-                params![py, word, freq, now],
+                params![py, word, freq, ts],
             )
             .expect("插入用户词条失败");
         }
     }
     dictionary::set_user_dict_path(Some(db_path));
+}
+
+fn load_user_rows(db_path: &Path, rows: &[(&str, &str, u32)]) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let dated: Vec<(&str, &str, u32, i64)> = rows.iter().map(|&(p, w, f)| (p, w, f, now)).collect();
+    load_user_rows_at(db_path, &dated);
 }
 
 fn top_candidates(engine: &mut Engine, input: &str, limit: usize) -> Vec<String> {
@@ -973,4 +978,358 @@ fn candidate_quality_and_learning_regressions() {
             "翻页进入组词态后首屏不应重复出现已否决的整句"
         );
     }
+
+    // ── 12. 2026-11-27 六类根因修复回归（2字母英文 / 2音节OOV / 简拼常用排序 / 英文前缀补全 / 全简混学习统一） ──
+    dictionary::clear_user_words();
+    dictionary::set_user_dict_path(None);
+    {
+        let mut e = Engine::new();
+
+        // 12a. 纯 2 字母英文（ok / on / of）不再被冷门地名/低频中文组词污染，同时保留正例中文简拼
+        for (py, expected, noise) in [
+            ("ok", "ok", &["欧坑", "哦开机可", "欧空局"][..]),
+            (
+                "on",
+                "on",
+                &["鸥鸟", "欧鲇", "欧尼修", "欧南喜", "欧尼尔"][..],
+            ),
+            ("of", "of", &["偶发", "藕粉", "沤肥"][..]),
+        ] {
+            let cands = top_candidates(&mut e, py, 5);
+            assert!(
+                cands
+                    .first()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(expected)),
+                "{py} 首位应为英文 {expected}：{cands:?}"
+            );
+            for bad in noise {
+                assert!(
+                    !cands.iter().any(|w| w == bad),
+                    "{py} 首屏不应出现噪声词 {bad}：{cands:?}"
+                );
+            }
+        }
+        for (py, must_have) in [
+            ("oz", "欧洲"),
+            ("om", "欧盟"),
+            ("os", "偶数"),
+            ("or", "偶然"),
+            ("go", "工作"),
+            ("ds", "但是"),
+            ("my", "没有"),
+        ] {
+            let cands = top_candidates(&mut e, py, 5);
+            assert!(
+                cands.iter().any(|w| w == must_have),
+                "正例简拼 {py} 首屏应保留 {must_have}：{cands:?}"
+            );
+        }
+
+        // 12b. 2 音节口语/OOV 首屏净空（niye/woqu/niqu/taqu/taye/xuya）且保护 zhonggou/zongguo
+        let niye = top_candidates(&mut e, "niye", 6);
+        assert_eq!(
+            niye.first().map(String::as_str),
+            Some("你也"),
+            "niye 首位应为 你也：{niye:?}"
+        );
+        for bad in ["你耶", "你野", "毕业", "睨夜蛾属"] {
+            assert!(
+                !niye.iter().take(5).any(|w| w == bad),
+                "niye 首屏不应含垃圾候选 {bad}：{niye:?}"
+            );
+        }
+        for (py, first, forbidden) in [
+            ("woqu", "我去", &["我区", "我取"][..]),
+            ("niqu", "你去", &["你区", "你取"][..]),
+            ("taqu", "他去", &["塔前", "塔桥", "踏青"][..]),
+            ("taye", "他也", &["踏月", "塔依尔"][..]),
+            ("xuya", "需要", &["渲染层"][..]),
+        ] {
+            let cands = top_candidates(&mut e, py, 6);
+            assert_eq!(
+                cands.first().map(String::as_str),
+                Some(first),
+                "{py} 首位应为 {first}：{cands:?}"
+            );
+            for bad in forbidden {
+                assert!(
+                    !cands.iter().take(5).any(|w| w == bad),
+                    "{py} 首屏不应被噪声/纠错 {bad} 污染：{cands:?}"
+                );
+            }
+        }
+        for (py, need_fuzzy) in [("zhonggou", false), ("zongguo", true)] {
+            e.set_fuzzy_enabled(need_fuzzy);
+            let cands = top_candidates(&mut e, py, 5);
+            assert_eq!(
+                cands.first().map(String::as_str),
+                Some("中国"),
+                "错拼正例 {py} 首位仍应为 中国：{cands:?}"
+            );
+        }
+        e.set_fuzzy_enabled(false);
+
+        // 12c. 简拼高频常用词不再被 append 行序/非本读音常用误标压出首屏（zhx/chx/shx/zhs/ds/wmy）
+        let zhx = top_candidates(&mut e, "zhx", 6);
+        assert_eq!(
+            zhx.first().map(String::as_str),
+            Some("这些"),
+            "zhx 首位应为高频常用词 这些：{zhx:?}"
+        );
+        assert!(
+            !zhx.iter().take(5).any(|w| w == "重写"),
+            "zhx 首屏不应被多音错行序词 重写 抢占：{zhx:?}"
+        );
+        assert!(
+            top_candidates(&mut e, "chx", 6).iter().any(|w| w == "出现"),
+            "chx 首屏应含 出现"
+        );
+        let zhs = top_candidates(&mut e, "zhs", 6);
+        assert_eq!(
+            zhs.first().map(String::as_str),
+            Some("这是"),
+            "zhs 首位应为 这是：{zhs:?}"
+        );
+        assert!(
+            zhs.iter().any(|w| w == "正式") && zhs.iter().any(|w| w == "知识"),
+            "zhs 首屏应含高词频日常词 正式/知识：{zhs:?}"
+        );
+        for old_noise in ["抓手", "注释"] {
+            assert!(
+                !zhs.iter().take(5).any(|w| w == old_noise),
+                "zhs 前 5 不应再被append词序词 {old_noise} 占据：{zhs:?}"
+            );
+        }
+        let wmy = top_candidates(&mut e, "wmy", 5);
+        assert!(
+            wmy.iter().take(2).any(|w| w == "我们要"),
+            "wmy 前 2 应含 我们要：{wmy:?}"
+        );
+        assert!(
+            !wmy.iter().take(3).any(|w| w == "万美元"),
+            "wmy 前 3 不应出现 万美元：{wmy:?}"
+        );
+
+        // 12d. 英文长前缀补全上首屏（relea/releas/succe/succes/funct/pyth/depl）与 key 英文限额收紧
+        for (py, prefix) in [
+            ("relea", "release"),
+            ("releas", "release"),
+            ("succe", "success"),
+            ("succes", "success"),
+            ("funct", "funct"),
+            ("pyth", "python"),
+            ("depl", "depl"),
+        ] {
+            let cands = top_candidates(&mut e, py, 6);
+            assert!(
+                cands
+                    .iter()
+                    .any(|w| w.to_ascii_lowercase().starts_with(prefix)),
+                "{py} 首屏应上屏英文补全 {prefix}*：{cands:?}"
+            );
+            assert!(
+                cands
+                    .first()
+                    .is_some_and(|w| w.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))),
+                "{py} 首屏首位仍保持中文优先：{cands:?}"
+            );
+        }
+        let key_cands = top_candidates(&mut e, "key", 6);
+        let pos_ky = key_cands
+            .iter()
+            .position(|w| w == "可以")
+            .expect("key 应含 可以");
+        let pos_key = key_cands
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("key"))
+            .expect("key 应含 key");
+        assert!(
+            pos_ky < pos_key && pos_key < 4,
+            "key 中 可以 应先于 key：{key_cands:?}"
+        );
+        let key_eng_cnt = (0..e.candidate_count().min(5))
+            .filter(|&i| e.candidate_source(i) == Some(taishen_engine::Source::English))
+            .count();
+        assert!(
+            key_eng_cnt <= 2,
+            "key 前 5 至多占 2 个英文槽位：{key_cands:?}"
+        );
+        for neg in ["chang", "women", "emo", "can"] {
+            let _ = top_candidates(&mut e, neg, 6);
+            let eng_cnt = (0..e.candidate_count().min(5))
+                .filter(|&i| e.candidate_source(i) == Some(taishen_engine::Source::English))
+                .count();
+            assert_eq!(eng_cnt, 0, "中文反例 {neg} 前 5 不应提权英文候选");
+        }
+    }
+
+    // 12e. 全拼 / 简拼（ds）/ 完整声母简拼（shh）/ 混拼（shurf/dshi/shhou/zhx）用户词学习与衰减提权统一
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        // 12e-1: 拥挤 ds 下，老词 都是(30次/3天前) 在前；选 1 次 但是 不劫持，连选 3 次后 但是 登顶且库内仅存规范键 danshi
+        load_user_rows_at(
+            db.path(),
+            &[
+                ("doushi", "都是", 30, now - 3 * 86400),
+                ("dangshi", "当时", 25, now - 4 * 86400),
+                ("duoshao", "多少", 20, now - 5 * 86400),
+                ("danshen", "单身", 15, now - 7 * 86400),
+            ],
+        );
+        let mut e = Engine::new();
+        let ds0 = top_candidates(&mut e, "ds", 6);
+        assert_eq!(
+            ds0.first().map(String::as_str),
+            Some("都是"),
+            "初始 ds 首位应为 都是：{ds0:?}"
+        );
+        let pos1 = ds0.iter().position(|w| w == "但是").expect("ds 应含 但是");
+        assert_eq!(e.select_candidate(pos1).as_deref(), Some("但是"));
+        let ds1 = top_candidates(&mut e, "ds", 6);
+        assert_eq!(
+            ds1.first().map(String::as_str),
+            Some("都是"),
+            "仅选 1 次 但是 不应立刻劫持 30 次老词 都是：{ds1:?}"
+        );
+        for _ in 0..2 {
+            let cur = top_candidates(&mut e, "ds", 9);
+            let p = cur.iter().position(|w| w == "但是").expect("ds 应含 但是");
+            assert_eq!(e.select_candidate(p).as_deref(), Some("但是"));
+        }
+        let ds3 = top_candidates(&mut e, "ds", 6);
+        assert_eq!(
+            ds3.first().map(String::as_str),
+            Some("但是"),
+            "连选 3 次 但是 后简拼 ds 首位应切为 但是：{ds3:?}"
+        );
+        let dshi3 = top_candidates(&mut e, "dshi", 6);
+        assert_eq!(
+            dshi3.first().map(String::as_str),
+            Some("但是"),
+            "经 ds 习得后混拼 dshi 首位亦应升至 但是：{dshi3:?}"
+        );
+        dictionary::write_back::flush(true);
+        let conn = Connection::open(db.path()).expect("打开临时库");
+        let ds_dirty: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM user_dict WHERE pinyin='ds'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let danshi_freq: i64 = conn
+            .query_row(
+                "SELECT frequency FROM user_dict WHERE pinyin='danshi' AND word='但是'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(ds_dirty, 0, "不得写入脏简拼键 ds");
+        assert_eq!(danshi_freq, 3, "经 ds 连选 3 次应累计写入 danshi→但是=3");
+
+        // 12e-2: 完整声母 shh（拥挤用户库）选 时候 → user_short_full_index 同步更新，shh/shhou/shihou 登顶
+        load_user_rows_at(
+            db.path(),
+            &[
+                ("shehui", "社会", 30, now - 3 * 86400),
+                ("shanghai", "上海", 25, now - 4 * 86400),
+                ("shenghuo", "生活", 20, now - 5 * 86400),
+                ("shuohua", "说话", 15, now - 7 * 86400),
+            ],
+        );
+        let mut e2 = Engine::new();
+        for _ in 0..3 {
+            let cur = top_candidates(&mut e2, "shh", 9);
+            let p = cur.iter().position(|w| w == "时候").expect("shh 应含 时候");
+            assert_eq!(e2.select_candidate(p).as_deref(), Some("时候"));
+        }
+        let shh_after = top_candidates(&mut e2, "shh", 6);
+        assert_eq!(
+            shh_after.first().map(String::as_str),
+            Some("时候"),
+            "经 shh 连选 3 次 时候 后首位应为 时候：{shh_after:?}"
+        );
+        let shhou_after = top_candidates(&mut e2, "shhou", 6);
+        assert_eq!(
+            shhou_after.first().map(String::as_str),
+            Some("时候"),
+            "经 shh 习得后混拼 shhou 首位应为 时候：{shhou_after:?}"
+        );
+        dictionary::write_back::flush(true);
+        let conn2 = Connection::open(db.path()).expect("打开临时库");
+        let shh_dirty: i64 = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM user_dict WHERE pinyin='shh'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let shihou_freq: i64 = conn2
+            .query_row(
+                "SELECT frequency FROM user_dict WHERE pinyin='shihou' AND word='时候'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(shh_dirty, 0, "不得写入脏声母键 shh");
+        assert_eq!(shihou_freq, 3, "经 shh 连选 3 次应累计写入 shihou→时候=3");
+
+        // 12e-3: 混拼习得与跨拼法（shurf/srf/shrf→输入法、zhx→中学）统一生效
+        load_user_rows_at(
+            db.path(),
+            &[
+                ("zhongxin", "中心", 20, now - 3 * 86400),
+                ("zhexie", "这些", 18, now - 4 * 86400),
+                ("zhuxi", "主席", 16, now - 5 * 86400),
+            ],
+        );
+        let mut e3 = Engine::new();
+        for _ in 0..3 {
+            let cur = top_candidates(&mut e3, "shurf", 9);
+            let p = cur
+                .iter()
+                .position(|w| w == "输入法")
+                .expect("shurf 应含 输入法");
+            assert_eq!(e3.select_candidate(p).as_deref(), Some("输入法"));
+            let zx = top_candidates(&mut e3, "zhx", 9);
+            let pz = zx.iter().position(|w| w == "中学").expect("zhx 应含 中学");
+            assert_eq!(e3.select_candidate(pz).as_deref(), Some("中学"));
+        }
+        assert_eq!(
+            top_candidates(&mut e3, "srf", 5)
+                .first()
+                .map(String::as_str),
+            Some("输入法"),
+            "经 shurf 习得后 srf 首位应为 输入法"
+        );
+        assert_eq!(
+            top_candidates(&mut e3, "shrf", 5)
+                .first()
+                .map(String::as_str),
+            Some("输入法"),
+            "经 shurf 习得后 shrf 首位应为 输入法"
+        );
+        assert_eq!(
+            top_candidates(&mut e3, "zhx", 5)
+                .first()
+                .map(String::as_str),
+            Some("中学"),
+            "经 zhx 连选 3 次 中学 后 zhx 首位应为 中学"
+        );
+        dictionary::write_back::flush(true);
+        let conn3 = Connection::open(db.path()).expect("打开临时库");
+        let mixed_dirty: i64 = conn3
+            .query_row(
+                "SELECT COUNT(*) FROM user_dict WHERE pinyin IN ('shurf', 'zhx')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(mixed_dirty, 0, "不得写入混拼/简拼脏键 shurf/zhx");
+    }
+    dictionary::clear_user_words();
+    dictionary::set_user_dict_path(None);
 }

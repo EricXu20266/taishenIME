@@ -339,7 +339,4 @@ private:
     DWORD m_shiftDownTick;
     bool m_quoteOpen;
     bool m_dquoteOpen;
-    int m_lastDigitPunctVk = 0;
-    LPARAM m_lastDigitPunctLParam = 0;
-    ULONGLONG m_lastDigitPunctTick = 0;
 };

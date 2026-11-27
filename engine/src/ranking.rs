@@ -634,6 +634,8 @@ pub struct Attestation {
     pub has_exact_word: bool,
     /// 当前输入是否已存在全精确覆盖的整句候选（用于约束非截断变体不得以 tier 0 反杀合法全拼整句）。
     pub has_clean_sentence: bool,
+    /// 当前输入是否已存在可信简拼/混拼/声母整词候选（防止纠错/截断变体越权以 tier 0 压过真实 Shape 词）。
+    pub has_credible_shape: bool,
 }
 
 impl Default for Attestation {
@@ -665,6 +667,7 @@ impl Default for Attestation {
             is_secondary_sentence: false,
             has_exact_word: false,
             has_clean_sentence: false,
+            has_credible_shape: false,
         }
     }
 }
@@ -730,13 +733,21 @@ impl Attestation {
                 // 避免非高常用系统词或未提权低频用户别名反超精确单字。
                 if self.is_completion && (self.user_boosted || self.is_common) {
                     3
-                } else if exact_has_credible
+                } else if (exact_has_credible
                     && self.context_lift < 2
-                    && (!cred || (self.extent_rank >= 100 && !self.user_boosted && !self.is_common))
+                    && (!cred
+                        || (self.extent_rank >= 100 && !self.user_boosted && !self.is_common)))
+                    || ((self.has_exact_word || self.has_clean_sentence)
+                        && self.context_lift < 2
+                        && !self.user_boosted
+                        && !self.is_common
+                        && self.char_count >= 4
+                        && self.freq.is_some_and(|f| f < LOW_FREQ_EXACT_WORD_THRESHOLD))
                 {
                     // 已有可信精确词时，非可信前缀扩展（含无系统词频的冷门领域词如 油尖旺区/右键菜单、
                     // 中低频扩展如 有鉴于=1364/侃侃訚訚=401）以及非音节边界字符前缀（youjian→右江）
                     // 降入 tier 6，位于精确词（extent=0，如 右键/左键）之后；
+                    // 存在精确多字词或全精确整句时，超低频 4+ 字长缀（如 睨夜蛾属）亦降入 tier 6；
                     // 可信音节边界扩展（看看能不能=2082/侃侃而谈=1678/文件名/中国人民）留在 tier 5。
                     6
                 } else {
@@ -746,13 +757,14 @@ impl Attestation {
             Match::Truncation => {
                 // 存在精确多字词时（如 chongzhi→充值），变体升至 tier 0 仅限常用词或已提权用户词，
                 // 防止非高频专名（弘治=2029 / 虫子=1910）反超精确词；无精确多字词时（如 huar→花儿）
-                // 允许任意高可信变体补位。
+                // 允许任意高可信变体补位；已有可信 Shape 词时不得跃居 tier 0。
                 let variant_ok = if self.has_exact_word {
                     self.is_common || self.user_boosted
                 } else {
                     cred
                 };
                 if !exact_has_credible
+                    && !self.has_credible_shape
                     && self.is_variant
                     && !self.is_variant_prefix
                     && variant_ok
@@ -771,22 +783,29 @@ impl Attestation {
             Match::Inferred => {
                 let variant_ok = if self.has_exact_word {
                     !self.is_variant_prefix && (self.is_common || self.user_boosted)
-                } else if self.has_clean_sentence && !self.is_variant_prefix {
-                    self.is_common || self.user_boosted
                 } else {
                     cred
                 };
                 if self.is_trailing_initial_trunc {
                     8
                 } else if !exact_has_credible
+                    && !self.has_credible_shape
                     && self.is_variant
                     && variant_ok
                     && self.char_count >= 2
                 {
-                    if self.is_variant_prefix || self.has_clean_sentence {
-                        4
-                    } else {
+                    if self.is_variant_prefix {
+                        if !self.has_clean_sentence
+                            || (!self.has_exact_word && (self.is_common || self.user_boosted))
+                        {
+                            4
+                        } else {
+                            7
+                        }
+                    } else if !self.has_clean_sentence {
                         0
+                    } else {
+                        7
                     }
                 } else {
                     7
@@ -2205,8 +2224,8 @@ mod tests {
         };
         assert_eq!(
             corr_common.effective_match_tier(false),
-            4,
-            "存在全精确整句时，常用非截断纠错应退至 tier 4（排在主整句之后）"
+            7,
+            "存在全精确整句时，非截断纠错退至 tier 7，不得抢占首屏及合法扩展词槽位"
         );
         let corr_non_common = Attestation {
             is_common: false,
@@ -2216,6 +2235,34 @@ mod tests {
             corr_non_common.effective_match_tier(false),
             7,
             "存在全精确整句时，非常用非截断纠错应退回 tier 7"
+        );
+        let corr_with_shape = Attestation {
+            match_level: Match::Inferred,
+            char_count: 2,
+            freq: Some(3000),
+            is_common: true,
+            is_variant: true,
+            has_credible_shape: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            corr_with_shape.effective_match_tier(false),
+            7,
+            "存在可信 Shape 词时，Inferred 纠错不得升至 tier 0"
+        );
+        let trunc_with_shape = Attestation {
+            match_level: Match::Truncation,
+            char_count: 2,
+            freq: Some(3000),
+            is_common: true,
+            is_variant: true,
+            has_credible_shape: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            trunc_with_shape.effective_match_tier(false),
+            6,
+            "存在可信 Shape 词时，Truncation 变体不得升至 tier 0"
         );
         let trunc_prefix = Attestation {
             match_level: Match::Truncation,
