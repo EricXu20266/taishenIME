@@ -74,3 +74,20 @@ E31 的基线读数（改动前必跑一次留档）：
 | E31 探针无反应（证伪计费假设） | 写 blocked，不铺开；这是有价值的负面结果，回写路线图 |
 | E31 `corpus_eval` 与 E20 竞争 CPU，单次可能 200s+ | E31 预算放宽到 50 分钟 |
 | E20 顺手改了 lib.rs | 明文禁止；越界即返工 |
+
+## 七、执行记录
+
+| 批次 | 状态 | 产出 | 备注 |
+|---|---|---|---|
+| E20 | ✅ done | commit `935b954`；`--explain` 9 列 TSV；exam 290/290 | `interface` 已明确「P2.1 在末尾追加 features 列，不改前 9 列」 |
+| E31 | ❌ blocked / discard | 无 commit（代码已回退，工作区干净）；回执含三次探针完整读数 | 计费不是瓶颈：0–2.0 nats 区间零影响，5.0 nats 才 -2.0pp。归因指向 Sentence 内部切分选择 |
+
+台账：`docs/handoff/status/ledger.tsv`（E20 done / E31 discard 各一行，已实查）
+回执：`docs/handoff/status/E20.done.json` / `E31.blocked.json`（**未归档**，留给第二轮 P2.1 读 E20 的 interface）
+
+### 收口结论
+
+第一轮两批：1 个正向交付（P2.0 CLI 骨架）、1 个有价值的负面结果（P3.1 证伪 + 切分归因）。
+路线图已回写：P3 定位改为「切分质量」，P3.1 出局，P3.2 需先探针。
+
+**下一轮建议**：P2.1（features 向量，改 `lib.rs` / `ranking.rs`），前置条件已满足——E31 已回退、工作区干净、E20 的列契约已固定。
