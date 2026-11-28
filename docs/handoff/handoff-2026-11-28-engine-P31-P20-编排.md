@@ -147,3 +147,17 @@ E31 的基线读数（改动前必跑一次留档）：
 **副产品**：`TS_LM_OFF` 让 abbrev_mixed 从 64.0% 崩到 36.0% → **LM 主导整句打分**。杠杆在 LM 侧，P5.2 退场。
 
 **产出**：`engine/examples/corpus_eval.rs` 新增 `TAISHEN_BIGRAM` 环境变量（`9752357`），可直接用于任何搭配表 A/B。
+
+## 十、第四轮：TSLM 桶使用率统计（LMU）
+
+**为什么做**：量化诊断发现 `bg_tab` 16 档等距 0.4648，比 unigram（0.0405）粗 11.5 倍。但直接升 8-bit 只有 +4pp 上限、代价 +33% 体积。更划算的是「非均匀码本」（仍 4-bit，把常用区间细分）——**前提是概率分布集中**。
+
+| 批次 | 目标 | 只允许改 | 判据 | 状态 |
+|---|---|---|---|---|
+| LMU | 统计 `seg_b` 中 16 个 bucket 的实际使用率 | `tmp/*.py`、`docs/engine/LM-BUCKET-USAGE-*.md` | top-4 桶占比 ≥80% → 方案 A 可行；最大桶 <25% 且平坦 → 只能方案 B；中间态如实报数 | pending |
+
+纯只读分析，不改代码、不改 `resources/lm/`。数据格式（PBLM 容器 + `seg_b` 3 字节/边 + 4-bit bucket 位布局）已在起始信息里给全，会话不用摸索。
+
+产出还要包含：加权平均 bigram 对数概率（`sum(count[b] * bg_tab[b]) / total`），用于判断整句的 bigram 分量有多重。
+
+派发：任务 `c76ba2e4`（13:38:29），哨兵 `monitor-1795844273595-w7sg`，回执 `docs/handoff/status/LMU.done.json`。
