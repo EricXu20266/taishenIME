@@ -9,6 +9,7 @@
 //!   cargo run --release --example exam -- --cases engine/tests/exam-cases.tsv
 //!   cargo run --release --example exam -- --dict <词库绝对路径> --top 9
 //!   cargo run --release --example exam -- --dump zei ji nihao     # 打印候选+来源，写用例时校准
+//!   cargo run --release --example exam -- --explain nihao searc    # 逐候选输出判分元数据（TSV）
 //!   cargo run --release --example exam -- --no-completion         # 全局关闭前缀补全
 //!   cargo run --release --example exam -- --user-db <user_dict.db> --dump ces shi
 //!       # 加载真实用户词库做手动回归（仅人工实测入口，不作为 CI 固定断言来源）
@@ -30,6 +31,11 @@
 //!
 //! 第 3 列省略时默认 1。备注里写 `completion=off` 表示该条关闭前缀补全。
 //! section 名含「已知缺陷」的，FAIL 不计入总失败、不影响退出码，单独统计。
+//!
+//! `--explain` 输出格式（TSV，`#` 开头为注释行）：
+//!   `# input: <拼音>` 后接每个候选一行，列序固定为
+//!   rank / text / source / tier / match_level / reasons / form / consumed / score
+//!   空值一律写 `-`。reasons 为位标名以 `,` 连接（如 `exact_py,common,high_freq`）。
 
 use std::path::{Path, PathBuf};
 use taishen_engine::Engine;
@@ -577,6 +583,82 @@ fn dump_inputs(inputs: &[String], top_n: usize, completion: bool, traditional: b
     }
 }
 
+/// 逐候选输出判分元数据（TSV，供外部脚本解析成表格）。
+///
+/// 只读已有公开 API（candidate_display / candidate_source_name / candidate_explain），
+/// 不改引擎行为。列序：rank / text / source / tier / match_level / reasons / form / consumed / score。
+fn explain_inputs(
+    inputs: &[String],
+    top_n: usize,
+    completion: bool,
+    traditional: bool,
+    ranking_v2: bool,
+) {
+    println!(
+        "# explain（补全{}，繁体{}，ranking_v2={}，每输入取前 {} 个候选）",
+        if completion { "开" } else { "关" },
+        if traditional { "开" } else { "关" },
+        if ranking_v2 { "on" } else { "off" },
+        top_n
+    );
+    println!("# columns: rank\ttext\tsource\ttier\tmatch_level\treasons\tform\tconsumed\tscore");
+    for input in inputs {
+        let mut engine = Engine::new();
+        engine.set_fuzzy_enabled(true);
+        engine.set_candidate_limit(top_n);
+        engine.set_completion_enabled(completion);
+        engine.set_traditional(traditional);
+        engine.set_ranking_v2(ranking_v2);
+        // 与 dump/判分路径一致：预热后清空，排除首查建页开销
+        engine.process_key('a');
+        engine.reset();
+        for ch in input.chars() {
+            engine.process_key(ch);
+        }
+        println!("# input: {input}");
+        for i in 0..top_n {
+            let Some(text) = engine.candidate_display(i) else {
+                break;
+            };
+            let source = engine.candidate_source_name(i).unwrap_or("-");
+            let (tier, match_level, reasons, form, consumed, score) =
+                match engine.candidate_explain(i) {
+                    Some(m) => {
+                        let reasons = taishen_engine::format_reasons(m.reasons);
+                        (
+                            m.tier.to_string(),
+                            m.match_level
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            if reasons.is_empty() {
+                                "-".to_string()
+                            } else {
+                                reasons
+                            },
+                            m.form.to_string(),
+                            m.consumed_syllables.to_string(),
+                            m.score
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                        )
+                    }
+                    None => (
+                        "-".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                    ),
+                };
+            println!(
+                "{}\t{text}\t{source}\t{tier}\t{match_level}\t{reasons}\t{form}\t{consumed}\t{score}",
+                i + 1
+            );
+        }
+    }
+}
+
 fn main() {
     let mut cases_path = default_cases_path();
     let mut top_n = 9usize;
@@ -585,6 +667,7 @@ fn main() {
     let mut traditional = false;
     let mut ranking_v2 = true;
     let mut dump: Vec<String> = Vec::new();
+    let mut explain: Vec<String> = Vec::new();
     let mut user_db: Option<PathBuf> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -626,9 +709,22 @@ fn main() {
                 }
                 continue;
             }
+            "--explain" => {
+                i += 1;
+                let start = explain.len();
+                while i < args.len() && !args[i].starts_with("--") {
+                    explain.push(args[i].clone());
+                    i += 1;
+                }
+                if explain.len() == start {
+                    eprintln!("--explain 缺少拼音输入（例：--explain nihao）");
+                    std::process::exit(2);
+                }
+                continue;
+            }
             "--help" | "-h" => {
                 println!(
-                    "用法: exam [--cases <tsv>] [--dict <db>] [--user-db <user_dict.db>] [--top <n>] [--no-completion] [--traditional] [--dump 输入...]"
+                    "用法: exam [--cases <tsv>] [--dict <db>] [--user-db <user_dict.db>] [--top <n>] [--no-completion] [--traditional] [--dump 输入...] [--explain 拼音...]"
                 );
                 return;
             }
@@ -669,6 +765,11 @@ fn main() {
             std::process::exit(2);
         }
         taishen_engine::dictionary::set_user_dict_path(Some(udb.as_path()));
+    }
+
+    if !explain.is_empty() {
+        explain_inputs(&explain, top_n, completion, traditional, ranking_v2);
+        return;
     }
 
     if !dump.is_empty() {
