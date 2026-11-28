@@ -1,0 +1,76 @@
+# 编排表 · 引擎 P3.1 + P2.0（2026-11-28）
+
+> 上游文档：[ENGINE_ROADMAP_2026-11-28.md](../engine/ENGINE_ROADMAP_2026-11-28.md)（P3 门禁已于同日修订）
+> 基线：[docs/baseline/v0.1.96-corpus/baseline.md](../baseline/v0.1.96-corpus/baseline.md)
+> 编排会话：本会话。只做分配 / 状态确认 / 集成验证，不读工作会话 diff。
+
+## 一、为什么这样拆
+
+路线图 P3（输入模型连续化）与 P2（特征出口）在**文件层面**不重叠，但**共享同一工作区**：
+
+- E31 改 `sentence.rs` 会立刻影响 E20 的编译结果；
+- E20 若跑 `corpus_eval` 比对基线，数字会被 E31 的未完成改动污染。
+
+因此第一轮只派 2 批，且把 P2 切成**零行为变化、不碰 `engine/src/`**的第一段（P2.0）：
+
+| 批次 | 目标 | 只允许修改 | 为什么安全 |
+|---|---|---|---|
+| E31 | P3.1 缩写按音节计费 | `engine/src/sentence.rs`、`engine/src/tuning.rs` | 唯一改行为的批次 |
+| E20 | P2.0 `exam --explain` 骨架 | `engine/examples/exam.rs` | 纯新增 CLI，用**已有**字段，不改排序、不改库代码 |
+
+交叉污染检查：
+
+| 检查项 | 结论 |
+|---|---|
+| 文件交集 | 空 |
+| E20 是否跑 corpus_eval 比基线 | 否（只验 `--explain` 输出格式与 exam 290/290） |
+| E31 是否改 examples/ | 禁止 |
+| E20 是否改 engine/src/ | 禁止 |
+
+## 二、判据（量化优先）
+
+| 批次 | 主指标（目标） | 硬门禁（退化即返工） |
+|---|---|---|
+| E31 | **任一目标组 Top-1 有提升（>0）**：`sentence/abbrev_mixed`（基线 64.0%）/ `word/mixed`（86.4%）/ `word/initial`（44.8%）三取一。**零提升即 discard 回退** | `exam` ≥ 290/290；T1-OOV ≤ 7.0%；正例总 Top-1 ≥ 71.4% |
+| E20 | `exam --explain nihao` 输出逐候选一行，字段可 PowerShell 解析 | `exam` = 290/290（输出格式改动不得影响判分） |
+
+**E31 必须先做单点探针**：先改 1 处计费点 + 跑一次 `corpus_eval --only positive`，确认三个目标组读数有变化，再铺开到全部 5 处。探针无反应 → 直接写 blocked（「计费不是瓶颈」），不铺开。
+
+**E31 已知前提疑点**：P5.0 归因显示 `word/initial` 96.3% 是 2 字母输入、89% 是 `Combo:T1` 内部竞争——固定罚分可能不是那里的主因。若探针无反应，该疑点即被证实，属于有价值的负面结果。
+
+E31 的基线读数（改动前必跑一次留档）：
+
+- 正例总计 Top-1 71.4% / Top-3 88.4% / Top-5 93.3%
+- `sentence/abbrev_mixed` 64.0%，`word/mixed` 86.4%，`word/initial` 44.8%
+- 负例 T1-OOV 7.0%
+
+## 三、接口
+
+两批无共享接口（E20 不消费 E31 的产物，E31 不依赖 E20 的输出）。第二轮 P2.1（真正的 features 向量）才需要 E20 的 CLI 格式作为契约。
+
+## 四、派发
+
+- 方式：`scheduler` once 任务，各一条，`at = 当前时间戳 + 5000`，不传 `bindSession`
+- `workspaceFolder`：`E:\AllinDeepSeek\taishenIME`
+- 哨兵：`tmp/sentinel-engine-p31-p20.ps1`，`-Batches E31,E20`
+- 回执：`docs/handoff/status/E31.done.json` / `E20.done.json`
+- 台账：`docs/handoff/status/ledger.tsv`
+
+## 五、工作会话纪律（写入起始信息）
+
+- 只改自己范围的**显式文件清单**；`git commit <清单>`，**禁止 `-a`**
+- 禁止 `git reset --hard`；回退只允许 `git restore <自己的文件>`
+- 失败尝试不留分支：不过就 `git restore` 掉，写台账行（discard/crash）
+- 同一路径失败 ≥2 次 → 记 blocked，停手
+- 三件事缺一不可：回执 json / 台账行 / 回复摘要
+
+## 六、已知风险
+
+| 风险 | 应对 |
+|---|---|
+| 两会话同时 `cargo build` 争 target 锁 | 等待即可，不视为失败；起始信息注明 |
+| E31 改 4 处计费点，可能只顾一处 | 起始信息列出 5 个门牌号（172/837/1111-1137/1165） |
+| E31 正例提升但 exam 退化 | 硬门禁，退化即 `git restore` 回退并记 discard |
+| E31 探针无反应（证伪计费假设） | 写 blocked，不铺开；这是有价值的负面结果，回写路线图 |
+| E31 `corpus_eval` 与 E20 竞争 CPU，单次可能 200s+ | E31 预算放宽到 50 分钟 |
+| E20 顺手改了 lib.rs | 明文禁止；越界即返工 |
