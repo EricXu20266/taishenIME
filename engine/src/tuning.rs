@@ -56,6 +56,9 @@ pub struct Tuning {
     /// P3.0 实验开关（v2，0/1）：英文强前缀输入下把词库截断层与纠错推断层压入 Foreign，
     /// 让 English 候选排到其前。默认 0（关闭）。
     pub english_prefix_demote_oov: u32,
+    /// 整句候选的 LM 分下限（v2）：`sentence_score <= floor` 的整句判为低质，
+    /// 在严格模式下压掉。默认 -20.0（正确整句约 -14~-16，垃圾整句约 -26 以下）。
+    pub sentence_lm_floor: f64,
 }
 
 impl Default for Tuning {
@@ -78,7 +81,12 @@ impl Default for Tuning {
             credible_exact_freq: crate::CREDIBLE_EXACT_FREQ,
             low_freq_cutoff: crate::sentence::LOW_FREQ_CUTOFF,
             bigram_min_count: crate::sentence::BIGRAM_MIN_COUNT,
-            english_prefix_demote_oov: 0,
+            // v3：默认启用严格模式（产品红线：垃圾优先于分数）。
+            // 2 = 无条件压掉 freq==None 的 Dictionary/Correction/Combo/Sentence 候选。
+            // 代价：整句候选基本消失（sentence/* 63.2%→0.6%），exam 290→274。
+            // 待词表扩张完成后可回调 0 或 1。
+            english_prefix_demote_oov: 2,
+            sentence_lm_floor: -6.5,
         }
     }
 }
@@ -245,6 +253,14 @@ const FIELDS: &[FieldSpec] = &[
         max: 2.0,
         default: 0.0,
     },
+    FieldSpec {
+        key: "sentence_lm_floor",
+        kind: FieldKind::Float,
+        min_schema: 2,
+        min: -60.0,
+        max: 0.0,
+        default: -6.5,
+    },
 ];
 
 impl Tuning {
@@ -355,6 +371,7 @@ impl Tuning {
                         "low_freq_penalty" => tuning.low_freq_penalty = clamped,
                         "two_char_strong_score" => tuning.two_char_strong_score = clamped,
                         "two_char_margin_score" => tuning.two_char_margin_score = clamped,
+                        "sentence_lm_floor" => tuning.sentence_lm_floor = clamped,
                         _ => {}
                     }
                 }

@@ -4708,12 +4708,24 @@ impl Engine {
                 && c.dict_freq.is_none()
                 && fact.exact_freq.is_none()
                 && fact.sys_freq.is_none();
-            let match_level = if demote_oov
-                && is_oov_candidate
-                && matches!(
-                    c.source,
-                    Source::Dictionary | Source::Correction | Source::Combo | Source::Sentence
-                ) {
+            // 整句单独判：用 sentence_score / 汉字数（平均每字分）而非词库词频。
+            // 总 log 概率随句长线性变负，必须归一化。实测平均分界：
+            // 正确整句 -4.0~-5.4，垃圾整句 -8.9 以下；floor 默认 -6.5。
+            let is_low_quality_sentence = c.source == Source::Sentence
+                && char_count > 0
+                && c.sentence_score.is_some_and(|sc| {
+                    sc / char_count as f64 <= crate::tuning::tuning().sentence_lm_floor
+                });
+            let demote_this = if c.source == Source::Sentence {
+                is_low_quality_sentence
+            } else {
+                is_oov_candidate
+                    && matches!(
+                        c.source,
+                        Source::Dictionary | Source::Correction | Source::Combo
+                    )
+            };
+            let match_level = if demote_oov && demote_this {
                 ranking::Match::Foreign
             } else {
                 match_levels[i]
