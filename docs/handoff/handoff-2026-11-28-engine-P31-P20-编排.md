@@ -91,3 +91,17 @@ E31 的基线读数（改动前必跑一次留档）：
 路线图已回写：P3 定位改为「切分质量」，P3.1 出局，P3.2 需先探针。
 
 **下一轮建议**：P2.1（features 向量，改 `lib.rs` / `ranking.rs`），前置条件已满足——E31 已回退、工作区干净、E20 的列契约已固定。
+
+## 八、第二轮（P2.1）
+
+| 批次 | 目标 | 只允许改 | 判据 | 状态 |
+|---|---|---|---|---|
+| P21 | 候选特征出口：`candidate_features()` + `--explain` 末尾追加 features 列 | `engine/src/lib.rs`、`engine/src/ranking.rs`、`engine/examples/exam.rs` | **零行为变化**：exam 290/290、corpus_eval 四指标与基线逐项一致（71.4/88.4/93.3、T1-OOV 7.0）；`--explain` 输出 ≥6 个真值特征 | pending |
+
+**单批派发（N=1）**，不与任何批次并行：P2.1 的「零行为变化」判据要求独占基线——任何并行的行为改动都会污染它。
+
+特征分两档：必做（Attestation 已有，直接导出 freq_log / segment_count / extent_rank / context_lift / char_count / match_level / source one-hot / 三个布尔位）；尽力（lm_score / abbrev_syllables / edit_distance，采集点已丢弃则标占位，**不许为了凑数去改 sentence.rs**）。
+
+停止条件（路线图原文）：特征算不出来时不硬在展示层反推，写 blocked 说明「需在归约层留快照」，由编排会话决定是否单开一批。
+
+派发：任务 `b386cc82`（11:50:27），哨兵 `monitor-1795837792113-v2nz`，回执 `docs/handoff/status/P21.done.json`。
