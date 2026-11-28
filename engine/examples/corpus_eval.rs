@@ -552,9 +552,24 @@ fn main() {
     }
     let t_init = Instant::now();
     taishen_engine::dictionary::init_blocking(Some(dict.as_path()));
-    let bigram = dict.with_file_name("bigram.db");
+    // 探针支持：TAISHEN_BIGRAM 可指向副本 db，用于验证搭配表补充链路而不碰正式词库。
+    let bigram = match std::env::var_os("TAISHEN_BIGRAM") {
+        Some(p) => PathBuf::from(p),
+        None => dict.with_file_name("bigram.db"),
+    };
+    eprintln!("搭配表: {}", bigram.display());
     if bigram.exists() {
-        taishen_engine::dictionary::set_bigram(&bigram, 1, usize::MAX);
+        let pairs = taishen_engine::dictionary::set_bigram(&bigram, 1, usize::MAX);
+        if std::env::var_os("TAISHEN_BIGRAM").is_some() {
+            // 探针自检：确认「插入 db → 载入表 → 可查询」三段链路。
+            eprintln!(
+                "探针自检: 装载 {pairs} 对 | 今天→有雨 {:?} | 今天→由于 {:?} | 回家→休息 {:?} | 无关键→X {:?}",
+                taishen_engine::dictionary::bigram_scores("今天", &["有雨"]),
+                taishen_engine::dictionary::bigram_scores("今天", &["由于"]),
+                taishen_engine::dictionary::bigram_scores("回家", &["休息"]),
+                taishen_engine::dictionary::bigram_scores("绝不存在的词甲", &["绝不存在的词乙"]),
+            );
+        }
     }
     eprintln!(
         "词库就绪 {}ms | 正例 {} | 负例 {} | top={}",
