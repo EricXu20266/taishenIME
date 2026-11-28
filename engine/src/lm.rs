@@ -491,6 +491,21 @@ impl Lm {
     }
 
     fn load(dir: &Path) -> Option<Self> {
+        // 自建语言模型优先：单一容器文件，无源文件、无缓存重建。
+        // 缺失或解析失败时自动回退到旧路径（源数据 + 缓存重建）。
+        let ours = dir.join("lm_ours.bin");
+        if let Ok(view) =
+            ContainerView::open_with_header(&ours, LM_CONTAINER_MAGIC, LM_CONTAINER_VERSION)
+        {
+            match Self::from_container(view, None) {
+                Ok(lm) => {
+                    crate::log::warn("[lm] 已加载自建语言模型 lm_ours.bin");
+                    return Some(lm);
+                }
+                Err(e) => crate::log::warn(&format!("[lm] 自建容器解析失败，回退旧路径: {e}")),
+            }
+        }
+
         let data_path = dir.join("lm_data.bin");
         let words_path = dir.join("lm_words.json");
 
