@@ -1,0 +1,10 @@
+{
+  "batch": "P21",
+  "status": "done",
+  "commit": "e1e9b87",
+  "judgment": "零行为变化判据全部通过。exam 290/290（L1 96/96, L2 60/60, L3 13/13, L4 72/72 含已知缺陷 / 不含 61/61, L5 60/60；已知缺陷 11/11）。corpus_eval 与 v0.1.96 基线逐项一致：正例 3496 条 Top-1 71.4% / Top-3 88.4% / Top-5 93.3% / 均位次 1.42；负例 4313 条 T1 侵 49.7%（合法 29.4% / OOV 7.0%）、T5 侵 52.2%（OOV 8.9%），11 个正例分组与 3 个负例分组读数全部对得上。--explain nihao searc 实查：列头 27 列、数据行 27 列，前 9 列顺序未变，末尾 18 列特征中 15 列有真值（freq_log / segment_count / extent_rank / context_lift / char_count / reduced_match_level / 6 维 source one-hot / 3 个布尔位），lm_score 仅 Sentence 候选有值，abbrev_syllables 与 edit_distance 为占位 -1.000。cargo test --lib 463 passed / 0 failed。cargo fmt --check 通过，biome check 通过（仅配置迁移 info）。",
+  "files": ["engine/src/lib.rs", "engine/examples/exam.rs"],
+  "blocked": null,
+  "ledger": "appended",
+  "interface": "API：Engine::candidate_features(index: usize) -> Option<CandidateFeatures>，页内索引语义同 candidate_explain（page * page_size + index）；None 表示该候选未参与 v2 归约（特殊模式候选）。CandidateFeatures 是 Copy 快照：values() -> &[f32; 18]、at(i)、count()、names()；列名常量 taishen_engine::CANDIDATE_FEATURE_NAMES（18 项，只可追加不可重排），缺测占位 CANDIDATE_FEATURE_MISSING = -1.0。exam --explain 契约：前 9 列原样不变（rank/text/source/tier/match_level/reasons/form/consumed/score），第 10 列起依次为：freq_log（自然对数 ln(词频)，无词频写 -1.000；Sentence 候选此处是 sentence_score 映射的伪频 1000..400000，看整句分请读 lm_score）/ segment_count（切分段数：词级 1、整句 2、逐字组合按实际字数）/ extent_rank（词长扩展位次）/ context_lift（上下文提权 0..20）/ char_count（汉字数）/ reduced_match_level（归约 Match，0=Exact 1=Shape 2=Extension 3=Truncation 4=Inferred 5=Composed 6=Foreign；与第 5 列同源，改名以避免列名重复导致脚本歧义）/ src_dict / src_sentence / src_combo / src_correction / src_fuzzy / src_completion（六维 source one-hot，1.0/0.0）/ is_variant / is_completion / is_prefix_word（0/1）/ lm_score（整句 Viterbi 解码分，仅 Sentence 来源有值，其余 -1.000）/ abbrev_syllables（占位，恒 -1.000）/ edit_distance（占位，恒 -1.000）。占位原因：缩写音节数与编辑距离在 sentence.rs 归约时只留下布尔判定（edit_distance_le_one、is_trailing_initial_trunc），归约层未保留数值；按本批约束未改 sentence.rs。要这两列真值需先在归约层留快照，另开批次。所有数值统一 {:.3} 格式，数据行列数恒为 27，整条未归约时 18 个特征列全写 '-'。"
+}
