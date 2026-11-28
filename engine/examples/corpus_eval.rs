@@ -53,6 +53,10 @@ struct Stats {
     cn_top1_oov: usize,
     /// 负例：Top-N 出现过词库查不到的中文候选
     cn_topn_oov: usize,
+    /// 正例中「单字用例」的条数与 Top-1 命中数。单字共享同一全拼键，
+    /// Top-1 天然只能给最高频的一个，故单列展示，不并入主指标解读。
+    single_total: usize,
+    single_hit1: usize,
 }
 
 impl Stats {
@@ -68,6 +72,8 @@ impl Stats {
         self.cn_top1_hi += other.cn_top1_hi;
         self.cn_top1_oov += other.cn_top1_oov;
         self.cn_topn_oov += other.cn_topn_oov;
+        self.single_total += other.single_total;
+        self.single_hit1 += other.single_hit1;
     }
 
     fn pct(n: usize, d: usize) -> f64 {
@@ -447,6 +453,20 @@ fn print_positive_row(label: &str, st: &Stats) {
         Stats::pct(st.top5, st.total),
         st.mean_rank()
     );
+    if st.single_total > 0 {
+        let multi = st.total - st.single_total;
+        let multi_hit = st.top1 - st.single_hit1;
+        println!(
+            "  |- 单字  N={:<6} Top-1 {:>5.1}%   ※同音共享键，不反映能力",
+            st.single_total,
+            Stats::pct(st.single_hit1, st.single_total)
+        );
+        println!(
+            "  |- 多字  N={:<6} Top-1 {:>5.1}%   <= 真实能力",
+            multi,
+            Stats::pct(multi_hit, multi)
+        );
+    }
 }
 
 fn print_negative_row(label: &str, st: &Stats) {
@@ -614,6 +634,13 @@ fn main() {
             one.top5 = usize::from(r < 5);
             one.rank_sum = r + 1;
             one.rank_hits = 1;
+        }
+        if c.expected
+            .as_deref()
+            .is_some_and(|e| e.chars().count() == 1)
+        {
+            one.single_total = 1;
+            one.single_hit1 = usize::from(rank == Some(0));
         }
         if collect_failures {
             let global_rank = (0..engine.total_candidate_count())
