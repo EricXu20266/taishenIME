@@ -1,215 +1,215 @@
-# 词表扩张实施方案 v2（2026-11-28）
+# 词表扩张实施方案 v3（2026-11-28）
 
-> **执行仓库**：`E:\AllinDeepSeek\taishen-dict`（**不是** `taishenIME`）
+> **执行仓库**：`E:\AllinDeepSeek\taishen-dict`
 > **执行方**：Gemini
-> **产出**：`curate/staging/LLM-T*.tsv`（5 列）+ `tmp/dict-expand/` 报告
-> **性质**：补「该收未收」的词块，不是无脑加量
+> **核心方法**：**LLM 模拟人工录入** —— 先射箭（大量生成）再画靶（结构化领域筛选）
+> **产出**：`curate/staging/LLM-*.tsv`（5 列）+ `tmp/dict-expand/` 报告
 
 ---
 
-## 零、为什么必须在 DICT 侧做
+## 零、为什么必须换来源：现有管线的天花板
 
-| 理由 | 说明 |
-|---|---|
-| **词库唯一起源** | `taishen-dict/curate/` 是人工维护源；`taishenIME/resources/` 是同步产物，**禁止直接改**（改了两边分叉，下次同步被覆盖） |
-| **去重基准在 DICT** | `output/system_dict.db` + `output/domains/domains.db` + `curate/common_dict.txt`（`tools/mine_input_strings.py` 的 `load_existing_words()` 已实现三库去重） |
-| **构建链路在 DICT** | `pipeline.py` → `tools/verify_build.py` → `tools/sync_to_ime.py`，IME 侧只做末端回归 |
+`taishen-dict` 现有三条来源，**都已到顶**：
 
-**铁律**：不改 `taishenIME` 仓库任何文件。IME 侧仅在最后跑回归验证（只读）。
-
----
-
-## 一、既有资产（动手前必须读完，不要重造）
-
-| 资产 | 路径 | 作用 |
+| 来源 | 做法 | 现状 |
 |---|---|---|
-| 候选挖掘器 | `tools/mine_input_strings.py` | 从**真实语料**（user 打字 / AI 正文 / 论坛）挖高频共现字串，用 PMI 凝固度 + 左右熵 + 频次三指标过滤。**已实现三库去重与 pypinyin 注音** |
-| 语义筛选提示词 | `tools/FILTER_PROMPT.md` | 判断单个候选「该收 / 该剔除」的语义判据（**本方案的核心判据来源**） |
-| 候选暂存格式 | `curate/staging/*.tsv` | 5 列：`word  pinyin  freq  entry  verdict` |
-| 构建管线 | `pipeline.py` | 融合 `curate/extra_words.txt`（L356-377）与 `curate/domains/*.txt`（L466+） |
-| 校验阀门 | `tools/verify_build.py` | 简繁分集完整性 + `common.db` rank 连续 + `bigram.db` 自洽（**不查词条质量**） |
-| 同步脚本 | `tools/sync_to_ime.py` | 产物 → `taishenIME/resources/`（哈希对账） |
+| 词典源 | jieba / THUOCL / Wikipedia 分类与 dumps | 产出 37.1 万词，**已经榨干** |
+| 新闻 RSS | 时效词补充 | 量小，只覆盖热点 |
+| 语料挖掘 | `tools/mine_input_strings.py`（PMI + 左右熵 + 三源频次） | `curate/staging/` 已积压 **30.7 万条**候选，其中 `L1-low.tsv` 29.2 万条 `accept` 未入库 |
 
-**注意**：`tools/mine_input_strings.py` 在 `.gitignore` 里（本机工具），可以运行但不会入库。
+**共同局限：它们都只能「从已有文本里找词」。**
 
----
+文本里没出现过的词，永远挖不出来。而 `L1-low` 的教训证明：继续在语料里挖，挖出来的是「那一段时间」「人有多大胆」「你有多少钱」这类句子片段——**量在涨，质量在降**。
 
-## 二、已验证失败路径（不要重走）
-
-`curate/staging/L1-low.tsv` 里积压 **292,609 条 `accept`**，entry 大量指向 `extra_words.txt`，**但没有入库**。抽样：
-
-```
-大气污染指数    da'qi'wu'ran'zhi'shu    60
-奥丽安娜        ao'li'an'na              60
-那一段时间      na'yi'duan'shi'jian      60
-人有多大胆      ren'you'duo'da'dan       60
-你用的什么      ni'yong'de'shen'me       60
-你有多少钱      ni'you'duo'shao'qian     60
-```
-
-**全是句子片段 / 专名，不是词。**
-
-`curate/staging/ORAL-01.tsv` 的 235 条 `reject` 剔的正是同类（`才是最重要的` / `点点滴滴都是` / `我们什么时候`）。
-
-**结论：纯补量这条路已经试过并失败，卡点是语义判据，不是数量。**
-本方案任何一批都必须过语义筛，**禁止**把生成结果直接写进 `curate/extra_words.txt`。
+**要突破，只能换来源。新的来源不是更多文本，而是 LLM 本身的语言知识。**
 
 ---
 
-## 三、目标与边界
+## 一、方法：先射箭，再画靶
 
-### 目标
+传统做法是「先找缺口，再补缺口」—— 依赖缺口统计数据，找出来的永远只是统计口径内能看见的部分。
 
-补齐「字都登录、组合未登录」的高频词块，改善候选池覆盖质量。
+本方案反过来：
 
-**不设「净增 15 万」这类硬指标**——量不是问题（L1-low 证明 29 万条垃圾毫无价值）。目标改为：**每个类型产出的 `accept` 里，人工抽检 100 条，可用率 ≥ 80%**。
+```
+画靶：给出结构化的领域清单 + 每个领域的「已有词边界样本」
+射箭：LLM 按领域大量生成，不受缺口统计约束
+校验：形式校验（必做）+ 语义自检（LLM 二次判断）
+```
 
-### 边界
-
-- **只允许写**：`curate/staging/LLM-T*.tsv`（暂存）、`tmp/dict-expand/`（中间文件与报告）
-- **不得写**：`curate/extra_words.txt`、`curate/domains/*.txt`、`pipeline.py`、`tools/**`、`output/**`
-- **不得改**：`taishenIME` 仓库任何文件
-- 正式入库由人工确认后执行（见 §十）
+**为什么这样有效**：LLM 见过海量中文文本，它知道「这个领域还有哪些词是真实存在、有人用的」，包括从未被我们语料捕捉到的那部分。让它按领域发散，比让它按统计缺口填空，覆盖面大得多。
 
 ---
 
-## 四、两条来源并行
+## 二、不能用「语料里有没有」作判据（最关键的一条）
 
-| 来源 | 工具 | 特点 |
-|---|---|---|
-| **A. 真实语料挖掘** | `tools/mine_input_strings.py`（已有） | 质量最高（真实打字频次），但受语料覆盖限制 |
-| **B. LLM 定向生成** | 本方案新增 | 可覆盖语料没涉及的语义域，但需强语义筛 |
+**必须删掉的判据**（都是语料挖掘的老办法）：
 
-**先跑 A 再跑 B**。A 的结果能告诉 B「哪类已有覆盖」，避免重复。
-
-A 的执行：
-
-```powershell
-cd E:\AllinDeepSeek\taishen-dict
-python tools/mine_input_strings.py --min-freq 2 --pmi-min 1.0 --ent-min 1.0 --top 2000
-# 产出：tmp/input_string_bigrams.txt、tmp/input_string_trigrams.txt
-```
-
----
-
-## 五、LLM 生成流程（B 路）
-
-### 5.1 提示词（两段，都必须用）
-
-**生成阶段 prompt**：
-
-```
-你是中文输入法词库编辑。任务是补「用户会连着敲、期待一次上屏」的词块。
-
-输出规则：
-1. 每行一个词块，长度 2-4 个汉字，不加编号、不加标点、不作解释
-2. 只输出「固定搭配」——两个成分绑在一起才有意义，拆开就变味
-3. 不输出句子片段（如「你用的什么」「那一段时间」）
-4. 不输出「动词+了/过/完」这类开放组合（到了、做了、改完）
-5. 不输出人名、地名、品牌名、纯数字、字母词
-
-类型：{TYPE}
-请输出 100 个「{TYPE}」的词块。
-```
-
-**筛选阶段 prompt**：**直接复用 `tools/FILTER_PROMPT.md` 全文**（该文档已定义「该收三种 / 该剔除三种」）。
-
-其核心一问：**用户会不会敲下这串拼音，然后期待这串字一次性出现在候选里？**
-
-- 会 → `accept`
-- 不会（两个字分开打更自然）→ `reject`
-
-**生成与筛选必须用两次独立调用**（不同 prompt、不同上下文），不要在同一次对话里自产自筛。
-
-### 5.2 双阶段过滤
-
-**阶段 1 · 形式过滤**（脚本，逐级收敛并输出漏斗）
-
-| 步 | 规则 |
+| 判据 | 为什么必须删 |
 |---|---|
-| 1 | 去空白、批内去重 |
-| 2 | 长度 **2–4** 个汉字（>4 一律剔除，L1-low 的教训） |
-| 3 | 纯 CJK `[\u4e00-\u9fff]` |
-| 4 | **不在三库并集内**（`system_dict` + `system_dict_trad` + `domains.db` + `common_dict.txt`） |
-| 5 | pypinyin 注音成功，且音节数 == 汉字数 |
-| 6 | 每个音节在合法音节集合内（提取方法见下） |
-| 7 | 不含重复字（排除 `啊啊`/`爱爱`） |
+| PMI 凝固度 / 左右熵 | 用共现统计筛词 —— 语料里没共现的新词直接被判死 |
+| 频次阈值 | 同上，新词天然零频 |
+| 「在 `bigram.db` 出现过优先保留」 | 同上，把新来源锁回旧语料 |
+| 「复用 `FILTER_PROMPT.md` 判据」 | 那份判据是为**从语料挖出的输入串**设计的（剔除碎片/黏着），不适合判断「LLM 新生成的词是否真实存在」 |
 
-合法音节集合提取（一次性，落盘复用）：
+**只保留的技术校验**（不涉及语义质量）：长度、纯中文、三库去重、可注音。
 
-```python
-import sqlite3, json
-con = sqlite3.connect('output/system_dict.db')
-syls = set()
-for (py,) in con.execute("SELECT DISTINCT pinyin FROM system_dict"):
-    syls.update(x for x in py.split("'") if x)
-json.dump(sorted(syls), open('tmp/dict-expand/valid_syllables.json', 'w', encoding='utf-8'), ensure_ascii=False)
-# 预期约 400 个音节
+**语义判断交给 LLM 自己**（见 §六），判据是「这词真实存在吗 / 用户会连着打吗」，而不是「语料里出现过吗」。
+
+---
+
+## 三、领域结构（靶）
+
+### 3.1 领域清单（20 类）
+
+| # | 领域 | 目标词数 | # | 领域 | 目标词数 |
+|---|---|---:|---|---|---:|
+| 1 | 日常动作 | 9,000 | 11 | 交通出行 | 7,000 |
+| 2 | 生活物品 | 8,000 | 12 | 购物消费 | 7,000 |
+| 3 | 食物饮品 | 8,000 | 13 | 家庭生活 | 8,000 |
+| 4 | 身体与健康 | 7,000 | 14 | 天气自然 | 6,000 |
+| 5 | 情绪心理 | 7,000 | 15 | 娱乐休闲 | 7,000 |
+| 6 | 人际社交 | 8,000 | 16 | 服饰美容 | 6,000 |
+| 7 | 工作办公 | 10,000 | 17 | 数码科技 | 9,000 |
+| 8 | 学习考试 | 7,000 | 18 | 口语语气 | 9,000 |
+| 9 | 时间节令 | 6,000 | 19 | 网络用语（纯中文） | 5,000 |
+| 10 | 空间方位 | 6,000 | 20 | 行业搭配 | 10,000 |
+| | | | | **合计** | **155,000** |
+
+**词长分布要求**：2 字约 60%、3 字约 30%、4 字约 10%。单字不生成（已有 7,337 个，且生僻字不是本方案目标）。
+
+### 3.2 每个领域的「边界样本」（画靶的关键机制）
+
+每类生成前，从现有词库取 **100 个该领域已收录的词**作为边界参照。
+
+**怎么取**（优先级从高到低）：
+
+1. `curate/domains/<对应领域>.txt`（如 `conversation.txt` / `modern.txt` / `thuocl_food.txt`）
+2. `output/domains/domains.db` 按 `domain_name` 过滤
+3. 都没有 → 从 `output/system_dict.db` 里按关键词模糊匹配人工挑 100 个
+
+**作用**：让 LLM 知道「边界在哪」，从而生成「同类但不在其中的词」，而不是把已收录的词重写一遍。
+
+---
+
+## 四、生成协议（箭）
+
+### 4.1 提示词
+
+**System prompt（每类固定）**：
+
+```
+你是中文词库编辑。你的任务是补全一个领域词表里遗漏的词。
+
+硬性规则：
+1. 每行一个词，长度 2-4 个汉字，不加编号、不加标点、不作任何解释
+2. 只输出真实存在于现代汉语、有人在用的词或固定搭配
+3. 不输出已在下方「已收录样本」里的词
+4. 不输出人名、地名、品牌名、纯数字、字母词
+5. 宁可给中等常见的词，也不要生造
 ```
 
-**阶段 2 · 语义过滤**（LLM，按 `FILTER_PROMPT.md`）
+**User prompt（每批）**：
 
-输入阶段 1 留存的候选（每批 ≤ 200 条），让模型逐条给 `accept` / `reject` + 理由。**保留 reject 记录**，用于事后核对判据稳定性。
+```
+领域：{领域名}
 
-### 5.3 生成量 ≠ 目标量
+以下是该领域已收录的 100 个词（仅作边界参考，**不要重复输出**）：
+{100 个样本，逗号或换行分隔}
 
-阶段 1 第 4 步（三库去重）会剔掉相当比例。**先校准再上量**：
+请生成 200 个「{领域名}」领域里真实在用、但不在上述样本中的词。
+要求：2-4 字，2 字词约占六成，避免与样本重复，避免生造。
+```
 
-1. 只跑一个类型的前 10 批（1,000 条），走完两个阶段
-2. 测出端到端留存率 `r = accept 数 / 1000`
-3. 按 `所需批数 = 目标 accept 数 ÷ (100 × r)` 反推
+### 4.2 分批与去重上下文
+
+每批 200 个。同一领域内连续生成时，在 prompt 末尾追加：
+
+```
+本次会话已生成过（不要重复）：
+{前几批累计的词，最多列 200 个}
+```
+
+### 4.3 生成量 ≠ 目标量
+
+LLM 生成的词有相当比例已在库（会被 §五 第 4 步剔掉）。**先校准，再上量**：
+
+1. 只跑「日常动作」领域的前 5 批（1,000 词）
+2. 走完 §五 技术校验，测出净留存率 `r = 通过数 / 1000`
+3. 按 `所需批数 = ceil(目标 ÷ (200 × r))` 反推每个领域
 4. `r` 与反推结果写进 `tmp/dict-expand/funnel.md`
 
-**禁止**用固定批数拍脑袋——留存率没测出来之前，任何批数都是猜的。
+**禁止**用固定批数拍脑袋。
 
-### 5.4 注音
+### 4.4 注音
 
 ```python
 from pypinyin import lazy_pinyin
-syls = lazy_pinyin(word)      # ['hai', 'mei']
-pinyin = "'".join(syls)        # "hai'mei"（音节分隔格式）
+syls = lazy_pinyin(word)     # ['hai', 'mei']
+pinyin = "'".join(syls)       # "hai'mei"（音节分隔，对齐 staging 现有格式）
 ```
 
-**必须带 `'` 分隔**——与 `curate/staging/*.tsv` 现有格式一致（`da'qi'wu'ran'zhi'shu`）。
-注意 `tools/mine_input_strings.py` 输出的是无分隔格式（`haimei`），**不要照抄**。
+多音字用 `pypinyin.pinyin(word, heteronym=False)` 取默认读音；存疑的落 `tmp/dict-expand/pinyin-suspect.txt` 待人工确认，**不要**自行写进 `curate/pinyin_fix.txt`。
 
 ---
 
-## 六、类别清单（按「该收未收」的类型，不是语义域）
+## 五、技术校验（只做必要项，不做质量门槛）
 
-⚠️ **不要按「生活物品 / 食物饮品 / 情绪心理」这类语义域生成**——那些词绝大多数已在库（`system_dict` 有 11.5 万 2 字词），只会得到大量「已存在」和「生造词」。
+| 步 | 规则 | 目的 |
+|---|---|---|
+| 1 | 去空白、批内去重 | 基础清洗 |
+| 2 | 长度 **2–4** 个汉字 | 排除单字与句子片段（L1-low 的教训：>4 字一律不收） |
+| 3 | 纯 CJK `[\u4e00-\u9fff]` | 排除字母/数字/标点 |
+| 4 | **不在三库并集内**（`system_dict` + `system_dict_trad` + `domains.db` + `common_dict.txt`） | 只做去重，**不是质量判断** |
+| 5 | pypinyin 注音成功，音节数 == 汉字数 | 可注音 |
+| 6 | 不含重复字（排除 `啊啊`/`爱爱`） | 排除拟声 |
 
-按下面 6 个类型生成，每类都对齐 `FILTER_PROMPT.md` 的判据：
+**每步必须输出剩余条数**，形成漏斗。
 
-| # | 类型 | 判据 | 正确示例 | 反例（必须剔除） | 首批 accept 目标 |
-|---|---|---|---|---|---:|
-| T1 | **副词/情态 + 动词惯用搭配** | 虚词带语义，组词给不对 | 还没、就能、才会、都在、也没、都能、就不、还要 | 我把、你先、他去、把这 | 4,000 |
-| T2 | **口语固定搭配** | 生活中真的会一起说 | 在哪、才是、那就、没啥、挺好、你看、帮你、是不是 | 的事、样的、是真、得很 | 4,000 |
-| T3 | **词典漏收的现代词/技术词** | 词典没来得及收，但人在用 | 会话、跳过、去重、写回、每轮、卡顿、弹窗、排查 | — | 3,000 |
-| T4 | **2 字实词块**（候选池主力） | 名词/动词/形容词的常用组合 | 有雨、降温、断网、没电、迟到、排队、扫码、付款 | — | 5,000 |
-| T5 | **3–4 字固定搭配**（非开放组合） | 整体语义 ≠ 成分相加 | 打工人、显眼包、优先级、方法论、闭环 | 才是最重要的、点点滴滴都是 | 3,000 |
-| T6 | **网络流行语（纯中文）** | 已进入日常口语 | 破防、内卷、躺平、社恐、凡尔赛、上岸 | emo、yyds、栓Q（字母词一律不收） | 1,000 |
-| | **首批合计** | | | | **20,000** |
-
-**交付节奏**：首批 6 类各跑一小批 → 人工抽检 → 可用率达标再放开（每批 ≤ 2 万 accept）。
+**不做的**：PMI、左右熵、频次阈值、`bigram.db` 交叉验证、`FILTER_PROMPT.md` 判据 —— 全部是语料挖掘的老办法，会掐死新词来源。
 
 ---
 
-## 七、产出格式
+## 六、语义自检（LLM 二次判断，独立调用）
+
+技术校验通过后，用**另一次 LLM 调用**做语义复查。判据不是「语料里有没有」，而是：
+
+```
+逐条判断下面的词是否应当收进输入法词库。
+
+判断标准（三条全过才收）：
+1. 这是一个真实存在、现代汉语里有人在用的词或固定搭配？（生造 → 剔除）
+2. 用户打字时会不会连着敲这串拼音、期待它一次上屏？（不会 → 剔除）
+3. 拆成更小的词分别打是否更自然？（是 → 剔除）
+
+输出格式：每行「词<TAB>accept 或 reject<TAB>一句话理由」
+
+候选：
+{每批 200 条}
+```
+
+**必须保留 `reject` 记录**（含理由），用于核对判据稳定性、分析生成方向偏差。
+
+**生成与自检必须分开两次调用**，不要在同一次对话里自产自筛。
+
+---
+
+## 七、产出
 
 ### 7.1 目录
 
 ```
 taishen-dict/
 ├── tmp/dict-expand/
-│   ├── raw/T1-b01.txt          # 生成阶段原始输出（每行一词块）
-│   ├── valid_syllables.json    # 合法音节集合
-│   ├── funnel.md               # 漏斗统计（每阶段剩余 + 实测留存率 r）
-│   └── report.md               # 执行报告（类型 / 保留率 / reject 理由分布）
+│   ├── raw/<领域>-b01.txt        # 生成阶段原始输出
+│   ├── samples/<领域>-boundary.txt # 该领域的 100 个边界样本
+│   ├── pinyin-suspect.txt        # 多音字存疑
+│   ├── funnel.md                 # 漏斗统计 + 实测留存率 r
+│   └── report.md                 # 执行报告（领域 / 留存率 / reject 理由分布）
 └── curate/staging/
-    ├── LLM-T1.tsv              # 5 列，与现有 ORAL/P1/P2 一致
-    ├── LLM-T2.tsv
-    └── ...
+    ├── LLM-01-日常动作.tsv
+    ├── LLM-02-生活物品.tsv
+    └── ...（20 个领域）
 ```
 
 ### 7.2 TSV 格式（严格 5 列，tab 分隔）
@@ -222,11 +222,11 @@ word	pinyin	freq	entry	verdict
 
 | 列 | 取值 |
 |---|---|
-| `word` | 词块本身 |
-| `pinyin` | **音节用 `'` 分隔**（`hai'mei`），与 staging 现有文件一致 |
-| `freq` | 统一 **60**（与 L1-low 同量级，属低频桶，不会压过真词） |
-| `entry` | `extra_words.txt`（T1/T3/T4）、`domains/conversation.txt`（T2/T5/T6） |
-| `verdict` | `accept` / `reject`（**reject 必须保留**，供核对判据） |
+| `word` | 词条本身 |
+| `pinyin` | **音节用 `'` 分隔**，与 `curate/staging/` 现有文件一致 |
+| `freq` | 统一 **60**（与 L1-low 同量级，低频桶，不压真词） |
+| `entry` | `extra_words.txt`（通用）；口语类可落 `domains/conversation.txt` |
+| `verdict` | `accept` / `reject`（**reject 必须保留**） |
 
 ---
 
@@ -239,7 +239,8 @@ word	pinyin	freq	entry	verdict
 | TSV 格式合法（5 列、拼音带 `'`、freq=60） | 100% |
 | 三库重复率（accept 内） | 0 |
 | 拼音合法率 | ≥ 99.5% |
-| **`reject` 率** | **30%–70%**（过低说明筛得不动，过高说明生成方向错） |
+| 词长分布（2 字约占 60%） | 偏差 ≤ 10pp |
+| `reject` 率 | 20%–60%（过低=筛得不动，过高=生成方向错） |
 | **人工抽检 100 条可用率** | **≥ 80%** |
 | `funnel.md` 含实测留存率 `r` | 必须 |
 
@@ -247,11 +248,10 @@ word	pinyin	freq	entry	verdict
 
 ```powershell
 cd E:\AllinDeepSeek\taishen-dict
-python pipeline.py --reuse-wiki          # 重建（约 30 秒）
-python tools/verify_build.py             # 校验阀门
-python tools/sync_to_ime.py              # 同步到 IME
+python pipeline.py --reuse-wiki
+python tools/verify_build.py
+python tools/sync_to_ime.py
 
-# IME 侧回归（只读）
 cd E:\AllinDeepSeek\taishenIME
 engine\target\release\build_index.exe resources\system_dict.db resources\system_dict.db.bin
 cargo run --release --manifest-path engine/Cargo.toml --example corpus_eval
@@ -260,11 +260,11 @@ cargo run --release --manifest-path engine/Cargo.toml --example exam
 
 | 指标 | 当前基线 | 门槛 |
 |---|---:|---|
-| 负例 T1-OOV | 0.1% | **≤ 0.5%**（不升是硬要求） |
+| 负例 T1-OOV | 0.1% | **≤ 0.5%** |
 | 多字 Top-1 | 64.4% | ≥ 64.4% |
 | `exam` | 274/290 | ≥ 274 |
 
-**任何一项退化 → 回滚这批词（从 `extra_words.txt` 删掉对应行），检查语义筛是否漏放。**
+**任一项退化 → 回滚这批词，检查语义自检是否漏放。**
 
 ---
 
@@ -272,47 +272,50 @@ cargo run --release --manifest-path engine/Cargo.toml --example exam
 
 | 风险 | 表现 | 应对 |
 |---|---|---|
-| **重复 L1-low 的错误** | 生成出大量句子片段/专名 | 长度硬限 2–4；语义筛必须跑；人工抽检 |
-| **噪声词推高 OOV** | 新词本身是伪词，进候选池变成新垃圾 | 单批 ≤ 2 万；逐批 A/B；OOV 一升立即回滚 |
-| **拼音错**（多音字） | `银行` 注成 `yin'xing` | 音节数校验 + 抽检 200 条；错的可走 `curate/pinyin_fix.txt` |
-| **词库膨胀** | `system_dict.db` 体积暴涨 | 监控体积，单批增幅 > 10% 就停 |
-| **同义异形重复** | `知道` / `知晓` 都生成 | 字形去重管不了语义，靠人工抽检 |
+| **LLM 生造词** | 输出「心绪宁和」这类不存在的词 | 语义自检 + 人工抽检；`reject` 率过低即预警 |
+| **生成的全是常见词** | 与三库重复率 > 70% | 边界样本机制（§3.2）失效 → 加大样本量或换样本 |
+| **句子片段** | 出现「你用的什么」 | 长度硬限 2-4 字；语义自检剔除 |
+| **拼音错** | `银行` → `yin'xing` | 音节数校验 + 多音字存疑落台账 |
+| **噪声推高 OOV** | 伪词进候选池变新垃圾 | 单批 ≤ 2 万；逐批 A/B；OOV 一升即回滚 |
+| **词库膨胀** | `system_dict.db` 体积暴涨 | 单批增幅 > 10% 就停 |
 
-**立即停止的条件**（任一命中就停，写 `blocked` 报告）：
+**立即停止条件**（任一命中即停，写 `blocked` 报告）：
 1. 人工抽检 100 条可用率 **< 80%**
 2. 入库后 `corpus_eval` 负例 OOV 上升
-3. 连续 2 批 `reject` 率 < 20%（说明生成方向错，筛不出问题）
+3. 连续 2 批 `reject` 率 < 15%（说明生成方向错，筛不出问题）
 
 ---
 
-## 十、接口与命令（谁做什么）
+## 十、接口与命令
 
 | 动作 | 路径 | 谁做 |
 |---|---|---|
-| 跑真实语料挖掘 | `python tools/mine_input_strings.py --top 2000` | Gemini（A 路） |
-| LLM 生成 | 按 §5.1 提示词 | Gemini |
-| 阶段 1 形式过滤 | 脚本落 `tmp/dict-expand/` | Gemini |
-| 阶段 2 语义筛选 | 复用 `tools/FILTER_PROMPT.md` | Gemini |
-| 产出 staging TSV | `curate/staging/LLM-T*.tsv` | Gemini |
+| 抽边界样本 | `tmp/dict-expand/samples/*.txt` | Gemini |
+| LLM 生成 | 按 §4.1 提示词 | Gemini |
+| 技术校验 | 脚本落 `tmp/dict-expand/` | Gemini |
+| 语义自检 | 按 §六 提示词（独立调用） | Gemini |
+| 产出 staging TSV | `curate/staging/LLM-*.tsv` | Gemini |
 | 人工审 staging | — | 人工 |
-| 写入正式源 | `curate/extra_words.txt` / `curate/domains/*.txt` | 人工 |
+| 写入正式源 | `curate/extra_words.txt` | 人工 |
 | 重建 + 校验 + 同步 | `pipeline.py` → `verify_build.py` → `sync_to_ime.py` | 人工 |
 | 重建 bin 索引 | `build_index.exe` | 人工 |
 | 回归验证 | `corpus_eval` / `exam` | 人工 |
 
-**Gemini 的输出止于 `curate/staging/LLM-T*.tsv`。** 不碰正式源，不碰构建管线，不碰 IME 仓库。
+**Gemini 的输出止于 `curate/staging/LLM-*.tsv`。** 不碰正式源，不碰构建管线，不碰 `taishenIME` 仓库。
 
 ---
 
-## 附录：与 v1 方案的差异（作废内容，仅留痕）
+## 附录：版本差异
 
-| 项 | v1（作废） | v2（本版） |
-|---|---|---|
-| 执行仓库 | `taishenIME` 的 `tmp/` | `taishen-dict` |
-| 去重基准 | IME 的 `resources/*.db` | DICT 的 `output/*.db` + `curate/common_dict.txt` |
-| 过滤判据 | 自创形式规则 | 复用 `tools/FILTER_PROMPT.md` 语义判据 |
-| 产出 | 自创 `final.txt` | `curate/staging/LLM-T*.tsv`（对齐现有 5 列） |
-| 类别 | 20 个语义域（日常动作/食物/情绪…） | 6 个「该收未收」类型（对齐筛选判据） |
-| 目标 | 净增 15 万 | 首批 accept 2 万，人工可用率 ≥ 80% |
-| 频次 | 400 | 60（与 L1-low 同量级） |
-| 已踩坑 | 未提及 | 明确写入 L1-low 29 万条的失败教训 |
+| 项 | v1 | v2 | v3（本版） |
+|---|---|---|---|
+| 执行仓库 | IME | DICT | DICT |
+| **主来源** | LLM 生成 | **语料挖掘 + LLM 补充** | **纯 LLM 生成** |
+| 语料挖掘 | 无 | A 路主力 | **完全去掉** |
+| 过滤判据 | 自创形式规则 | 复用 `FILTER_PROMPT.md`（语料用判据） | **只做技术校验 + LLM 语义自检** |
+| 去重上下文 | 无 | 三库去重 | 三库去重 **+ 每类 100 个边界样本** |
+| 领域结构 | 20 类语义域 | 6 类判据型 | **20 类语义域（回归，LLM 需语义域才能发散）** |
+| 目标 | 净增 15 万 | 首批 2 万 | **15.5 万，按领域分批** |
+
+**v2 的错**：把 `mine_input_strings.py` 当主力，等于「继续从已挖过的语料里挖」——正是要避免的。
+**v3 的立场**：现有管线（词典源 / RSS / 语料挖掘）都已到顶，新增来源只有一个 —— LLM 的语言知识。
