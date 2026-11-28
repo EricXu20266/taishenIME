@@ -47,6 +47,12 @@ struct Stats {
     /// 负例：Top-1 / Top-N 出现中文的次数
     cn_top1: usize,
     cn_topn: usize,
+    /// 负例：Top-1 是「合法高频词」（常用词表命中 / 系统词库词频 ≥ 阈值）
+    cn_top1_hi: usize,
+    /// 负例：Top-1 是「词库查不到的拼装词或专名」——真正的垃圾
+    cn_top1_oov: usize,
+    /// 负例：Top-N 出现过词库查不到的中文候选
+    cn_topn_oov: usize,
 }
 
 impl Stats {
@@ -59,6 +65,9 @@ impl Stats {
         self.rank_hits += other.rank_hits;
         self.cn_top1 += other.cn_top1;
         self.cn_topn += other.cn_topn;
+        self.cn_top1_hi += other.cn_top1_hi;
+        self.cn_top1_oov += other.cn_top1_oov;
+        self.cn_topn_oov += other.cn_topn_oov;
     }
 
     fn pct(n: usize, d: usize) -> f64 {
@@ -82,6 +91,60 @@ impl Stats {
 fn has_cjk(s: &str) -> bool {
     s.chars()
         .any(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF))
+}
+
+/// 中文候选分档：区分「合法高频词」与「真正的垃圾」。
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum CnClass {
+    #[default]
+    None,
+    /// 命中常用词表（common_dict）—— 必定是用户常用的合法词
+    Common,
+    /// 系统词库词频 ≥ `HIGH_FREQ_CUTOFF` —— 可信常用词
+    High,
+    /// 系统词库有，但词频偏低（生僻字 / 低频词）
+    Low,
+    /// 系统词库查不到（拼装词 / 专名）—— 真正的垃圾
+    Oov,
+}
+
+/// 与 `Tuning.credible_exact_freq` 默认值一致：引擎认为「可信」的词频门槛。
+const HIGH_FREQ_CUTOFF: u32 = 1600;
+
+/// 加载「词 → 系统词库最高词频」。只读打开词库，不影响引擎初始化。
+fn load_word_freqs(db: &Path) -> Result<std::collections::HashMap<String, u32>, String> {
+    let t = Instant::now();
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("只读打开词库失败 {}: {e}", db.display()))?;
+    let mut stmt = conn
+        .prepare("SELECT word, MAX(frequency) FROM system_dict GROUP BY word")
+        .map_err(|e| format!("准备词频查询失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))
+        .map_err(|e| format!("词频查询失败: {e}"))?;
+    let mut map = std::collections::HashMap::new();
+    for row in rows.flatten() {
+        map.insert(row.0, row.1);
+    }
+    eprintln!(
+        "词频表就绪 {} 条 / {}ms",
+        map.len(),
+        t.elapsed().as_millis()
+    );
+    Ok(map)
+}
+
+/// 候选分档：常用词表优先，其次按系统词库词频。
+fn classify_cn(word: &str, freqs: &std::collections::HashMap<String, u32>) -> CnClass {
+    if taishen_engine::dictionary::is_common_word(word) {
+        return CnClass::Common;
+    }
+    match freqs.get(word) {
+        Some(&f) if f >= HIGH_FREQ_CUTOFF => CnClass::High,
+        Some(_) => CnClass::Low,
+        None => CnClass::Oov,
+    }
 }
 
 fn manifest_dir() -> PathBuf {
@@ -304,26 +367,46 @@ fn eval_positive(engine: &mut Engine, c: &Case, top: usize) -> Option<usize> {
     (0..n).position(|i| engine.candidate(i).as_deref() == Some(expected))
 }
 
-/// 跑单条负例：返回 (Top-1 是否中文, Top-N 是否出现中文)。
-fn eval_negative(engine: &mut Engine, c: &Case, top: usize) -> (bool, bool) {
+/// 单条负例的命中详情。
+#[derive(Default, Clone, Copy)]
+struct NegHit {
+    cn_top1: bool,
+    cn_topn: bool,
+    /// Top-1 中文候选的分档（Top-1 非中文时为 `None`）
+    top1_class: CnClass,
+    /// Top-N 出现过词库查不到的中文候选
+    oov_topn: bool,
+}
+
+/// 跑单条负例：返回侵入详情（含候选分档）。
+fn eval_negative(
+    engine: &mut Engine,
+    c: &Case,
+    top: usize,
+    freqs: &std::collections::HashMap<String, u32>,
+) -> NegHit {
     engine.reset();
     for ch in c.input.chars() {
         engine.process_key(ch);
     }
     let n = engine.candidate_count().min(top);
-    let mut cn_top1 = false;
-    let mut cn_any = false;
+    let mut hit = NegHit::default();
     for i in 0..n {
         if let Some(cand) = engine.candidate(i)
             && has_cjk(&cand)
         {
-            cn_any = true;
+            hit.cn_topn = true;
+            let cls = classify_cn(&cand, freqs);
+            if cls == CnClass::Oov {
+                hit.oov_topn = true;
+            }
             if i == 0 {
-                cn_top1 = true;
+                hit.cn_top1 = true;
+                hit.top1_class = cls;
             }
         }
     }
-    (cn_top1, cn_any)
+    hit
 }
 
 /// 格式化前 5 个候选：`文本[来源:T层级]`；空槽位为空串。
@@ -368,10 +451,13 @@ fn print_positive_row(label: &str, st: &Stats) {
 
 fn print_negative_row(label: &str, st: &Stats) {
     println!(
-        "{label:<26} | {:>6} | {:>6.1}% | {:>6.1}% |",
+        "{label:<26} | {:>6} | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>7.1}%",
         st.total,
         Stats::pct(st.cn_top1, st.total),
-        Stats::pct(st.cn_topn, st.total)
+        Stats::pct(st.cn_top1_hi, st.total),
+        Stats::pct(st.cn_top1_oov, st.total),
+        Stats::pct(st.cn_topn, st.total),
+        Stats::pct(st.cn_topn_oov, st.total)
     );
 }
 
@@ -478,6 +564,18 @@ fn main() {
         top
     );
 
+    let word_freqs = if negatives.is_empty() {
+        Default::default()
+    } else {
+        match load_word_freqs(dict.as_path()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("词频表加载失败: {e}");
+                std::process::exit(2);
+            }
+        }
+    };
+
     let mut engine = Engine::new();
     let collect_failures = dump_failures_dir.is_some();
     let failure_header = "kind\tgroup\tinput\texpected\trank\ttop1\ttop2\ttop3\ttop4\ttop5\n";
@@ -534,11 +632,16 @@ fn main() {
     let mut neg_total = Stats::default();
     let t_neg = Instant::now();
     for c in &negatives {
-        let (cn1, cnn) = eval_negative(&mut engine, c, top);
+        let hit = eval_negative(&mut engine, c, top, &word_freqs);
+        let cn1 = hit.cn_top1;
+        let cnn = hit.cn_topn;
         let one = Stats {
             total: 1,
-            cn_top1: usize::from(cn1),
-            cn_topn: usize::from(cnn),
+            cn_top1: usize::from(hit.cn_top1),
+            cn_topn: usize::from(hit.cn_topn),
+            cn_top1_hi: usize::from(matches!(hit.top1_class, CnClass::Common | CnClass::High)),
+            cn_top1_oov: usize::from(hit.top1_class == CnClass::Oov),
+            cn_topn_oov: usize::from(hit.oov_topn),
             ..Default::default()
         };
         if collect_failures && cnn {
@@ -576,16 +679,18 @@ fn main() {
     print_positive_row("STOTAL", &pos_total);
 
     println!();
-    println!("=== 负例（越低越好）===");
     println!(
-        "{:<26} | {:>6} | {:>7} | {:>7} |",
-        "分组", "N", "Top-1侵", "Top-5侵"
+        "=== 负例（越低越好；合法=常用词表或词频≥{HIGH_FREQ_CUTOFF}，OOV=词库查不到的拼装/专名）==="
     );
-    println!("{}", "-".repeat(60));
+    println!(
+        "{:<26} | {:>6} | {:>7} | {:>7} | {:>7} | {:>7} | {:>8}",
+        "分组", "N", "T1侵", "T1合法", "T1-OOV", "T5侵", "T5-OOV"
+    );
+    println!("{}", "-".repeat(88));
     for (g, st) in &neg_by_group {
         print_negative_row(g, st);
     }
-    println!("{}", "-".repeat(60));
+    println!("{}", "-".repeat(88));
     print_negative_row("STOTAL", &neg_total);
     println!();
     println!("耗时 正例 {pos_ms}ms / 负例 {neg_ms}ms | 退出码 0");
