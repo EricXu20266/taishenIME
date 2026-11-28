@@ -1,0 +1,10 @@
+{
+  "batch": "E20",
+  "status": "done",
+  "commit": "935b954",
+  "judgment": "exam 290/290 通过（L1 96/96, L2 60/60, L3 13/13, L4 61/61 不含已知缺陷, L5 60/60）；--explain 输出示例：\n# input: nihao\n1\t你好\tDictionary\t1\t0\texact_py,common,high_freq,credible\t0\t0\t2405\n2\t你好好休息\tDictionary\t1\t2\tprefix_ext\t0\t0\t-\n# input: searc\n1\t色\tDictionary\t3\t3\tcommon,prefix_char\t0\t1\t-\n2\t塞\tDictionary\t3\t3\tprefix_char\t0\t1\t-",
+  "files": ["engine/examples/exam.rs"],
+  "blocked": null,
+  "ledger": "appended",
+  "interface": "参数语法: exam [--top <n>] [--no-completion] [--traditional] [--dict <db>] [--user-db <user_dict.db>] --explain <拼音1> [拼音2 ...]；--explain 结束于下一个 -- 前缀参数。输出为 TSV，'#' 开头为注释行：首行环境摘要（补全/繁体/ranking_v2/top），次行 '# columns:' 列名说明，随后每个输入一行 '# input: <拼音>'，再逐候选输出 9 列 —— rank(1-based)\ttext(显示文本,含简繁/大小写转换)\tsource(来源名,如 Dictionary/Sentence/Fuzzy/English/Correction/Combo)\ttier(u8)\tmatch_level(0=Exact..6=Foreign,None 写 '-')\treasons(format_reasons 位标名以逗号连接,空为 '-')\tform(0=Text/1=Emoji/2=Symbol)\tconsumed(消耗音节数,0=消费全部剩余输入)\tscore(Option<i32>,None 写 '-')。空值统一 '-',列数恒为 9。第二轮 P2.1 在此列序末尾追加 features 列,不改前 9 列顺序。"
+}
