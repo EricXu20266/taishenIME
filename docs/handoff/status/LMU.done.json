@@ -1,0 +1,10 @@
+{
+  "batch": "LMU",
+  "status": "done",
+  "commit": "9a3d081",
+  "judgment": "总边数 4,583,912；top-4 桶占比 57.509%（判据 <80%，方案 A 不成立）；最大桶 bucket10 15.868%，top-8 83.784%，16 桶全 >1.29% 分布平坦；加权平均 bigram logprob = -3.0286；Lloyd-Max 最优 16 档 RMSE 0.1342 与现状等距完全相同（非均匀无可挖空间）→ 结论 方案 B：升 8-bit（4 字节/边），seg_b +4.58MB、全文件 16.4→21.0MB",
+  "files": ["docs/engine/LM-BUCKET-USAGE-2026-11-28.md"],
+  "blocked": null,
+  "ledger": "appended",
+  "interface": "复现：C:\\Users\\jerry\\AppData\\Local\\Programs\\Python\\Python311\\python.exe tmp/lm_bucket_usage.py（主统计：容器解析 + 16 桶计数 + 累计曲线 + 加权平均）；tmp/lm_bucket_optimal.py（Lloyd-Max 补算 16/64/256 档 RMSE）。数据源 resources/lm/lm_data.bin（16,395,512 B），seg6 type=6 块给 a0/a1/b1 偏移，seg_b 每条边 3 字节 v=b[o]|b[o+1]<<8|b[o+2]<<16、bucket=(v>>20)&0xF；bg_tab 取自 type=12294 块 @4+1024+4。两个脚本均落 tmp/ 不入库。"
+}
