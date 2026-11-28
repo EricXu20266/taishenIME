@@ -1,0 +1,10 @@
+{
+  "batch": "E31",
+  "status": "blocked",
+  "commit": null,
+  "judgment": "P3.1 缩写按音节计费：三次单点探针（只改 sentence.rs:1147 混拼伪段计费点）全部零提升，判定计费不是瓶颈，代码已回退，工作区干净（HEAD 91bc83b）。\n探针读数（--only positive，三组基线 64.0 / 86.4 / 44.8）：\n1) 0.1/syll（2 音节 0.8 nats，放松 1.2）→ abbrev_mixed 64.0%、word/mixed 86.4%、word/initial 44.8%，总 71.4%，三组零变化；\n2) 0.0（完全免罚，放松 2.0）→ 同上，三组零变化；\n3) 5.0/syll（2 音节 40 nats，极端压制）→ abbrev_mixed 64.0→62.0%（-2.0pp，Top-3 76→74）、word/mixed Top-3 98.2→98.1%、均位次 1.17→1.18、word/initial 44.8% 不变、总 Top-1 71.4% 不变（Top-3 88.4→88.3）。\n结论：伪段计费点通道可达（极端压制有反应），但在 0–2.0 nats 区间内完全不影响输出——放松无收益、收紧才伤正例，方向无可用空间。与路线图 §P3 已知疑点一致：word/initial 89% 是 Combo:T1 内部竞争（P5.0 归因），abbrev_mixed 的 18 条 Top-5 失败 100% 出在 Sentence 内部切分选择（其中 11 条英文已在 Top-5），不是罚分尺度问题，属切分/候选生成维度。\nexam 290/290（L1 96/96, L2 60/60, L3 13/13, L4 72/72, L5 60/60）；cargo test --lib 463 passed；cargo fmt -- --check 通过。",
+  "files": [],
+  "blocked": "计费不是瓶颈：混拼伪段罚分在 0–2.0 nats 区间零影响（0.1/syll 与 0.0 完全免罚均三组零变化），5.0/syll 极端压制才 -2.0pp。P3.1 的假设（abbrev_mixed 64.0% 受固定罚分压制）被证伪。建议 P3 改道：abbrev_mixed 剩余失败属 Sentence 内部切分/候选生成（P5.0：18 条 Top-5 失败 100% 在 Sentence，11 条英文已在 Top-5），word/initial 属 Combo:T1 同键竞争，两者都不是罚分尺度能治的；下一步应回写路线图 P3 节并转 P2（特征出口）或 P5（语言分竞争）。",
+  "ledger": "appended",
+  "interface": "none"
+}
