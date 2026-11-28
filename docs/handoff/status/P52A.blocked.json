@@ -1,0 +1,31 @@
+{
+  "batch": "P52A",
+  "status": "blocked",
+  "commit": "9752357",
+  "judgment": {
+    "setup": "resources/bigram.db → tmp/bigram-probe.db（副本），插入 6 条 context_prior 记录：回家+休息/可以+休息/工作+顺利/今天+由于（对照）/今天+有雨/天气+预报；正式词库 SHA256 未变 9af2bc2f...a025c",
+    "selfcheck": "set_bigram 装载 385997 对（原 385992 + 5，其中 1 条原库已存在为 UPDATE）；bigram_scores 查询链路通：今天→有雨 [100]、今天→由于 [100]、回家→休息 [100]、不存在词对 [0]",
+    "A_probe_count100_lm_on": "abbrev_mixed 64.0% / word-mixed 86.4% / STOTAL 71.4%（全量 3496 条）—— 与基线逐项一致，零变化",
+    "A2_probe_count10000000_lm_on": "abbrev_mixed 64.0%（limit 50 切片）—— 把 count 提到 1e7（折合 +18.5 nats）仍零变化",
+    "B_official_db_lm_off": "abbrev_mixed 36.0% / STOTAL 44.3%（TS_LM_OFF=1 基准，证明关 LM 后整体大幅退化，说明 LM 确实主导打分）",
+    "C_probe_count10000000_lm_off": "abbrev_mixed 36.0% / STOTAL 44.3% —— 与 B 逐项完全一致，关 LM 状态下补 bigram 同样零变化",
+    "exam_gate": "290/290 通过"
+  },
+  "blocked": "补充 bigram.db 的 context_prior 不改变 abbrev_mixed 整句解码结果。极端情况下把插入词对 count 抬到 1e7（+18.5 nats 量级）仍零变化，且 TS_LM_OFF 状态下同样零变化——说明问题不在「count 太小」，而是整句候选排序路径未消费这批搭配证据。对照实验同时证明 LM 主导打分（关 LM 后 abbrev_mixed 从 64.0% 崩到 36.0%）。",
+  "root_cause_hypotheses": [
+    "sentence.rs:1880 transition_score_legacy 的前置条件：!primary 直接 return 0.0；只有 primary 词才进入 bigram 计分",
+    "sentence.rs:1569 只有 prior.primary 时才 with_bigram_table(eval_preds(Some(bg)))，否则 eval_preds(None)",
+    "transition_score_legacy 先试 lm::bigram_lift（含 affix 近似退避），命中即旁路 dictionary::bigram_score —— TSLM 开启时绝大多数常见词对走此分支",
+    "关 LM 后仍零变化，说明 eval_preds 的 legacy 分支要么未被触达，要么 prev 文本与实际切分边界不匹配（探针插的 prev 是「回家/可以/工作」等整词，实际 beam 中的前驱可能是别的切分片段）"
+  ],
+  "files": [
+    "engine/examples/corpus_eval.rs"
+  ],
+  "artifacts": [
+    "tmp/bigram-probe.db（副本，未入库）",
+    "tmp/p52a/A-boost-lm-on.txt / B-lm-off-official.txt / C-lm-off-probe.txt",
+    "tmp/probe-out.txt"
+  ],
+  "ledger": "appended",
+  "interface": "TAISHEN_BIGRAM=<绝对路径> 环境变量覆盖 corpus_eval 的搭配表路径（缺省 dict 同目录 bigram.db）；设定后自动打印「搭配表 / 探针自检: 装载 N 对 | 今天→有雨 [...] ...」，可直接用于任何搭配表 A/B。若要做正式实现：① 搭配表文件的消费口径必须确认——bigram.db 的 context_prior 在整句路径只有 primary 词且 lm::bigram_lift 返回 None 时才被读（sentence.rs:1880/1569），TSLM 正常启用时基本被旁路；② 想真正影响 abbrev_mixed，需先定位实际命中的前驱文本（建议用 exam --explain 抓 B458/B469 的逐词 segment，或在 engine/src 加临时打点——探针范围内不允许）；③ 单纯往 bigram.db 补行不是有效杠杆，除非同时改变消费侧条件或改走 LM 侧（lm 数据）。"
+}

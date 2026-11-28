@@ -2,3 +2,4 @@ batch	status	commit	judgment	files	time
 E20	done	935b954	exam 290/290；--explain nihao/searc 输出 9 列齐全	engine/examples/exam.rs	2026-11-28T03:19
 E31	discard	-	P3.1 按音节计费三次探针零提升（0.1/syll 与 0.0 均零变化，5.0/syll 才 -2.0pp）；计费非瓶颈，代码回退；exam 290/290	-	2026-11-28T03:36
 P21	done	e1e9b87	exam 290/290；corpus_eval 四指标与基线逐项一致（Top-1 71.4% / Top-3 88.4% / Top-5 93.3%，T1-OOV 7.0%）；--explain 27 列（9+18，其中 15 列真值，2 列占位 1 列仅整句有值）	engine/src/lib.rs,engine/examples/exam.rs	2026-11-28T11:58
+P52A	blocked	9752357	搭配表补充链路探针：副本 bigram.db 插 6 条（含 1 条对照）后 abbrev_mixed 仍 64.0% 零变化（count=1e7 亦零变化）；TS_LM_OFF 下正式库与探针库逐项一致（36.0%/44.3%），证明整句排序未消费该搭配证据；自检证明装载+查询链路通（385997 对 / 今天→有雨[1e7]）；exam 290/290	engine/examples/corpus_eval.rs	2026-11-28T12:32
