@@ -1,0 +1,12 @@
+{
+  "batch": "DGAP",
+  "status": "done",
+  "commit": "45926e8",
+  "judgment": "各源词数：system_dict 389,829（含繁体表，主表 371,180）/ common 2,598 / domains 169,637 / lm_words 523,386 / bigram 85,765 端点（385,992 对）；引擎可达（三者并集）528,717。去重缺失：证据集（lm∪bigram）− 引擎可达 = 353,481，其中仅 bigram 来源 24 个（占端点 0.028%）。过滤后候选 286,261（剔除非中文 6,097 / 长度越界 17,046 / 同字重复 1,492 / 纯拟声 167 / 虚词尾 42,295 / 纯数字串 112）。建议清单 100 条（A 档 bigram 强证据 11 + B 档语义域核查 31 + C 档 lm-only 人工确认 58）。三个关键实测：(1) lm_words.json 的 id 无序（高频 top200 中位 id 271,291 vs 低频 bottom200 中位 281,222），不能当频度用；(2) 解析 lm_data.bin seg_a 的 unigram 256 档可用（我们 −2.887 / 有雨 −6.002 / 快递员 −5.678），但中低频聚集严重（−5.031 单档数千词）；(3) 诊断报告把「微信」列为缺口有误——微信在 common.db 与 domains.db 均存在，引擎可达。结论：system_dict 相对 lm_words 的 15 万差额主体是语料分词产物（虚词尾短语 4.2 万 + 长短语 1.7 万 + 非中文 0.6 万），真实通用实词缺口为百条量级，非万条量级。",
+  "files": [
+    "docs/engine/DICT-GAP-SCAN-2026-11-28.md"
+  ],
+  "blocked": null,
+  "ledger": "appended",
+  "interface": "复现：C:\\Users\\jerry\\AppData\\Local\\Programs\\Python\\Python311\\python.exe tmp/dgap_scan.py（五源交叉 + 漏斗）、tmp/dgap_uni.py（解析 lm_data.bin PBLM 容器：type=6 块给 a0/a1/b1 → seg_a 每节点 5 字节，uni_idx 取自 (u32>>23)&0xFF，查 type=12294 块 @4 的 256 个 f32 得 unigram 档）、tmp/dgap_v4.py（构词合法性判据，实测噪声过高不采用）、tmp/dgap_domain.py（语义域 459 词定向核查，产出 B 档）、tmp/dgap_extra.py 与 tmp/dgap_samples.py（五类抽样）。全部脚本在 tmp/，未入库。"
+}
