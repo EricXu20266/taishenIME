@@ -1,0 +1,26 @@
+{
+  "batch": "LME",
+  "status": "done",
+  "edge_count": 2612403,
+  "zero_out_degree_pct": 52.2,
+  "container_mb": 17.51,
+  "rmse_bigram": 0.05807,
+  "verify": "pass",
+  "corpus_files": 13,
+  "corpus_mb": 796,
+  "blocked": null,
+  "pages_processed": 500000,
+  "pages_extracted": 165241,
+  "node_count": 371181,
+  "unigram_nonzero": 263677,
+  "bigram_raw_pairs": 28153276,
+  "bigram_after_min_count": 9730929,
+  "prune_params": "min_count=2, per_prev=64",
+  "baseline_200k": {
+    "edge_count": 2036400,
+    "container_mb": 15.78
+  },
+  "note": "语料仍不足。边数 261.2 万未达 400 万目标（低于 300 万线）。50 万页语料 796MB 仅有 16.5 万页通过抽取（wiki 后半段短页/消歧义页占比高）。相比 20 万页基线 203.6 万边仅 +28%，说明 min_count=2 下 bigram 搭配已接近饱和：新增语料主要抬高既有边计数，不产生新边。零出度 52.2% 略超 50% 目标，同源问题是 37 万词表里约 19.4 万词从未出现在前词位置。未调参（按要求不硬调）。RMSE/体积/结构校验均达标。",
+  "next_step_suggestion": "要突破 300 万边需从语料域外扩（论坛/新闻/技术文档，非维基口径），或放宽 min_count 到 1（会引入大量噪声边），或降低 per_prev 截断损失（当前均值出度仅 7.04，per_prev 不是瓶颈——瓶颈是语料覆盖的前词广度）。",
+  "corpus_note": "796MB 低于任务书 1GB 阈值，非提取失败（exit=0，50 万页全部处理，13 分片完整），是 wiki 抽取有效率低于估算（50 万页仅 16.5 万页有效正文 33%）。"
+}
