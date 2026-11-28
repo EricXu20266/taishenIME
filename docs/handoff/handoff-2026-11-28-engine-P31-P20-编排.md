@@ -96,7 +96,13 @@ E31 的基线读数（改动前必跑一次留档）：
 
 | 批次 | 目标 | 只允许改 | 判据 | 状态 |
 |---|---|---|---|---|
-| P21 | 候选特征出口：`candidate_features()` + `--explain` 末尾追加 features 列 | `engine/src/lib.rs`、`engine/src/ranking.rs`、`engine/examples/exam.rs` | **零行为变化**：exam 290/290、corpus_eval 四指标与基线逐项一致（71.4/88.4/93.3、T1-OOV 7.0）；`--explain` 输出 ≥6 个真值特征 | pending |
+| P21 | 候选特征出口：`candidate_features()` + `--explain` 末尾追加 features 列 | `engine/src/lib.rs`、`engine/src/ranking.rs`、`engine/examples/exam.rs` | **零行为变化**：exam 290/290、corpus_eval 四指标与基线逐项一致（71.4/88.4/93.3、T1-OOV 7.0）；`--explain` 输出 ≥6 个真值特征 | ✅ done `e1e9b87` |
+
+**结果**：`--explain` 27 列（前 9 列不变 + 18 特征列），15 列真值 / 2 列占位（`abbrev_syllables`、`edit_distance`）/ 1 列仅整句有值（`lm_score`）。编排会话独立复跑：exam 290/290、corpus_eval 四指标与基线完全一致 ✅
+
+**占位原因（重要，决定下一批）**：缩写音节数与编辑距离在 `sentence.rs` 归约时只留下布尔判定（`edit_distance_le_one`、`is_trailing_initial_trunc`），归约层未保留数值。按本批约束未改 `sentence.rs`，要这两列真值需**在归约层留快照**。
+
+**新增契约**：`Engine::candidate_features(index) -> Option<CandidateFeatures>`（Copy 快照，`values() -> &[f32; 18]`）；列名常量 `CANDIDATE_FEATURE_NAMES`（**只可追加不可重排**）；缺测占位 `CANDIDATE_FEATURE_MISSING = -1.0`。`freq_log` 对 Sentence 候选是 `sentence_score` 映射的伪频，看整句分要读 `lm_score`。
 
 **单批派发（N=1）**，不与任何批次并行：P2.1 的「零行为变化」判据要求独占基线——任何并行的行为改动都会污染它。
 
