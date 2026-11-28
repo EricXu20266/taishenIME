@@ -36,6 +36,8 @@
 //!   `# input: <拼音>` 后接每个候选一行，列序固定为
 //!   rank / text / source / tier / match_level / reasons / form / consumed / score
 //!   空值一律写 `-`。reasons 为位标名以 `,` 连接（如 `exact_py,common,high_freq`）。
+//!   第 10 列起为 P2.1 数值特征（列名见 `taishen_engine::CANDIDATE_FEATURE_NAMES`，
+//!   缺测维度写 `-1.000`，整条未参与归约则整段写 `-`）。
 
 use std::path::{Path, PathBuf};
 use taishen_engine::Engine;
@@ -601,7 +603,11 @@ fn explain_inputs(
         if ranking_v2 { "on" } else { "off" },
         top_n
     );
-    println!("# columns: rank\ttext\tsource\ttier\tmatch_level\treasons\tform\tconsumed\tscore");
+    let feature_names = taishen_engine::CANDIDATE_FEATURE_NAMES;
+    println!(
+        "# columns: rank\ttext\tsource\ttier\tmatch_level\treasons\tform\tconsumed\tscore\t{}",
+        feature_names.join("\t")
+    );
     for input in inputs {
         let mut engine = Engine::new();
         engine.set_fuzzy_enabled(true);
@@ -651,8 +657,17 @@ fn explain_inputs(
                         "-".to_string(),
                     ),
                 };
+            let features = match engine.candidate_features(i) {
+                Some(f) => f
+                    .values()
+                    .iter()
+                    .map(|v| format!("{v:.3}"))
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+                None => vec!["-"; feature_names.len()].join("\t"),
+            };
             println!(
-                "{}\t{text}\t{source}\t{tier}\t{match_level}\t{reasons}\t{form}\t{consumed}\t{score}",
+                "{}\t{text}\t{source}\t{tier}\t{match_level}\t{reasons}\t{form}\t{consumed}\t{score}\t{features}",
                 i + 1
             );
         }

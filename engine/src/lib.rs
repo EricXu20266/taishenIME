@@ -143,6 +143,102 @@ pub struct CandidateMeta {
     pub consumed_syllables: u8,
 }
 
+/// 候选特征维度数（P2.1）。新增维度只能追加，不得重排或插队。
+pub const CANDIDATE_FEATURE_COUNT: usize = 18;
+
+/// 特征缺测占位值：该维度在当前采集点不可得（不要与真实数值混用）。
+pub const CANDIDATE_FEATURE_MISSING: f32 = -1.0;
+
+/// 候选数值特征列名。顺序即 [`CandidateFeatures::values`] 的数组顺序，
+/// **对外契约：只可追加，不可重排**（`exam --explain` 直接按此列序输出）。
+pub const CANDIDATE_FEATURE_NAMES: [&str; CANDIDATE_FEATURE_COUNT] = [
+    "freq_log",
+    "segment_count",
+    "extent_rank",
+    "context_lift",
+    "char_count",
+    "reduced_match_level",
+    "src_dict",
+    "src_sentence",
+    "src_combo",
+    "src_correction",
+    "src_fuzzy",
+    "src_completion",
+    "is_variant",
+    "is_completion",
+    "is_prefix_word",
+    "lm_score",
+    "abbrev_syllables",
+    "edit_distance",
+];
+
+/// 候选数值特征快照（P2.1）：归约层 `ranking::Attestation` 在发布时的只读导出。
+///
+/// 与 `all_candidates` 等长、按页内索引查询；不参与任何排序计算，
+/// 因此新增/读取本快照不改变候选顺序与得分。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CandidateFeatures {
+    values: [f32; CANDIDATE_FEATURE_COUNT],
+}
+
+impl CandidateFeatures {
+    /// 维度数。
+    pub const fn count() -> usize {
+        CANDIDATE_FEATURE_COUNT
+    }
+
+    /// 列名（顺序与 [`CandidateFeatures::values`] 一致）。
+    pub const fn names() -> &'static [&'static str] {
+        &CANDIDATE_FEATURE_NAMES
+    }
+
+    /// 全部分量（顺序见 [`CANDIDATE_FEATURE_NAMES`]）。
+    pub fn values(&self) -> &[f32; CANDIDATE_FEATURE_COUNT] {
+        &self.values
+    }
+
+    /// 按列序取分量。
+    pub fn at(&self, index: usize) -> Option<f32> {
+        self.values.get(index).copied()
+    }
+
+    /// 从归约证据导出数值特征。
+    ///
+    /// `lm_score` 取候选的整句解码分（仅 Sentence 来源有值）；
+    /// `abbrev_syllables` / `edit_distance` 在归约层只留下布尔判定，
+    /// 数值维度缺测，填 [`CANDIDATE_FEATURE_MISSING`]。
+    fn from_attestation(att: &ranking::Attestation, source: Source, lm_score: Option<f64>) -> Self {
+        let one_hot = |s: Source| if source == s { 1.0 } else { 0.0 };
+        let flag = |b: bool| if b { 1.0 } else { 0.0 };
+        Self {
+            values: [
+                att.freq
+                    .map(|f| (f as f32).ln())
+                    .unwrap_or(CANDIDATE_FEATURE_MISSING),
+                att.segment_count as f32,
+                att.extent_rank as f32,
+                att.context_lift as f32,
+                att.char_count as f32,
+                att.match_level.rank() as f32,
+                one_hot(Source::Dictionary),
+                one_hot(Source::Sentence),
+                one_hot(Source::Combo),
+                one_hot(Source::Correction),
+                one_hot(Source::Fuzzy),
+                one_hot(Source::Completion),
+                flag(att.is_variant),
+                flag(att.is_completion),
+                flag(att.is_prefix_word),
+                lm_score
+                    .map(|v| v as f32)
+                    .unwrap_or(CANDIDATE_FEATURE_MISSING),
+                CANDIDATE_FEATURE_MISSING,
+                CANDIDATE_FEATURE_MISSING,
+            ],
+        }
+    }
+}
+
 /// 候选扩展标注（Phase D：形态簇本体 / 词性 / 释义，按需查询，不进入排序热路径）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CandidateExtra {
@@ -526,6 +622,9 @@ pub struct Engine {
     candidate_meta: Vec<CandidateMeta>,
     /// 候选形态簇本体 side-table（Phase D）：与 all_candidates 严格等长，非变体项为 `None`。
     candidate_cluster: Vec<Option<String>>,
+    /// 候选数值特征 side-table（P2.1）：与 all_candidates 严格等长。
+    /// `None` 表示该候选未参与 v2 归约（特殊模式等纯发布路径）。
+    candidate_features: Vec<Option<CandidateFeatures>>,
     /// 同簇形态变体坑位上限（默认 2：文本本体 + 1 个变体，范围 1..=5）。
     cluster_slot_limit: usize,
     /// 可选词性/释义标注表（Phase D 数据层扩展钩子：词 → (pos, gloss)）。
@@ -808,6 +907,7 @@ impl Engine {
             candidate_src: Vec::new(),
             candidate_meta: Vec::new(),
             candidate_cluster: Vec::new(),
+            candidate_features: Vec::new(),
             cluster_slot_limit: crate::tuning::tuning().cluster_slot_limit,
             word_annotations: std::collections::HashMap::new(),
             traditional_mode: false,
@@ -1755,6 +1855,18 @@ impl Engine {
         self.candidate_meta
             .get(self.page * self.page_size + index)
             .copied()
+    }
+
+    /// 当前页内索引对应的数值特征快照（P2.1 诊断/归因用）。
+    ///
+    /// 索引语义与 [`Engine::candidate_explain`] 一致（页内索引 + `page * page_size` 全局偏移）。
+    /// 返回 `None` 表示该候选未参与 v2 归约（如特殊模式候选）。
+    /// 列序见 [`CANDIDATE_FEATURE_NAMES`]，缺测维度为 [`CANDIDATE_FEATURE_MISSING`]。
+    pub fn candidate_features(&self, index: usize) -> Option<CandidateFeatures> {
+        self.candidate_features
+            .get(self.page * self.page_size + index)
+            .copied()
+            .flatten()
     }
 
     /// 当前页内索引对应的扩展标注（Phase D：簇本体 / 词性 / 释义）。
@@ -5266,6 +5378,7 @@ impl Engine {
             n
         ];
         self.candidate_cluster = vec![None; n];
+        self.candidate_features = vec![None; n];
         self.shadow_snapshot = None;
         self.all_candidates = candidates;
         self.page = 0;
@@ -5278,13 +5391,23 @@ impl Engine {
         let mut srcs: Vec<Source> = Vec::with_capacity(candidates.len());
         let mut metas: Vec<CandidateMeta> = Vec::with_capacity(candidates.len());
         let mut clusters: Vec<Option<String>> = Vec::with_capacity(candidates.len());
+        let mut feats: Vec<Option<CandidateFeatures>> = Vec::with_capacity(candidates.len());
         for c in candidates {
             let derived_tier = meta_tier_from_candidate(&c);
             let match_level = c.attest.map(|a| a.match_level.rank());
             let form = c.form.rank();
+            let features = match c.attest {
+                Some(a) => Some(CandidateFeatures::from_attestation(
+                    &a,
+                    c.source,
+                    c.sentence_score,
+                )),
+                None => None,
+            };
             texts.push(c.text);
             srcs.push(c.source);
             clusters.push(c.cluster);
+            feats.push(features);
             metas.push(CandidateMeta {
                 tier: derived_tier,
                 reasons: c.reasons,
@@ -5298,6 +5421,7 @@ impl Engine {
         self.candidate_src = srcs;
         self.candidate_meta = metas;
         self.candidate_cluster = clusters;
+        self.candidate_features = feats;
         self.page = 0;
         self.repage();
     }
