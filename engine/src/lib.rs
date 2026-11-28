@@ -4564,15 +4564,20 @@ impl Engine {
         let mut has_credible_shape = false;
 
         // 4. 第二遍：逐条写入 Attestation
-        // P3.0（英文强前缀准入，实验开关 Tuning.english_prefix_demote_t3）：
-        // P5.0 归因显示负例首位侵入 80.9% 来自词库截断层（Dictionary:T3）与纠错推断层
-        // （Correction:T3），且 83.1% 的样本里英文候选已在 Top-3 —— 属准入顺序问题。
-        // 开关开启时把这两层压入 Foreign（tier 9），让 English 排到其前。
+        // P3.1（英文强前缀 + 词库外候选准入，开关 Tuning.english_prefix_demote_oov）：
+        // 负例基线显示 Top-1 侵入 49.7% 中只有 7.0pp 是词库查不到的拼装/专名词
+        // （`kubec -> 库背刺`、`qwe -> 为什么`），其余 29.4pp 是合法高频词（`searc -> 色`）。
+        // 因此只压「无系统词频、非常用词表、非用户词」的候选，不动合法词。
         // demote_mode: 0=关闭，1=按英文强前缀条件启用，2=无条件强制（仅诊断用）。
-        let demote_mode = crate::tuning::tuning().english_prefix_demote_t3;
-        let demote_t3 = match demote_mode {
+        let demote_mode = crate::tuning::tuning().english_prefix_demote_oov;
+        let demote_oov = match demote_mode {
             0 => false,
             1 => {
+                // 仅在整串是高频英文词前缀时启用（`searc`/`abou`）。
+                // 尝试过放宽到「尾部残留 ≥2 非拼音字符」（覆盖 `kubec`/`qwe` 等代码输入），
+                // 实测能让 code_ident 组 T1-OOV 从 41.0% 降到 12.7%，但会把中文混拼输入
+                // （`nimzai`/`nihaoshj`）的整句候选一并压掉，exam 掉 3 条（287/290）。
+                // 拼音混拼与英文前缀在字符结构上不可区分，故此路不通，保留窄条件。
                 self.mix_mode_enabled
                     && shape.norm.len() >= 4
                     && !shape.splits_clean
@@ -4585,11 +4590,17 @@ impl Engine {
             let ctx_lift = context_lifts[i];
             let char_count = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
             let total_chars = c.text.chars().count();
-            let match_level = if demote_t3
-                && matches!(c.source, Source::Dictionary | Source::Correction)
-                && !matches!(
-                    match_levels[i],
-                    ranking::Match::Exact | ranking::Match::Shape
+            // 词库外判据：系统无词频、非常用词表、非用户词 —— 与 corpus_eval 的 OOV 分档同口径。
+            let is_oov_candidate = !fact.is_common
+                && !fact.is_user
+                && c.dict_freq.is_none()
+                && fact.exact_freq.is_none()
+                && fact.sys_freq.is_none();
+            let match_level = if demote_oov
+                && is_oov_candidate
+                && matches!(
+                    c.source,
+                    Source::Dictionary | Source::Correction | Source::Combo | Source::Sentence
                 ) {
                 ranking::Match::Foreign
             } else {

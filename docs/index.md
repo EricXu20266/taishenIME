@@ -20,7 +20,8 @@
 | [engine/HANDOFF-P0-to-P1.md](engine/HANDOFF-P0-to-P1.md) | **P0→P1 交接说明**：P0 产物用法、基线数字、P1 参数外置任务书（Tuning v2 字段清单与代码位置）、六条硬约束、已踩过的七个坑 | 📋 交接给开发会话 |
 | [engine/P5.0-FAILURE-ATTRIBUTION-2026-11-28.md](engine/P5.0-FAILURE-ATTRIBUTION-2026-11-28.md) | **P5.0 失败归因报告**：负例 49.7% 侵入中 Dictionary:T3 46.7% + Correction:T3 34.2% 合占 80.9%，Sentence 仅 14.3%；83.1% 的侵入里英文已在 Top-3。据此下调 P3.1 优先级、新增 P3.0（英文前缀下 T3 准入收紧） | 📋 已完成，指导 P3.0 |
 | [engine/P3.0-EXPERIMENT-2026-11-28.md](engine/P3.0-EXPERIMENT-2026-11-28.md) | **P3.0 实验记录（负面结果）**：英文前缀下 T3 准入收紧实测只降 2.7pp（49.7%→47.0%），正例零变化；根因是 `searc` 类输入不走该路径、被压候选为高频合法词、产品设计将英文固定在第 3 位。结论：该方向天花板约 2.5pp，应先细化负例口径（高频词 vs 低频专名） | ⛔ 已停止，转口径修正 |
-| [baseline/v0.1.96-corpus/baseline.md](baseline/v0.1.96-corpus/baseline.md) | **语料评测基线**：正例 3496 条（Top-1 71.4% / Top-3 88.4% / Top-5 93.3%）、负例 4313 条（Top-1 中文侵入 49.7%），含 11 个分组明细与口径说明 | ✅ 基准 |
+| [engine/P3.1-EXPERIMENT-2026-11-28.md](engine/P3.1-EXPERIMENT-2026-11-28.md) | **P3.1 实验记录（负面结果）**：改判据为「词库外候选（freq=None）」。窄条件（英文词表前缀）零收益；宽条件（尾部残留≥2）能把 code_ident 组 T1-OOV 从 41.0% 压到 12.7%、keyboard_run 归零，但同理压掉中文混拼整句（nimzai/nihaoshj/nhshijie）→ exam 287/290。根因：拼音混拼与英文前缀在字符结构上同构，输入侧判据无解 | ⛔ 已停止，转 P2/P5 语言分竞争 |
+| [baseline/v0.1.96-corpus/baseline.md](baseline/v0.1.96-corpus/baseline.md) | **语料评测基线**：正例 3496 条（Top-1 71.4% / Top-3 88.4% / Top-5 93.3%）；负例 4313 条按词频分档——T1 侵入 49.7% = 合法词 29.4% + **OOV 7.0%**（主指标），含 11 个分组明细与口径说明 | ✅ 基准 |
 | [baseline/v0.1.90/baseline.md](baseline/v0.1.90/baseline.md) | **v0.1.90 实测基线**：体积/依赖/规模/词库/考试/性能/内存/确定性/测试；后续版本用 `tools/baseline/collect_baseline.py` 复测对比 | ✅ 基准 |
 | [baseline/v0.1.91-audit/baseline.md](baseline/v0.1.91-audit/baseline.md) | **v0.1.91 审计基线**：打薄后状态快照（ime.dll 0.71 MB、内存 10.89 MB、exam 284/289），作为后续版本回归对照 | ✅ 基准 |
 | [RELEASE-NOTES-v0.1.70-to-v0.1.96.md](RELEASE-NOTES-v0.1.70-to-v0.1.96.md) | **对外发布说明（v0.1.70 → v0.1.96）**：面向用户的阶段性宣传与更新亮点总结 | ✅ |
