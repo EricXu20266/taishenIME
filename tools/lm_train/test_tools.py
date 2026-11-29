@@ -13,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_ngram
 import decontaminate
 import eval_diff
+import prepare_t0_sample
+import score_t0
 
 
 class TestEvalDiff(unittest.TestCase):
@@ -164,6 +166,118 @@ class TestBuildNgramFixes(unittest.TestCase):
             # 头部最高频词“的”和“了”的 uni_idx 不应被同时截平到 255
             self.assertEqual(uni_idx_of(wid_de), 255)
             self.assertLess(uni_idx_of(wid_le), 255)
+
+
+class TestT0Scripts(unittest.TestCase):
+    def test_prepare_and_score_t0_blinding_stratification_and_bounds(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            nbest_path = root / "nbest.jsonl"
+            cats = [
+                ("daily_chat", 100),
+                ("work_office", 80),
+                ("tech_dev", 70),
+                ("homophone_de", 60),
+                ("homophone_zai", 50),
+                ("news_knowledge", 50),
+                ("abbrev_mixed", 50),
+                ("homophone_misc", 40),
+            ]
+            seq = 1
+            with nbest_path.open("w", encoding="utf-8") as f:
+                for cat, cnt in cats:
+                    for i in range(cnt):
+                        cid = f"B{seq:03d}"
+                        seq += 1
+                        expected = f"期望文本{cid}"
+                        # 偶数条 B1.1 排第 1，奇数条排第 2（均在 Top-20 内）
+                        cands = (
+                            [
+                                {"rank": 1, "text": expected, "score": -10.0},
+                                {"rank": 2, "text": f"错项{cid}", "score": -10.5},
+                            ]
+                            if i % 2 == 0
+                            else [
+                                {"rank": 1, "text": f"错项{cid}", "score": -10.0},
+                                {"rank": 2, "text": expected, "score": -10.5},
+                            ]
+                        )
+                        row = {
+                            "case_id": cid,
+                            "category": cat,
+                            "pinyin": "mtceshi" if cat == "abbrev_mixed" else "ceshipinyin",
+                            "expected": expected,
+                            "eng_rank": 1 if i % 2 == 0 else 2,
+                            "dec_rank": 1 if i % 2 == 0 else 2,
+                            "candidates": cands,
+                        }
+                        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            out_dir = root / "t0"
+            meta = prepare_t0_sample.prepare_t0_batches(
+                nbest_path=nbest_path,
+                out_dir=out_dir,
+                sample_ratio=0.30,
+                top_n=20,
+                batch_size=10,
+                seed=42,
+            )
+            self.assertEqual(meta["total_sampled"], 150)
+            self.assertEqual(meta["num_batches"], 15)
+            self.assertEqual(meta["by_category_counts"]["daily_chat"], 30)
+            self.assertEqual(meta["by_category_counts"]["homophone_misc"], 12)
+
+            # 严禁在任何 batch 文件泄露 expected/答案标签/score/coarse_rank
+            for bf in out_dir.glob("batch_*.txt"):
+                txt = bf.read_text(encoding="utf-8")
+                self.assertNotIn("expected", txt)
+                self.assertNotIn("coarse_rank", txt)
+                self.assertNotIn("dec_rank", txt)
+                self.assertNotIn("-10.", txt)
+
+            perm_map = json.loads((out_dir / "perm_map.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(perm_map), 150)
+            # 确认洗牌确实打乱了 coarse_rank=1 的位置
+            first_slot_ranks = {v["choices"]["1"]["coarse_rank"] for v in perm_map.values()}
+            self.assertEqual(first_slot_ranks, {1, 2})
+
+            # 构造满分 T0 选择并验证打分 & McNemar
+            choices_file = root / "choices.tsv"
+            lines = []
+            for cid, entry in sorted(perm_map.items()):
+                picked = None
+                for k, v in entry["choices"].items():
+                    if v["text"] == entry["expected"]:
+                        picked = k
+                        break
+                self.assertIsNotNone(picked)
+                lines.append(f"{cid}\t{picked}\n")
+            choices_file.write_text("".join(lines), encoding="utf-8")
+
+            res = score_t0.score_t0_results(out_dir / "perm_map.json", [choices_file])
+            ov = res["overall"]
+            self.assertEqual(ov["n"], 150)
+            self.assertAlmostEqual(ov["t0_top1_pct"], 100.0)
+            self.assertEqual(ov["regressed"], 0)
+            self.assertGreater(ov["improved"], 0)
+            self.assertTrue(ov["mcnemar"]["significant_005"])
+
+            # UTF-8 BOM 兼容校验
+            bom_choices = root / "choices_bom.tsv"
+            bom_choices.write_text("".join(lines), encoding="utf-8-sig")
+            parsed_bom = score_t0.load_choices([bom_choices])
+            self.assertEqual(len(parsed_bom), 150)
+            self.assertNotIn("\ufeffB001", parsed_bom)
+            self.assertIn("B001", parsed_bom)
+
+            # 越界校验
+            bad_choices = root / "bad.tsv"
+            lines[0] = f"{sorted(perm_map.keys())[0]}\t99\n"
+            bad_choices.write_text("".join(lines), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                score_t0.score_t0_results(out_dir / "perm_map.json", [bad_choices])
 
 
 if __name__ == "__main__":
