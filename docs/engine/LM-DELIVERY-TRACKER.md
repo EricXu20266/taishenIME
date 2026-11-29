@@ -16,7 +16,7 @@
 | **G1-1** | 宽束扫描（$B \in \{12,24,32,50\}$）+ `Top-N` 召回曲线 + 三笔账拆解 | ✅ **已完成** | `B=12/24` 为拐点（`DecT16/20/50`: `64.0%/64.0%/65.2%` vs `64.2%/64.2%/65.4%`），`B=32/50` 零增量；`B1.1` 45 条因后置截断丢失 | `179e68d` | [EXP-G0-G1-1-BASELINE-2026-11-29.md](EXP-G0-G1-1-BASELINE-2026-11-29.md) |
 | **G1-2** | AI 离线盲测上限 `T0` + 冻结一期束宽 $B$ 与重排数 $N$ + 锁定 G2 判据 | ✅ **已通过** | 150 句零泄露盲测 `T0 = 66.67% (100/150)` vs `B1.1 = 40.00%`（`b=40/c=0`, $p=1.82\times 10^{-12}$），池外 50 句 `1-CER` `+5.74pp`；冻结 `B=12, N=16` | `3a3af40` | [EXP-G1-2-T0-UPPER-BOUND-2026-11-29.md](EXP-G1-2-T0-UPPER-BOUND-2026-11-29.md) |
 | **G2** | 同语料字级神经 LM 最小探针（`B2` 对照，5 组：`P1–P5`） | ⏸️ **条件 ① 过 / 条件 ② 拦截** | `TF d=192 L=2` 达 `43.80%`（`b=44/c=16`, $p=3.94\times 10^{-4}$）；但回收仅 `21.7%` / `T0_150 22.0%`（`< 50%`）。归因锁定为**维基单域壁垒**（`chat PPL=370.4` vs `news=99.3`） | `97e210d` | [EXP-G2-CHAR-LM-PROBE-2026-11-29.md](EXP-G2-CHAR-LM-PROBE-2026-11-29.md) |
-| **G2-R** | **前置复验**：引入多域语料重建 `B2_multi` 与重跑 G2 双条件门 | 🔧 **语料/基座/套件已就绪 / 待 GPU 训练机执行** | 三域清洗与 memmap 落盘（开放 `lccc+c4` `378.1M` train tok + 隔离 `wiki` `77.8M`）；`B2_multi` `59.4%` / **`DecTop-16 85.2%`**（`b=140/c=34`, $p=1.77\times 10^{-16}$，反超 `B0 84.4%`）；`T0_multi_150` `63.33% → 83.33%`（`b=30/c=0`）；锁定双过门线 `72.30% / 73.33%`；`train_kit`（42 文件/`1,449.9 MB`）与 15/15 单测就绪 | 本次提交 | [CORPUS-SOURCES.md](CORPUS-SOURCES.md) · [EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md](EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md) · [G2R-TRAIN-RUNBOOK.md](G2R-TRAIN-RUNBOOK.md) |
+| **G2-R** | **前置复验**：引入多域语料重建 `B2_multi` 与重跑 G2 双条件门 | 🔧 **语料/基座/套件已就绪 / 待 GPU 训练机执行** | 三域清洗与 memmap 落盘（开放 `lccc+c4` `378.1M` train tok + 隔离 `wiki` `77.8M`）；`B2_multi` `59.4%` / **`DecTop-16 85.2%`**（`b=140/c=34`, $p=1.77\times 10^{-16}$，反超 `B0 84.4%`）；`T0_multi_150` `63.33% → 83.33%`（`b=30/c=0`）；锁定双过门线 `72.30% / 73.33%`；`train_kit`（42 文件/`1,449.9 MB`）与 15/15 单测就绪 | `1db00cd` | [CORPUS-SOURCES.md](CORPUS-SOURCES.md) · [EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md](EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md) · [G2R-TRAIN-RUNBOOK.md](G2R-TRAIN-RUNBOOK.md) |
 | **G3** | 扩集至 `dev/blind >= 2,000` + INT8 量化 + `TSNL0001` + `neural_lm.rs` + `blind` 单次封板 | 🔒 **门禁未解锁** | 严格按手册 §9，须 G2 双条件通过后才投入 2,000 句人工标注与 Rust 算子编写 | — | — |
 | **G4** | `sentence::decode_meta` 集成（同步 `ref_score`）+ 重标定 `sentence_lm_floor` + `i686`/性能门禁 | 🔒 **待 G3 完成** | — | — | — |
 | **G5 / G6** | 本机原子部署 Dogfood ≥ 1 周（遵循隔离桌面规则）+ 默认开启发布 | 🔒 **待 G4 完成** | — | — | — |
@@ -50,7 +50,7 @@
 | [engine/examples/sentence_blind_eval.rs](../../engine/examples/sentence_blind_eval.rs) | 支持全量名次、吃满判定、`1-CER`、宽束 `decode_meta(N=50)` 召回、分位延迟、`--dump-cases` / `--dump-nbest` | G0 / G1-1 Release 实跑验证 |
 | [engine/examples/corpus_eval.rs](../../engine/examples/corpus_eval.rs) | 正例全量扫描、`Oracle`、`InPool T1`、`Full T1`、`1-CER`、`--dump-ranks` | G0 Baseline 实跑验证 |
 
-> **历史验证备注**：`179e68d` 提交时通过 `rustfmt --edition 2024 --check`、`cargo test --manifest-path engine/Cargo.toml --lib`（465 passed, 0 failed, 5 ignored）与 `cargo check --target i686-pc-windows-msvc`（0 errors）；后续 `3a3af40` 与 `97e210d` 仅改动 Python 工具链与文档，未触碰 Rust 代码。
+> **历史验证备注**：`179e68d` 提交时通过 `rustfmt --edition 2024 --check`、`cargo test --manifest-path engine/Cargo.toml --lib`（465 passed, 0 failed, 5 ignored）与 `cargo check --target i686-pc-windows-msvc`（0 errors）；后续 `3a3af40`、`97e210d`、`03d6ce2..0cec08e` 及 `1db00cd` 仅改动 Python 工具链与文档，未触碰 Rust 代码。
 
 ### 3.2 Python 训练、评测与审计工具链（`tools/lm_train/`）
 
@@ -70,7 +70,7 @@
 | [train.py](../../tools/lm_train/train.py) | G2-1 / G2-R | `MemmapSpanCorpus` 与 `MultiDomainSpanCorpus`（按权采样）、CUDA+AMP、确定性预取、`--grad-accum`/`--compile`/`--resume` 与分域 `val_ppl` | `TestMultiDomainAndGpuTrain` ✅ |
 | [pack_train_kit.py](../../tools/lm_train/pack_train_kit.py) | G2-R | 自包含 GPU 训练套件打包、`kit_manifest.json` SHA256 生成与独立校验（可选 tar 归档） | `TestMultiDomainAndGpuTrain` ✅ |
 | [run_g2r_gpu.sh](../../tools/lm_train/run_g2r_gpu.sh) | G2-R | GPU 训练机预检（`check`）与 `E1`–`E4` 槽位一键启动脚本（纯 LF） | 独立预检与套件实测 ✅ |
-| [test_tools.py](../../tools/lm_train/test_tools.py) | G0–G2-R | 覆盖上述全部核心模块的单元测试套件（兼容独立 `train_kit` 环境） | **G2-R 15/15 PASS** |
+| [test_tools.py](../../tools/lm_train/test_tools.py) | G0–G2-R | 覆盖上述全部核心模块的单元测试套件（兼容独立 `train_kit` 环境） | **`1db00cd` 15/15 PASS** |
 
 ### 3.3 本机可复现实验产物目录（位于 gitignore 的 `<项目根>/tmp/`，严禁入库）
 
@@ -125,7 +125,7 @@
 
 ---
 
-### M4：G2-R 前置多域语料获取与可用率实测（本次提交）【实测】
+### M4：G2-R 前置多域语料获取与可用率实测（`d8f25d3`）【实测】
 
 > 本节只记录**已完成的取数工作**，不预设后续是否采用、以及采用哪条路线。
 
@@ -185,7 +185,7 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 
 ---
 
-### M5：G2-R 多域语料清洗、`B2_multi` 复验与 GPU 训练机就绪套件（本次提交）【实测】
+### M5：G2-R 多域语料清洗、`B2_multi` 复验与 GPU 训练机就绪套件（`1db00cd`）【实测】
 
 - 语料与词表快照（详卡见 [CORPUS-SOURCES.md](CORPUS-SOURCES.md)）：
   - **开放商用主线（`MIT + ODC-BY`）**：`lccc.txt`（`1,168,313,285 B`, `11,702,618` 行, `336,860,898` 字, 去污 `262,247` → memmap `36,566,503` spans / `308,518,108` train tok）+ `c4.txt` 散文纯化终版（`272,808,586 B`, `571,240` 行, `80,465,517` 字, 去污 `17,678` → memmap `5,830,485` spans / `69,617,935` train tok），合计 **`378,136,043` train tokens**【算术】；
@@ -231,6 +231,6 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 | `2026-11-29` | `M1 (G0 / G1-1)` | `179e68d` | 评测基建、`B1.1` 三缺陷修复（`31.2% → 38.2%`）、宽束扫描与 §8.1 硬预算锁定 |
 | `2026-11-29` | `M2 (G1-2)` | `3a3af40` | 150 句零泄露 AI 盲测上限 `T0`（`66.67%` vs `40.00%`）、冻结 `B=12, N=16` 与 G2 双判据 |
 | `2026-11-29` | `M3 (G2-1 / G2-2 / G2-2b)` | `97e210d` | 字级 LM 全套工具链（11/11 单测）、5 组同语料探针（P5 达 `43.8%`, $p=3.94\times 10^{-4}$）、维基单域壁垒归因与 G2 门拦截 |
-| `2026-11-29` | 台账建档 | *（本次提交）* | 建立可逐阶段增量更新的 `LM-DELIVERY-TRACKER.md` 并接入 `docs/index.md` |
+| `2026-11-29` | 台账建档 | `03d6ce2` | 建立可逐阶段增量更新的 `LM-DELIVERY-TRACKER.md` 并接入 `docs/index.md` |
 | `2026-11-29` | `M4 (G2-R 前置语料)` | `d8f25d3` | 下载 LCCC large + C4-zh 20 分片（`2.00 GB` 压缩 / `7.39 GB` 解压 / gzip 21/21 全绿），实测 C4 可用率 `44.2%`、LCCC 单对话 `37` 汉字，推算可产出约 `9 亿`汉字 |
-| `2026-11-29` | `M5 (G2-R 就绪)` | *（本次提交）* | 多域清洗与 memmap（开放 `378.1M` + 对照 `77.8M` tok）、`B2_multi` 评测（`59.4%` / `DecT16 85.2%` 反超 `B0`）、`B2_multi_wiki` 对照、`T0_multi_150`（`83.33%`）、锁定 `72.30% / 73.33%` 门禁、`train_kit`（42 文件/`1,449.9 MB`）与 15/15 单测就绪 |
+| `2026-11-29` | `M5 (G2-R 就绪)` | `1db00cd` | 多域清洗与 memmap（开放 `378.1M` + 对照 `77.8M` tok）、`B2_multi` 评测（`59.4%` / `DecT16 85.2%` 反超 `B0`）、`B2_multi_wiki` 对照、`T0_multi_150`（`83.33%`）、锁定 `72.30% / 73.33%` 门禁、`train_kit`（42 文件/`1,449.9 MB`）与 15/15 单测就绪 |
