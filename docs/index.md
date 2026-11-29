@@ -18,6 +18,7 @@
 | [engine/ENGINE_ARCHITECTURE_REVIEW_2026-11-27.md](engine/ENGINE_ARCHITECTURE_REVIEW_2026-11-27.md) | **核心引擎深度审阅与商业化对标演进方案**：基于 v0.1.96 代码基线确认六大基础设施、首屏垃圾闭环解法、对标商业输入法的六项结构性差距与四阶段路线图 | 📋 审阅与演进规划 |
 | [engine/LM-REBUILD-PLAN-2026-11-28.md](engine/LM-REBUILD-PLAN-2026-11-28.md) | **语言模型自建方案（洗白 B：换数据 + 换格式）**：删 `SourceLm` 解析层（~220 行）+ 自建语料统计直出运行时容器 `TSLM0002`（含 neural 预留段）；Katz backoff + 256/16/256 量化；分两阶段，双格式并存可回退 | 🔨 待实施 |
 | [engine/LM-HANDBOOK-2026-11-29.md](engine/LM-HANDBOOK-2026-11-29.md) | **泰深自建语言模型完整指导手册（第五版）**：评测→上限探针（AI 判定 T0）→语料工程→字级小模型→纯 Rust 推理→性能硬预算→G0–G6 阶段门 | ✅ 现行 |
+| [engine/LM-DELIVERY-TRACKER.md](engine/LM-DELIVERY-TRACKER.md) | **泰深自建语言模型 — 阶段性交付总账（滚动更新）**：汇聚 G0→G2 全部里程碑、已冻结契约与硬预算、代码资产清单、5 组探针核心实测与待拍板决策（供后续逐阶段追加） | 🔄 滚动台账（G2 归因落档） |
 | [engine/EXP-G0-G1-1-BASELINE-2026-11-29.md](engine/EXP-G0-G1-1-BASELINE-2026-11-29.md) | **实验 G0 / G1-1 基线报告**：评测基建 + `B1` 三缺陷修复（`B1.1` 31.2%→38.2%，$p=1.87\times 10^{-4}$）+ 宽束 `B×N` 召回曲线 + §8.1 性能硬预算 | ✅ 已完成 |
 | [engine/EXP-G1-2-T0-UPPER-BOUND-2026-11-29.md](engine/EXP-G1-2-T0-UPPER-BOUND-2026-11-29.md) | **实验 G1-2 AI 盲测上限 T0 报告**：150 句严格盲测 `T0=66.7%` vs `B1.1=40.0%`（改对 40 / 改错 0，$p=1.82\times 10^{-12}$），前缀 Trie 去重 `-82.7%`，冻结 `B=12, N=16` 与 G2 双判据 | ✅ 已完成（放行 G2） |
 | [engine/EXP-G2-CHAR-LM-PROBE-2026-11-29.md](engine/EXP-G2-CHAR-LM-PROBE-2026-11-29.md) | **实验 G2 字级神经 LM 探针报告（5 组同语料对照）**：`CharTransformer d=192 L=2` 达 `43.8%` vs `B2 38.2%`（`b=44/c=16`, $p=3.94\times 10^{-4}$）；条件 ① 过、条件 ② 回收 `21.7% < 50%`（维基单域壁垒：`daily_chat PPL=370` vs `news=99`），G2 门拦截待补多域语料重验 | ⏸️ G2 门拦截复盘 |
