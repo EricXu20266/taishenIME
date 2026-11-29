@@ -10,7 +10,7 @@
 //! 单位：文件内是 log10 概率；对外统一返回 log10，调用方按需换算。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::dictionary::mapped::{
@@ -405,6 +405,27 @@ struct Lm {
     bo_tab: [f32; 256],
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LmOverride {
+    Default,
+    Legacy,
+    File(PathBuf),
+}
+
+fn parse_lm_override(val: Option<&str>) -> LmOverride {
+    let Some(raw) = val else {
+        return LmOverride::Default;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        LmOverride::Default
+    } else if trimmed.eq_ignore_ascii_case("legacy") {
+        LmOverride::Legacy
+    } else {
+        LmOverride::File(PathBuf::from(trimmed))
+    }
+}
+
 impl Lm {
     fn from_container(
         view: ContainerView,
@@ -491,18 +512,61 @@ impl Lm {
     }
 
     fn load(dir: &Path) -> Option<Self> {
-        // 自建语言模型优先：单一容器文件，无源文件、无缓存重建。
-        // 缺失或解析失败时自动回退到旧路径（源数据 + 缓存重建）。
-        let ours = dir.join("lm_ours.bin");
-        if let Ok(view) =
-            ContainerView::open_with_header(&ours, LM_CONTAINER_MAGIC, LM_CONTAINER_VERSION)
-        {
-            match Self::from_container(view, None) {
-                Ok(lm) => {
-                    crate::log::warn("[lm] 已加载自建语言模型 lm_ours.bin");
-                    return Some(lm);
+        let env_val = std::env::var("TAISHEN_LM_FILE").ok();
+        match parse_lm_override(env_val.as_deref()) {
+            LmOverride::Default => {
+                // 自建语言模型优先：单一容器文件，无源文件、无缓存重建。
+                // 缺失或解析失败时自动回退到旧路径（源数据 + 缓存重建）。
+                let ours = dir.join("lm_ours.bin");
+                if let Ok(view) =
+                    ContainerView::open_with_header(&ours, LM_CONTAINER_MAGIC, LM_CONTAINER_VERSION)
+                {
+                    match Self::from_container(view, None) {
+                        Ok(lm) => {
+                            crate::log::warn("[lm] 已加载自建语言模型 lm_ours.bin");
+                            return Some(lm);
+                        }
+                        Err(e) => {
+                            crate::log::warn(&format!("[lm] 自建容器解析失败，回退旧路径: {e}"));
+                        }
+                    }
                 }
-                Err(e) => crate::log::warn(&format!("[lm] 自建容器解析失败，回退旧路径: {e}")),
+            }
+            LmOverride::Legacy => {
+                crate::log::info("[lm] TAISHEN_LM_FILE=legacy，跳过 lm_ours.bin，强制走旧路径");
+            }
+            LmOverride::File(path) => {
+                // 显式指定模型文件时 fail-closed：绝不静默回退 B0 污染评测结论。
+                let view = match ContainerView::open_with_header(
+                    &path,
+                    LM_CONTAINER_MAGIC,
+                    LM_CONTAINER_VERSION,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::log::error(&format!(
+                            "[lm] TAISHEN_LM_FILE={} 打开失败（不回退）: {e}",
+                            path.display()
+                        ));
+                        return None;
+                    }
+                };
+                return match Self::from_container(view, None) {
+                    Ok(lm) => {
+                        crate::log::info(&format!(
+                            "[lm] 已按 TAISHEN_LM_FILE 加载 {}",
+                            path.display()
+                        ));
+                        Some(lm)
+                    }
+                    Err(e) => {
+                        crate::log::error(&format!(
+                            "[lm] TAISHEN_LM_FILE={} 解析失败（不回退）: {e}",
+                            path.display()
+                        ));
+                        None
+                    }
+                };
             }
         }
 
@@ -1182,6 +1246,20 @@ mod tests {
     #[test]
     fn missing_files_degrade() {
         assert!(Lm::load(Path::new(r"Z:\no\such\dir")).is_none());
+    }
+
+    #[test]
+    fn parse_lm_override_handles_default_legacy_and_path() {
+        assert_eq!(parse_lm_override(None), LmOverride::Default);
+        assert_eq!(parse_lm_override(Some("")), LmOverride::Default);
+        assert_eq!(parse_lm_override(Some("   ")), LmOverride::Default);
+        assert_eq!(parse_lm_override(Some("legacy")), LmOverride::Legacy);
+        assert_eq!(parse_lm_override(Some("LEGACY")), LmOverride::Legacy);
+        assert_eq!(parse_lm_override(Some(" Legacy ")), LmOverride::Legacy);
+        assert_eq!(
+            parse_lm_override(Some("tmp/lm_b1_1/lm_b1_1.bin")),
+            LmOverride::File(PathBuf::from("tmp/lm_b1_1/lm_b1_1.bin"))
+        );
     }
 
     /// 构造最小合法 PBLM 容器与词表，供缓存生成、mmap 重载与失效重建测试使用。

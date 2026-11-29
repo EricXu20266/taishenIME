@@ -24,12 +24,15 @@
 //!   - "平均击键数"需模拟退格与选词交互，不是纯引擎指标，暂以"平均命中位次"替代。
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use taishen_engine::Engine;
 
 /// 单条评测用例。
 struct Case {
+    id: String,
     group: String,
     input: String,
     expected: Option<String>,
@@ -42,6 +45,10 @@ struct Stats {
     top1: usize,
     top3: usize,
     top5: usize,
+    oracle: usize,
+    full_top1: usize,
+    edit_dist_sum: usize,
+    ref_chars_sum: usize,
     rank_sum: usize,
     rank_hits: usize,
     /// 负例：Top-1 / Top-N 出现中文的次数
@@ -65,6 +72,10 @@ impl Stats {
         self.top1 += other.top1;
         self.top3 += other.top3;
         self.top5 += other.top5;
+        self.oracle += other.oracle;
+        self.full_top1 += other.full_top1;
+        self.edit_dist_sum += other.edit_dist_sum;
+        self.ref_chars_sum += other.ref_chars_sum;
         self.rank_sum += other.rank_sum;
         self.rank_hits += other.rank_hits;
         self.cn_top1 += other.cn_top1;
@@ -91,6 +102,36 @@ impl Stats {
             self.rank_sum as f64 / self.rank_hits as f64
         }
     }
+
+    fn one_minus_cer(&self) -> f64 {
+        if self.ref_chars_sum == 0 {
+            0.0
+        } else {
+            (1.0 - self.edit_dist_sum as f64 / self.ref_chars_sum as f64) * 100.0
+        }
+    }
+}
+
+fn char_edit_distance(a: &str, b: &str) -> usize {
+    let va: Vec<char> = a.chars().collect();
+    let vb: Vec<char> = b.chars().collect();
+    if va.is_empty() {
+        return vb.len();
+    }
+    if vb.is_empty() {
+        return va.len();
+    }
+    let mut prev: Vec<usize> = (0..=vb.len()).collect();
+    let mut curr = vec![0usize; vb.len() + 1];
+    for (i, &ca) in va.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in vb.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[vb.len()]
 }
 
 /// 候选是否含中文（CJK 统一表意文字）。
@@ -186,6 +227,7 @@ fn load_sentence_cases() -> Result<Vec<Case>, String> {
             continue;
         }
         out.push(Case {
+            id: r[0].clone(),
             group: format!("sentence/{}", r[1]),
             input: r[2].clone(),
             expected: Some(r[3].clone()),
@@ -209,6 +251,13 @@ fn load_word_cases() -> Result<Vec<Case>, String> {
     let path = resources_dir().join("common_dict.txt");
     let rows = read_rows(&path)?;
     let mut out = Vec::new();
+    let mut idx_by_group: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut next_id = |g: &'static str| -> String {
+        let idx = idx_by_group.entry(g).or_insert(0);
+        let id = format!("{g}:{}", *idx);
+        *idx += 1;
+        id
+    };
     for r in rows {
         if r.len() < 2 {
             continue;
@@ -225,6 +274,7 @@ fn load_word_cases() -> Result<Vec<Case>, String> {
         }
         // 全拼
         out.push(Case {
+            id: next_id("word/full"),
             group: "word/full".to_string(),
             input: syls.concat(),
             expected: Some(word.clone()),
@@ -235,6 +285,7 @@ fn load_word_cases() -> Result<Vec<Case>, String> {
         // 简拼
         let initials: String = syls.iter().map(|s| s.chars().next().unwrap()).collect();
         out.push(Case {
+            id: next_id("word/initial"),
             group: "word/initial".to_string(),
             input: initials,
             expected: Some(word.clone()),
@@ -245,6 +296,7 @@ fn load_word_cases() -> Result<Vec<Case>, String> {
             mixed.push(s.chars().next().unwrap());
         }
         out.push(Case {
+            id: next_id("word/mixed"),
             group: "word/mixed".to_string(),
             input: mixed,
             expected: Some(word.clone()),
@@ -258,6 +310,7 @@ fn load_english_negative(max_rank: u32) -> Result<Vec<Case>, String> {
     let path = resources_dir().join("english_words.txt");
     let rows = read_rows(&path)?;
     let mut out = Vec::new();
+    let mut seq = 0usize;
     for r in rows {
         if r.len() < 3 {
             continue;
@@ -271,10 +324,12 @@ fn load_english_negative(max_rank: u32) -> Result<Vec<Case>, String> {
         }
         for cut in 4..code.len() {
             out.push(Case {
+                id: format!("neg/english_prefix:{seq}"),
                 group: "neg/english_prefix".to_string(),
                 input: code[..cut].to_string(),
                 expected: None,
             });
+            seq += 1;
         }
     }
     Ok(out)
@@ -314,13 +369,16 @@ const CODE_IDENTS: &[&str] = &[
 
 fn load_code_negative() -> Vec<Case> {
     let mut out = Vec::new();
+    let mut seq = 0usize;
     for ident in CODE_IDENTS {
         for cut in 3..=ident.len() {
             out.push(Case {
+                id: format!("neg/code_ident:{seq}"),
                 group: "neg/code_ident".to_string(),
                 input: ident[..cut].to_string(),
                 expected: None,
             });
+            seq += 1;
         }
     }
     out
@@ -346,6 +404,7 @@ const KEYBOARD_RUNS: &[&str] = &[
 
 fn load_keyboard_negative() -> Vec<Case> {
     let mut out = Vec::new();
+    let mut seq = 0usize;
     for run in KEYBOARD_RUNS {
         for cut in 3..=run.len() {
             let s = &run[..cut];
@@ -353,24 +412,59 @@ fn load_keyboard_negative() -> Vec<Case> {
                 continue;
             }
             out.push(Case {
+                id: format!("neg/keyboard_run:{seq}"),
                 group: "neg/keyboard_run".to_string(),
                 input: s.to_string(),
                 expected: None,
             });
+            seq += 1;
         }
     }
     out
 }
 
-/// 跑单条正例：返回命中位次（0-based）。
-fn eval_positive(engine: &mut Engine, c: &Case, top: usize) -> Option<usize> {
-    let expected = c.expected.as_deref()?;
+struct PosEval {
+    global_rank: Option<usize>,
+    full_rank: Option<usize>,
+    top1_text: String,
+    edit_dist: usize,
+    ref_len: usize,
+}
+
+/// 跑单条正例：全量扫描 `candidate_global`，返回真实全局名次、吃满输入名次、Top-1 与编辑距离。
+fn eval_positive(engine: &mut Engine, c: &Case) -> PosEval {
+    let expected = c.expected.as_deref().unwrap_or("");
     engine.reset();
     for ch in c.input.chars() {
         engine.process_key(ch);
     }
-    let n = engine.candidate_count().min(top);
-    (0..n).position(|i| engine.candidate(i).as_deref() == Some(expected))
+    let total = engine.total_candidate_count();
+    let mut global_rank: Option<usize> = None;
+    let mut full_rank: Option<usize> = None;
+    let mut full_pos = 0usize;
+    for i in 0..total {
+        let text = engine.candidate_global(i);
+        let is_full = engine.candidate_consumes_full_input(i);
+        if global_rank.is_none() && text == Some(expected) {
+            global_rank = Some(i);
+            if is_full {
+                full_rank = Some(full_pos);
+            }
+        }
+        if is_full {
+            full_pos += 1;
+        }
+    }
+    let top1_text = engine.candidate_global(0).unwrap_or("").to_string();
+    let edit_dist = char_edit_distance(&top1_text, expected);
+    let ref_len = expected.chars().count();
+    PosEval {
+        global_rank,
+        full_rank,
+        top1_text,
+        edit_dist,
+        ref_len,
+    }
 }
 
 /// 单条负例的命中详情。
@@ -446,11 +540,15 @@ fn format_failure_row(
 
 fn print_positive_row(label: &str, st: &Stats) {
     println!(
-        "{label:<26} | {:>6} | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>6.2}",
+        "{label:<26} | {:>6} | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>6.1}% | {:>7.1}% | {:>6.1}% | {:>6.1}% | {:>6.2}",
         st.total,
         Stats::pct(st.top1, st.total),
         Stats::pct(st.top3, st.total),
         Stats::pct(st.top5, st.total),
+        Stats::pct(st.oracle, st.total),
+        Stats::pct(st.top1, st.oracle),
+        Stats::pct(st.full_top1, st.total),
+        st.one_minus_cer(),
         st.mean_rank()
     );
     if st.single_total > 0 {
@@ -485,6 +583,7 @@ fn main() {
     let mut top = 5usize;
     let mut dump_dir: Option<PathBuf> = None;
     let mut dump_failures_dir: Option<PathBuf> = None;
+    let mut dump_ranks_path: Option<PathBuf> = None;
     let mut only: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut args = std::env::args().skip(1);
@@ -505,6 +604,12 @@ fn main() {
             "--dump-failures" => {
                 dump_failures_dir = Some(PathBuf::from(args.next().unwrap_or_else(|| {
                     eprintln!("--dump-failures 需要目录");
+                    std::process::exit(2);
+                })));
+            }
+            "--dump-ranks" => {
+                dump_ranks_path = Some(PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("--dump-ranks 需要路径");
                     std::process::exit(2);
                 })));
             }
@@ -619,19 +724,42 @@ fn main() {
     let mut failures_count = 0usize;
     let mut failures_top1_count = 0usize;
 
+    let mut ranks_writer = dump_ranks_path.as_ref().map(|p| {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).expect("创建 dump-ranks 父目录失败");
+        }
+        let f = File::create(p).expect("创建 dump-ranks 文件失败");
+        let mut w = BufWriter::new(f);
+        writeln!(
+            w,
+            "case_id\tgroup\tinput\texpected\trank\tfull_rank\ttop1\tedit_dist\tref_len"
+        )
+        .expect("写 dump-ranks 表头失败");
+        w
+    });
+
     let mut pos_by_group: BTreeMap<String, Stats> = BTreeMap::new();
     let mut pos_total = Stats::default();
     let t_pos = Instant::now();
     for c in &positives {
-        let rank = eval_positive(&mut engine, c, top);
+        let ev = eval_positive(&mut engine, c);
+        let rank_within_top = ev.global_rank.filter(|&r| r < top);
         let mut one = Stats {
             total: 1,
+            oracle: usize::from(ev.global_rank.is_some()),
+            full_top1: usize::from(ev.full_rank == Some(0)),
+            edit_dist_sum: ev.edit_dist,
+            ref_chars_sum: ev.ref_len,
             ..Default::default()
         };
-        if let Some(r) = rank {
+        if let Some(r) = ev.global_rank {
             one.top1 = usize::from(r == 0);
             one.top3 = usize::from(r < 3);
             one.top5 = usize::from(r < 5);
+        }
+        if let Some(r) = rank_within_top {
             one.rank_sum = r + 1;
             one.rank_hits = 1;
         }
@@ -640,13 +768,33 @@ fn main() {
             .is_some_and(|e| e.chars().count() == 1)
         {
             one.single_total = 1;
-            one.single_hit1 = usize::from(rank == Some(0));
+            one.single_hit1 = usize::from(ev.global_rank == Some(0));
+        }
+        if let Some(w) = ranks_writer.as_mut() {
+            let fmt_rank = |rk: Option<usize>| -> String {
+                rk.map(|r| (r + 1).to_string())
+                    .unwrap_or_else(|| "INF".to_string())
+            };
+            let clean_top1 = ev.top1_text.replace(['\t', '\r', '\n'], " ");
+            let expected = c.expected.as_deref().unwrap_or("");
+            writeln!(
+                w,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                c.id,
+                c.group,
+                c.input,
+                expected,
+                fmt_rank(ev.global_rank),
+                fmt_rank(ev.full_rank),
+                clean_top1,
+                ev.edit_dist,
+                ev.ref_len,
+            )
+            .expect("写 dump-ranks 行失败");
         }
         if collect_failures {
-            let global_rank = (0..engine.total_candidate_count())
-                .position(|i| engine.candidate_global(i) == c.expected.as_deref())
-                .map(|i| i + 1);
-            let miss_top = rank.is_none();
+            let global_rank = ev.global_rank.map(|i| i + 1);
+            let miss_top = rank_within_top.is_none();
             let miss_top1 = global_rank != Some(1);
             if miss_top || miss_top1 {
                 let rank_str = global_rank
@@ -667,6 +815,9 @@ fn main() {
         }
         pos_by_group.entry(c.group.clone()).or_default().merge(one);
         pos_total.merge(one);
+    }
+    if let Some(mut w) = ranks_writer {
+        w.flush().expect("刷新 dump-ranks 失败");
     }
     let pos_ms = t_pos.elapsed().as_millis();
 
@@ -710,14 +861,14 @@ fn main() {
     println!();
     println!("=== 正例（越接近 100% 越好，平均位次越小越好）===");
     println!(
-        "{:<26} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6}",
-        "分组", "N", "Top-1", "Top-3", "Top-5", "均位次"
+        "{:<26} | {:>6} | {:>6} | {:>6} | {:>6} | {:>7} | {:>8} | {:>7} | {:>7} | {:>6}",
+        "分组", "N", "Top-1", "Top-3", "Top-5", "Oracle", "InPoolT1", "FullT1", "1-CER", "均位次"
     );
-    println!("{}", "-".repeat(80));
+    println!("{}", "-".repeat(118));
     for (g, st) in &pos_by_group {
         print_positive_row(g, st);
     }
-    println!("{}", "-".repeat(80));
+    println!("{}", "-".repeat(118));
     print_positive_row("STOTAL", &pos_total);
 
     println!();

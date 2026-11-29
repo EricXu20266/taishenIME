@@ -1772,6 +1772,19 @@ impl Engine {
         self.all_candidates.get(index).map(|s| s.as_str())
     }
 
+    /// 按全局索引取裁决元数据（不受当前页偏移影响）。
+    pub fn candidate_meta_global(&self, index: usize) -> Option<CandidateMeta> {
+        self.candidate_meta.get(index).copied()
+    }
+
+    /// 按全局索引判断该候选是否“吃满全部输入”（非增量部分选段、非前缀截断词/字）。
+    pub fn candidate_consumes_full_input(&self, index: usize) -> bool {
+        self.candidate_meta.get(index).is_some_and(|m| {
+            m.consumed_syllables == 0
+                && (m.reasons & (reason::PREFIX_WORD | reason::PREFIX_CHAR)) == 0
+        })
+    }
+
     /// 是否处于动态组词模式（V0.5）
     pub fn compose_active(&self) -> bool {
         self.compose_active
@@ -9368,5 +9381,48 @@ mod tests {
         assert!(!engine.backspace(), "光标在 0 时退格不删字");
         assert_eq!(engine.pinyin_str(), "nihao");
         assert_eq!(engine.move_cursor(3), 5);
+    }
+
+    #[test]
+    fn test_candidate_consumes_full_input_matches_partial_flags() {
+        let mut engine = Engine::new();
+        engine.all_candidates = vec![
+            "今天天气".to_string(),
+            "今天".to_string(),
+            "天".to_string(),
+            "今天[部分]".to_string(),
+        ];
+        engine.candidate_meta = vec![
+            CandidateMeta {
+                reasons: reason::EXACT_PINYIN,
+                consumed_syllables: 0,
+                ..Default::default()
+            },
+            CandidateMeta {
+                reasons: reason::PREFIX_WORD,
+                consumed_syllables: 0,
+                ..Default::default()
+            },
+            CandidateMeta {
+                reasons: reason::PREFIX_CHAR,
+                consumed_syllables: 1,
+                ..Default::default()
+            },
+            CandidateMeta {
+                reasons: 0,
+                consumed_syllables: 2,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            engine.candidate_meta_global(0).map(|m| m.reasons),
+            Some(reason::EXACT_PINYIN)
+        );
+        assert!(engine.candidate_consumes_full_input(0));
+        assert!(!engine.candidate_consumes_full_input(1));
+        assert!(!engine.candidate_consumes_full_input(2));
+        assert!(!engine.candidate_consumes_full_input(3));
+        assert!(engine.candidate_meta_global(4).is_none());
+        assert!(!engine.candidate_consumes_full_input(4));
     }
 }
