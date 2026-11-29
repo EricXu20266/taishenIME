@@ -44,7 +44,7 @@ def score_candidates_naive(
     max_len = getattr(model, "max_len", None)
 
     scores: list[float] = []
-    with torch.inference_mode():
+    with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=False):
         for cand in candidates:
             c_ids = vocab.encode(cand)
             if not c_ids:
@@ -119,7 +119,7 @@ def score_candidates_trie_with_stats(
     device = next(model.parameters()).device
     prefix = [BOS_ID] + (vocab.encode(context_prefix) if context_prefix else [])
 
-    with torch.inference_mode():
+    with torch.inference_mode(), torch.amp.autocast(device_type=device.type, enabled=False):
         if isinstance(model, models.CharGRU):
             h_prev_root: torch.Tensor | None = None
             if len(prefix) > 1:
@@ -645,11 +645,14 @@ def main() -> int:
     parser.add_argument("--top-n", type=int, default=16, help="精排候选截断数（默认 16）")
     parser.add_argument("--t0-perm-map", type=Path, default=None, help="T0 150 句 perm_map.json 路径")
     parser.add_argument("--t0-report", type=Path, default=None, help="score_t0.py 生成的 JSON 报告路径")
-    parser.add_argument("--threads", type=int, default=4, help="PyTorch 推理线程数")
+    parser.add_argument("--threads", type=int, default=4, help="PyTorch CPU 推理线程数")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto", help="推理设备")
     parser.add_argument("--json-out", type=Path, default=None, help="结果 JSON 输出路径")
     args = parser.parse_args()
 
     torch.set_num_threads(args.threads)
+    dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    device = torch.device(dev_str)
     vocab = CharVocab.load(args.vocab)
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     if ckpt.get("vocab_sha256") and ckpt["vocab_sha256"] != vocab.vocab_sha256:
@@ -658,6 +661,7 @@ def main() -> int:
         )
     model = models.build_model(ckpt["config"])
     model.load_state_dict(ckpt["model_state_dict"])
+    model.to(device)
     model.eval()
 
     res = evaluate_rerank(

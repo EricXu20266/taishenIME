@@ -11,9 +11,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_ngram
+import clean_corpus
 import decontaminate
 import eval_diff
 import models
+import pack_train_kit
 import prepare_corpus
 import prepare_t0_sample
 import rerank_eval
@@ -286,23 +288,17 @@ class TestT0Scripts(unittest.TestCase):
 
 
 class TestVocab(unittest.TestCase):
-    def test_from_system_dict_save_load_and_blind_coverage(self) -> None:
-        repo_root = Path(__file__).resolve().parents[2]
-        db_path = repo_root / "resources" / "system_dict.db"
-        blind_path = repo_root / "engine" / "tests" / "sentence-blind-500.tsv"
-        self.assertTrue(db_path.exists())
-        self.assertTrue(blind_path.exists())
+    def test_synthetic_vocab_save_load_and_nbest_unk_counts(self) -> None:
+        import json
 
-        v = vocab.CharVocab.from_dict_db(db_path)
+        chars = list("今天气不错感谢站")
+        v = vocab.CharVocab(list(vocab.SPECIAL_TOKENS) + chars)
         self.assertEqual(vocab.PAD_ID, 0)
         self.assertEqual(vocab.BOS_ID, 1)
         self.assertEqual(vocab.EOS_ID, 2)
         self.assertEqual(vocab.UNK_ID, 3)
-        self.assertEqual(v.id_to_char[0], "<pad>")
-        self.assertEqual(v.id_to_char[1], "<bos>")
-        self.assertEqual(v.id_to_char[2], "<eos>")
-        self.assertEqual(v.id_to_char[3], "<unk>")
-        self.assertEqual(v.vocab_size, 7396)
+        self.assertEqual(v.id_to_char[:4], ["<pad>", "<bos>", "<eos>", "<unk>"])
+        self.assertEqual(v.vocab_size, 4 + len(chars))
 
         with tempfile.TemporaryDirectory() as td:
             v_path = Path(td) / "vocab.json"
@@ -315,17 +311,6 @@ class TestVocab(unittest.TestCase):
             self.assertNotIn(vocab.UNK_ID, ids)
             self.assertEqual(v2.decode(ids), "今天天气不错")
 
-        blind_texts = decontaminate.extract_blind_texts(blind_path)
-        self.assertEqual(len(blind_texts), 500)
-        total_unk = 0
-        for txt in blind_texts:
-            _, unk = v.encode_with_unk_count(txt)
-            total_unk += unk
-        self.assertEqual(total_unk, 0)
-
-        # 含非汉字 ASCII（例如 'b站'）时，应统计为 non_cjk_unk==1 且 cjk_unk==0
-        import json
-        with tempfile.TemporaryDirectory() as td:
             nb = Path(td) / "nbest.jsonl"
             nb.write_text(
                 json.dumps(
@@ -342,6 +327,23 @@ class TestVocab(unittest.TestCase):
             stats = vocab.check_nbest_unk(v, [nb])
             self.assertEqual(stats["cjk_unk"], 0)
             self.assertEqual(stats["non_cjk_unk"], 1)
+
+    def test_from_system_dict_save_load_and_blind_coverage(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        db_path = repo_root / "resources" / "system_dict.db"
+        blind_path = repo_root / "engine" / "tests" / "sentence-blind-500.tsv"
+        if not db_path.exists() or not blind_path.exists():
+            self.skipTest("standalone train_kit environment")
+
+        v = vocab.CharVocab.from_dict_db(db_path)
+        self.assertEqual(v.vocab_size, 7396)
+        blind_texts = decontaminate.extract_blind_texts(blind_path)
+        self.assertEqual(len(blind_texts), 500)
+        total_unk = 0
+        for txt in blind_texts:
+            _, unk = v.encode_with_unk_count(txt)
+            total_unk += unk
+        self.assertEqual(total_unk, 0)
 
 
 class TestPrepareCorpus(unittest.TestCase):
@@ -685,6 +687,269 @@ class TestRerankEvalAndTrainSmoke(unittest.TestCase):
             # B2_150=2/6, T0=6/6 -> expected recovery = (hits - 2) / 4 * 100
             expected_rec = (sub["nn_hits"] - sub["base_hits"]) * 100.0 / (6 - sub["base_hits"])
             self.assertAlmostEqual(sub["t0_gap_recovery_pct"], expected_rec, places=6)
+
+
+class TestCleanCorpus(unittest.TestCase):
+    def test_bloom_lccc_c4_wiki_clean_and_no_abs_paths(self) -> None:
+        import gzip
+        import json
+
+        bloom = clean_corpus.BloomDedup(num_bytes=8192, num_hashes=4)
+        self.assertFalse(bloom.check_and_add("今天天气真不错"))
+        self.assertTrue(bloom.check_and_add("今天天气真不错"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            blind = root / "blind.tsv"
+            blind.write_text("B1\tdaily\tp\t今天下午去超市买水果\n", encoding="utf-8")
+
+            lccc_gz = root / "lccc_large.jsonl.gz"
+            with gzip.open(lccc_gz, "wt", encoding="utf-8") as f:
+                f.write(json.dumps(["你好 呀", "今天 天气 真好 啊"], ensure_ascii=False) + "\n")
+                f.write(json.dumps(["你好 呀", "今天 天气 真好 啊"], ensure_ascii=False) + "\n")  # 重复
+                f.write(json.dumps(["联系 我 13800138000", "好的"], ensure_ascii=False) + "\n")  # PII + 短
+                f.write(json.dumps(["我 今天下午去超市买水果 了"], ensure_ascii=False) + "\n")  # 6-gram 污染
+
+            c4_gz = root / "c4-zh.tfrecord-00000-of-01024.json.gz"
+            good_text = (
+                "新闻快讯今天上午发布\n"
+                "新闻快讯今天上午发布\n"
+                "这是一个非常正常而且完整的新闻正文段落，用来测试中文网页语料的清洗效果。\n"
+                "我们在工作日通常按计划完成各项开发与测试任务，保证系统稳定上线运行。\n"
+                "当前位置：首页 > 新闻中心 > 正文\n"
+            )
+            spam_text = (
+                "北京赛车PK10开奖结果走势图\n"
+                "欢迎来到澳门威尼斯人娱乐城官网注册送彩金，这是一个非常正常长度的句子用来骗过汉字占比检测。\n"
+                "我们在工作的时候也要注意不要进入这种低质量的赌博站群页面，大家一起防范风险。\n"
+            )
+            with gzip.open(c4_gz, "wt", encoding="utf-8") as f:
+                f.write(json.dumps({"url": "https://example.com/a.html", "text": good_text}, ensure_ascii=False) + "\n")
+                f.write(json.dumps({"url": "https://bad.bet/1.html", "text": spam_text}, ensure_ascii=False) + "\n")
+                f.write(json.dumps({"url": "https://seo.com/2.html", "text": spam_text}, ensure_ascii=False) + "\n")
+
+            wiki_txt = root / "wiki_src.txt"
+            wiki_txt.write_text(
+                "2020 年 5 月 1 日\n"
+                "此处插入非格式化文本，今天天气非常不错\n"
+                "这是一条正常的现代汉语百科句子，包含足够多的有效汉字。\n"
+                "繁體中文測試這是一個包含大量繁體字的無效句子應該被過濾掉。\n",
+                encoding="utf-8",
+            )
+
+            out_dir = root / "cleaned"
+            manifest = clean_corpus.run_clean(
+                out_dir=out_dir,
+                lccc_path=lccc_gz,
+                c4_inputs=[c4_gz],
+                wiki_inputs=[wiki_txt],
+                blacklist_sources=[blind],
+                use_decontam=True,
+                bloom_bytes=8192,
+            )
+
+            manifest_txt = (out_dir / "clean_manifest.json").read_text(encoding="utf-8")
+            self.assertNotIn(str(root), manifest_txt)
+
+            lccc_lines = (out_dir / "lccc.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lccc_lines, ["你好呀。今天天气真好啊"])
+
+            c4_lines = (out_dir / "c4.txt").read_text(encoding="utf-8").splitlines()
+            # 丢弃首行 <title> 及其复读标题，并强制含句末标点，最终保留 2 条干净正文行
+            self.assertEqual(len(c4_lines), 2)
+            self.assertEqual(c4_lines[0], "这是一个非常正常而且完整的新闻正文段落，用来测试中文网页语料的清洗效果。")
+            self.assertTrue(all("澳门" not in ln and "当前位置" not in ln for ln in c4_lines))
+
+            wiki_lines = (out_dir / "wiki.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(wiki_lines, ["这是一条正常的现代汉语百科句子，包含足够多的有效汉字。"])
+            self.assertEqual(manifest["domains"][0]["stats"]["lines_removed_6gram"], 1)
+
+
+class TestBuildNgramSpill(unittest.TestCase):
+    def test_spill_merge_matches_in_memory_byte_for_byte(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "dict.db"
+            con = sqlite3.connect(str(db_path))
+            con.execute("CREATE TABLE system_dict (word TEXT, frequency INT)")
+            words = [("的", 5000), ("了", 4000), ("今天", 3000), ("天气", 2500), ("不错", 2000), ("我们", 1500)]
+            extra = [chr(0x5200 + i) for i in range(40)]
+            for w in extra:
+                words.append((w, 20))
+            con.executemany("INSERT INTO system_dict VALUES (?, ?)", words)
+            con.commit()
+            con.close()
+
+            corpus_path = root / "corpus.txt"
+            lines = ["今天天气不错。我们今天很好。\n" * 15]
+            for i in range(25):
+                lines.append(f"今天{extra[i]}，我们{extra[i+1]}。\n" * 3)
+            corpus_path.write_text("".join(lines), encoding="utf-8")
+
+            out_mem = root / "mem"
+            out_spill = root / "spill"
+            t_mem = build_ngram.build_ngram_artifacts(
+                dict_db=db_path,
+                corpus_inputs=[corpus_path],
+                out_dir=out_mem,
+                min_bigram=2,
+                use_decontam=False,
+                spill_buffer_size=0,
+            )
+            t_spill = build_ngram.build_ngram_artifacts(
+                dict_db=db_path,
+                corpus_inputs=[corpus_path],
+                out_dir=out_spill,
+                min_bigram=2,
+                use_decontam=False,
+                spill_buffer_size=16,
+            )
+
+            self.assertEqual((out_mem / "seg_a.bin").read_bytes(), (out_spill / "seg_a.bin").read_bytes())
+            self.assertEqual((out_mem / "seg_b.bin").read_bytes(), (out_spill / "seg_b.bin").read_bytes())
+            self.assertEqual(t_mem["uni_tab"], t_spill["uni_tab"])
+            self.assertEqual(t_mem["bg_tab"], t_spill["bg_tab"])
+            self.assertEqual(t_mem["bo_tab"], t_spill["bo_tab"])
+            self.assertEqual(t_mem["stats"], t_spill["stats"])
+            self.assertFalse((out_spill / "_spill_tmp").exists())
+
+
+class TestMultiDomainAndGpuTrain(unittest.TestCase):
+    def test_multidomain_prefetch_determinism_resume_and_pack_kit(self) -> None:
+        import argparse
+        import json
+        import numpy as np
+        import torch
+
+        chars = [chr(0x6200 + i) for i in range(50)]
+        v = vocab.CharVocab(list(vocab.SPECIAL_TOKENS) + chars)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vocab_path = root / "vocab.json"
+            v.save(vocab_path)
+
+            dom_a = root / "dom_a"
+            dom_b = root / "dom_b"
+            txt_a = root / "a.txt"
+            txt_b = root / "b.txt"
+            s_a = "".join(chars[0:6])
+            s_b = "".join(chars[20:26])
+            txt_a.write_text(
+                "".join(f"{s_a}，{chars[10 + (i % 10)]}{chars[11 + (i % 10)]}\n" for i in range(80)),
+                encoding="utf-8",
+            )
+            txt_b.write_text(
+                "".join(f"{s_b}，{chars[30 + (i % 10)]}{chars[31 + (i % 10)]}\n" for i in range(80)),
+                encoding="utf-8",
+            )
+            prepare_corpus.prepare_corpus(v, [txt_a], dom_a, val_ratio=0.15, use_decontam=False)
+            prepare_corpus.prepare_corpus(v, [txt_b], dom_b, val_ratio=0.15, use_decontam=False)
+
+            # 1. 验证 prefetch=2 与 prefetch=0 生成完全一致的 batch 序列
+            ca0 = train.MemmapSpanCorpus(dom_a, "train")
+            cb0 = train.MemmapSpanCorpus(dom_b, "train")
+            ca1 = train.MemmapSpanCorpus(dom_a, "train")
+            cb1 = train.MemmapSpanCorpus(dom_b, "train")
+            try:
+                m0 = train.MultiDomainSpanCorpus({"a": ca0, "b": cb0}, {"a": 0.7, "b": 0.3})
+                m1 = train.MultiDomainSpanCorpus({"a": ca1, "b": cb1}, {"a": 0.7, "b": 0.3})
+                p0 = train._DeterministicBatchPrefetcher(m0, np.random.default_rng(123), 8, 16, 0.5, 0, False)
+                p1 = train._DeterministicBatchPrefetcher(m1, np.random.default_rng(123), 8, 16, 0.5, 2, False)
+                try:
+                    for _ in range(5):
+                        x0, y0, n0 = p0.next_batch()
+                        x1, y1, n1 = p1.next_batch()
+                        self.assertEqual(n0, n1)
+                        self.assertTrue(torch.equal(x0, x1))
+                        self.assertTrue(torch.equal(y0, y1))
+                finally:
+                    p0.close()
+                    p1.close()
+            finally:
+                ca0.close()
+                cb0.close()
+                ca1.close()
+                cb1.close()
+
+            # 2. 验证多域训练 + grad_accum + resume 断点续训
+            nbest_path = root / "nbest.jsonl"
+            nbest_path.write_text(
+                json.dumps(
+                    {
+                        "case_id": "M1",
+                        "category": "daily_chat",
+                        "pinyin": "ceshi",
+                        "expected": s_a,
+                        "candidates": [
+                            {"rank": 1, "text": s_b, "score": -10.0},
+                            {"rank": 2, "text": s_a, "score": -10.2},
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_run = root / "run"
+            ns1 = argparse.Namespace(
+                data_dir=None,
+                domain_dirs=[f"a={dom_a}", f"b={dom_b}"],
+                domain_weights="a=0.7,b=0.3",
+                vocab=vocab_path,
+                out_dir=out_run,
+                arch="tf",
+                d_model=16,
+                num_layers=1,
+                n_heads=4,
+                dropout=0.05,
+                seq_len=16,
+                batch_size=4,
+                grad_accum=2,
+                tokens=300,
+                lr=3e-3,
+                warmup_frac=0.05,
+                weight_decay=0.01,
+                min_lr_ratio=0.1,
+                single_prob=0.5,
+                eval_every_tokens=200,
+                max_val_spans=32,
+                eval_nbest=[nbest_path],
+                top_n=16,
+                t0_perm_map=None,
+                t0_report=None,
+                log_every_steps=10,
+                seed=9,
+                threads=1,
+                device="cpu",
+                amp="none",
+                compile=False,
+                prefetch=2,
+                resume=None,
+            )
+            sum1 = train.run_training(ns1)
+            self.assertIn("a", sum1["final_eval"]["val_ppl_by_domain"])
+            self.assertIn("b", sum1["final_eval"]["val_ppl_by_domain"])
+            steps_before = sum1["steps"]
+
+            # 续训到 500 tokens
+            ns1.tokens = 500
+            ns1.resume = out_run / "last.pt"
+            sum2 = train.run_training(ns1)
+            self.assertGreater(sum2["steps"], steps_before)
+            self.assertGreaterEqual(sum2["tokens_seen"], 500)
+
+            # 3. 验证 pack_train_kit 打包与完整性校验
+            kit_dir = root / "kit"
+            pack_train_kit.pack_kit(
+                out_dir=kit_dir,
+                vocab_path=vocab_path,
+                domain_dirs={"a": dom_a, "b": dom_b},
+                nbest_files={"pool": nbest_path},
+            )
+            ver = pack_train_kit.verify_kit(kit_dir)
+            self.assertTrue(ver["ok"])
+            self.assertGreater(ver["checked_files"], 10)
 
 
 if __name__ == "__main__":
