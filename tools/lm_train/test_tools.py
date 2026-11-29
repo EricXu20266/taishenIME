@@ -13,8 +13,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_ngram
 import decontaminate
 import eval_diff
+import models
+import prepare_corpus
 import prepare_t0_sample
+import rerank_eval
 import score_t0
+import train
+import vocab
 
 
 class TestEvalDiff(unittest.TestCase):
@@ -278,6 +283,408 @@ class TestT0Scripts(unittest.TestCase):
             bad_choices.write_text("".join(lines), encoding="utf-8")
             with self.assertRaises(ValueError):
                 score_t0.score_t0_results(out_dir / "perm_map.json", [bad_choices])
+
+
+class TestVocab(unittest.TestCase):
+    def test_from_system_dict_save_load_and_blind_coverage(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        db_path = repo_root / "resources" / "system_dict.db"
+        blind_path = repo_root / "engine" / "tests" / "sentence-blind-500.tsv"
+        self.assertTrue(db_path.exists())
+        self.assertTrue(blind_path.exists())
+
+        v = vocab.CharVocab.from_dict_db(db_path)
+        self.assertEqual(vocab.PAD_ID, 0)
+        self.assertEqual(vocab.BOS_ID, 1)
+        self.assertEqual(vocab.EOS_ID, 2)
+        self.assertEqual(vocab.UNK_ID, 3)
+        self.assertEqual(v.id_to_char[0], "<pad>")
+        self.assertEqual(v.id_to_char[1], "<bos>")
+        self.assertEqual(v.id_to_char[2], "<eos>")
+        self.assertEqual(v.id_to_char[3], "<unk>")
+        self.assertEqual(v.vocab_size, 7396)
+
+        with tempfile.TemporaryDirectory() as td:
+            v_path = Path(td) / "vocab.json"
+            v.save(v_path)
+            v2 = vocab.CharVocab.load(v_path)
+            self.assertEqual(v2.vocab_size, v.vocab_size)
+            self.assertEqual(v2.vocab_sha256, v.vocab_sha256)
+            ids = v2.encode("今天天气不错")
+            self.assertEqual(len(ids), 6)
+            self.assertNotIn(vocab.UNK_ID, ids)
+            self.assertEqual(v2.decode(ids), "今天天气不错")
+
+        blind_texts = decontaminate.extract_blind_texts(blind_path)
+        self.assertEqual(len(blind_texts), 500)
+        total_unk = 0
+        for txt in blind_texts:
+            _, unk = v.encode_with_unk_count(txt)
+            total_unk += unk
+        self.assertEqual(total_unk, 0)
+
+        # 含非汉字 ASCII（例如 'b站'）时，应统计为 non_cjk_unk==1 且 cjk_unk==0
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            nb = Path(td) / "nbest.jsonl"
+            nb.write_text(
+                json.dumps(
+                    {
+                        "case_id": "X1",
+                        "expected": "今天天气不错",
+                        "candidates": [{"text": "感谢b站", "rank": 1, "score": -1.0}],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            stats = vocab.check_nbest_unk(v, [nb])
+            self.assertEqual(stats["cjk_unk"], 0)
+            self.assertEqual(stats["non_cjk_unk"], 1)
+
+
+class TestPrepareCorpus(unittest.TestCase):
+    def test_decontam_unk_filter_split_and_memmap_roundtrip(self) -> None:
+        import json
+
+        chars = [chr(0x4E00 + i) for i in range(60)]
+        v = vocab.CharVocab(list(vocab.SPECIAL_TOKENS) + chars)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            blind_tsv = root / "blind.tsv"
+            black_6g = "".join(chars[0:8])
+            short_blk = "".join(chars[10:13])
+            blind_tsv.write_text(
+                f"B1\tdaily\tpinyin\t{black_6g}\nB2\tdaily\tpinyin\t{short_blk}\n",
+                encoding="utf-8",
+            )
+
+            corpus_file = root / "corpus.txt"
+            clean_a = "".join(chars[20:26])
+            clean_b = "".join(chars[26:32])
+            clean_c = "".join(chars[32:40])
+            # 含高 <unk> 占比的汉字行（超出词表的字符 \u9fa0）
+            high_unk = chars[20] + "\u9fa0\u9fa1\u9fa2\u9fa3\u9fa4"
+            raw_lines = [
+                f"{black_6g}，{clean_a}\n",        # 命中 6-gram 黑名单，应整行剔除
+                f"{short_blk}！{clean_b}\n",       # 命中短精确黑名单，应整行剔除
+                f"{high_unk}\n",                   # unk 占比 5/6 > 0.10，应过滤
+            ]
+            # 构造较多干净两段行以便 train/val 均有数据且跨段同属同切分
+            for k in range(80):
+                s1 = "".join(chars[20 + (k % 10) : 26 + (k % 10)])
+                s2 = "".join(chars[30 + (k % 10) : 36 + (k % 10)])
+                raw_lines.append(f"{s1}，{s2}！{clean_c}\n")
+            corpus_file.write_text("".join(raw_lines), encoding="utf-8")
+
+            out_dir = root / "bin"
+            manifest = prepare_corpus.prepare_corpus(
+                vocab=v,
+                corpus_inputs=[corpus_file],
+                out_dir=out_dir,
+                blacklist_sources=[blind_tsv],
+                val_ratio=0.20,
+                max_unk_ratio=0.10,
+                min_span_len=2,
+            )
+            dec_info = manifest["decontamination"]
+            self.assertEqual(dec_info["lines_scanned"], 83)
+            self.assertEqual(dec_info["lines_removed_ngram"], 1)
+            self.assertEqual(dec_info["lines_removed_exact"], 1)
+            self.assertGreaterEqual(manifest["filtering"]["spans_skipped_unk"], 1)
+            self.assertGreater(manifest["train_spans"], 0)
+            self.assertGreater(manifest["val_spans"], 0)
+
+            tr = train.MemmapSpanCorpus(out_dir, "train")
+            va = train.MemmapSpanCorpus(out_dir, "val")
+            try:
+                tr_lids = set(int(x) for x in tr.line_ids)
+                va_lids = set(int(x) for x in va.line_ids)
+                self.assertEqual(tr_lids & va_lids, set())
+
+                # 校验没有任何黑名单片段进入 memmap，并抽查第一条可读回完整汉字
+                first_ids = tr.tokens[int(tr.offsets[0]) : int(tr.offsets[1])].tolist()
+                first_txt = v.decode(first_ids)
+                self.assertEqual(len(first_txt), len(first_ids))
+                self.assertNotIn(black_6g[:6], first_txt)
+            finally:
+                tr.close()
+                va.close()
+
+    def test_clean_wiki_and_same_line_stitching(self) -> None:
+        import numpy as np
+
+        chars = [chr(0x4E00 + i) for i in range(60)]
+        v = vocab.CharVocab(list(vocab.SPECIAL_TOKENS) + chars)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            corpus_file = root / "wiki_like.txt"
+            seg_a1 = "".join(chars[0:6])
+            seg_a2 = "".join(chars[6:12])
+            seg_b1 = "".join(chars[20:26])
+            lines = [
+                f"{seg_a1}，此处插入非格式化文本\n",
+                f"已删除{seg_b1}\n",
+            ]
+            # 同行两个短句 + 独立不同行
+            for k in range(30):
+                lines.append(f"{seg_a1}，{seg_a2}\n")
+                lines.append(f"{seg_b1}\n")
+            corpus_file.write_text("".join(lines), encoding="utf-8")
+
+            out_dir = root / "clean_bin"
+            manifest = prepare_corpus.prepare_corpus(
+                vocab=v,
+                corpus_inputs=[corpus_file],
+                out_dir=out_dir,
+                val_ratio=0.10,
+                min_span_len=6,
+                use_decontam=False,
+                clean_wiki=True,
+            )
+            self.assertEqual(manifest["filtering"]["lines_skipped_wiki_junk"], 2)
+
+            tr = train.MemmapSpanCorpus(out_dir, "train")
+            try:
+                rng = np.random.default_rng(0)
+                x, _, _ = tr.sample_batch(rng, batch_size=64, seq_len=32, single_prob=0.0)
+                for row in x.tolist():
+                    decoded = v.decode(row)
+                    # seg_a1 与 seg_b1 位于不同行，绝不能在同一行内同时出现
+                    self.assertFalse((seg_a1 in decoded) and (seg_b1 in decoded), msg=f"Cross-line stitch: {decoded}")
+            finally:
+                tr.close()
+
+
+class TestModelsAndTrie(unittest.TestCase):
+    def test_trie_matches_naive_within_1e5(self) -> None:
+        import torch
+
+        chars = [chr(0x5000 + i) for i in range(60)]
+        v = vocab.CharVocab(list(vocab.SPECIAL_TOKENS) + chars)
+        # 包含共享前缀、不同长度、单字以及重复候选的 12 条模拟句
+        candidates = [
+            "".join(chars[0:6]),
+            "".join(chars[0:5] + [chars[10]]),
+            "".join(chars[0:4] + [chars[11], chars[12]]),
+            "".join(chars[0:3] + [chars[13], chars[14], chars[15], chars[16]]),
+            "".join(chars[0:2] + [chars[17]]),
+            "".join([chars[20], chars[21], chars[22]]),
+            "".join([chars[20], chars[21], chars[23], chars[24]]),
+            "".join([chars[25]]),
+            "".join(chars[0:6]),
+            "".join(chars[30:38]),
+            "".join([chars[30], chars[31], chars[39]]),
+            "".join(chars[40:44]),
+        ]
+        ctx = "".join(chars[45:49])
+
+        torch.manual_seed(123)
+        test_configs = [
+            {"arch": "gru", "vocab_size": v.vocab_size, "d_model": 16, "num_layers": 1, "dropout": 0.1},
+            {"arch": "gru", "vocab_size": v.vocab_size, "d_model": 16, "num_layers": 2, "dropout": 0.1},
+            {
+                "arch": "transformer",
+                "vocab_size": v.vocab_size,
+                "d_model": 16,
+                "num_layers": 2,
+                "n_heads": 4,
+                "max_len": 32,
+                "dropout": 0.1,
+            },
+        ]
+        for cfg in test_configs:
+            m = models.build_model(cfg)
+            m.eval()
+            for prefix in ("", ctx):
+                s_naive = rerank_eval.score_candidates_naive(m, v, candidates, context_prefix=prefix)
+                s_trie, m_nodes = rerank_eval.score_candidates_trie_with_stats(m, v, candidates, context_prefix=prefix)
+                self.assertGreater(m_nodes, 0)
+                self.assertEqual(len(s_naive), len(s_trie))
+                max_diff = max(abs(a - b) for a, b in zip(s_naive, s_trie))
+                self.assertLess(max_diff, 1e-5, msg=f"cfg={cfg}, prefix={prefix!r}, max_diff={max_diff}")
+
+    def test_active_ce_loss_matches_full_projection_within_1e6(self) -> None:
+        import torch
+        import torch.nn.functional as F
+
+        torch.manual_seed(99)
+        v_size = 64
+        x = torch.tensor(
+            [
+                [1, 5, 6, 7, 2, 0, 0, 0, 0, 0],
+                [1, 8, 9, 2, 0, 0, 0, 0, 0, 0],
+                [1, 10, 11, 12, 13, 14, 15, 2, 0, 0],
+            ],
+            dtype=torch.long,
+        )
+        y = torch.tensor(
+            [
+                [5, 6, 7, 2, 0, 0, 0, 0, 0, 0],
+                [8, 9, 2, 0, 0, 0, 0, 0, 0, 0],
+                [10, 11, 12, 13, 14, 15, 2, 0, 0, 0],
+            ],
+            dtype=torch.long,
+        )
+        for cfg in (
+            {"arch": "gru", "vocab_size": v_size, "d_model": 16, "num_layers": 2, "dropout": 0.0},
+            {"arch": "transformer", "vocab_size": v_size, "d_model": 16, "num_layers": 2, "n_heads": 4, "max_len": 32, "dropout": 0.0},
+        ):
+            m = models.build_model(cfg)
+            m.eval()
+            out = m(x)
+            logits = out[0] if isinstance(out, tuple) else out
+            full_mean = F.cross_entropy(logits.view(-1, v_size), y.view(-1), ignore_index=vocab.PAD_ID, reduction="mean")
+            full_sum = F.cross_entropy(logits.view(-1, v_size), y.view(-1), ignore_index=vocab.PAD_ID, reduction="sum")
+            act_mean, n_act = train.compute_active_ce_loss(m, x, y, reduction="mean")
+            act_sum, _ = train.compute_active_ce_loss(m, x, y, reduction="sum")
+            self.assertEqual(n_act, int((y != vocab.PAD_ID).sum().item()))
+            self.assertLess(abs(float(full_mean.item()) - float(act_mean.item())), 1e-6)
+            self.assertLess(abs(float(full_sum.item()) - float(act_sum.item())), 1e-6)
+
+
+class TestRerankEvalAndTrainSmoke(unittest.TestCase):
+    def test_train_smoke_rerank_5fold_oof_and_t0_recovery(self) -> None:
+        import argparse
+        import json
+        import torch
+
+        chars = [chr(0x6000 + i) for i in range(60)]
+        v = vocab.CharVocab(list(vocab.SPECIAL_TOKENS) + chars)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            out_dir = root / "run"
+            corpus_file = root / "tiny.txt"
+            vocab_path = root / "vocab.json"
+            v.save(vocab_path)
+
+            # 偏好模式：good_sent 多次高频出现，每行带不同前缀变体以确保 val_ratio 能切出非空验证集
+            good_sent = "".join(chars[0:5])
+            bad_sent = "".join(chars[10:15])
+            lines = [
+                f"{good_sent}，{chars[20 + (i % 25)]}{chars[21 + (i % 25)]}{good_sent}\n"
+                for i in range(120)
+            ]
+            lines.extend(f"{bad_sent}，{chars[20 + (i % 15)]}{chars[22 + (i % 15)]}\n" for i in range(25))
+            corpus_file.write_text("".join(lines), encoding="utf-8")
+
+            prepare_corpus.prepare_corpus(
+                vocab=v,
+                corpus_inputs=[corpus_file],
+                out_dir=data_dir,
+                val_ratio=0.10,
+                use_decontam=False,
+            )
+
+            # 构造 10 条模拟 nbest 用例 + T0 子集（6 条，B2=2, T0=6 -> headroom=4）
+            nbest_path = root / "nbest.jsonl"
+            perm_map: dict[str, dict[str, object]] = {}
+            with nbest_path.open("w", encoding="utf-8") as nf:
+                for i in range(10):
+                    cid = f"T{i+1:03d}"
+                    cands = (
+                        [
+                            {"rank": 1, "text": good_sent, "score": -10.0},
+                            {"rank": 2, "text": bad_sent, "score": -11.0},
+                        ]
+                        if i < 4
+                        else [
+                            {"rank": 1, "text": bad_sent, "score": -10.0},
+                            {"rank": 2, "text": good_sent, "score": -10.2},
+                        ]
+                    )
+                    nf.write(
+                        json.dumps(
+                            {
+                                "case_id": cid,
+                                "category": "daily_chat",
+                                "pinyin": "ceshi",
+                                "expected": good_sent,
+                                "candidates": cands,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    if i < 6:
+                        perm_map[cid] = {"expected": good_sent}
+            perm_path = root / "perm_map.json"
+            perm_path.write_text(json.dumps(perm_map, ensure_ascii=False), encoding="utf-8")
+            t0_rep_path = root / "t0_rep.json"
+            t0_rep_path.write_text(json.dumps({"overall": {"t0_top1": 6}}), encoding="utf-8")
+
+            ns = argparse.Namespace(
+                data_dir=data_dir,
+                vocab=vocab_path,
+                out_dir=out_dir,
+                arch="gru",
+                d_model=16,
+                num_layers=1,
+                n_heads=4,
+                dropout=0.05,
+                seq_len=16,
+                batch_size=8,
+                tokens=600,
+                lr=5e-3,
+                single_prob=0.5,
+                eval_every_tokens=300,
+                max_val_spans=64,
+                eval_nbest=[nbest_path],
+                top_n=16,
+                t0_perm_map=perm_path,
+                t0_report=t0_rep_path,
+                log_every_steps=100,
+                seed=7,
+                threads=1,
+            )
+            summary = train.run_training(ns)
+            self.assertGreaterEqual(summary["tokens_seen"], 600)
+            self.assertGreaterEqual(summary["steps"], 5)
+            self.assertTrue((out_dir / "best.pt").exists())
+            self.assertTrue((out_dir / "last.pt").exists())
+            self.assertTrue((out_dir / "history.jsonl").exists())
+
+            ckpt = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
+            for req_key in (
+                "git_commit",
+                "seed",
+                "config",
+                "vocab_sha256",
+                "corpus_manifest_sha256",
+                "tokens_seen",
+                "step",
+                "val_ppl",
+                "eval_metrics",
+                "model_state_dict",
+            ):
+                self.assertIn(req_key, ckpt)
+
+            ev = summary["final_eval"]["eval"]["run" if "run" in summary["final_eval"]["eval"] else nbest_path.parent.name]
+            self.assertEqual(ev["oof"]["n"], 10)
+            self.assertEqual(len(ev["fold_weights"]), 5)
+            self.assertIsNotNone(ev["t0_subset"])
+            self.assertEqual(ev["t0_subset"]["n"], 6)
+            self.assertAlmostEqual(ev["t0_subset"]["best_w"]["t0_top1_pct"], 100.0)
+            # 额外直接调用 rerank_eval 验证模型加载与 T0 回收率公式
+            m = models.build_model(ckpt["config"])
+            m.load_state_dict(ckpt["model_state_dict"])
+            res2 = rerank_eval.evaluate_rerank(
+                model=m,
+                vocab=v,
+                nbest_path=nbest_path,
+                top_n=16,
+                t0_perm_map_path=perm_path,
+                t0_hits_override=6,
+            )
+            sub = res2["t0_subset"]["best_w"]
+            # B2_150=2/6, T0=6/6 -> expected recovery = (hits - 2) / 4 * 100
+            expected_rec = (sub["nn_hits"] - sub["base_hits"]) * 100.0 / (6 - sub["base_hits"])
+            self.assertAlmostEqual(sub["t0_gap_recovery_pct"], expected_rec, places=6)
 
 
 if __name__ == "__main__":
