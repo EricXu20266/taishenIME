@@ -10,6 +10,7 @@ pub mod fuzzy;
 pub mod lm;
 pub mod log;
 pub mod mistake;
+pub mod neural_lm;
 pub mod number;
 pub mod pinyin;
 pub mod radical;
