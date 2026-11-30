@@ -21,6 +21,7 @@ SCRIPT_FILES = (
     "clean_corpus.py",
     "decontaminate.py",
     "eval_diff.py",
+    "export_tsnl.py",
     "models.py",
     "pack_train_kit.py",
     "pinyin_align.py",

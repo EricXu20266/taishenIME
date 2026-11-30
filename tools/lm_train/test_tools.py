@@ -15,6 +15,7 @@ import build_ngram
 import clean_corpus
 import decontaminate
 import eval_diff
+import export_tsnl
 import models
 import pack_train_kit
 import pinyin_align
@@ -1197,6 +1198,66 @@ class TestPinyinAlignAndEvalSets(unittest.TestCase):
             texts = [json.loads(ln)["text"] for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertIn("他们几乎会重构所有经手的代码", texts)
             self.assertTrue(all("威尼斯" not in t for t in texts))
+
+
+class TestExportTsnl(unittest.TestCase):
+    def test_tsnl_fp32_and_int8_roundtrip_alignment_and_golden(self) -> None:
+        import json
+        import numpy as np
+        import torch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rep = export_tsnl.export_tiny_ci_fixture(root, seed=123)
+            self.assertLess(rep["golden_bytes"], 50 * 1024)
+
+            fp32_path = root / "tiny_tf_fp32.tsnl"
+            hybrid_path = root / "tiny_tf_hybrid.tsnl"
+            golden_path = root / "neural_lm_golden.json"
+            self.assertTrue(fp32_path.is_file())
+            self.assertTrue(hybrid_path.is_file())
+            self.assertLess(hybrid_path.stat().st_size, fp32_path.stat().st_size)
+
+            # 1. 验证容器头、64B 对齐、vocab_sha256 与回读重构
+            m_fp32, v_fp32, meta_fp32 = export_tsnl.build_model_from_tsnl(fp32_path)
+            m_hyb, v_hyb, meta_hyb = export_tsnl.build_model_from_tsnl(hybrid_path)
+            self.assertEqual(meta_fp32["quant_scheme"], export_tsnl.QUANT_FP32)
+            self.assertEqual(meta_hyb["quant_scheme"], export_tsnl.QUANT_HYBRID_FP16_I8G32)
+            self.assertEqual(v_fp32.vocab_sha256, v_hyb.vocab_sha256)
+
+            # 2. 验证黄金向量与回读模型 1e-5 一致
+            bundle = json.loads(golden_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(bundle["fp32_golden"]["sequences"]), 20)
+            self.assertEqual(len(bundle["hybrid_golden"]["trie_batches"]), 3)
+            re_fp32 = export_tsnl.compute_golden_outputs(m_fp32, v_fp32)
+            for s1, s2 in zip(bundle["fp32_golden"]["sequences"], re_fp32["sequences"]):
+                self.assertAlmostEqual(s1["total_logprob"], s2["total_logprob"], places=5)
+            re_hyb = export_tsnl.compute_golden_outputs(m_hyb, v_hyb)
+            for s1, s2 in zip(bundle["hybrid_golden"]["sequences"], re_hyb["sequences"]):
+                self.assertAlmostEqual(s1["total_logprob"], s2["total_logprob"], places=5)
+
+            # 3. 篡改容器字节后 read_tsnl 必须 fail-closed 报错
+            corrupt = bytearray(hybrid_path.read_bytes())
+            corrupt[0] ^= 0xFF
+            bad_path = root / "bad.tsnl"
+            bad_path.write_bytes(bytes(corrupt))
+            with self.assertRaises(ValueError):
+                export_tsnl.read_tsnl(bad_path)
+
+            # 4. 校验 per-row 与 group-32 对称 INT8 量化全零行不除零且误差 <= 0.5 * scale
+            w = np.array([[0.0, 0.0, 0.0], [1.27, -0.64, 0.0]], dtype=np.float32)
+            q, scales, err = export_tsnl.quantize_per_row_int8(w)
+            self.assertEqual(scales[0], 0.0)
+            self.assertTrue(np.all(q[0] == 0))
+            self.assertLessEqual(err["max_abs_err"], 0.5 * float(scales[1]) + 1e-6)
+
+            w32 = np.zeros((2, 64), dtype=np.float32)
+            w32[1, :32] = np.linspace(-1.27, 1.27, 32, dtype=np.float32)
+            w32[1, 32:] = np.linspace(-0.254, 0.254, 32, dtype=np.float32)
+            qg, sg, errg = export_tsnl.quantize_group32_int8(w32, 32)
+            self.assertEqual(sg.shape, (2, 2))
+            self.assertEqual(sg[0, 0], 0.0)
+            self.assertLessEqual(errg["max_abs_err"], 0.5 * float(np.max(sg)) + 1e-6)
 
 
 if __name__ == "__main__":

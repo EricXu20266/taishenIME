@@ -17,7 +17,7 @@
 | **G1-2** | AI 离线盲测上限 `T0` + 冻结一期束宽 $B$ 与重排数 $N$ + 锁定 G2 判据 | ✅ **已通过** | 150 句零泄露盲测 `T0 = 66.67% (100/150)` vs `B1.1 = 40.00%`（`b=40/c=0`, $p=1.82\times 10^{-12}$），池外 50 句 `1-CER` `+5.74pp`；冻结 `B=12, N=16` | `3a3af40` | [EXP-G1-2-T0-UPPER-BOUND-2026-11-29.md](EXP-G1-2-T0-UPPER-BOUND-2026-11-29.md) |
 | **G2** | 同语料字级神经 LM 最小探针（`B2` 对照，5 组：`P1–P5`） | ⏸️ **条件 ① 过 / 条件 ② 拦截** | `TF d=192 L=2` 达 `43.80%`（`b=44/c=16`, $p=3.94\times 10^{-4}$）；但回收仅 `21.7%` / `T0_150 22.0%`（`< 50%`）。归因锁定为**维基单域壁垒**（`chat PPL=370.4` vs `news=99.3`） | `97e210d` | [EXP-G2-CHAR-LM-PROBE-2026-11-29.md](EXP-G2-CHAR-LM-PROBE-2026-11-29.md) |
 | **G2-R** | **前置复验**：引入多域语料重建 `B2_multi` 与重跑 G2 双条件门 | ✅ **已通过（E5，见 §M6）** | 三域清洗与 memmap 落盘（开放 `lccc+c4` `378.1M` train tok + 隔离 `wiki` `77.8M`）；`B2_multi` `59.4%` / **`DecTop-16 85.2%`**（`b=140/c=34`, $p=1.77\times 10^{-16}$，反超 `B0 84.4%`）；`T0_multi_150` `63.33% → 83.33%`（`b=30/c=0`）；锁定双过门线 `72.30% / 73.33%`；`train_kit`（42 文件/`1,449.9 MB`）与 15/15 单测就绪；**`E5_d256_400M` 于 `350M` 点双门同过：`OOF 73.80% (369/500)` + `T0_150 74.00% (111/150)`，池回收 `55.81%`，$p=5.91\times10^{-13}$** | `1db00cd` · `2c22ec4` | [CORPUS-SOURCES.md](CORPUS-SOURCES.md) · [EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md](EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md) · [G2R-TRAIN-RUNBOOK.md](G2R-TRAIN-RUNBOOK.md) |
-| **G3** | 扩集至 `dev/blind >= 2,000` + INT8 量化 + `TSNL0001` + `neural_lm.rs` + `blind` 单次封板 | 🔧 **G3-0 扩集与审核包已就绪 / 待人工校验封板** | 输入 `E5_d256_400M/best.pt`（`step_37857`，OOF `73.80%` / `T0_150 74.00%`）；G3-0 已从未训练 C4 14 分片完成四重反向去污染，产出 `dev-2000.tsv` 与 `2,699` 句 `blind` 人工校验包（9 批 CSV + 离线 HTML 工作台），待人工校验后 `finalize` 封板 | 待提交 | — |
+| **G3** | 扩集至 `dev/blind >= 2,000` + INT8 量化 + `TSNL0001` + `neural_lm.rs` + `blind` 单次封板 | 🔧 **G3-0 & G3-2 完成 / 待 G3-3 `neural_lm.rs` 与 `blind` 人工封板** | G3-0 产出零泄露 `dev-2000.tsv` 与 `2,699` 句 `blind` 审核包（`81ab3b4`）；G3-2 7 组量化消融锁定 **`hybrid`（`emb FP16 + 骨干 INT8-g32`）**，容器 **`5.47 MB <= 6.0 MB`**，`blind-500` `73.8% → 74.0% (+0.20pp, b=1/c=0)`、`dev-2000` `49.60% → 49.60% (0.00pp, 相对 B2_multi 40.75% 净增 +177, p=4.84×10⁻²⁶)`，CI 黄金测试包就绪 | `81ab3b4` → 待提交 | — |
 | **G4** | `sentence::decode_meta` 集成（同步 `ref_score`）+ 重标定 `sentence_lm_floor` + `i686`/性能门禁 | 🔒 **待 G3 完成** | — | — | — |
 | **G5 / G6** | 本机原子部署 Dogfood ≥ 1 周（遵循隔离桌面规则）+ 默认开启发布 | 🔒 **待 G4 完成** | — | — | — |
 
@@ -72,7 +72,8 @@
 | [run_g2r_gpu.sh](../../tools/lm_train/run_g2r_gpu.sh) | G2-R | GPU 训练机预检（`check`）与 `E1`–`E4` 槽位一键启动脚本（纯 LF） | 独立预检与套件实测 ✅ |
 | [pinyin_align.py](../../tools/lm_train/pinyin_align.py) | G3-0 | 基于 `resources/system_dict.db` 的最大对数词频分词注音、`VALID_SYLLABLES` 对齐、多音字消歧过滤与混拼/纯声母简拼派生 | `TestPinyinAlignAndEvalSets` ✅（`blind-500` 低/中风险 `99.73%`） |
 | [build_eval_sets.py](../../tools/lm_train/build_eval_sets.py) | G3-0 | 未训练 C4 多进程挖掘、四重流式反向去污染、分域分层抽样、分批 UTF-8 BOM CSV + 本地离线 HTML 快捷键审核工作台与 `finalize` 封板验收 | `TestPinyinAlignAndEvalSets` ✅ |
-| [test_tools.py](../../tools/lm_train/test_tools.py) | G0–G3-0 | 覆盖上述全部核心模块的单元测试套件（兼容独立 `train_kit` 环境） | **18/18 PASS** |
+| [export_tsnl.py](../../tools/lm_train/export_tsnl.py) | G3-2 | `TSNL0001` 64B 对齐零拷贝容器导出/回读校验（`FP32`/`INT8`/`INT8-g32`/`hybrid FP16+INT8-g32`）、FP32 vs 量化精度门禁验收与 20 组黄金测试包生成 | `TestExportTsnl` ✅ |
+| [test_tools.py](../../tools/lm_train/test_tools.py) | G0–G3-2 | 覆盖上述全部核心模块的单元测试套件（兼容独立 `train_kit` 环境） | **19/19 PASS** |
 
 ### 3.3 本机可复现实验产物目录（位于 gitignore 的 `<项目根>/tmp/`，严禁入库）
 
@@ -84,6 +85,7 @@
 - `<项目根>/tmp/lm_b2_multi/` 与 `tmp/lm_b2_multi_wiki/`：自建多域 n-gram 容器（各 `7,800,000` 边、`33.07 MB`，均通过 `verify_lm_container.exe`）。
 - `<项目根>/tmp/lm_runs/g2r/`：`b2_multi` / `b2_multi_strict` / `b2_multi_wiki`（`beam ∈ {12, 24}`）评测与配对 diff、`t0_probe_multi/` 150 句盲评结果、`data/{lccc,c4,wiki}` 分域 memmap，以及可直接拷贝上 GPU 训练机的自包含套件 `train_kit/`（42 文件，`1,449.9 MB`，SHA256 校验通过）。
 - `<项目根>/tmp/lm_g3_eval/`：G3-0 扩集工作区（均受 `.gitignore` 保护，不入库）——未训练 C4-zh 14 分片（`00020..00033`）、挖掘池 `c4_mined*.jsonl`、`dev-2000.tsv`（SHA256 `b851bd96b3ab5adf...`）、`build_manifest.json`、以及 `review/` 人工校验包（9 批 UTF-8 BOM CSV 共 `2,699` 句 + 离线键盘快捷键审核工作台 `blind_reviewer.html` + `REVIEW-GUIDE.md`）。
+- `<项目根>/tmp/lm_runs/g3/`：G3-2 导出与量化验收产物（不入库）——`neural_lm_e5_hybrid.bin`（`5,734,080 B / 5.468 MB`，SHA256 `c9536cd5583102ce...`）、`e5_hybrid_golden.json`（20 组单句 + 3 组前缀 Trie 精确黄金输出）、`e5_hybrid_export_report.json`（`blind-500` 验收）与 `e5_hybrid_dev2000_report.json`（`dev-2000` 验收）；另有入库的无隐私合成小型跨端黄金测试包 `engine/tests/fixtures/neural_lm/`（`d=32, L=2, H=4`，覆盖 `FP32`/`FP16`/`INT8-g32`）。
 
 ---
 
@@ -248,7 +250,7 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 
 5. **产物位置**（`<项目根>/tmp/lm_runs/g2r/runs/`，全部不入库）：`E1_open_d192` / `E2_open_d256` / `E3_open_d192_l4` / `E4_all_d192` / `E5_d256_400M` 各含 `best.pt` / `last.pt` / `history.jsonl` / `summary.json`；`E2_ext500M` 仅留 `summary.json` + `history.jsonl`。
 
-### M7：G3-0 扩集管线、四重反向去污染与 `dev-2000` / `blind` 人工校验包就绪（待提交）【实测】
+### M7：G3-0 扩集管线、四重反向去污染与 `dev-2000` / `blind` 人工校验包就绪（`81ab3b4`）【实测】
 
 1. **引擎同源注音与扩集工具链交付**：
    - 新增 [pinyin_align.py](../../tools/lm_train/pinyin_align.py)：基于 `resources/system_dict.db`（37.1 万词条）与 `engine/src/pinyin/mod.rs` 411 合法音节表执行最大对数词频 DP 分词注音，联合 `pypinyin` 交叉校验与未消歧多音字过滤；在 `sentence-blind-500.tsv` 全拼 450 句上，低/中风险子集（373 句）注音精确率达 **`99.73%`（372/373，仅 1 条 `谁 shei/shui` 口语差异）**。
@@ -263,6 +265,29 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 4. **待人工动作与遗留提示**：
    - 人工审完导出 `blind_reviewed.csv` 后执行 `build_eval_sets.py finalize` 自动复检并封板产出 `blind-2000.tsv`；
    - `abbrev_mixed` 抽检实测提示：在公开网页随机短句上，纯声母简拼因极高重码率导致粗排召回偏低（`B2_multi DecT16 = 2.2%`），人工审核 `batch_09` 时建议将非常用表达的纯声母条改为混拼（`EDIT`）或剔除（`DROP`），保留高频日常短句/专名纯声母。
+
+### M8：G3-2 量化消融、`TSNL0001` 混合量化导出与双池零损验收（待提交）【实测】
+
+1. **7 组量化方案消融（`E5_d256_400M/best.pt`, `b2_multi_beam12`, 基线 FP32 `OOF 73.80% / T0_150 74.00%`）**：
+
+| 量化方案 | 容器体积 | `blind-500` OOF（相对 FP32） | Full `best_w` | `T0_150` | 20 句黄金逐字 RMSE / MaxDiff | 结论 |
+|---|---:|---:|---:|---:|---|---|
+| `all_i8_row`（全量按行 INT8） | `3.52 MB` | `73.00% (-0.80pp)` | `73.40% (-0.40pp)` | `74.00%` | `0.0323 / 0.1197` | ❌ 超 `≤0.2pp` 门槛（瓶颈在共享 `emb.weight`） |
+| `all_i8_g32`（全量 group-32 INT8） | `3.89 MB` | `73.40% (-0.40pp)` | `73.80% (+0.00pp)` | `74.00%` | `0.0187 / 0.0766` | ⚠️ 备选轻量档 |
+| `emb_fp16 + blk_i8_row` | `5.30 MB` | `73.00% (-0.80pp)` | `73.60% (-0.20pp)` | `73.33%` | `0.0169 / 0.0681` | ❌ |
+| **`hybrid`（`emb_fp16 + blk_i8_g32`）** | **`5.47 MB`** | **`74.00% (+0.20pp)`** | **`74.00% (+0.20pp)`** | **`74.67%`** | **`0.0095 / 0.0354`** | ✅ **锁定默认：≤6 MB 预算内零退化且支持 AVX2+F16C 单指令输出投影** |
+| `emb_i8_row + blk_fp16` | `5.00 MB` | `73.00% (-0.80pp)` | `73.40% (-0.40pp)` | `74.00%` | `0.0294 / 0.0989` | ❌ |
+| `emb_i8_g32 + blk_fp16` | `5.20 MB` | `73.40% (-0.40pp)` | `73.60% (-0.20pp)` | `74.00%` | `0.0149 / 0.0601` | ❌ |
+| `all_fp16`（纯参考） | `6.78 MB` | `73.80% (+0.00pp)` | `73.80% (+0.00pp)` | `74.00%` | `0.0005 / 0.0021` | ❌ 超 `6.0 MB` 体积硬预算 |
+
+2. **`TSNL0001` 容器规范与双评测池严格回读验收**：
+   - 容器格式完全对齐 `engine/src/dictionary/mapped.rs`（32B 容器头 `MAGIC="TSNL0001"`, `version=1` + 24B 段目录 + 64B 对齐 `Sec 40 [META]` / `Sec 41 [VOCAB]` / `Sec 42 [WEIGHTS]`），支持 4 种张量 dtype（`0=f32`, `1=i8_row`, `2=f16`, `3=i8_g32`），启动校验 `vocab_sha256` 与 64B 对齐。
+   - **正式导出容器** `<项目根>/tmp/lm_runs/g3/neural_lm_e5_hybrid.bin`（`5,734,080 B / 5.468 MB`，SHA256 `c9536cd5583102ce...`），通过 `export_tsnl.py verify` 与容器回读双池验收：
+     - **`blind-500`（`b2_multi_beam12`, `n=500`）**：FP32 `73.80%` vs `hybrid` **`74.00%`（`+0.20pp`, 固定 `w=3.0` 配对 `b=1/c=0`, $p=1.0$）**，`T0_150` `74.00% → 74.67%`，8 分域零退化；
+     - **全新零泄露 `dev-2000`（`eval_dev2000_b2_multi`, `n=2,000`）**：`B2_multi` 粗排 `40.75% (815/2000)` / `DecT16 = 62.40%` → `E5` FP32 OOF **`49.60%`** vs `hybrid` OOF **`49.60%`（`0.000pp` 零损耗）**，固定 `w=3.0` 仅 1/2000 句差异（`-0.050pp`, `b=0/c=1`, $p=1.0$）；相对 `B2_multi` 净增 **`+177` 句（`b=237/c=60`, $\chi^2=104.3, p=4.84\times 10^{-26}$）**，5 折一致选 `w=1.2`，8 分域全部显著正提升（均 $p < 0.008$），前缀 Trie 节点 `avg=31.3, p50=31, p99=53, max=73`。
+3. **跨端黄金测试包交付**：
+   - 入库无隐私小型合成测试包 `engine/tests/fixtures/neural_lm/`（`d=32, L=2, H=4`，含 `tiny_tf_fp32.tsnl` / `tiny_tf_hybrid.tsnl` / 20 句+3 Trie 批精确 `logprob + logZ` 黄金向量 `neural_lm_golden.json` `19.4 KB < 50 KB`）；
+   - 本机导出真实模型黄金向量 `<项目根>/tmp/lm_runs/g3/e5_hybrid_golden.json`（`20.6 KB`）供 G3-3 `neural_lm.rs` 本地真模型数值一致性与 AVX2/F16C 延迟摸底。
 
 #### 【后续追加模板（完成 G2-R GPU 训练 / G3 / G4 / G5 / G6 时按此格式贴至本节下方）】
 
@@ -287,4 +312,5 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 | `2026-11-29` | `M4 (G2-R 前置语料)` | `d8f25d3` | 下载 LCCC large + C4-zh 20 分片（`2.00 GB` 压缩 / `7.39 GB` 解压 / gzip 21/21 全绿），实测 C4 可用率 `44.2%`、LCCC 单对话 `37` 汉字，推算可产出约 `9 亿`汉字 |
 | `2026-11-29` | `M5 (G2-R 就绪)` | `1db00cd` | 多域清洗与 memmap（开放 `378.1M` + 对照 `77.8M` tok）、`B2_multi` 评测（`59.4%` / `DecT16 85.2%` 反超 `B0`）、`B2_multi_wiki` 对照、`T0_multi_150`（`83.33%`）、锁定 `72.30% / 73.33%` 门禁、`train_kit`（42 文件/`1,449.9 MB`）与 15/15 单测就绪 |
 | `2026-11-30` | `M6 (G2-R 过门)` | `2c22ec4` | 独立 GPU 机跑 E1–E5 五槽位；`E5_d256_400M` 在 `350M` 点同时越过双门（`OOF 73.80% / T0_150 74.00%`，$p=5.91\times10^{-13}$，池回收 `55.81%`）；`E2` 续训至 `500M` 因 lr 重启回退判负；G3 解锁 |
-| `2026-11-30` | `M7 (G3-0 扩集就绪)` | 待提交 | 交付 `pinyin_align.py`（`blind-500` 低/中风险 `99.73%`）与 `build_eval_sets.py`（18/18 单测）；未训练 C4 14 分片挖掘 + 对 `lccc+c4+wiki` 全量反向去污（剔除 `51.9%` 碰撞），产出零泄露 `dev-2000.tsv` 与 `2,699` 句 `blind` 人工校验包（9 批 CSV + 离线 HTML 工作台） |
+| `2026-11-30` | `M7 (G3-0 扩集就绪)` | `81ab3b4` | 交付 `pinyin_align.py`（`blind-500` 低/中风险 `99.73%`）与 `build_eval_sets.py`（18/18 单测）；未训练 C4 14 分片挖掘 + 对 `lccc+c4+wiki` 全量反向去污（剔除 `51.9%` 碰撞），产出零泄露 `dev-2000.tsv` 与 `2,699` 句 `blind` 人工校验包（9 批 CSV + 离线 HTML 工作台） |
+| `2026-11-30` | `M8 (G3-2 量化与导出)` | 待提交 | 交付 `export_tsnl.py`（19/19 单测）；7 组量化消融锁定 `hybrid`（`emb FP16 + 骨干 INT8-g32`，`5.47 MB <= 6.0 MB`），`blind-500` `+0.20pp`（`b=1/c=0`）、`dev-2000` OOF `0.00pp` 零损（`40.75%→49.60%`, `b=237/c=60`, $p=4.84\times 10^{-26}$）；交付 CI 与真模型黄金测试包，解锁 G3-3 `neural_lm.rs` |
