@@ -1165,6 +1165,56 @@ class TestPinyinAlignAndEvalSets(unittest.TestCase):
             for txt in decontaminate.extract_blind_texts(blind_tsv):
                 self.assertIsNone(dec_dev.is_contaminated(txt))
 
+    def test_finalize_drops_edited_sentence_colliding_with_train_corpus(self) -> None:
+        import csv
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dev_tsv = root / "dev.tsv"
+            dev_tsv.write_text(
+                "# comment\nD0001\tdaily_chat\tmingtianzaoshangchumenyoudianleng\t明天早上出门有点冷\n",
+                encoding="utf-8",
+            )
+            train_txt = root / "train.txt"
+            train_txt.write_text("前缀今天晚上一起吃饭后缀\n", encoding="utf-8")
+
+            reviewed = root / "reviewed.csv"
+            with reviewed.open("w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=build_eval_sets.REVIEW_CSV_FIELDS)
+                w.writeheader()
+                row = {k: "" for k in build_eval_sets.REVIEW_CSV_FIELDS}
+                row.update(
+                    {
+                        "case_id": "B2K0001",
+                        "batch": "batch_01",
+                        "category": "daily_chat",
+                        "abbrev_kind": "full",
+                        "risk_level": "low",
+                        "expected": "今天晚上一起吃饭",
+                        "pinyin": "jintianwanshangyiqichifan",
+                        "review_status": "EDIT",
+                        "edited_expected": "今天晚上一起吃饭",
+                        "edited_pinyin": "jintianwanshangyiqichifan",
+                    }
+                )
+                w.writerow(row)
+
+            quotas = {k: 0 for k in build_eval_sets.DEFAULT_QUOTAS}
+            quotas["daily_chat"] = 1
+            fin = build_eval_sets.finalize_reviewed_blind(
+                reviewed_csvs=[reviewed],
+                dev_tsv=dev_tsv,
+                out_dir=root / "final",
+                train_corpus_files=[train_txt],
+                quotas=quotas,
+                require_full_quota=False,
+            )
+            # EDIT 后的句子与训练语料共享 6-gram，必须被二次反向去污染剔除
+            self.assertEqual(fin["reverse_decontam"]["removed_candidates"], 1)
+            self.assertEqual(fin["final_count"], 0)
+            self.assertEqual(fin["shortfalls"]["daily_chat"]["approved"], 0)
+            self.assertEqual(fin["train_corpus_used"], ["train.txt"])
+
     def test_mine_c4_shards_filters_and_subbuckets(self) -> None:
         import gzip
         import json

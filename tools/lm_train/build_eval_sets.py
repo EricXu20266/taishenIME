@@ -155,6 +155,15 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+DEFAULT_TRAIN_CORPUS = ("lccc.txt", "c4.txt", "wiki.txt")
+
+
+def default_train_corpus(root: Path) -> list[Path]:
+    """G2-R 清洗后的训练语料约定位置（<根>/tmp/lm_corpus_clean/），存在即返回。"""
+    d = Path(root) / "tmp" / "lm_corpus_clean"
+    return [d / n for n in DEFAULT_TRAIN_CORPUS if (d / n).is_file()]
+
+
 def sentence_sixgrams(text: str) -> tuple[set[str], set[str]]:
     six: set[str] = set()
     short: set[str] = set()
@@ -1018,7 +1027,7 @@ def export_review_workbook(
         "# G3-0 Blind 人工校验操作说明\n\n"
         "## 方式一：本地浏览器快捷键审核（推荐，最快）\n"
         "1. 双击打开 `blind_reviewer.html`（纯本地离线，不联网，进度自动存浏览器 `localStorage`）。\n"
-        "2. 快捷键：`1` / `Enter` = 通过 (`PASS`)，`3` / `Backspace` = 剔除 (`DROP`)，`E` = 修改拼音/文本 (`EDIT`)，`↑`/`↓` 切换。\n"
+        "2. 快捷键：`1` / `Enter` = 通过 (`PASS`)，`2` = 修改 (`EDIT`，填修改后的拼音/文本)，`3` / `Backspace` = 剔除 (`DROP`)；`↑`/`↓`/`←`/`→` 切换。\n"
         "3. 右上角实时显示 8 域配额达成进度；全部达标后点击「导出已审 CSV」保存为 `blind_reviewed.csv`。\n\n"
         "## 方式二：Excel / WPS 分批审核\n"
         "1. 打开 `blind_batch_01.csv` .. `blind_batch_XX.csv`（UTF-8 BOM，不乱码）。\n"
@@ -1028,8 +1037,10 @@ def export_review_workbook(
         "python tools/lm_train/build_eval_sets.py finalize \\\n"
         "  --reviewed tmp/lm_g3_eval/review/blind_reviewed.csv \\\n"
         "  --dev-tsv tmp/lm_g3_eval/dev-2000.tsv \\\n"
-        "  --out-dir tmp/lm_g3_eval/final\n"
-        "```\n",
+        "  --out-dir tmp/lm_g3_eval/final \\\n"
+        "  --train-corpus tmp/lm_corpus_clean/lccc.txt tmp/lm_corpus_clean/c4.txt tmp/lm_corpus_clean/wiki.txt\n"
+        "```\n"
+        "> `--train-corpus` 省略时自动探测 `tmp/lm_corpus_clean/` 下同名三份语料；均缺失则打印警告并跳过二次复检。\n",
         encoding="utf-8",
     )
 
@@ -1457,6 +1468,11 @@ def finalize_reviewed_blind(
         approved, rev_report = reverse_decontaminate(approved, train_corpus_files)
         if len(approved) < before_n:
             print(f"[finalize] 警告: 剔除 {before_n - len(approved)} 条与训练语料碰撞的编辑后条目", flush=True)
+    else:
+        print(
+            "[finalize] 警告: 未提供训练语料，跳过 EDIT 条目的二次反向去污染复检（建议传 --train-corpus）",
+            flush=True,
+        )
 
     # 按域截齐目标配额并顺序编号
     by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1510,6 +1526,7 @@ def finalize_reviewed_blind(
         "blind_tsv": out_tsv.name,
         "blind_sha256": decontaminate.sha256_file(out_tsv),
         "reverse_decontam": rev_report,
+        "train_corpus_used": [Path(p).name for p in (train_corpus_files or [])],
     }
     (out_dir / "eval_manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2),
@@ -1609,6 +1626,13 @@ def main() -> int:
         return 0
 
     if args.cmd == "finalize":
+        train_files = list(args.train_corpus)
+        if not train_files:
+            train_files = default_train_corpus(root)
+            if train_files:
+                print(f"[finalize] 自动启用二次反向去污染: {[p.name for p in train_files]}", flush=True)
+            else:
+                print("[finalize] 警告: 未找到 tmp/lm_corpus_clean 训练语料，二次复检将被跳过", flush=True)
         finalize_reviewed_blind(
             reviewed_csvs=list(args.reviewed),
             dev_tsv=args.dev_tsv,
@@ -1616,7 +1640,7 @@ def main() -> int:
             vocab_path=args.vocab,
             existing_eval_tsvs=hist_tsvs,
             exam_tsv=exam_tsv,
-            train_corpus_files=list(args.train_corpus),
+            train_corpus_files=train_files,
             quotas=_parse_quotas(args.quotas),
             require_full_quota=not args.allow_partial,
         )
