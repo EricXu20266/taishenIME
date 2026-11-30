@@ -10,12 +10,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import build_eval_sets
 import build_ngram
 import clean_corpus
 import decontaminate
 import eval_diff
 import models
 import pack_train_kit
+import pinyin_align
 import prepare_corpus
 import prepare_t0_sample
 import rerank_eval
@@ -950,6 +952,251 @@ class TestMultiDomainAndGpuTrain(unittest.TestCase):
             ver = pack_train_kit.verify_kit(kit_dir)
             self.assertTrue(ver["ok"])
             self.assertGreater(ver["checked_files"], 10)
+
+
+class TestPinyinAlignAndEvalSets(unittest.TestCase):
+    def _make_mini_aligner(self) -> pinyin_align.DictPinyinAligner:
+        readings = {
+            "今": [(("jin",), 3000)],
+            "天": [(("tian",), 4000)],
+            "今天": [(("jin", "tian"), 4500)],
+            "晚": [(("wan",), 2500)],
+            "上": [(("shang",), 4000)],
+            "晚上": [(("wan", "shang"), 4200)],
+            "一": [(("yi",), 4800)],
+            "起": [(("qi",), 3200)],
+            "一起": [(("yi", "qi"), 4100)],
+            "吃": [(("chi",), 3500)],
+            "饭": [(("fan",), 3100)],
+            "吃饭": [(("chi", "fan"), 4000)],
+            "去": [(("qu",), 4200)],
+            "银": [(("yin",), 2400)],
+            "行": [(("xing",), 3600), (("hang",), 2300)],
+            "银行": [(("yin", "hang"), 3900)],
+            "旅": [(("lv",), 2000)],
+            "游": [(("you",), 2500)],
+            "旅游": [(("lv", "you"), 3500)],
+            "跑": [(("pao",), 2800)],
+            "得": [(("de",), 4300), (("dei",), 3000)],
+            "快": [(("kuai",), 3400)],
+            "我": [(("wo",), 4600)],
+            "们": [(("men",), 4500)],
+            "我们": [(("wo", "men"), 4600)],
+            "明": [(("ming",), 3200)],
+            "明天": [(("ming", "tian"), 4300)],
+            "开": [(("kai",), 3600)],
+            "会": [(("hui",), 4100)],
+            "开会": [(("kai", "hui"), 3800)],
+            "下": [(("xia",), 4100)],
+            "午": [(("wu",), 2900)],
+            "下午": [(("xia", "wu"), 4000)],
+            "去": [(("qu",), 4200)],
+            "公": [(("gong",), 3300)],
+            "司": [(("si",), 3000)],
+            "公司": [(("gong", "si"), 4200)],
+            "打": [(("da",), 3500)],
+            "算": [(("suan",), 3000)],
+            "打算": [(("da", "suan"), 3700)],
+            "看": [(("kan",), 3800)],
+            "书": [(("shu",), 3300)],
+            "看书": [(("kan", "shu"), 3500)],
+            "喝": [(("he",), 3200)],
+            "水": [(("shui",), 3600)],
+            "喝水": [(("he", "shui"), 3500)],
+            "休": [(("xiu",), 2600)],
+            "息": [(("xi",), 2700)],
+            "休息": [(("xiu", "xi"), 3900)],
+            "学": [(("xue",), 3500)],
+            "习": [(("xi",), 3100)],
+            "学习": [(("xue", "xi"), 4100)],
+            "办": [(("ban",), 2900)],
+            "办": [(("ban",), 2900)],
+            "事": [(("shi",), 3700)],
+            "办事": [(("ban", "shi"), 3400)],
+        }
+        vocab_chars = frozenset(ch for w in readings for ch in w)
+        return pinyin_align.DictPinyinAligner(readings, vocab_chars=vocab_chars)
+
+    def test_pinyin_align_dp_polyphone_and_abbrev(self) -> None:
+        aligner = self._make_mini_aligner()
+
+        # 多字词「银行」「旅游」应由词库准确消歧并统一使用 v
+        r1 = aligner.align("今天去银行旅游", use_pypinyin=False)
+        self.assertTrue(r1.ok)
+        self.assertEqual(r1.pinyin, "jintianquyinhanglvyou")
+        self.assertEqual(r1.risk_level, "low")
+
+        # 未被多字词覆盖的真多音单字「行」必须标为 high 风险
+        r2 = aligner.align("今天行", use_pypinyin=False)
+        self.assertTrue(r2.ok)
+        self.assertEqual(r2.risk_level, "high")
+
+        # homophone_de 助词覆盖模式下「得」记为 de 且标为 med 待人工确认
+        r3 = aligner.align("跑得快", use_pypinyin=False, allow_particle_de_override=True)
+        self.assertTrue(r3.ok)
+        self.assertEqual(r3.pinyin, "paodekuai")
+        self.assertEqual(r3.risk_level, "med")
+
+        # 词表外字应直接拒收
+        r4 = aligner.align("今天去𪚥", use_pypinyin=False)
+        self.assertFalse(r4.ok)
+
+        # 混拼与纯声母派生
+        r5 = aligner.align("今天晚上一起吃饭", use_pypinyin=False)
+        self.assertEqual(aligner.derive_abbrev(r5, "mixed"), "jtwanshangyiqichifan")
+        self.assertEqual(aligner.derive_abbrev(r5, "pure_initial"), "jtwsyqcf")
+
+    def test_build_eval_sets_reverse_decontam_review_and_finalize(self) -> None:
+        import csv
+        import json
+
+        aligner = self._make_mini_aligner()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 构造一批词库可覆盖的纯汉字句子
+            pool = root / "pool.jsonl"
+            sents_chat = [
+                "今天晚上一起吃饭",
+                "明天下午一起吃饭",
+                "我们今天一起看书",
+                "我们明天一起喝水",
+                "今天下午去公司看书",
+                "明天晚上去银行办事",
+                "我们晚上打算去休息",
+                "今天打算去公司学习",
+                "明天打算去银行旅游",
+                "晚上吃饭后一起喝水",
+            ]
+            sents_abbr = [
+                "今天晚上看书",
+                "明天下午休息",
+                "我们一起学习",
+                "明天去公司办事",
+                "今天去银行喝水",
+                "下午去公司开会",
+                "晚上打算去旅游",
+                "我们下午去开会",
+            ]
+            with pool.open("w", encoding="utf-8") as f:
+                for s in sents_chat:
+                    f.write(json.dumps({"text": s, "category": "daily_chat", "source": "mock"}, ensure_ascii=False) + "\n")
+                for s in sents_abbr:
+                    f.write(json.dumps({"text": s, "category": "abbrev_mixed", "source": "mock"}, ensure_ascii=False) + "\n")
+
+            # 训练语料命中其中一条 6-gram，历史评测命中另一条 6-gram
+            train_txt = root / "train.txt"
+            train_txt.write_text("前缀今天晚上一起吃饭后缀\n", encoding="utf-8")
+            hist_tsv = root / "hist.tsv"
+            hist_tsv.write_text("H001\tdaily_chat\tmingtianxiawuyiqichifan\t明天下午一起吃饭\n", encoding="utf-8")
+
+            out_dir = root / "out"
+            quotas = {k: 0 for k in build_eval_sets.DEFAULT_QUOTAS}
+            quotas["daily_chat"] = 2
+            quotas["abbrev_mixed"] = 2
+
+            manifest = build_eval_sets.build_candidate_splits(
+                pool_paths=[pool],
+                out_dir=out_dir,
+                aligner=aligner,
+                train_corpus_files=[train_txt],
+                existing_eval_tsvs=[hist_tsv],
+                exam_tsv=None,
+                quotas=quotas,
+                blind_buffer_ratio=1.5,
+                batch_size=10,
+                seed=7,
+            )
+            self.assertEqual(manifest["dev"]["count"], 4)
+            self.assertEqual(manifest["reverse_decontam"]["removed_candidates"], 1)
+            # 确认 abbrev_mixed 在 dev 与 blind 两侧均同时包含混拼与纯声母
+            self.assertEqual(manifest["dev"]["by_sub_bucket"].get("abbrev:mixed"), 1)
+            self.assertEqual(manifest["dev"]["by_sub_bucket"].get("abbrev:pure_initial"), 1)
+            self.assertGreaterEqual(manifest["blind_review_pool"]["by_sub_bucket"].get("abbrev:mixed", 0), 1)
+            self.assertGreaterEqual(manifest["blind_review_pool"]["by_sub_bucket"].get("abbrev:pure_initial", 0), 1)
+
+            dev_tsv = out_dir / manifest["dev"]["file"]
+            dev_text = dev_tsv.read_text(encoding="utf-8")
+            self.assertNotIn("今天晚上一起吃饭", dev_text)
+            self.assertNotIn("明天下午一起吃饭", dev_text)
+
+            review_csv = out_dir / "review" / "blind_review_all.csv"
+            self.assertTrue(review_csv.is_file())
+            self.assertTrue((out_dir / "review" / "blind_reviewer.html").is_file())
+
+            # 模拟人工审核：首条标 DROP，其余标 PASS，其中一条改为 EDIT 验证拼音覆盖
+            with review_csv.open("r", encoding="utf-8-sig", newline="") as rf:
+                rows = list(csv.DictReader(rf))
+            self.assertGreaterEqual(len(rows), 5)
+            edited_one = False
+            for idx, r in enumerate(rows):
+                if idx == 0:
+                    r["review_status"] = "DROP"
+                elif not edited_one and r["category"] == "daily_chat":
+                    r["review_status"] = "EDIT"
+                    r["edited_pinyin"] = r["pinyin"]
+                    r["review_note"] = "人工复核确认"
+                    edited_one = True
+                else:
+                    r["review_status"] = "PASS"
+            reviewed_csv = out_dir / "review" / "blind_reviewed.csv"
+            with reviewed_csv.open("w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=build_eval_sets.REVIEW_CSV_FIELDS)
+                w.writeheader()
+                w.writerows(rows)
+
+            fin_dir = root / "final"
+            fin_manifest = build_eval_sets.finalize_reviewed_blind(
+                reviewed_csvs=[reviewed_csv],
+                dev_tsv=dev_tsv,
+                out_dir=fin_dir,
+                existing_eval_tsvs=[hist_tsv],
+                exam_tsv=None,
+                train_corpus_files=[train_txt],
+                quotas=quotas,
+                require_full_quota=True,
+            )
+            self.assertEqual(fin_manifest["final_count"], 4)
+            blind_tsv = fin_dir / fin_manifest["blind_tsv"]
+            self.assertTrue(blind_tsv.is_file())
+
+            # 复检 dev 与 blind 之间零 6-gram 重合
+            dec_dev = decontaminate.Decontaminator.from_eval_files(eval_tsvs=[dev_tsv, hist_tsv])
+            for txt in decontaminate.extract_blind_texts(blind_tsv):
+                self.assertIsNone(dec_dev.is_contaminated(txt))
+
+    def test_mine_c4_shards_filters_and_subbuckets(self) -> None:
+        import gzip
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shard = root / "c4-zh.tfrecord-00020-of-01024.json.gz"
+            prose_pad = "这是一段正常的现代汉语正文内容，里面包含很多常见汉字，用于确保文档通过散文质量和高频字比例检查。" * 3
+            docs = [
+                {
+                    "url": "https://example.org/article/1",
+                    "text": (
+                        "网页标题应该被跳过\n"
+                        + prose_pad
+                        + "\n"
+                        + "他们几乎会重构所有经手的代码。今天晚上天气不错我们去散步吧。他认真地看完了整份项目方案。我们明天再一起讨论这件事。"
+                    ),
+                },
+                {
+                    "url": "https://spam.xyz/bad",
+                    "text": "澳门威尼斯线上娱乐首存注册送彩金" + prose_pad,
+                },
+            ]
+            with gzip.open(shard, "wt", encoding="utf-8") as gz:
+                for d in docs:
+                    gz.write(json.dumps(d, ensure_ascii=False) + "\n")
+
+            out_jsonl = root / "mined.jsonl"
+            rep = build_eval_sets.mine_c4_shards([shard], out_jsonl, workers=1, seed=11)
+            self.assertGreaterEqual(rep["total_written"], 3)
+            texts = [json.loads(ln)["text"] for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertIn("他们几乎会重构所有经手的代码", texts)
+            self.assertTrue(all("威尼斯" not in t for t in texts))
 
 
 if __name__ == "__main__":

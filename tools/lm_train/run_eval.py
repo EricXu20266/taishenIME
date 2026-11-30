@@ -93,6 +93,7 @@ def main() -> int:
     parser.add_argument("--decode-top", type=int, default=50, help="sentence_blind_eval --decode-top（默认 50）")
     parser.add_argument("--out-dir", default=None, help="输出目录（默认 tmp/lm_runs/<name>）")
     parser.add_argument("--tasks", default="blind", help="逗号分隔任务: blind,corpus,exam")
+    parser.add_argument("--file", default=None, help="sentence_blind_eval --file 自定义 TSV 路径（默认 sentence-blind-500.tsv）")
     parser.add_argument("--skip-nbest", action="store_true", help="跳过导出 blind_nbest.jsonl")
     args = parser.parse_args()
 
@@ -144,6 +145,10 @@ def main() -> int:
 
     results: dict[str, dict[str, object]] = {}
 
+    eval_file_path = resolve_path(root, args.file) if args.file else None
+    if eval_file_path is not None and not eval_file_path.is_file():
+        raise FileNotFoundError(f"评测 TSV 文件不存在: {eval_file_path}")
+
     if "blind" in tasks:
         cases_tsv = out_dir / "blind_cases.tsv"
         nbest_jsonl = out_dir / "blind_nbest.jsonl"
@@ -154,6 +159,8 @@ def main() -> int:
             "--dump-cases",
             str(cases_tsv),
         ]
+        if eval_file_path is not None:
+            cmd.extend(["--file", str(eval_file_path)])
         if not args.skip_nbest:
             cmd.extend(["--dump-nbest", str(nbest_jsonl)])
         rc = run_step(
@@ -213,6 +220,12 @@ def main() -> int:
         "lm_sha256": lm_sha,
         "beam_width": args.beam,
         "decode_top": args.decode_top,
+        "eval_file": (
+            str(eval_file_path.relative_to(root))
+            if (eval_file_path is not None and eval_file_path.is_relative_to(root))
+            else (eval_file_path.name if eval_file_path is not None else "default(sentence-blind-500.tsv)")
+        ),
+        "eval_file_sha256": sha256_file(eval_file_path) if eval_file_path is not None else None,
         "tasks": results,
     }
     (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

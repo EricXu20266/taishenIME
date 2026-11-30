@@ -16,12 +16,14 @@ import decontaminate
 
 
 SCRIPT_FILES = (
+    "build_eval_sets.py",
     "build_ngram.py",
     "clean_corpus.py",
     "decontaminate.py",
     "eval_diff.py",
     "models.py",
     "pack_train_kit.py",
+    "pinyin_align.py",
     "prepare_corpus.py",
     "prepare_t0_sample.py",
     "rerank_eval.py",

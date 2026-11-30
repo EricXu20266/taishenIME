@@ -16,8 +16,8 @@
 | **G1-1** | 宽束扫描（$B \in \{12,24,32,50\}$）+ `Top-N` 召回曲线 + 三笔账拆解 | ✅ **已完成** | `B=12/24` 为拐点（`DecT16/20/50`: `64.0%/64.0%/65.2%` vs `64.2%/64.2%/65.4%`），`B=32/50` 零增量；`B1.1` 45 条因后置截断丢失 | `179e68d` | [EXP-G0-G1-1-BASELINE-2026-11-29.md](EXP-G0-G1-1-BASELINE-2026-11-29.md) |
 | **G1-2** | AI 离线盲测上限 `T0` + 冻结一期束宽 $B$ 与重排数 $N$ + 锁定 G2 判据 | ✅ **已通过** | 150 句零泄露盲测 `T0 = 66.67% (100/150)` vs `B1.1 = 40.00%`（`b=40/c=0`, $p=1.82\times 10^{-12}$），池外 50 句 `1-CER` `+5.74pp`；冻结 `B=12, N=16` | `3a3af40` | [EXP-G1-2-T0-UPPER-BOUND-2026-11-29.md](EXP-G1-2-T0-UPPER-BOUND-2026-11-29.md) |
 | **G2** | 同语料字级神经 LM 最小探针（`B2` 对照，5 组：`P1–P5`） | ⏸️ **条件 ① 过 / 条件 ② 拦截** | `TF d=192 L=2` 达 `43.80%`（`b=44/c=16`, $p=3.94\times 10^{-4}$）；但回收仅 `21.7%` / `T0_150 22.0%`（`< 50%`）。归因锁定为**维基单域壁垒**（`chat PPL=370.4` vs `news=99.3`） | `97e210d` | [EXP-G2-CHAR-LM-PROBE-2026-11-29.md](EXP-G2-CHAR-LM-PROBE-2026-11-29.md) |
-| **G2-R** | **前置复验**：引入多域语料重建 `B2_multi` 与重跑 G2 双条件门 | ✅ **已通过（E5，见 §M6）** | 三域清洗与 memmap 落盘（开放 `lccc+c4` `378.1M` train tok + 隔离 `wiki` `77.8M`）；`B2_multi` `59.4%` / **`DecTop-16 85.2%`**（`b=140/c=34`, $p=1.77\times 10^{-16}$，反超 `B0 84.4%`）；`T0_multi_150` `63.33% → 83.33%`（`b=30/c=0`）；锁定双过门线 `72.30% / 73.33%`；`train_kit`（42 文件/`1,449.9 MB`）与 15/15 单测就绪；**`E5_d256_400M` 于 `350M` 点双门同过：`OOF 73.80% (369/500)` + `T0_150 74.00% (111/150)`，池回收 `55.81%`，$p=5.91\times10^{-13}$** | `1db00cd` → 待提交 | [CORPUS-SOURCES.md](CORPUS-SOURCES.md) · [EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md](EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md) · [G2R-TRAIN-RUNBOOK.md](G2R-TRAIN-RUNBOOK.md) |
-| **G3** | 扩集至 `dev/blind >= 2,000` + INT8 量化 + `TSNL0001` + `neural_lm.rs` + `blind` 单次封板 | 🔓 **门禁已解锁，待开工** | 输入为 `E5_d256_400M` 的 `best.pt`（`step_37857`，OOF `73.80%` / `T0_150 74.00%`）；按手册 §9 扩集并人工校验 | — | — |
+| **G2-R** | **前置复验**：引入多域语料重建 `B2_multi` 与重跑 G2 双条件门 | ✅ **已通过（E5，见 §M6）** | 三域清洗与 memmap 落盘（开放 `lccc+c4` `378.1M` train tok + 隔离 `wiki` `77.8M`）；`B2_multi` `59.4%` / **`DecTop-16 85.2%`**（`b=140/c=34`, $p=1.77\times 10^{-16}$，反超 `B0 84.4%`）；`T0_multi_150` `63.33% → 83.33%`（`b=30/c=0`）；锁定双过门线 `72.30% / 73.33%`；`train_kit`（42 文件/`1,449.9 MB`）与 15/15 单测就绪；**`E5_d256_400M` 于 `350M` 点双门同过：`OOF 73.80% (369/500)` + `T0_150 74.00% (111/150)`，池回收 `55.81%`，$p=5.91\times10^{-13}$** | `1db00cd` · `2c22ec4` | [CORPUS-SOURCES.md](CORPUS-SOURCES.md) · [EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md](EXP-G2R-CORPUS-AND-B2-MULTI-2026-11-29.md) · [G2R-TRAIN-RUNBOOK.md](G2R-TRAIN-RUNBOOK.md) |
+| **G3** | 扩集至 `dev/blind >= 2,000` + INT8 量化 + `TSNL0001` + `neural_lm.rs` + `blind` 单次封板 | 🔧 **G3-0 扩集与审核包已就绪 / 待人工校验封板** | 输入 `E5_d256_400M/best.pt`（`step_37857`，OOF `73.80%` / `T0_150 74.00%`）；G3-0 已从未训练 C4 14 分片完成四重反向去污染，产出 `dev-2000.tsv` 与 `2,699` 句 `blind` 人工校验包（9 批 CSV + 离线 HTML 工作台），待人工校验后 `finalize` 封板 | 待提交 | — |
 | **G4** | `sentence::decode_meta` 集成（同步 `ref_score`）+ 重标定 `sentence_lm_floor` + `i686`/性能门禁 | 🔒 **待 G3 完成** | — | — | — |
 | **G5 / G6** | 本机原子部署 Dogfood ≥ 1 周（遵循隔离桌面规则）+ 默认开启发布 | 🔒 **待 G4 完成** | — | — | — |
 
@@ -56,7 +56,7 @@
 
 | 文件 | 阶段 | 核心职责 | 单测状态 |
 |---|---|---|---|
-| [run_eval.py](../../tools/lm_train/run_eval.py) | G0 | 统一调度引擎评测并固化 `TAISHEN_TUNING` / `TAISHEN_LM_FILE` / `meta.json` | 端到端实跑验证 |
+| [run_eval.py](../../tools/lm_train/run_eval.py) | G0 / G3-0 | 统一调度引擎评测并固化 `TAISHEN_TUNING` / `TAISHEN_LM_FILE` / `meta.json`，支持 `--file` 自定义评测 TSV | 端到端实跑验证 |
 | [eval_diff.py](../../tools/lm_train/eval_diff.py) | G0 | 配对三分（`改对 b` / `改错 c` / `同对` / `同错`）、精确双侧 McNemar $p$ 与连续校正 $\chi^2$、分域表与回归明细 | `TestEvalDiff` ✅ |
 | [decontaminate.py](../../tools/lm_train/decontaminate.py) | G0 | 基于盲测集与 `exam` 构造 6-gram + `<6` 字短精确黑名单并记录去污染计数 | `TestDecontaminate` ✅ |
 | [build_ngram.py](../../tools/lm_train/build_ngram.py) | G0-4 / G2-R | 修复 99.9% 削顶、取消 `PER_PREV=64`、`<bos>` 转移，并新增 `--spill-buffer-size` 外存归并支持多域大语料 | `TestBuildNgramFixes` / `TestBuildNgramSpill` ✅ |
@@ -70,7 +70,9 @@
 | [train.py](../../tools/lm_train/train.py) | G2-1 / G2-R | `MemmapSpanCorpus` 与 `MultiDomainSpanCorpus`（按权采样）、CUDA+AMP、确定性预取、`--grad-accum`/`--compile`/`--resume` 与分域 `val_ppl` | `TestMultiDomainAndGpuTrain` ✅ |
 | [pack_train_kit.py](../../tools/lm_train/pack_train_kit.py) | G2-R | 自包含 GPU 训练套件打包、`kit_manifest.json` SHA256 生成与独立校验（可选 tar 归档） | `TestMultiDomainAndGpuTrain` ✅ |
 | [run_g2r_gpu.sh](../../tools/lm_train/run_g2r_gpu.sh) | G2-R | GPU 训练机预检（`check`）与 `E1`–`E4` 槽位一键启动脚本（纯 LF） | 独立预检与套件实测 ✅ |
-| [test_tools.py](../../tools/lm_train/test_tools.py) | G0–G2-R | 覆盖上述全部核心模块的单元测试套件（兼容独立 `train_kit` 环境） | **`1db00cd` 15/15 PASS** |
+| [pinyin_align.py](../../tools/lm_train/pinyin_align.py) | G3-0 | 基于 `resources/system_dict.db` 的最大对数词频分词注音、`VALID_SYLLABLES` 对齐、多音字消歧过滤与混拼/纯声母简拼派生 | `TestPinyinAlignAndEvalSets` ✅（`blind-500` 低/中风险 `99.73%`） |
+| [build_eval_sets.py](../../tools/lm_train/build_eval_sets.py) | G3-0 | 未训练 C4 多进程挖掘、四重流式反向去污染、分域分层抽样、分批 UTF-8 BOM CSV + 本地离线 HTML 快捷键审核工作台与 `finalize` 封板验收 | `TestPinyinAlignAndEvalSets` ✅ |
+| [test_tools.py](../../tools/lm_train/test_tools.py) | G0–G3-0 | 覆盖上述全部核心模块的单元测试套件（兼容独立 `train_kit` 环境） | **18/18 PASS** |
 
 ### 3.3 本机可复现实验产物目录（位于 gitignore 的 `<项目根>/tmp/`，严禁入库）
 
@@ -81,6 +83,7 @@
 - `<项目根>/tmp/lm_corpus_clean/`：G2-R 分域清洗终版语料与溯源清单（`lccc.txt` `1.09 GiB` / `c4.txt` `260.2 MiB` / `wiki.txt` `345.3 MiB` / `clean_manifest.json`）。
 - `<项目根>/tmp/lm_b2_multi/` 与 `tmp/lm_b2_multi_wiki/`：自建多域 n-gram 容器（各 `7,800,000` 边、`33.07 MB`，均通过 `verify_lm_container.exe`）。
 - `<项目根>/tmp/lm_runs/g2r/`：`b2_multi` / `b2_multi_strict` / `b2_multi_wiki`（`beam ∈ {12, 24}`）评测与配对 diff、`t0_probe_multi/` 150 句盲评结果、`data/{lccc,c4,wiki}` 分域 memmap，以及可直接拷贝上 GPU 训练机的自包含套件 `train_kit/`（42 文件，`1,449.9 MB`，SHA256 校验通过）。
+- `<项目根>/tmp/lm_g3_eval/`：G3-0 扩集工作区（均受 `.gitignore` 保护，不入库）——未训练 C4-zh 14 分片（`00020..00033`）、挖掘池 `c4_mined*.jsonl`、`dev-2000.tsv`（SHA256 `b851bd96b3ab5adf...`）、`build_manifest.json`、以及 `review/` 人工校验包（9 批 UTF-8 BOM CSV 共 `2,699` 句 + 离线键盘快捷键审核工作台 `blind_reviewer.html` + `REVIEW-GUIDE.md`）。
 
 ---
 
@@ -212,7 +215,7 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
    - 若 `E1`–`E3` 任一开源商用模型在 `b2_multi_beam12` 同池上同时跨越 **OOF $\ge 72.30\%$**、`T0_multi_150` $\ge 73.33\%$ 与 **$p < 0.05$**，即正式通过 G2-R 并解锁 **G3**（扩集至 `>= 2,000` 句并人工校验 + 确定结构与 INT8 量化导出 `TSNL0001` + 编写 `neural_lm.rs` + 验证 §8.1 四项硬预算）；
    - 若仍受限于候选池覆盖或单域权重偏置，再结合训练回传的 8 域 `charPPL` 与分域曲线决定扩充高频场景对话/合成语料或调整词表/粗排方向 D。
 
-### M6：G2-R 独立 GPU 机实测——E1–E5 五槽位与续训证伪（待提交）【实测】
+### M6：G2-R 独立 GPU 机实测——E1–E5 五槽位与续训证伪（`2c22ec4`）【实测】
 
 > 执行环境：RTX 3080 Ti 12GB（算力 8.6，bf16 可用）、Python 3.12.3、`torch 2.8.0+cu128`；套件 `verify` 42 文件全绿、`unittest` 15/15（`skipped=1`）。全部槽位 `B=12, N=16, seed=42`，评测池同为 `b2_multi_beam12`，基线 `B2_multi = 59.40%`。
 
@@ -245,6 +248,22 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 
 5. **产物位置**（`<项目根>/tmp/lm_runs/g2r/runs/`，全部不入库）：`E1_open_d192` / `E2_open_d256` / `E3_open_d192_l4` / `E4_all_d192` / `E5_d256_400M` 各含 `best.pt` / `last.pt` / `history.jsonl` / `summary.json`；`E2_ext500M` 仅留 `summary.json` + `history.jsonl`。
 
+### M7：G3-0 扩集管线、四重反向去污染与 `dev-2000` / `blind` 人工校验包就绪（待提交）【实测】
+
+1. **引擎同源注音与扩集工具链交付**：
+   - 新增 [pinyin_align.py](../../tools/lm_train/pinyin_align.py)：基于 `resources/system_dict.db`（37.1 万词条）与 `engine/src/pinyin/mod.rs` 411 合法音节表执行最大对数词频 DP 分词注音，联合 `pypinyin` 交叉校验与未消歧多音字过滤；在 `sentence-blind-500.tsv` 全拼 450 句上，低/中风险子集（373 句）注音精确率达 **`99.73%`（372/373，仅 1 条 `谁 shei/shui` 口语差异）**。
+   - 新增 [build_eval_sets.py](../../tools/lm_train/build_eval_sets.py)（`mine-c4` / `build` / `finalize`），同步为 [run_eval.py](../../tools/lm_train/run_eval.py) 增补 `--file` 自定义评测集支持、为 [pack_train_kit.py](../../tools/lm_train/pack_train_kit.py) 增补脚本清单；[test_tools.py](../../tools/lm_train/test_tools.py) 扩展至 **18/18 PASS**。
+2. **未训练语料挖掘与四重零泄露反向去污染【实测】**：
+   - 语料源：从未进入训练集的 C4-zh 14 分片（`00020..00033`，累计扫描 `745,696` 篇网页、保留 `99,207` 篇高质量散文，产出 `53,614` 条纯汉字独立候选句）；保留 `sentence-blind-500.tsv` 不动作为历史锚点，不混入新 `blind`。
+   - **反向去污染**：对齐筛选后 `14,302` 条预候选句，单遍流式扫描全部训练语料 `lccc.txt`（`11,702,618` 行，命中 `7,534` 6-gram）+ `c4.txt`（`571,240` 行，新增命中 `9,470` 6-gram）+ `wiki.txt`（`10,290,299` 行，新增命中 `1,051` 6-gram），耗时 `104.12s`，共剔除 **`7,429 / 14,302`（`51.9%`）** 条存在隐藏 6-gram 碰撞的候选，保留 `6,873` 条零泄露净池。
+   - **独立复检全零通过**：`dev_vs_hist=0`、`blind_vs_hist=0`、`blind_vs_dev=0`、`dev_vocab_unk=0`、`blind_vocab_unk=0`；`shortfalls={}`。
+3. **8 域严格均衡切分产物（位于 `<项目根>/tmp/lm_g3_eval/`，不入库）**：
+   - **`dev-2000.tsv`**（SHA256 `b851bd96b3ab5adf...`，精确 `2,000` 句）：`daily_chat 400`、`work_office 320`、`tech_dev 300`、`news_knowledge 300`、`homophone_de 180`（`的 60 / 得 60 / 地 60`）、`homophone_zai 150`（`在 75 / 再 75`）、`homophone_misc 150`、`abbrev_mixed 200`（`混拼 100 / 纯声母 100`）；已通过 `sentence_blind_eval.exe` 实跑解析验收。
+   - **`blind` 人工校验包**（`<项目根>/tmp/lm_g3_eval/review/`，共 **`2,699` 句** = 目标 `2,000` + `35%` 冗余缓冲，其中 `low=2,316` / `med=383`）：按 300 句切为 9 批 UTF-8 BOM CSV（`blind_batch_01..09.csv`），并附带零依赖本地离线快捷键审核页 `blind_reviewer.html`（`1/Enter`=通过、`2`=修改、`3/Backspace`=剔除，实时显示 8 域配额条）及 `REVIEW-GUIDE.md`。
+4. **待人工动作与遗留提示**：
+   - 人工审完导出 `blind_reviewed.csv` 后执行 `build_eval_sets.py finalize` 自动复检并封板产出 `blind-2000.tsv`；
+   - `abbrev_mixed` 抽检实测提示：在公开网页随机短句上，纯声母简拼因极高重码率导致粗排召回偏低（`B2_multi DecT16 = 2.2%`），人工审核 `batch_09` 时建议将非常用表达的纯声母条改为混拼（`EDIT`）或剔除（`DROP`），保留高频日常短句/专名纯声母。
+
 #### 【后续追加模板（完成 G2-R GPU 训练 / G3 / G4 / G5 / G6 时按此格式贴至本节下方）】
 
 ```markdown
@@ -267,4 +286,5 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 | `2026-11-29` | 台账建档 | `03d6ce2` | 建立可逐阶段增量更新的 `LM-DELIVERY-TRACKER.md` 并接入 `docs/index.md` |
 | `2026-11-29` | `M4 (G2-R 前置语料)` | `d8f25d3` | 下载 LCCC large + C4-zh 20 分片（`2.00 GB` 压缩 / `7.39 GB` 解压 / gzip 21/21 全绿），实测 C4 可用率 `44.2%`、LCCC 单对话 `37` 汉字，推算可产出约 `9 亿`汉字 |
 | `2026-11-29` | `M5 (G2-R 就绪)` | `1db00cd` | 多域清洗与 memmap（开放 `378.1M` + 对照 `77.8M` tok）、`B2_multi` 评测（`59.4%` / `DecT16 85.2%` 反超 `B0`）、`B2_multi_wiki` 对照、`T0_multi_150`（`83.33%`）、锁定 `72.30% / 73.33%` 门禁、`train_kit`（42 文件/`1,449.9 MB`）与 15/15 单测就绪 |
-| `2026-11-30` | `M6 (G2-R 过门)` | 待提交 | 独立 GPU 机跑 E1–E5 五槽位；`E5_d256_400M` 在 `350M` 点同时越过双门（`OOF 73.80% / T0_150 74.00%`，$p=5.91\times10^{-13}$，池回收 `55.81%`）；`E2` 续训至 `500M` 因 lr 重启回退判负；G3 解锁 |
+| `2026-11-30` | `M6 (G2-R 过门)` | `2c22ec4` | 独立 GPU 机跑 E1–E5 五槽位；`E5_d256_400M` 在 `350M` 点同时越过双门（`OOF 73.80% / T0_150 74.00%`，$p=5.91\times10^{-13}$，池回收 `55.81%`）；`E2` 续训至 `500M` 因 lr 重启回退判负；G3 解锁 |
+| `2026-11-30` | `M7 (G3-0 扩集就绪)` | 待提交 | 交付 `pinyin_align.py`（`blind-500` 低/中风险 `99.73%`）与 `build_eval_sets.py`（18/18 单测）；未训练 C4 14 分片挖掘 + 对 `lccc+c4+wiki` 全量反向去污（剔除 `51.9%` 碰撞），产出零泄露 `dev-2000.tsv` 与 `2,699` 句 `blind` 人工校验包（9 批 CSV + 离线 HTML 工作台） |
