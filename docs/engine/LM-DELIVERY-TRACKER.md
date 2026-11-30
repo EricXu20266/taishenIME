@@ -324,6 +324,17 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 4. **构建与单测门禁**：`rustfmt --edition 2024 --check`（新增 Rust 文件）✅、`cargo test --manifest-path engine/Cargo.toml --lib` **471 passed / 0 failed** ✅、`cargo build --release --target i686-pc-windows-msvc --manifest-path engine/Cargo.toml` 0 errors / 0 代码告警 ✅、`cargo test --target i686-pc-windows-msvc --lib neural_lm` 32 位真机实跑 **5/5 PASS**（`tiny_fp32 4.77e-7`, `tiny_hybrid 9.54e-7`）✅。
 5. **G3 唯一剩余阻塞项**：人工完成 `<项目根>/tmp/lm_g3_eval/review/blind_reviewer.html` 审核并运行 `build_eval_sets.py finalize` 封板 `blind-2000.tsv` 后，执行单次封板评测即完结 G3 并进入 G4（接入 `sentence::decode_meta` 与同步 `ref_score`）。
 
+### M11：G3 `blind-2000` 封板（人工 123 句 + AI 逐条判定）【实测】
+
+1. **审核构成**：用户人工判定 `123` 句（`PASS 84 / DROP 17 / EDIT 22`）；剩余 `2,576` 句由 AI 按「病句/错字/碎片/广告/不良内容」逐条判定（`PASS 1,888 / DROP 688`）；配额守卫对 `work_office` / `tech_dev` / `news_knowledge` 回填 `81` 条（`soft` 优先）。
+2. **数据修复**：`EDIT` 行中 `22` 条把 `segments` 误填进 `edited_pinyin`——`12` 条按 `edited_expected` 重注音、`10` 条清空回退原拼音；`finalize` 二次反向去污染扫 `lccc`（命中 `1`）/`c4`/`wiki`，剔除 `1` 条 `tech_dev` 编辑后条目。
+3. **封板产物** `<项目根>/tmp/lm_g3_eval/final/blind-2000.tsv`：`2,000` 句，8 域精确配额（`400/320/300/300/180/150/150/200`），SHA256 `176d8dff577c0c22...`；`eval_manifest.json` 记录 `status_counts`（`PASS 2,052 / DROP 625 / EDIT 22`）、`reverse_decontam` 与 `train_corpus_used`（三份语料自动探测生效）。
+4. **口径与残留（必须随 G3 结论披露）**：
+   - 仅 `123` 句经人工校验，其余由 AI 判定，**非严格人工盲审**；LM 重排的统计结论需注明该限制，若门禁要求纯人工口径需另建子集复核；
+   - 少量「广告/软文但通顺」句因人工 `PASS` 或配额回填保留（如 `B0001`「贵阳有机肥厂家为你解答」）；
+   - 完整判定与理由见 `<项目根>/tmp/lm_g3_eval/review/blind_reviewed.csv` 与 `AI-REVIEW-LOG.md`。
+5. **下一步**：对 `blind-2000.tsv` 执行**单次**封板评测（G3 只允许跑一次），结论回填本节。
+
 #### 【后续追加模板（完成 G2-R GPU 训练 / G3 / G4 / G5 / G6 时按此格式贴至本节下方）】
 
 ```markdown
@@ -350,3 +361,4 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 | `2026-11-30` | `M7 (G3-0 扩集就绪)` | `81ab3b4` | 交付 `pinyin_align.py`（`blind-500` 低/中风险 `99.73%`）与 `build_eval_sets.py`（18/18 单测）；未训练 C4 14 分片挖掘 + 对 `lccc+c4+wiki` 全量反向去污（剔除 `51.9%` 碰撞），产出零泄露 `dev-2000.tsv` 与 `2,699` 句 `blind` 人工校验包（9 批 CSV + 离线 HTML 工作台） |
 | `2026-11-30` | `M8 (G3-2 量化与导出)` | 待提交 | 交付 `export_tsnl.py`（19/19 单测）；7 组量化消融锁定 `hybrid`（`emb FP16 + 骨干 INT8-g32`，`5.47 MB <= 6.0 MB`），`blind-500` `+0.20pp`（`b=1/c=0`）、`dev-2000` OOF `0.00pp` 零损（`40.75%→49.60%`, `b=237/c=60`, $p=4.84\times 10^{-26}$）；交付 CI 与真模型黄金测试包，解锁 G3-3 `neural_lm.rs` |
 | `2026-11-30` | `M9 (G3-0 人工核验)` | `a37d22f` | 独立复检零泄露（`29,188` 个 6-gram 双口径命中 `0`）与注音（整体 `94.67%` / 低中风险 `99.73%`）；补 `dev-2000` 三档分层基线（纯声母 `Oracle 1.10%`）；`finalize` 默认二次反向去污染 + `REVIEW-GUIDE` 键位修正 + 单测 `20/20` |
+| `2026-11-30` | `M11 (G3 blind 封板)` | 待提交 | 人工 `123` 句 + AI 逐条判定 `2,576` 句（`DROP 625`），配额回填 `81` 条；修复 `22` 条 `EDIT` 行的 `edited_pinyin` 误填；二次去污染剔除 `1` 条；产出 `blind-2000.tsv`（`2,000` 句 / 8 域精确配额 / SHA256 `176d8dff...`），**注意为 AI 辅助非严格人工盲审** |
