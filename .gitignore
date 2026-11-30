@@ -88,6 +88,8 @@ resources/domains/*.db[A-Za-z0-9_]
 # 工具缓存
 .codegraph/
 .playwright-cli/
+__pycache__/
+*.pyc
 
 # AI 运行时数据（子代理输出等，本机生成）
 .taishen/
