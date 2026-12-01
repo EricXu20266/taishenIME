@@ -122,7 +122,7 @@ function Move-Aside-Mapped ($targetPath) {
 function Copy-From-Src ($name, $label) {
     # 词库类文件不走 $src（platform\windows\out 只放 DLL/IME）。
     # 该目录可能残留历史版本的旧词库，优先取会把残缺数据装进用户机器。
-    $isDict = $name -match '^(system_dict|domains|common|bigram)'
+    $isDict = $name -match '^(system_dict|domains|common|bigram|polyphone)'
     $candidates = @()
     if (-not $isDict) { $candidates += (Join-Path $src $name) }
     $candidates += (Join-Path $PSScriptRoot "out\$name")
@@ -192,6 +192,7 @@ foreach ($f in @("lm_cache.bin", "lm_data.bin", "lm_words.json", "lm_ours.bin", 
 }
 Write-Host "[OK] LM container + source"
 Copy-From-Src "common.db" "Common dict"
+Copy-From-Src "polyphone_misread.txt" "Polyphone misread table"
 
 # 4. Migrate / initialize user config (%APPDATA%\taishen-ime\config.ini) + readonly template
 $userCfgDir = Join-Path $env:APPDATA "taishen-ime"
@@ -242,6 +243,7 @@ if (-not $DisableAppContainerAcl) {
         'lm\lm_cache.bin', 'lm\lm_data.bin', 'lm\lm_words.json',
         'lm\lm_ours.bin', 'lm\neural_lm.bin',
         'common.db',
+        'polyphone_misread.txt',
         'bigram.db', 'bigram.db.bin',
         'context_prior.db'
     )

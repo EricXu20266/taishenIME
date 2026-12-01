@@ -142,6 +142,7 @@ foreach ($f in @("lm_cache.bin", "lm_data.bin", "lm_words.json", "lm_ours.bin", 
     }
 }
 Copy-Dict "common.db" "Common dict"
+Copy-Dict "polyphone_misread.txt" "Polyphone misread table"
 Copy-Dict "bigram.db" "Bigram table"
 # 旧 .bin 缓存必须失效：覆盖 db 不一定更新 mtime
 $bigramBinDest = Join-Path $dest "bigram.db.bin"
@@ -220,6 +221,7 @@ if (-not $DisableAppContainerAcl) {
         'lm\lm_data.bin', 'lm\lm_words.json', 'lm\lm_cache.bin',
         'lm\lm_ours.bin', 'lm\neural_lm.bin',
         'common.db',
+        'polyphone_misread.txt',
         'bigram.db', 'bigram.db.bin',
         'context_prior.db'
     )

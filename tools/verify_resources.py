@@ -80,6 +80,23 @@ def main() -> int:
             if actual_rows != expected_rows:
                 print(f"[ERROR] {relative}:{table}: manifest={expected_rows} actual={actual_rows}")
                 failed = True
+    # P2-1 多音字误读表：文本产物，不在 VERSION.json 的 dicts 清单内，
+    # 但打包必须带上（缺失时引擎静默关闭纠错通道，用户侧表现为「功能没做」）。
+    poly = root / "polyphone_misread.txt"
+    if not poly.is_file():
+        print("[ERROR] missing file: polyphone_misread.txt (P2-1 纠错通道将关闭)")
+        failed = True
+    else:
+        entries = sum(
+            1
+            for line in poly.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")
+        )
+        if entries == 0:
+            print("[ERROR] polyphone_misread.txt has no entries")
+            failed = True
+        else:
+            print(f"[OK] polyphone_misread.txt: {entries} entries")
     if failed:
         return 1
     print(f"[OK] dictionary manifest verified: {manifest.get('version', 'unknown')}")
