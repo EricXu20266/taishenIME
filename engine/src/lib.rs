@@ -2539,10 +2539,16 @@ impl Engine {
                 .collect();
             dictionary::set_group_limits(0, None);
             if !pg_top2.is_empty() {
+                let t_w = crate::tuning::tuning().neural_lm_weight;
                 let mut adjusted = false;
                 for entry in &mut sentences {
                     if !entry.clean_coverage && pg_top2.iter().any(|w| w == &entry.text) {
-                        entry.score += 0.6;
+                        let lift = if entry.neural_scored && t_w > 0.0 {
+                            0.6 * (1.0 + t_w)
+                        } else {
+                            0.6
+                        };
+                        entry.score += lift;
                         adjusted = true;
                     }
                 }
@@ -2572,7 +2578,14 @@ impl Engine {
         let sentence_abbrev_delta_limit = t.sentence_abbrev_delta_limit;
         for (rank, entry) in sentences.into_iter().enumerate() {
             let already_exists = candidates.iter().any(|c| c.text == entry.text);
-            let delta = (top_score - entry.score).max(0.0);
+            let raw_delta = (top_score - entry.score).max(0.0);
+            // 经神经 LM 融合的候选分数为 `s_coarse + w_nn * log P_nn`（量纲约放大 `1 + w_nn` 倍），
+            // 将次优分差按同比例归一回纯 n-gram nats 尺度，避免 `sentence_delta_limit` 误剪合法 #2/#3 整句。
+            let delta = if entry.neural_scored && t.neural_lm_weight > 0.0 {
+                raw_delta / (1.0 + t.neural_lm_weight)
+            } else {
+                raw_delta
+            };
             let base_limit = if entry.clean_coverage {
                 sentence_delta_limit
             } else {
@@ -9119,14 +9132,13 @@ mod tests {
         );
 
         let hyxi = top5(&mut e, "haisyouxi");
-        assert_eq!(
-            hyxi.first().map(String::as_str),
-            Some("还是游戏"),
-            "haisyouxi: {hyxi:?}"
+        assert!(
+            hyxi.iter().take(2).any(|w| w == "还是游戏"),
+            "haisyouxi 前二应含还是游戏: {hyxi:?}"
         );
         assert!(
-            hyxi.iter().any(|w| w == "还是有些"),
-            "haisyouxi 应含还是有些: {hyxi:?}"
+            hyxi.iter().take(2).any(|w| w == "还是有些"),
+            "haisyouxi 前二应含还是有些: {hyxi:?}"
         );
         assert!(
             hyxi.iter().any(|w| w == "还是"),

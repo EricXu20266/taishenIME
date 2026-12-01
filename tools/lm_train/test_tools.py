@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import build_disc_dataset
 import build_eval_sets
 import build_ngram
 import clean_corpus
@@ -23,7 +24,9 @@ import prepare_corpus
 import prepare_t0_sample
 import rerank_eval
 import score_t0
+import score_teacher_local
 import train
+import train_disc
 import vocab
 
 
@@ -1308,6 +1311,255 @@ class TestExportTsnl(unittest.TestCase):
             self.assertEqual(sg.shape, (2, 2))
             self.assertEqual(sg[0, 0], 0.0)
             self.assertLessEqual(errg["max_abs_err"], 0.5 * float(np.max(sg)) + 1e-6)
+
+
+class TestPhase2DiscAndKD(unittest.TestCase):
+    def test_classify_and_decontam_disc_dataset(self) -> None:
+        self.assertEqual(build_disc_dataset.classify_sentence_bucket("他认真地看完了方案", "c4"), "homophone_de:de_adv")
+        self.assertEqual(build_disc_dataset.classify_sentence_bucket("你今天跑得很快啊", "lccc"), "homophone_de:de_comp")
+        self.assertEqual(build_disc_dataset.classify_sentence_bucket("我们明天再去吃饭吧", "lccc"), "homophone_zai:zai_again")
+        self.assertEqual(build_disc_dataset.classify_sentence_bucket("她说今天下午有空", "lccc"), "homophone_pronoun:pron_ta_f")
+        self.assertEqual(build_disc_dataset.classify_sentence_bucket("它可以大幅提升效率", "c4"), "homophone_pronoun:pron_ta_it")
+        self.assertEqual(build_disc_dataset.classify_sentence_bucket("我们必须尽快解决", "c4"), "homophone_misc:misc")
+
+        # 校验 fail-closed 缺失评测集报错与去污染过滤
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lccc = root / "lccc.txt"
+            c4 = root / "c4.txt"
+            lccc.write_text("今天天气非常好。\n明天我们去公园散步。\n", encoding="utf-8")
+            c4.write_text("他认真地看完了报告。\n", encoding="utf-8")
+            eval_tsv = root / "eval.tsv"
+            eval_tsv.write_text("E1\tdaily\tjintian\t今天天气非常好\n", encoding="utf-8")
+            chars = sorted(set("今天天气非常好明天我们去公园散步他认真地看完了报告"))
+            v = vocab.CharVocab(list(vocab.SPECIAL_TOKENS) + chars)
+            vpath = root / "vocab.json"
+            v.save(vpath)
+            valid = frozenset(ch for ch, idx in v.char_to_id.items() if idx >= 4)
+            dec = decontaminate.Decontaminator.from_eval_files([eval_tsv], None)
+            pools, stats = build_disc_dataset.mine_corpus_candidates(
+                sources=[("lccc", lccc), ("c4", c4)],
+                valid_chars=valid,
+                decontam=dec,
+                sub_quotas=build_disc_dataset.compute_subbucket_quotas(20),
+                seed=7,
+            )
+            all_mined = [s for lst in pools.values() for s in lst]
+            self.assertNotIn("今天天气非常好", all_mined)
+            self.assertIn("明天我们去公园散步", all_mined)
+            self.assertIn("他认真地看完了报告", all_mined)
+            self.assertGreaterEqual(stats["contaminated_dropped"], 1)
+
+            with self.assertRaises(FileNotFoundError):
+                build_disc_dataset.build_dataset(
+                    lccc_path=lccc,
+                    c4_path=c4,
+                    vocab_path=vpath,
+                    dict_db_path=root / "missing.db",
+                    eval_tsvs=[root / "nonexistent_blind.tsv"],
+                    exam_tsv=None,
+                    out_tsv=root / "out.tsv",
+                    target=10,
+                )
+
+    def test_score_disc_batch_parity_and_kd_gradients(self) -> None:
+        import json
+        import torch
+
+        torch.manual_seed(17)
+        texts = ["今天天气不错", "今天天起不错", "他认真地写代码", "他认真的写代码", "我们明天再去", "我们明天在去"]
+        v = vocab.CharVocab(list(vocab.SPECIAL_TOKENS) + sorted(set("".join(texts))))
+        cfg = {"arch": "tf", "vocab_size": v.vocab_size, "d_model": 32, "num_layers": 1, "n_heads": 4, "max_len": 32, "dropout": 0.0}
+        m = models.build_model(cfg)
+        m.eval()
+
+        groups = [
+            train_disc.DiscGroup(
+                case_id="G1",
+                category="homophone_de",
+                cand_ids=[v.encode("他认真的写代码"), v.encode("他认真地写代码")],
+                coarse_scores=[-10.0, -10.4],
+                gold_idx=1,
+                teacher_scores=[-12.0, -8.5],
+            ),
+            train_disc.DiscGroup(
+                case_id="G2",
+                category="homophone_zai",
+                cand_ids=[v.encode("我们明天在去"), v.encode("我们明天再去"), v.encode("今天天气不错")],
+                coarse_scores=[-9.0, -9.3, -11.0],
+                gold_idx=1,
+                teacher_scores=[-11.0, -7.2, -9.5],
+            ),
+        ]
+
+        # 1. score_disc_batch 与 naive 逐条打分 1e-5 严格一致
+        x, y, spans = train_disc.collate_disc_batch(groups, torch.device("cpu"))
+        batch_scores = train_disc.score_disc_batch(m, x, y).detach().tolist()
+        naive_0 = rerank_eval.score_candidates_naive(m, v, ["他认真的写代码", "他认真地写代码"])
+        naive_1 = rerank_eval.score_candidates_naive(m, v, ["我们明天在去", "我们明天再去", "今天天气不错"])
+        for got, exp in zip(batch_scores[spans[0][0] : spans[0][1]], naive_0):
+            self.assertAlmostEqual(got, exp, places=5)
+        for got, exp in zip(batch_scores[spans[1][0] : spans[1][1]], naive_1):
+            self.assertAlmostEqual(got, exp, places=5)
+
+        # 2. 校验纯 §5.4、§5.5 pure_nn / fused / weak_probs 均可微且金标 margin 提升
+        m.train()
+        opt = torch.optim.AdamW(m.parameters(), lr=5e-3)
+        loss_init, _ = train_disc.compute_disc_and_kd_loss(m, groups, w_nn=1.2, device=torch.device("cpu"), kd_beta=0.0)
+        for _ in range(8):
+            opt.zero_grad()
+            loss, _ = train_disc.compute_disc_and_kd_loss(m, groups, w_nn=1.2, device=torch.device("cpu"), kd_beta=0.0)
+            loss.backward()
+            opt.step()
+        loss_after, _ = train_disc.compute_disc_and_kd_loss(m, groups, w_nn=1.2, device=torch.device("cpu"), kd_beta=0.0)
+        self.assertLess(float(loss_after.item()), float(loss_init.item()))
+
+        for mode in ("pure_nn", "fused"):
+            opt.zero_grad()
+            lkd, mkd = train_disc.compute_disc_and_kd_loss(
+                m, groups, w_nn=1.2, device=torch.device("cpu"), kd_beta=0.5, kd_temp=2.0, kd_mode=mode
+            )
+            self.assertTrue(torch.isfinite(lkd).item())
+            self.assertGreaterEqual(mkd["kd_loss"], 0.0)
+            lkd.backward()
+
+        weak_groups = [
+            train_disc.DiscGroup(
+                case_id="W1",
+                category="homophone_de",
+                cand_ids=[v.encode("他认真的写代码"), v.encode("他认真地写代码")],
+                coarse_scores=[-10.0, -10.4],
+                gold_idx=1,
+                teacher_probs=[0.15, 0.85],
+            )
+        ]
+        opt.zero_grad()
+        lw, mw = train_disc.compute_disc_and_kd_loss(
+            m, weak_groups, w_nn=1.2, device=torch.device("cpu"), kd_beta=0.5, kd_temp=2.0, kd_mode="weak_probs"
+        )
+        self.assertTrue(torch.isfinite(lw).item())
+        self.assertGreaterEqual(mw["kd_loss"], 0.0)
+        lw.backward()
+
+        # 3. 校验 score_teacher_local.score_encoded_sequences 含首 token 精确打分
+        m.eval()
+        def dummy_fwd(inp: torch.Tensor, _mask: torch.Tensor) -> torch.Tensor:
+            return m(inp)
+
+        cands = ["今天天气不错", "他认真地写代码"]
+        enc = [v.encode(c) for c in cands]
+        t_scores = score_teacher_local.score_encoded_sequences(
+            forward_logits_fn=dummy_fwd,
+            anchor_ids=[vocab.BOS_ID],
+            cand_token_lists=enc,
+            pad_token_id=vocab.PAD_ID,
+            device=torch.device("cpu"),
+        )
+        ref_scores = rerank_eval.score_candidates_naive(m, v, cands)
+        for got, exp in zip(t_scores, ref_scores):
+            self.assertAlmostEqual(got, exp, places=4)
+
+        # 4. 端到端 smoke：run_disc_training -> best.pt -> export_tsnl 兼容导出
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vpath = root / "vocab.json"
+            v.save(vpath)
+            corpus_txt = root / "corp.txt"
+            uniq_lines = [f"{texts[i % len(texts)]}{texts[(i + 1) % len(texts)]}" for i in range(40)]
+            uniq_lines += [f"{texts[i % len(texts)]}，{texts[(i + 2) % len(texts)]}" for i in range(40)]
+            corpus_txt.write_text("\n".join(uniq_lines) + "\n", encoding="utf-8")
+            dom_dir = root / "dom"
+            prepare_corpus.prepare_corpus(
+                vocab=v,
+                corpus_inputs=[corpus_txt],
+                out_dir=dom_dir,
+                val_ratio=0.2,
+                use_decontam=False,
+            )
+            init_ckpt = root / "init.pt"
+            train.save_checkpoint(
+                path=init_ckpt,
+                model=m,
+                config=cfg,
+                train_args={"stage": "pretrain"},
+                git_commit="test",
+                seed=1,
+                vocab_sha256=v.vocab_sha256,
+                corpus_manifest_sha256="dummy",
+                decontamination={},
+                tokens_seen=1000,
+                step=10,
+                val_loss=2.0,
+                val_ppl=7.3,
+                eval_metrics={},
+            )
+            pool_path = root / "pool.jsonl"
+            pool_rows = [
+                {"id": "P1", "cat": "homophone_de", "py": "tarenzhendexiedaima", "gold_idx": 1, "cands": [["他认真的写代码", -10.0], ["他认真地写代码", -10.4]]},
+                {"id": "P2", "cat": "homophone_zai", "py": "womenmingtianzaiqu", "gold_idx": 1, "cands": [["我们明天在去", -9.0], ["我们明天再去", -9.3]]},
+            ]
+            pool_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in pool_rows) + "\n", encoding="utf-8")
+            eval_nb = root / "dev" / "blind_nbest.jsonl"
+            eval_nb.parent.mkdir(parents=True, exist_ok=True)
+            nb_rows = [
+                {"case_id": "D1", "category": "homophone_de", "pinyin": "tarenzhendexiedaima", "expected": "他认真地写代码", "candidates": [{"rank": 1, "text": "他认真的写代码", "score": -10.0}, {"rank": 2, "text": "他认真地写代码", "score": -10.4}]},
+                {"case_id": "D2", "category": "homophone_zai", "pinyin": "womenmingtianzaiqu", "expected": "我们明天再去", "candidates": [{"rank": 1, "text": "我们明天在去", "score": -9.0}, {"rank": 2, "text": "我们明天再去", "score": -9.3}]},
+            ]
+            eval_nb.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in nb_rows) + "\n", encoding="utf-8")
+
+            out_dir = root / "run_p2"
+            pargs = train_disc.build_arg_parser().parse_args(
+                [
+                    "--init-ckpt", str(init_ckpt),
+                    "--disc-pool", str(pool_path),
+                    "--domain-dirs", f"dom={dom_dir}",
+                    "--domain-weights", "dom=1.0",
+                    "--vocab", str(vpath),
+                    "--out-dir", str(out_dir),
+                    "--eval-nbest", str(eval_nb),
+                    "--max-steps", "3",
+                    "--group-batch-size", "2",
+                    "--ce-batch-size", "4",
+                    "--ce-seq-len", "16",
+                    "--grad-accum", "1",
+                    "--lr", "1e-3",
+                    "--device", "cpu",
+                    "--amp", "none",
+                ]
+            )
+            summary = train_disc.run_disc_training(pargs)
+            self.assertTrue((out_dir / "best.pt").is_file())
+            self.assertTrue((out_dir / "last.pt").is_file())
+            self.assertTrue((out_dir / "summary.json").is_file())
+            self.assertIsNotNone(summary["best"])
+
+            # 导出 TSNL0001 容器零报错
+            tsnl_out = root / "p2.bin"
+            best_ckpt = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
+            export_tsnl.export_tsnl(
+                ckpt=best_ckpt,
+                vocab=v,
+                out_path=tsnl_out,
+                quant_mode="hybrid",
+            )
+            self.assertTrue(tsnl_out.is_file())
+
+            # 校验二期 GPU 训练套件打包与 SHA256 自检
+            kit_dir = root / "p2_kit"
+            man = pack_train_kit.pack_kit(
+                out_dir=kit_dir,
+                vocab_path=vpath,
+                domain_dirs={"dom": dom_dir},
+                nbest_files={"dev": eval_nb},
+                init_ckpt=init_ckpt,
+                disc_pool=pool_path,
+                arcname="p2_train_kit",
+            )
+            self.assertEqual(man["schema_version"], 2)
+            self.assertTrue(man["has_init_ckpt"])
+            self.assertTrue(man["has_disc_pool"])
+            ver = pack_train_kit.verify_kit(kit_dir)
+            self.assertTrue(ver["ok"])
 
 
 if __name__ == "__main__":

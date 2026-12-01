@@ -59,13 +59,13 @@ pub struct Tuning {
     /// 整句候选的 LM 分下限（v2）：`sentence_score <= floor` 的整句判为低质，
     /// 在严格模式下压掉。默认 -20.0（正确整句约 -14~-16，垃圾整句约 -26 以下）。
     pub sentence_lm_floor: f64,
-    /// 字级神经 LM 整句重排权重（v3，默认 0.0 关闭；`dev-2000` 标定最优 1.2，范围 0.0..=10.0）。
+    /// 字级神经 LM 整句重排权重（v3，G6 默认 1.2 开启；置 0.0 或 `TS_NEURAL_LM_OFF=1` 一键回退，范围 0.0..=10.0）。
     pub neural_lm_weight: f64,
     /// 字级神经 LM 参与精排的粗排 Top-N 候选上限（v3，默认 16，范围 1..=64）。
     pub neural_rerank_top_n: usize,
     /// 开启字级神经 LM 重排时的内部束宽（v3，默认 12，范围 4..=64；`TS_BEAM_WIDTH` 环境变量仍优先）。
     pub neural_beam_width: usize,
-    /// 经神经 LM 重排后的整句严格模式每字分下限（v3，默认 -12.5，范围 -60.0..=0.0）。
+    /// 经神经 LM 重排后的整句严格模式每字分下限（v3，默认 -13.1，范围 -60.0..=0.0）。
     /// 未经神经 LM 打分的 2 音节整句与熔断回退整句仍使用 `sentence_lm_floor`（-6.5），避免两套量纲混用。
     pub neural_sentence_lm_floor: f64,
 }
@@ -96,10 +96,10 @@ impl Default for Tuning {
             // 待词表扩张完成后可回调 0 或 1。
             english_prefix_demote_oov: 2,
             sentence_lm_floor: -6.5,
-            neural_lm_weight: 0.0,
+            neural_lm_weight: 1.2,
             neural_rerank_top_n: 16,
             neural_beam_width: 12,
-            neural_sentence_lm_floor: -12.5,
+            neural_sentence_lm_floor: -13.1,
         }
     }
 }
@@ -280,7 +280,7 @@ const FIELDS: &[FieldSpec] = &[
         min_schema: 3,
         min: 0.0,
         max: 10.0,
-        default: 0.0,
+        default: 1.2,
     },
     FieldSpec {
         key: "neural_rerank_top_n",
@@ -304,7 +304,7 @@ const FIELDS: &[FieldSpec] = &[
         min_schema: 3,
         min: -60.0,
         max: 0.0,
-        default: -12.5,
+        default: -13.1,
     },
 ];
 
@@ -579,28 +579,31 @@ mod tests {
     #[test]
     fn parse_v3_neural_fields_and_v2_compat() {
         let def = Tuning::default();
-        assert_eq!(def.neural_lm_weight, 0.0);
+        assert!((def.neural_lm_weight - 1.2).abs() < 1e-12);
         assert_eq!(def.neural_rerank_top_n, 16);
         assert_eq!(def.neural_beam_width, 12);
-        assert_eq!(def.neural_sentence_lm_floor, -12.5);
+        assert_eq!(def.neural_sentence_lm_floor, -13.1);
 
-        // schema_version=3 正常解析且无告警
+        // schema_version=3 正常解析（含 0.0 一键回退关闭）且无告警
         let (t3, w3) = Tuning::parse(
-            r#"{"schema_version":3,"neural_lm_weight":1.2,"neural_rerank_top_n":20,"neural_beam_width":24,"neural_sentence_lm_floor":-13.0}"#,
+            r#"{"schema_version":3,"neural_lm_weight":0.0,"neural_rerank_top_n":20,"neural_beam_width":24,"neural_sentence_lm_floor":-13.0}"#,
         );
         assert!(w3.is_empty(), "v3 合法配置不应告警: {w3:?}");
-        assert!((t3.neural_lm_weight - 1.2).abs() < 1e-12);
+        assert_eq!(t3.neural_lm_weight, 0.0);
         assert_eq!(t3.neural_rerank_top_n, 20);
         assert_eq!(t3.neural_beam_width, 24);
         assert!((t3.neural_sentence_lm_floor - (-13.0)).abs() < 1e-12);
 
-        // schema_version=2 保持向后兼容，无告警且不启用 v3 字段
+        // schema_version=2 保持向后兼容，无告警且不覆盖 v3 字段
         let (t2, w2) = Tuning::parse(
-            r#"{"schema_version":2,"english_prefix_demote_oov":0,"neural_lm_weight":1.2}"#,
+            r#"{"schema_version":2,"english_prefix_demote_oov":0,"neural_lm_weight":0.0}"#,
         );
         assert!(w2.is_empty(), "v2 合法配置不应告警: {w2:?}");
         assert_eq!(t2.english_prefix_demote_oov, 0);
-        assert_eq!(t2.neural_lm_weight, 0.0, "v2 不应启用 v3 字段");
+        assert!(
+            (t2.neural_lm_weight - 1.2).abs() < 1e-12,
+            "v2 不应覆盖 v3 默认字段"
+        );
 
         // 越界钳制与告警
         let (tc, wc) = Tuning::parse(

@@ -16,6 +16,7 @@ import decontaminate
 
 
 SCRIPT_FILES = (
+    "build_disc_dataset.py",
     "build_eval_sets.py",
     "build_ngram.py",
     "clean_corpus.py",
@@ -30,9 +31,12 @@ SCRIPT_FILES = (
     "rerank_eval.py",
     "run_eval.py",
     "run_g2r_gpu.sh",
+    "run_p2_gpu.sh",
     "score_t0.py",
+    "score_teacher_local.py",
     "test_tools.py",
     "train.py",
+    "train_disc.py",
     "vocab.py",
 )
 
@@ -71,6 +75,10 @@ def pack_kit(
     t0_report: Path | None = None,
     scripts_dir: Path | None = None,
     archive_path: Path | None = None,
+    init_ckpt: Path | None = None,
+    disc_pool: Path | None = None,
+    teacher_scores: Path | None = None,
+    arcname: str = "g2r_train_kit",
 ) -> dict[str, Any]:
     """构建自包含训练机就绪目录，并生成 kit_manifest.json 供训练机端校验。"""
     s_dir = scripts_dir or Path(__file__).resolve().parent
@@ -98,14 +106,23 @@ def pack_kit(
         _copy_with_record(t0_perm_map, out_dir, "eval/t0_probe/perm_map.json", records)
     if t0_report is not None and t0_report.is_file():
         _copy_with_record(t0_report, out_dir, "eval/t0_probe/t0_report_150.json", records)
+    if init_ckpt is not None:
+        _copy_with_record(init_ckpt, out_dir, "init/best.pt", records)
+    if disc_pool is not None:
+        _copy_with_record(disc_pool, out_dir, "data/disc/disc_train_pool.jsonl", records)
+    if teacher_scores is not None:
+        _copy_with_record(teacher_scores, out_dir, "data/disc/teacher_scores.jsonl", records)
 
     total_bytes = sum(int(r["bytes"]) for r in records)
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2 if (init_ckpt or disc_pool or teacher_scores) else 1,
         "file_count": len(records),
         "total_bytes": total_bytes,
         "domains": sorted(domain_dirs.keys()),
         "eval_pools": sorted(nbest_files.keys()),
+        "has_init_ckpt": init_ckpt is not None,
+        "has_disc_pool": disc_pool is not None,
+        "has_teacher_scores": teacher_scores is not None,
         "files": records,
     }
     manifest_path = out_dir / "kit_manifest.json"
@@ -115,7 +132,7 @@ def pack_kit(
         archive_path.parent.mkdir(parents=True, exist_ok=True)
         mode = "w:gz" if archive_path.name.endswith((".tar.gz", ".tgz")) else "w"
         with tarfile.open(archive_path, mode) as tf:
-            tf.add(out_dir, arcname="g2r_train_kit")
+            tf.add(out_dir, arcname=arcname)
 
     return manifest
 
@@ -166,6 +183,10 @@ def main() -> int:
     p_pack.add_argument("--nbests", nargs="+", required=True, help="NAME=PATH 列表")
     p_pack.add_argument("--t0-perm-map", type=Path, default=None)
     p_pack.add_argument("--t0-report", type=Path, default=None)
+    p_pack.add_argument("--init-ckpt", type=Path, default=None, help="二期热启动预训练 checkpoint（如 E5 best.pt）")
+    p_pack.add_argument("--disc-pool", type=Path, default=None, help="二期 Rust dump_disc_pool 难负例 JSONL")
+    p_pack.add_argument("--teacher-scores", type=Path, default=None, help="可选二期 §5.5 老师软标签 JSONL")
+    p_pack.add_argument("--arcname", type=str, default="g2r_train_kit", help="归档顶层目录名")
     p_pack.add_argument("--archive", type=Path, default=None, help="可选输出 .tar 或 .tar.gz 路径")
 
     p_ver = sub.add_parser("verify", help="校验套件完整性")
@@ -181,6 +202,10 @@ def main() -> int:
             t0_perm_map=args.t0_perm_map,
             t0_report=args.t0_report,
             archive_path=args.archive,
+            init_ckpt=args.init_ckpt,
+            disc_pool=args.disc_pool,
+            teacher_scores=args.teacher_scores,
+            arcname=args.arcname,
         )
         print(
             f"[pack] 完成: {manifest['file_count']} 个文件, "
