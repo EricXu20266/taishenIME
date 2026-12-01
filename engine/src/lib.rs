@@ -128,6 +128,8 @@ pub mod reason {
     pub const PREFIX_EXT: u32 = 1 << 15;
     pub const STITCHED: u32 = 1 << 16;
     pub const PREFIX_CHAR: u32 = 1 << 17;
+    /// P2-1 多音字误读纠错通道（来自 `polyphone_misread.txt` 独立小索引）
+    pub const POLYPHONE: u32 = 1 << 18;
 }
 
 /// 候选元数据快照（与 `all_candidates` / `candidate_src` 同步发布，供探针与协议使用）。
@@ -307,6 +309,9 @@ pub fn format_reasons(reasons: u32) -> String {
     }
     if reasons & reason::PREFIX_CHAR != 0 {
         tags.push("prefix_char");
+    }
+    if reasons & reason::POLYPHONE != 0 {
+        tags.push("polyphone");
     }
     tags.join(",")
 }
@@ -664,6 +669,8 @@ pub struct Engine {
     /// 前缀补全开关（V0.6.x）：输入停在完整音节边界时，补「只差一个音节」的高频词。
     /// 关闭后不再产生 Completion 来源候选，单字不会被子全词挤占。
     completion_enabled: bool,
+    /// P2-1 多音字误读纠错开关（默认开；关闭后或 `correction_enabled=false` 时 100% 不触发）
+    polyphone_correction_enabled: bool,
     /// 上下文搭配表：前词 → [(后词, 权重)]。权重即候选前移位数，
     /// 来源为外部搭配表或用户上屏共现次数；内置精选表在排序时合并进来。
     context_map: std::collections::HashMap<String, Vec<(String, u32)>>,
@@ -927,6 +934,7 @@ impl Engine {
             last_committed: String::new(),
             context_enabled: true,
             completion_enabled: true, // V0.6.x：默认开，保持既有行为；config completion=0 可关闭
+            polyphone_correction_enabled: true,
             context_map: std::collections::HashMap::new(),
             context_prior: std::collections::HashMap::new(),
             compose_active: false,
@@ -2307,6 +2315,16 @@ impl Engine {
         self.completion_enabled
     }
 
+    /// 设置 P2-1 多音字误读纠错开关：关闭时行为与未启用该通道 100% 一致。
+    pub fn set_polyphone_correction_enabled(&mut self, enabled: bool) {
+        self.polyphone_correction_enabled = enabled;
+    }
+
+    /// 查询 P2-1 多音字误读纠错开关。
+    pub fn polyphone_correction_enabled(&self) -> bool {
+        self.polyphone_correction_enabled
+    }
+
     /// 加载外部上下文搭配表：entries: (前词, [后词])，覆盖内置同前词条目。
     pub fn load_contexts(&mut self, entries: Vec<(String, Vec<String>)>) {
         self.context_map.clear();
@@ -2571,6 +2589,8 @@ impl Engine {
             .fold(f64::NEG_INFINITY, f64::max);
         let top_seg_mask = sentences.first().map(|e| e.seg_mask).unwrap_or(0);
         let top_seg_count = sentences.first().map(|e| e.segment_count).unwrap_or(0);
+        let top_clean_coverage = sentences.first().map(|e| e.clean_coverage).unwrap_or(false);
+        let top_abbrev_edges = sentences.first().map(|e| e.abbrev_edge_count).unwrap_or(0);
         let mut kept: Vec<(crate::sentence::SentenceEntry, bool)> = Vec::new();
         let mut exact_extra_count = 0usize;
         let t = crate::tuning::tuning();
@@ -2625,10 +2645,13 @@ impl Engine {
                 }
             } else {
                 // M2：3+ 音节 OOV 整句最多 3 条；首位必留，#2~#3 按分差严格剪枝；
-                // 对 #2 等段数异边界结构歧义（如 他|回来 vs 他会|来）放宽至 SENTENCE_ALT_SPLIT_DELTA_LIMIT。
+                // 对 #2 等段数异边界结构歧义（如 他|回来 vs 他会|来）放宽至 SENTENCE_ALT_SPLIT_DELTA_LIMIT，
+                // 但要求覆盖类型一致且混拼词边数不多于首选（辅修 C：防止混拼更宽松的路径挤进 #2）。
                 let alt_split_ok = rank == 1
                     && entry.seg_mask != top_seg_mask
                     && entry.segment_count <= top_seg_count
+                    && entry.clean_coverage == top_clean_coverage
+                    && entry.abbrev_edge_count <= top_abbrev_edges
                     && delta <= SENTENCE_ALT_SPLIT_DELTA_LIMIT;
                 if rank >= 1 && delta > base_limit && !alt_split_ok {
                     continue;
@@ -2645,13 +2668,19 @@ impl Engine {
             let text = entry.text;
             if let Some(position) = candidates.iter().position(|c| c.text == text) {
                 let mut existing = candidates.remove(position);
-                if existing.source == Source::Combo && (existing.reasons & reason::STITCHED != 0) {
+                let upgrade_existing = (existing.source == Source::Combo
+                    && (existing.reasons & reason::STITCHED != 0))
+                    || (entry.clean_coverage
+                        && matches!(existing.source, Source::Correction | Source::Fuzzy));
+                if upgrade_existing {
                     existing.source = Source::Sentence;
                     existing.segment_count = entry.segment_count;
                     existing.clean_coverage = entry.clean_coverage;
                     existing.sentence_score = Some(entry.score);
                     existing.sentence_neural_scored = entry.neural_scored;
                     existing.is_secondary_sentence = secondary;
+                    existing.is_variant_prefix = false;
+                    existing.is_exact_deletion = false;
                 }
                 existing.strong_two_char |= entry.strong_bigram;
                 candidates.insert(0, existing);
@@ -3495,7 +3524,7 @@ impl Engine {
         // 身份被抹平了——只能按字数猜，于是 `lian` 的 32 个单字把「联系」压到
         // 第 33 位。这里只补身份，位置由 apply_completion_boost 负责；
         // completion_order 是词库给出的补全优先级（词频降序），插位时按它重排。
-        const COMPLETION_TAKE: usize = 5;
+        const COMPLETION_TAKE: usize = 2;
         let completion_entries: Vec<dictionary::WordEntry> =
             if in_compose || exact_saturated || !self.completion_enabled {
                 // 增量组词态不补全超出剩余音节的长词；输入串本身已命中词或关闭补全亦跳过
@@ -3885,6 +3914,37 @@ impl Engine {
                 }
             }
         }
+        // P2-1 多音字误读纠错通道（有界生成 + 保护层）：
+        // 仅在启用纠错且完整拼音输入下查 `polyphone_misread.txt` 独立小索引（精确键、硬上限 2 条）；
+        // 归入 Source::Correction + reason::POLYPHONE，不进精确层、不占首屏（原输入有可信候选时压入第二屏起），
+        // 选中时不以误读键写 user_dict。
+        const POLYPHONE_HARD_CAP: usize = 2;
+        if self.correction_enabled
+            && self.polyphone_correction_enabled
+            && is_full_pinyin
+            && !suppress_pinyin_correction
+            && !in_compose
+            && !has_delims
+        {
+            let mut added_poly = 0usize;
+            for (word, correct_py) in
+                dictionary::lookup_polyphone_misread(&norm_str, POLYPHONE_HARD_CAP * 2)
+            {
+                if added_poly >= POLYPHONE_HARD_CAP {
+                    break;
+                }
+                if cand_seen.insert(word.clone()) {
+                    let (py_opt, py_len) = match correct_py {
+                        Some(ref cp) => (Some(std::sync::Arc::<str>::from(cp.as_str())), cp.len()),
+                        None => (None, 0),
+                    };
+                    let cand = Candidate::with_reason(word, Source::Correction, reason::POLYPHONE)
+                        .with_pinyin(py_opt, py_len);
+                    candidates.push(cand);
+                    added_poly += 1;
+                }
+            }
+        }
         // query_combo 已退役（2026-11-27 A/B 实测）：
         // 44 输入 × 3 屏 + 组词态对照显示，它的独占可见贡献只有 29 条噪声候选
         // （depl→得票率/德佩罗/得普利麻、wert→维尔特等人名、json→解送/夹送、heshenm→和圣玛、
@@ -4064,6 +4124,7 @@ impl Engine {
         if is_full_pinyin && candidates.iter().any(|c| c.strong_two_char) {
             candidates.retain(|c| {
                 c.source != Source::Correction
+                    || (c.reasons & reason::POLYPHONE != 0)
                     || dictionary::is_user_word(&c.text)
                     || (c.is_variant_prefix && dictionary::is_common_word(&c.text))
             });
@@ -4429,10 +4490,115 @@ impl Engine {
                 let first_char = candidates.remove(pos);
                 candidates.insert(0, first_char);
             }
-        } else if has_credible_chinese || reposition_english_after_cn {
-            Self::reposition_promoted_english(&mut candidates);
+        } else {
+            Self::apply_first_page_protections(&mut candidates, self.page_size, exact_has_credible);
+            if has_credible_chinese || reposition_english_after_cn {
+                Self::reposition_promoted_english(&mut candidates);
+            }
         }
         self.publish_candidates(candidates);
+    }
+
+    /// P1-1 + P2-1 统一首屏保护层（单遍扫描，零互相覆盖）：
+    /// 1. 补全/前缀扩展不占第 1 位（除非无任何其他非降权、非误读多字中文候选）；
+    /// 2. 首屏（第 1 页）内补全/前缀扩展至多保留 1 条，超出条次顺延至第 2 页起；
+    /// 3. 原输入存在可信候选（`exact_has_credible`）时，P2-1 多音字误读纠错（`reason::POLYPHONE`）
+    ///    绝不进入首屏，统一置于第 2 页起始位置（保证第二屏内可达且零首屏竞争）；
+    /// 4. 绝不把降权词拉进首屏，也不丢弃任何候选。
+    fn apply_first_page_protections(
+        candidates: &mut Vec<Candidate>,
+        page_size: usize,
+        exact_has_credible: bool,
+    ) {
+        if candidates.len() <= 1 || page_size == 0 {
+            return;
+        }
+        let is_completion_like = |c: &Candidate| -> bool {
+            c.source == Source::Completion
+                || (!exact_has_credible
+                    && c.source == Source::Dictionary
+                    && (c.reasons & reason::PREFIX_EXT != 0)
+                    && c.attest
+                        .is_some_and(|a| a.match_level == ranking::Match::Extension))
+        };
+        let is_polyphone = |c: &Candidate| (c.reasons & reason::POLYPHONE) != 0;
+        // 首屏锚点：除多音字纠错外，已存在任何中文候选（单字或多字，含补全）。
+        // 文档 P2-1 保护层是硬约束——纠错不得挤掉正常输入的首屏位置，
+        // 不能只依赖 exact_has_credible（低频精确词如 diao'jiao 调角 401 会判定为不可信）。
+        let has_cn_anchor = candidates
+            .iter()
+            .any(|c| !is_polyphone(c) && c.text.chars().any(is_hanzi));
+        let poly_blocked = exact_has_credible || has_cn_anchor;
+
+        // 规则 1：若首位是补全且后方存在非补全、非误读、非英文、非降权的多字中文候选，让出首位
+        if is_completion_like(&candidates[0])
+            && let Some(pos) = candidates.iter().enumerate().skip(1).find_map(|(i, c)| {
+                let not_demoted = !c.attest.is_some_and(|a| a.demoted);
+                let multi_hanzi = c.text.chars().filter(|ch| is_hanzi(*ch)).count() >= 2;
+                (!is_completion_like(c)
+                    && !(poly_blocked && is_polyphone(c))
+                    && c.source != Source::English
+                    && not_demoted
+                    && multi_hanzi)
+                    .then_some(i)
+            })
+        {
+            let promoted = candidates.remove(pos);
+            candidates.insert(0, promoted);
+        }
+
+        // 规则 2 + 3：单遍排布首屏（补全 ≤ 1，首屏已有中文锚点时多音字误读 = 0，
+        // 且绝不因顺延补全而把低权重 Correction/Fuzzy 反拉进首屏，如 houxuan 不得把「勾选」拉进前 3）
+        let mut head: Vec<Candidate> = Vec::with_capacity(page_size.min(candidates.len()));
+        let mut poly_deferred: Vec<Candidate> = Vec::new();
+        let mut comp_deferred: Vec<Candidate> = Vec::new();
+        let mut variant_deferred: Vec<Candidate> = Vec::new();
+        let mut tail: Vec<Candidate> = Vec::new();
+        let mut page1_comp = 0usize;
+        let mut hit_demoted = false;
+        for c in candidates.drain(..) {
+            if poly_blocked && is_polyphone(&c) {
+                poly_deferred.push(c);
+                continue;
+            }
+            if head.len() < page_size && !hit_demoted {
+                if c.attest.is_some_and(|a| a.demoted) {
+                    hit_demoted = true;
+                    tail.push(c);
+                } else if is_completion_like(&c) {
+                    if page1_comp < 1 {
+                        page1_comp += 1;
+                        head.push(c);
+                    } else {
+                        comp_deferred.push(c);
+                    }
+                } else if exact_has_credible
+                    && !comp_deferred.is_empty()
+                    && (matches!(c.source, Source::Correction | Source::Fuzzy)
+                        || (c.source == Source::English && !c.explicit_promoted))
+                {
+                    variant_deferred.push(c);
+                } else {
+                    head.push(c);
+                }
+            } else {
+                tail.push(c);
+            }
+        }
+        candidates.extend(head);
+        candidates.extend(comp_deferred);
+        candidates.extend(variant_deferred);
+        candidates.extend(tail);
+        // 多音字纠错固定排在首屏之后（第 2 页起始位）；候选不足一页时落末尾，
+        // 避免「head 未填满时紧跟其后又被视为首屏」的边界漏洞。
+        if !poly_deferred.is_empty() {
+            let at = if candidates.len() >= page_size {
+                page_size
+            } else {
+                candidates.len()
+            };
+            candidates.splice(at..at, poly_deferred);
+        }
     }
 
     /// 2026-11-26（Eric）：英文留在首屏，但不占前两位。
@@ -4789,8 +4955,14 @@ impl Engine {
                 } else {
                     0
                 }
-            } else if match_level == ranking::Match::Inferred && effective_clean_sent {
+            } else if c.source == Source::Completion
+                && match_level == ranking::Match::Extension
+                && !has_exact_word
+                && effective_clean_sent
+            {
                 2
+            } else if match_level == ranking::Match::Inferred && effective_clean_sent {
+                3
             } else {
                 let match_in = ranking::MatchInput {
                     source: c.source,
@@ -5080,6 +5252,7 @@ impl Engine {
                 has_exact_word,
                 has_clean_sentence: effective_clean_sent,
                 has_credible_shape: false,
+                is_polyphone: (c.reasons & reason::POLYPHONE) != 0,
             });
         }
         if has_credible_shape {
@@ -9454,5 +9627,99 @@ mod tests {
         assert!(!engine.candidate_consumes_full_input(3));
         assert!(engine.candidate_meta_global(4).is_none());
         assert!(!engine.candidate_consumes_full_input(4));
+    }
+
+    #[test]
+    fn test_first_page_protections_cap_completions_and_defer_polyphone() {
+        let make_cand = |text: &str, src: Source, reasons: u32, ml: ranking::Match| {
+            let mut c = Candidate::with_reason(text.to_string(), src, reasons);
+            c.attest = Some(ranking::Attestation {
+                match_level: ml,
+                is_completion: src == Source::Completion,
+                is_polyphone: (reasons & reason::POLYPHONE) != 0,
+                ..Default::default()
+            });
+            c
+        };
+        let mut cands = vec![
+            make_cand("都悔青", Source::Completion, reason::COMPLETION, ranking::Match::Extension),
+            make_cand("都会区", Source::Completion, reason::COMPLETION, ranking::Match::Extension),
+            make_cand("都会", Source::Sentence, 0, ranking::Match::Exact),
+            make_cand("调教", Source::Correction, reason::POLYPHONE, ranking::Match::Inferred),
+            make_cand("都", Source::Dictionary, reason::PREFIX_CHAR, ranking::Match::Truncation),
+            make_cand("斗", Source::Dictionary, reason::PREFIX_CHAR, ranking::Match::Truncation),
+            make_cand("豆", Source::Dictionary, reason::PREFIX_CHAR, ranking::Match::Truncation),
+        ];
+        Engine::apply_first_page_protections(&mut cands, 5, true);
+        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+        // 规则 1：多字非补全「都会」应夺回第 1 位，补全不占第 1 位
+        assert_eq!(texts[0], "都会", "{texts:?}");
+        // 规则 2：首屏（前 5 位）补全至多 1 条（都悔青），都会区退到第 2 页
+        let p1_comps = cands[..5]
+            .iter()
+            .filter(|c| c.source == Source::Completion)
+            .count();
+        assert_eq!(p1_comps, 1, "{texts:?}");
+        // 规则 3：exact_has_credible=true 时，多音字误读「调教」不进首屏，位于第 2 页首
+        assert!(!texts[..5].contains(&"调教"), "{texts:?}");
+        assert_eq!(texts[5], "调教", "{texts:?}");
+    }
+
+    #[test]
+    fn test_polyphone_misread_protection_and_no_misread_learning() {
+        dictionary::load_polyphone_misread_str(
+            "# comment\n调教\tdiao'jiao\ttiao'jiao\n测试误读\tce'shi'wu\n",
+        );
+        assert_eq!(
+            dictionary::lookup_polyphone_misread("diaojiao", 2),
+            vec![("调教".to_string(), Some("tiaojiao".to_string()))]
+        );
+        // 精确键查询，不参与前缀扩展
+        assert!(dictionary::lookup_polyphone_misread("diaojia", 2).is_empty());
+
+        let mut e = Engine::new();
+        e.set_candidate_limit(5);
+        for ch in "diaojiao".chars() {
+            e.process_key(ch);
+        }
+        // 关闭开关时行为与未启用 100% 一致（不含「调教」）
+        e.set_polyphone_correction_enabled(false);
+        e.reset();
+        for ch in "diaojiao".chars() {
+            e.process_key(ch);
+        }
+        assert!(
+            !e.all_candidates.iter().any(|w| w == "调教"),
+            "关闭多音字误读纠错开关后不得产出「调教」: {:?}",
+            e.all_candidates
+        );
+        // 开启后「调教」进入候选（携带 POLYPHONE 理由），选中后不得把 diaojiao->调教 写入用户词库
+        e.set_polyphone_correction_enabled(true);
+        e.reset();
+        for ch in "diaojiao".chars() {
+            e.process_key(ch);
+        }
+        let pos = e.all_candidates.iter().position(|w| w == "调教");
+        assert!(pos.is_some(), "开启后应产出「调教」: {:?}", e.all_candidates);
+        let idx = pos.unwrap();
+        assert_eq!(e.candidate_src[idx], Source::Correction);
+        assert_ne!(e.candidate_meta[idx].reasons & reason::POLYPHONE, 0);
+        // 翻页选中并校验未以误读键写 user_dict
+        while e.page * e.page_size + e.page_size <= idx {
+            e.page(1);
+        }
+        let page_idx = idx - e.page * e.page_size;
+        let chosen = e.select_candidate(page_idx);
+        assert_eq!(chosen.as_deref(), Some("调教"));
+        assert!(
+            !dictionary::is_user_word("调教")
+                && !dictionary::query_with_split("diaojiao")
+                    .0
+                    .iter()
+                    .any(|w| w == "调教"),
+            "多音字误读纠错选中后不得建立 diaojiao->调教 用户映射"
+        );
+        // 清理全局测试条目，避免污染后续单测
+        dictionary::set_polyphone_misread_entries(Vec::new());
     }
 }

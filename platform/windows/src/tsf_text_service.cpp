@@ -454,6 +454,8 @@ STDMETHODIMP CTextService::Deactivate()
     m_inputScopeAscii = false;
     m_lastInputScopeContext = nullptr;
     m_hasLastCaretRect = false;
+    m_lastCaretIsFallback = false;
+    m_hasPendingShow = false;
     ++m_caretSeq;
     HideCandidateUi();
     m_renderClient.Disconnect();
@@ -500,12 +502,20 @@ void CTextService::ApplyConfig(const taishen::ImeConfig& cfg,
         m_remoteState.traditional = cfg.traditional_enabled;
     }
     m_remoteState.pageSize = (std::max)(1, cfg.candidate_count);
-    taishen::AppStateApplyRemote(cfg, m_remoteState.asciiMode);
+    if (IsThreadHoldingFocus()) {
+        taishen::AppStateApplyRemote(cfg, m_remoteState.asciiMode);
+    }
     if (IsSecureMode()) {
         m_remoteState.asciiMode = true;
     }
+    // P0-2 D3：配置热加载对非焦点实例只更新内存状态，推迟到下次获焦时再写 compartment
     if (m_fActive) {
-        SyncCompartmentsFromState();
+        if (IsThreadHoldingFocus()) {
+            m_pendingCompartmentSync = false;
+            SyncCompartmentsFromState("ApplyConfig");
+        } else {
+            m_pendingCompartmentSync = true;
+        }
     }
 
     taishen::DebugLog("ApplyConfig: 配置已应用");

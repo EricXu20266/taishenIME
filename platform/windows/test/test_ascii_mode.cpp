@@ -631,8 +631,8 @@ int wmain(int argc, wchar_t** argv)
         taishen::UpdateDigitFollowOnPassthrough(0, 0, false, false, false);
         taishen::UpdateDigitFollowOnPassthrough(0xFF, 0xFF, false, false, false);
         if (!taishen::g_lastCommitEndsWithDigit ||
-            !taishen::IsDigitFollowPunctKey(VK_OEM_1, true)) {
-            printf("STEP15 FAIL: modifier/synthetic vk cleared state or ':' not matched\n");
+            !taishen::IsDigitFollowPunctKey(VK_OEM_PERIOD, false)) {
+            printf("STEP15 FAIL: modifier/synthetic vk cleared state or '.' not matched\n");
             return 1;
         }
         // 连续输入 1.23.6. 6.2：每个数字后的点必须严格输出半角 '.'
@@ -678,21 +678,6 @@ int wmain(int argc, wchar_t** argv)
                 return 1;
             }
         }
-        // 14:30 半角冒号 & 1,000 半角逗号
-        {
-            taishen::UpdateDigitFollowOnPassthrough('4', '4', false, false, false);
-            std::wstring cColon;
-            if (!pressDotCommaColon(VK_OEM_1, true, cColon) || cColon != L":") {
-                printf("STEP15 FAIL: colon after digit expected ':', got %ls\n", cColon.c_str());
-                return 1;
-            }
-            taishen::UpdateDigitFollowOnPassthrough('1', '1', false, false, false);
-            std::wstring cComma;
-            if (!pressDotCommaColon(VK_OEM_COMMA, false, cComma) || cComma != L",") {
-                printf("STEP15 FAIL: comma after digit expected ',', got %ls\n", cComma.c_str());
-                return 1;
-            }
-        }
         // 1ni.：数字后先输入拼音选字，末尾句号恢复全角 '。'
         {
             taishen::UpdateDigitFollowOnPassthrough('1', '1', false, false, false);
@@ -707,13 +692,14 @@ int wmain(int argc, wchar_t** argv)
             }
             engine_reset();
         }
-        // DigitFollowHalfWidthPunct 单一真源映射校验
+        // DigitFollowHalfWidthPunct 单一真源映射校验（P1-2：仅主/小键盘小数点保半角）
         const char* pDot = taishen::DigitFollowHalfWidthPunct(VK_OEM_PERIOD, false);
+        const char* pDec = taishen::DigitFollowHalfWidthPunct(VK_DECIMAL, false);
         const char* pComma = taishen::DigitFollowHalfWidthPunct(VK_OEM_COMMA, false);
         const char* pColon = taishen::DigitFollowHalfWidthPunct(VK_OEM_1, true);
         if (pDot == nullptr || std::string(pDot) != "." ||
-            pComma == nullptr || std::string(pComma) != "," ||
-            pColon == nullptr || std::string(pColon) != ":" ||
+            pDec == nullptr || std::string(pDec) != "." ||
+            pComma != nullptr || pColon != nullptr ||
             taishen::DigitFollowHalfWidthPunct(VK_OEM_PERIOD, true) != nullptr ||
             taishen::DigitFollowHalfWidthPunct(VK_OEM_1, false) != nullptr) {
             printf("STEP15 FAIL: DigitFollowHalfWidthPunct mapping mismatch\n");
@@ -728,7 +714,117 @@ int wmain(int argc, wchar_t** argv)
             printf("STEP15 FAIL: non-digit passthrough should reset state and commit '。'\n");
             return 1;
         }
-        printf("STEP15 OK digit-followed half-width punctuation (, . :) & 1.23.6. 6.2\n");
+        printf("STEP15 OK digit-followed half-width '.' & 1.23.6. 6.2\n");
+    }
+
+    // -----------------------------------------------------------------------
+    // STEP16（P1-2）：数字后标点收敛——仅 '.' 保半角（主/小键盘一致），','/':'/'!'/'?' 全角中文
+    // -----------------------------------------------------------------------
+    {
+        engine_reset();
+        engine_set_ascii_mode(0);
+        engine_set_ascii_punct(0);
+        taishen::g_lastCommitEndsWithDigit = false;
+
+        auto pressKey = [&](int rawVk, bool shift, std::wstring& outText) -> bool {
+            const int effVk = taishen::NormalizeKeypad(rawVk);
+            SetShiftState(shift);
+            const bool eat = taishen::ShouldEatKey(effVk, false, rawVk);
+            if (!eat) {
+                const bool effShift = shift || taishen::KeypadShiftEquivalent(rawVk);
+                taishen::UpdateDigitFollowOnPassthrough(effVk, rawVk, effShift, false, false);
+                SetShiftState(false);
+                if (effVk >= '0' && effVk <= '9') {
+                    outText.assign(1, static_cast<wchar_t>(effVk));
+                }
+                return true;
+            }
+            taishen::KeyEventResult r;
+            const bool handled = taishen::HandleKeyDown(effVk, 0, r, rawVk);
+            SetShiftState(false);
+            outText = r.committed;
+            return handled;
+        };
+
+        auto typeAsciiSeq = [&](const char* s, bool useNumpadDot, std::wstring& out) -> bool {
+            out.clear();
+            taishen::g_lastCommitEndsWithDigit = false;
+            for (const char* p = s; *p != 0; ++p) {
+                std::wstring piece;
+                bool ok = false;
+                if (*p >= '0' && *p <= '9') {
+                    const int vk = useNumpadDot ? (VK_NUMPAD0 + (*p - '0')) : static_cast<int>(*p);
+                    ok = pressKey(vk, false, piece);
+                } else if (*p == '.') {
+                    ok = pressKey(useNumpadDot ? VK_DECIMAL : VK_OEM_PERIOD, false, piece);
+                } else if (*p == ',') {
+                    ok = pressKey(VK_OEM_COMMA, false, piece);
+                } else if (*p == ':') {
+                    ok = pressKey(VK_OEM_1, true, piece);
+                } else if (*p == '!') {
+                    ok = pressKey('1', true, piece);
+                } else if (*p == '?') {
+                    ok = pressKey(VK_OEM_2, true, piece);
+                } else if (*p == '+') {
+                    ok = pressKey(VK_OEM_PLUS, true, piece);
+                } else if (*p == '-') {
+                    ok = pressKey(VK_OEM_MINUS, false, piece);
+                } else if (*p == '*') {
+                    ok = pressKey('8', true, piece);
+                } else if (*p == '/') {
+                    ok = pressKey(VK_OEM_2, false, piece);
+                } else if (*p == '%') {
+                    ok = pressKey('5', true, piece);
+                }
+                if (!ok) {
+                    return false;
+                }
+                out += piece;
+            }
+            return true;
+        };
+
+        std::wstring out;
+        // 1) 逗号与冒号在数字后一律中文全角
+        if (!typeAsciiSeq("1,000", false, out) || out != L"1\xFF0C" L"000") {
+            printf("STEP16 FAIL: 1,000 expected '1，000', got %ls\n", out.c_str());
+            return 1;
+        }
+        if (!typeAsciiSeq("12:30", false, out) || out != L"12\xFF1A" L"30") {
+            printf("STEP16 FAIL: 12:30 expected '12：30', got %ls\n", out.c_str());
+            return 1;
+        }
+        if (!typeAsciiSeq("1.458,", false, out) || out != L"1.458\xFF0C") {
+            printf("STEP16 FAIL: 1.458, expected '1.458，', got %ls\n", out.c_str());
+            return 1;
+        }
+        if (!typeAsciiSeq("1.458!", false, out) || out != L"1.458\xFF01") {
+            printf("STEP16 FAIL: 1.458! expected '1.458！', got %ls\n", out.c_str());
+            return 1;
+        }
+        if (!typeAsciiSeq("1.458?", false, out) || out != L"1.458\xFF1F") {
+            printf("STEP16 FAIL: 1.458? expected '1.458？', got %ls\n", out.c_str());
+            return 1;
+        }
+        // 2) 小数点、版本号、IP 保持半角 '.'，且主键盘与小键盘行为一致
+        for (const char* numSeq : { "3.14", "0.1.96", "192.168.1.1" }) {
+            std::wstring expected(numSeq, numSeq + strlen(numSeq));
+            std::wstring mainOut, kpOut;
+            if (!typeAsciiSeq(numSeq, false, mainOut) || mainOut != expected) {
+                printf("STEP16 FAIL: main '%s' got %ls\n", numSeq, mainOut.c_str());
+                return 1;
+            }
+            if (!typeAsciiSeq(numSeq, true, kpOut) || kpOut != expected) {
+                printf("STEP16 FAIL: numpad '%s' got %ls\n", numSeq, kpOut.c_str());
+                return 1;
+            }
+        }
+        // 3) 算术符号 + - * / % 维持半角
+        if (!typeAsciiSeq("1+2-3*4/5%", false, out) || out != L"1+2-3*4/5%") {
+            printf("STEP16 FAIL: arithmetic expected '1+2-3*4/5%%', got %ls\n", out.c_str());
+            return 1;
+        }
+        printf("STEP16 OK P1-2 digit-followed '.' only (comma/colon/!/? CN, main/numpad consistent)\n");
     }
 
     if (TestRemoteKeyPolicy() != 0) {

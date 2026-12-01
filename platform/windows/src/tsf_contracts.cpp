@@ -4,13 +4,66 @@
 
 #include "tsf_text_service.h"
 
+#include <cstdio>
+#include <mutex>
 #include <new>
 
 #include "app_container.h"
 #include "app_state.h"
 #include "debug_log.h"
+#include "ime_ids.h"
 
 namespace {
+
+/// P0-2 [IMESTATE] 限频门控：5 秒滑动窗口内最多输出 40 条，
+/// 既完整记录切窗/切换事件对（OPENCLOSE + CONVERSION），又杜绝异常风暴刷屏。
+bool ShouldEmitImeStateLog()
+{
+    static std::mutex s_mu;
+    static ULONGLONG s_windowStart = 0;
+    static int s_countInWindow = 0;
+    const ULONGLONG now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (s_windowStart == 0 || (now - s_windowStart) >= 5000) {
+        s_windowStart = now;
+        s_countInWindow = 1;
+        return true;
+    }
+    if (s_countInWindow < 40) {
+        ++s_countInWindow;
+        return true;
+    }
+    return false;
+}
+
+const char* CompartmentGuidTag(REFGUID rguid)
+{
+    if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
+        return "OPENCLOSE";
+    }
+    if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
+        return "CONV";
+    }
+    return "OTHER";
+}
+
+std::string FormatFgOwner()
+{
+    const HWND fg = GetForegroundWindow();
+    if (fg == nullptr) {
+        return "0-0";
+    }
+    DWORD fgPid = 0;
+    const DWORD fgTid = GetWindowThreadProcessId(fg, &fgPid);
+    return std::to_string(fgPid) + "-" + std::to_string(fgTid);
+}
+
+std::string FormatHrHex(HRESULT hr)
+{
+    char buf[24] = {0};
+    std::snprintf(buf, sizeof(buf), "0x%08lX", static_cast<unsigned long>(hr));
+    return std::string(buf);
+}
 
 class ScopedBoolFlag {
 public:
@@ -56,37 +109,6 @@ bool GetCompartmentInt(ITfCompartmentMgr* pMgr, REFGUID rguid, LONG& outVal)
     }
     VariantClear(&var);
     return ok;
-}
-
-bool SetCompartmentIntIfChanged(ITfCompartmentMgr* pMgr,
-                                TfClientId tid,
-                                REFGUID rguid,
-                                LONG val)
-{
-    if (pMgr == nullptr) {
-        return false;
-    }
-    ITfCompartment* pComp = nullptr;
-    if (FAILED(pMgr->GetCompartment(rguid, &pComp)) || pComp == nullptr) {
-        return false;
-    }
-    VARIANT cur;
-    VariantInit(&cur);
-    const HRESULT hrGet = pComp->GetValue(&cur);
-    const bool alreadyMatch = SUCCEEDED(hrGet) && cur.vt == VT_I4 && cur.lVal == val;
-    VariantClear(&cur);
-    if (alreadyMatch) {
-        pComp->Release();
-        return true;
-    }
-    VARIANT next;
-    VariantInit(&next);
-    next.vt = VT_I4;
-    next.lVal = val;
-    const HRESULT hrSet = pComp->SetValue(tid, &next);
-    VariantClear(&next);
-    pComp->Release();
-    return SUCCEEDED(hrSet);
 }
 
 bool AdviseCompartmentSink(ITfCompartmentMgr* pMgr,
@@ -265,11 +287,129 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// ITfCompartment & ActivateEx dwFlags
+// ITfCompartment & ActivateEx dwFlags（P0-2 隔离 / 快照恢复 / OnChange 防御 / 埋点）
 // ---------------------------------------------------------------------------
+
+bool CTextService::IsThreadHoldingFocus() const
+{
+    if (m_pFocusContext == nullptr) {
+        return false;
+    }
+    const HWND fg = GetForegroundWindow();
+    if (fg == nullptr) {
+        return false;
+    }
+    return GetWindowThreadProcessId(fg, nullptr) == GetCurrentThreadId();
+}
+
+bool CTextService::IsTaishenActiveKeyboardTip() const
+{
+    if (m_pThreadMgr == nullptr) {
+        return false;
+    }
+    // 优先向 m_pThreadMgr 查询（支持单测注入 Mock ITfInputProcessorProfileMgr）；
+    // 真实 TSF 宿主（支持 ITfThreadMgrEx）走标准 CLSID_TF_InputProcessorProfiles 校验。
+    ITfInputProcessorProfileMgr* pProfMgr = nullptr;
+    HRESULT hr = m_pThreadMgr->QueryInterface(
+        IID_ITfInputProcessorProfileMgr,
+        reinterpret_cast<void**>(&pProfMgr));
+    if (FAILED(hr) || pProfMgr == nullptr) {
+        ITfThreadMgrEx* pTmEx = nullptr;
+        if (FAILED(m_pThreadMgr->QueryInterface(
+                IID_ITfThreadMgrEx,
+                reinterpret_cast<void**>(&pTmEx))) ||
+            pTmEx == nullptr) {
+            return true;
+        }
+        pTmEx->Release();
+        if (IsComlessMode()) {
+            return true;
+        }
+        hr = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+                              CLSCTX_INPROC_SERVER,
+                              IID_ITfInputProcessorProfileMgr,
+                              reinterpret_cast<void**>(&pProfMgr));
+        if (FAILED(hr) || pProfMgr == nullptr) {
+            return true;
+        }
+    }
+    TF_INPUTPROCESSORPROFILE prof{};
+    hr = pProfMgr->GetActiveProfile(GUID_TFCAT_TIP_KEYBOARD, &prof);
+    pProfMgr->Release();
+    if (FAILED(hr)) {
+        return true;
+    }
+    return prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR &&
+           IsEqualCLSID(prof.clsid, CLSID_TAISHEN_IME);
+}
+
+bool CTextService::WriteCompartmentInt(ITfCompartmentMgr* pMgr,
+                                       REFGUID rguid,
+                                       LONG val,
+                                       const char* source,
+                                       bool trackLastWritten)
+{
+    if (pMgr == nullptr) {
+        return false;
+    }
+    ITfCompartment* pComp = nullptr;
+    if (FAILED(pMgr->GetCompartment(rguid, &pComp)) || pComp == nullptr) {
+        return false;
+    }
+    VARIANT cur;
+    VariantInit(&cur);
+    const HRESULT hrGet = pComp->GetValue(&cur);
+    const bool hasOld = SUCCEEDED(hrGet) && cur.vt == VT_I4;
+    const LONG oldVal = hasOld ? cur.lVal : 0;
+    VariantClear(&cur);
+    if (hasOld && oldVal == val) {
+        pComp->Release();
+        return true;
+    }
+    VARIANT next;
+    VariantInit(&next);
+    next.vt = VT_I4;
+    next.lVal = val;
+    const HRESULT hrSet = pComp->SetValue(m_tid, &next);
+    VariantClear(&next);
+    pComp->Release();
+    if (SUCCEEDED(hrSet) && trackLastWritten) {
+        if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
+            m_hasLastWrittenOpenClose = true;
+            m_lastWrittenOpenClose = val;
+        } else if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
+            m_hasLastWrittenConvMode = true;
+            m_lastWrittenConvMode = val;
+        }
+    }
+    if (ShouldEmitImeStateLog()) {
+        taishen::ForceLog(
+            std::string("[IMESTATE] write src=") +
+            (source != nullptr ? source : "unknown") +
+            " pid=" + std::to_string(GetCurrentProcessId()) +
+            " tid=" + std::to_string(GetCurrentThreadId()) +
+            " focus=" + (IsThreadHoldingFocus() ? "1" : "0") +
+            " fg=" + FormatFgOwner() +
+            " guid=" + CompartmentGuidTag(rguid) +
+            " val=" + (hasOld ? std::to_string(oldVal) : std::string("empty")) +
+            "->" + std::to_string(val) +
+            " hr=" + FormatHrHex(hrSet));
+    }
+    return SUCCEEDED(hrSet);
+}
 
 void CTextService::InitCompartments()
 {
+    m_hasOpenCloseSnapshot = false;
+    m_openCloseSnapshot = 0;
+    m_hasLastWrittenOpenClose = false;
+    m_lastWrittenOpenClose = 0;
+    m_hasConvModeSnapshot = false;
+    m_convModeSnapshot = 0;
+    m_hasLastWrittenConvMode = false;
+    m_lastWrittenConvMode = 0;
+    m_pendingCompartmentSync = false;
+
     if (m_pThreadMgr == nullptr) {
         return;
     }
@@ -280,6 +420,19 @@ void CTextService::InitCompartments()
         return;
     }
 
+    // D4：写入前先快照线程原有 compartment 值，供 Deactivate 时条件恢复
+    LONG snapOpenClose = 0;
+    if (GetCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, snapOpenClose)) {
+        m_hasOpenCloseSnapshot = true;
+        m_openCloseSnapshot = snapOpenClose;
+    }
+    LONG snapConvMode = 0;
+    if (GetCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                          snapConvMode)) {
+        m_hasConvModeSnapshot = true;
+        m_convModeSnapshot = snapConvMode;
+    }
+
     AdviseCompartmentSink(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
                           static_cast<ITfCompartmentEventSink*>(this),
                           m_dwOpenCloseSinkCookie);
@@ -288,24 +441,26 @@ void CTextService::InitCompartments()
                           m_dwConvModeSinkCookie);
 
     ScopedBoolFlag guard(m_updatingCompartments);
+    const bool holdingFocus = IsThreadHoldingFocus();
     if (!IsSecureMode()) {
-        LONG openClose = 0;
-        if (GetCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, openClose)) {
-            m_remoteState.asciiMode = (openClose == 0);
-            taishen::AppStateSetAsciiRemote(m_remoteState.asciiMode);
+        if (m_hasOpenCloseSnapshot) {
+            m_remoteState.asciiMode = (m_openCloseSnapshot == 0);
+            if (holdingFocus) {
+                taishen::AppStateSetAsciiRemote(m_remoteState.asciiMode);
+            }
         }
-        LONG convMode = 0;
-        if (GetCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-                              convMode)) {
+        if (m_hasConvModeSnapshot) {
             taishen::ConversionState st{};
             st.asciiMode = m_remoteState.asciiMode;
             st.fullWidth = taishen::IsFullWidthMode();
             st.asciiPunct = m_remoteState.asciiPunct;
-            st = taishen::ApplyExternalConversionMode(convMode, st);
+            st = taishen::ApplyExternalConversionMode(m_convModeSnapshot, st);
             m_remoteState.asciiMode = st.asciiMode;
             taishen::SetFullWidthMode(st.fullWidth);
             m_remoteState.asciiPunct = st.asciiPunct;
-            taishen::AppStateSetAsciiRemote(st.asciiMode);
+            if (holdingFocus) {
+                taishen::AppStateSetAsciiRemote(st.asciiMode);
+            }
         }
     }
 
@@ -313,11 +468,11 @@ void CTextService::InitCompartments()
     syncSt.asciiMode = m_remoteState.asciiMode || IsSecureMode();
     syncSt.fullWidth = taishen::IsFullWidthMode();
     syncSt.asciiPunct = m_remoteState.asciiPunct;
-    SetCompartmentIntIfChanged(pMgr, m_tid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-                               syncSt.asciiMode ? 0 : 1);
-    SetCompartmentIntIfChanged(pMgr, m_tid,
-                               GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-                               taishen::ComputeConversionMode(syncSt));
+    WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+                        syncSt.asciiMode ? 0 : 1, "InitCompartments");
+    WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                        taishen::ComputeConversionMode(syncSt),
+                        "InitCompartments");
     pMgr->Release();
 }
 
@@ -326,6 +481,11 @@ void CTextService::UninitCompartments()
     if (m_pThreadMgr == nullptr) {
         m_dwOpenCloseSinkCookie = TF_INVALID_COOKIE;
         m_dwConvModeSinkCookie = TF_INVALID_COOKIE;
+        m_hasOpenCloseSnapshot = false;
+        m_hasLastWrittenOpenClose = false;
+        m_hasConvModeSnapshot = false;
+        m_hasLastWrittenConvMode = false;
+        m_pendingCompartmentSync = false;
         return;
     }
     ITfCompartmentMgr* pMgr = nullptr;
@@ -337,14 +497,42 @@ void CTextService::UninitCompartments()
         UnadviseCompartmentSink(pMgr,
                                 GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
                                 m_dwConvModeSinkCookie);
+        // D4：仅当当前 compartment 值仍等于泰深最后一次写入值且异于快照时恢复原值；
+        // 若不等于最后写入值说明已被其他输入法/宿主改写，绝不覆盖。
+        ScopedBoolFlag guard(m_updatingCompartments);
+        if (m_hasOpenCloseSnapshot && m_hasLastWrittenOpenClose) {
+            LONG cur = 0;
+            if (GetCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, cur) &&
+                cur == m_lastWrittenOpenClose && cur != m_openCloseSnapshot) {
+                WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+                                    m_openCloseSnapshot, "DeactivateRestore",
+                                    false);
+            }
+        }
+        if (m_hasConvModeSnapshot && m_hasLastWrittenConvMode) {
+            LONG cur = 0;
+            if (GetCompartmentInt(pMgr,
+                                  GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                                  cur) &&
+                cur == m_lastWrittenConvMode && cur != m_convModeSnapshot) {
+                WriteCompartmentInt(
+                    pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                    m_convModeSnapshot, "DeactivateRestore", false);
+            }
+        }
         pMgr->Release();
     } else {
         m_dwOpenCloseSinkCookie = TF_INVALID_COOKIE;
         m_dwConvModeSinkCookie = TF_INVALID_COOKIE;
     }
+    m_hasOpenCloseSnapshot = false;
+    m_hasLastWrittenOpenClose = false;
+    m_hasConvModeSnapshot = false;
+    m_hasLastWrittenConvMode = false;
+    m_pendingCompartmentSync = false;
 }
 
-void CTextService::SyncCompartmentsFromState()
+void CTextService::SyncCompartmentsFromState(const char* source)
 {
     if (m_pThreadMgr == nullptr || !m_fActive || m_updatingCompartments) {
         return;
@@ -360,11 +548,10 @@ void CTextService::SyncCompartmentsFromState()
     st.asciiMode = m_remoteState.asciiMode || IsSecureMode();
     st.fullWidth = taishen::IsFullWidthMode();
     st.asciiPunct = m_remoteState.asciiPunct;
-    SetCompartmentIntIfChanged(pMgr, m_tid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-                               st.asciiMode ? 0 : 1);
-    SetCompartmentIntIfChanged(pMgr, m_tid,
-                               GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-                               taishen::ComputeConversionMode(st));
+    WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+                        st.asciiMode ? 0 : 1, source);
+    WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                        taishen::ComputeConversionMode(st), source);
     pMgr->Release();
 }
 
@@ -381,7 +568,9 @@ void CTextService::ApplyExternalAsciiMode(bool wantAscii,
         HideCandidateUi();
     }
     m_remoteState.asciiMode = wantAscii;
-    taishen::AppStateSetAsciiRemote(wantAscii);
+    if (IsThreadHoldingFocus()) {
+        taishen::AppStateSetAsciiRemote(wantAscii);
+    }
 
     if (m_pThreadMgr != nullptr && (syncOpenClose || syncConv)) {
         ITfCompartmentMgr* pMgr = nullptr;
@@ -394,14 +583,13 @@ void CTextService::ApplyExternalAsciiMode(bool wantAscii,
             st.fullWidth = taishen::IsFullWidthMode();
             st.asciiPunct = m_remoteState.asciiPunct;
             if (syncOpenClose) {
-                SetCompartmentIntIfChanged(pMgr, m_tid,
-                                           GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-                                           st.asciiMode ? 0 : 1);
+                WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+                                    st.asciiMode ? 0 : 1, "OnChangeSync");
             }
             if (syncConv) {
-                SetCompartmentIntIfChanged(
-                    pMgr, m_tid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-                    taishen::ComputeConversionMode(st));
+                WriteCompartmentInt(
+                    pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                    taishen::ComputeConversionMode(st), "OnChangeSync");
             }
             pMgr->Release();
         }
@@ -415,6 +603,7 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
         IsSecureMode()) {
         return S_OK;
     }
+    const bool activeTip = IsTaishenActiveKeyboardTip();
     ITfCompartmentMgr* pMgr = nullptr;
     if (FAILED(m_pThreadMgr->QueryInterface(
             IID_ITfCompartmentMgr, reinterpret_cast<void**>(&pMgr))) ||
@@ -422,22 +611,36 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
         return S_OK;
     }
 
+    LONG incomingVal = 0;
+    const bool hasVal = GetCompartmentInt(pMgr, rguid, incomingVal);
+    if (ShouldEmitImeStateLog()) {
+        taishen::ForceLog(
+            std::string("[IMESTATE] OnChange pid=") +
+            std::to_string(GetCurrentProcessId()) +
+            " tid=" + std::to_string(GetCurrentThreadId()) +
+            " focus=" + (IsThreadHoldingFocus() ? "1" : "0") +
+            " fg=" + FormatFgOwner() +
+            " guid=" + CompartmentGuidTag(rguid) +
+            " val=" + (hasVal ? std::to_string(incomingVal) : std::string("empty")) +
+            " activeTip=" + (activeTip ? "1" : "0"));
+    }
+    if (!activeTip) {
+        pMgr->Release();
+        return S_OK;
+    }
+
     if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
-        LONG openClose = 1;
-        if (GetCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, openClose)) {
-            ApplyExternalAsciiMode(openClose == 0, false, true);
+        if (hasVal) {
+            ApplyExternalAsciiMode(incomingVal == 0, false, true);
         }
     } else if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
-        LONG convMode = 0;
-        if (GetCompartmentInt(pMgr,
-                              GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-                              convMode)) {
+        if (hasVal) {
             taishen::ConversionState cur{};
             cur.asciiMode = m_remoteState.asciiMode;
             cur.fullWidth = taishen::IsFullWidthMode();
             cur.asciiPunct = m_remoteState.asciiPunct;
             const taishen::ConversionState next =
-                taishen::ApplyExternalConversionMode(convMode, cur);
+                taishen::ApplyExternalConversionMode(incomingVal, cur);
             taishen::SetFullWidthMode(next.fullWidth);
             m_remoteState.asciiPunct = next.asciiPunct;
             m_appCfg.ascii_punct = next.asciiPunct;

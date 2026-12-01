@@ -32,6 +32,16 @@ const CASES_MIXED: &[(&str, &str)] = &[
     ("wmmingtianqubeijing", "我们明天去北京"),
     ("nimjigezaizheliganshenme", "你们几个在这里干什么"),
     ("nimjigerenzaizheli", "你们几个人在这里"),
+    // P0-1 音节边界偷字回归固定集（2026-12-01）
+    ("zhjuhuaquanbushi", "这句话全部是"),
+    ("zhishaowozhjuhuaquanbushi", "至少我这句话全部是"),
+    (
+        "zhishaowozhjuhuaquanbushiyicixingdeshurude",
+        "至少我这句话全部是一次性的输入的",
+    ),
+    ("wozhdaole", "我知道了"),
+    ("nimzaigan", "你们在干"),
+    ("tamenhuai", ""),
 ];
 
 fn main() {
@@ -113,8 +123,13 @@ fn main() {
         // 混拼组单独统计：这组是本轮新增能力，不和全拼组混在一起看。
         let mut mixed_hit = 0;
         let mut mixed_sentence = 0;
+        let mut mixed_checked = 0;
         for (input, want) in CASES_MIXED {
             let (top, sentence) = run(&mut engine, input);
+            if want.is_empty() {
+                continue;
+            }
+            mixed_checked += 1;
             if top.as_deref() == Some(*want) {
                 mixed_hit += 1;
             }
@@ -126,9 +141,7 @@ fn main() {
             }
         }
         println!(
-            "混拼组：候选首位命中 {mixed_hit}/{}，整句解码命中 {mixed_sentence}/{}",
-            CASES_MIXED.len(),
-            CASES_MIXED.len()
+            "混拼组：候选首位命中 {mixed_hit}/{mixed_checked}，整句解码命中 {mixed_sentence}/{mixed_checked}"
         );
     } else {
         for input in &args {

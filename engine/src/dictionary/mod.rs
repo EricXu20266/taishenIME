@@ -920,6 +920,12 @@ impl Dictionary {
         };
         // V0.2.30：加载常用词表（common_dict.txt，与词库同目录；无文件用内置兜底）
         load_common(&mut dict, path.parent());
+        if let Some(dir) = path.parent() {
+            let poly_path = dir.join("polyphone_misread.txt");
+            if poly_path.is_file() {
+                load_polyphone_misread_file(&poly_path);
+            }
+        }
         Ok(dict)
     }
 
@@ -1162,6 +1168,12 @@ impl Dictionary {
         // V0.2.30：.bin 不含 common 层（serde skip），运行期补加载常用词表
         let t3 = std::time::Instant::now();
         load_common(&mut d, path.parent());
+        if let Some(dir) = path.parent() {
+            let poly_path = dir.join("polyphone_misread.txt");
+            if poly_path.is_file() {
+                load_polyphone_misread_file(&poly_path);
+            }
+        }
         let common_ms = t3.elapsed().as_millis();
         // 兼容兜底：若扩展索引为空则由 full_index 重建（幂等——已存在则跳过）
         let t4 = std::time::Instant::now();
@@ -3586,12 +3598,12 @@ impl Dictionary {
         scored.into_iter().map(|(_, w, f, l)| (w, f, l)).collect()
     }
 
-    fn sort_abbrev_candidates(
+    fn sort_abbrev_candidates_with_mask(
         &self,
         key: &str,
-        best: HashMap<String, (u32, u8)>,
+        best: HashMap<String, (u32, u8, u32)>,
         limit: usize,
-    ) -> Vec<(String, u32, u8)> {
+    ) -> Vec<(String, u32, u8, u32)> {
         let is_complete = crate::pinyin::is_complete_pinyin(key);
         let common_for_key = if is_complete {
             self.common_full_index.get(key)
@@ -3603,9 +3615,9 @@ impl Dictionary {
         } else {
             None
         };
-        let mut scored: Vec<(f64, String, u32, u8)> = best
+        let mut scored: Vec<(f64, String, u32, u8, u32)> = best
             .into_iter()
-            .map(|(word, (freq, layer))| {
+            .map(|(word, (freq, layer, forbidden_mask))| {
                 let s = self.span_prior_score_precomputed(
                     key,
                     is_complete,
@@ -3615,7 +3627,7 @@ impl Dictionary {
                     freq,
                     layer,
                 );
-                (s, word, freq, layer)
+                (s, word, freq, layer, forbidden_mask)
             })
             .collect();
         scored.sort_by(|a, b| {
@@ -3624,7 +3636,26 @@ impl Dictionary {
                 .then_with(|| a.1.cmp(&b.1))
         });
         scored.truncate(limit);
-        scored.into_iter().map(|(_, w, f, l)| (w, f, l)).collect()
+        scored
+            .into_iter()
+            .map(|(_, w, f, l, m)| (w, f, l, m))
+            .collect()
+    }
+
+    fn sort_abbrev_candidates(
+        &self,
+        key: &str,
+        best: HashMap<String, (u32, u8)>,
+        limit: usize,
+    ) -> Vec<(String, u32, u8)> {
+        let with_mask: HashMap<String, (u32, u8, u32)> = best
+            .into_iter()
+            .map(|(w, (f, l))| (w, (f, l, 0)))
+            .collect();
+        self.sort_abbrev_candidates_with_mask(key, with_mask, limit)
+            .into_iter()
+            .map(|(w, f, l, _)| (w, f, l))
+            .collect()
     }
 
     fn collect_short_index_candidates(&self, key: &str, best: &mut HashMap<String, (u32, u8)>) {
@@ -3773,6 +3804,21 @@ impl Dictionary {
     /// （整段全拼）；这里允许段读成「单字母声母、音节前缀或声母串」的任意组合，
     /// 覆盖虚词简拼及简拼与全拼混排的输入。
     pub fn abbrev_span_candidates(&self, seg: &str, limit: usize) -> Vec<(String, u32, u8)> {
+        self.abbrev_span_candidates_with_mask(seg, limit)
+            .into_iter()
+            .map(|(w, f, l, _)| (w, f, l))
+            .collect()
+    }
+
+    /// 整句解码的「混拼段」查词（附末音节偷字禁止掩码）：
+    /// 返回 `(word, freq, layer, forbidden_next_mask)`。
+    /// 当词条末音节由含元音的严格前缀 `P` 匹配目标音节 `S` 时，`forbidden_next_mask` 置位
+    /// `1 << (S[P.len()] - b'a')`，供非末段（`end < n`）在 `input[end]` 命中时拒绝音节边界偷字。
+    pub fn abbrev_span_candidates_with_mask(
+        &self,
+        seg: &str,
+        limit: usize,
+    ) -> Vec<(String, u32, u8, u32)> {
         let key = crate::pinyin::normalize_v(&seg.to_lowercase());
         if key.is_empty()
             || key.len() > ABBREV_SEG_MAX_LEN
@@ -3780,20 +3826,45 @@ impl Dictionary {
         {
             return Vec::new();
         }
-        let mut best: HashMap<String, (u32, u8)> = HashMap::new();
-        self.collect_short_index_candidates(&key, &mut best);
+        let mut short_best: HashMap<String, (u32, u8)> = HashMap::new();
+        self.collect_short_index_candidates(&key, &mut short_best);
+        let mut best: HashMap<String, (u32, u8, u32, bool)> = short_best
+            .into_iter()
+            .map(|(w, (f, l))| (w, (f, l, 0u32, true)))
+            .collect();
         if key.len() == 1 {
-            return self.sort_abbrev_candidates(&key, best, limit);
+            let plain: HashMap<String, (u32, u8, u32)> = best
+                .into_iter()
+                .map(|(w, (f, l, m, _))| (w, (f, l, m)))
+                .collect();
+            return self.sort_abbrev_candidates_with_mask(&key, plain, limit);
         }
 
         macro_rules! note {
-            ($word:expr, $freq:expr, $layer:expr) => {{
+            ($word:expr, $freq:expr, $layer:expr, $mask:expr) => {{
                 let word: &str = $word;
                 let freq: u32 = $freq;
                 let layer: u8 = $layer;
-                let entry = best.entry(word.to_string()).or_insert((freq, layer));
-                if freq > entry.0 {
-                    *entry = (freq, layer);
+                let mask: u32 = $mask;
+                match best.get_mut(word) {
+                    Some(entry) => {
+                        if entry.3 {
+                            // 此前仅来自 short_index（未知完整拼音），替换为带拼音掩码的结果
+                            if freq > entry.0 {
+                                *entry = (freq, layer, mask, false);
+                            } else {
+                                entry.2 = mask;
+                                entry.3 = false;
+                            }
+                        } else if freq > entry.0 {
+                            *entry = (freq, layer, mask, false);
+                        } else {
+                            entry.2 &= mask;
+                        }
+                    }
+                    None => {
+                        best.insert(word.to_string(), (freq, layer, mask, false));
+                    }
                 }
             }};
         }
@@ -3818,9 +3889,9 @@ impl Dictionary {
                         if scanned > ABBREV_SEG_SCAN_LIMIT {
                             break 'scan;
                         }
-                        if !combo_match(&key, pinyin) {
+                        let Some(forbidden_mask) = combo_match_forbidden_next(&key, pinyin) else {
                             continue;
-                        }
+                        };
                         for e in words.entries().iter() {
                             if layer == 3 && self.is_glue_domain_fragment(e.word) {
                                 continue;
@@ -3834,7 +3905,7 @@ impl Dictionary {
                             } else {
                                 e.freq
                             };
-                            note!(e.word, scoring_freq, layer);
+                            note!(e.word, scoring_freq, layer, forbidden_mask);
                         }
                     }
                 }
@@ -3850,15 +3921,15 @@ impl Dictionary {
                     if visited > ABBREV_TABLE_SCAN_LIMIT {
                         break;
                     }
-                    if !combo_match(&key, pinyin) {
+                    let Some(forbidden_mask) = combo_match_forbidden_next(&key, pinyin) else {
                         continue;
-                    }
+                    };
                     let system = self.full_index.get(pinyin);
                     for (word, _) in words {
                         let freq = system
                             .and_then(|entries| entries.find_word_freq(word))
                             .unwrap_or(COMMON_UNKNOWN_FREQ);
-                        note!(word, freq, 1);
+                        note!(word, freq, 1, forbidden_mask);
                     }
                 }
                 for (pinyin, words) in btree_str_range(&self.user_full_index, &lo, &hi) {
@@ -3866,16 +3937,20 @@ impl Dictionary {
                     if visited > ABBREV_TABLE_SCAN_LIMIT * 2 {
                         break;
                     }
-                    if !combo_match(&key, pinyin) {
+                    let Some(forbidden_mask) = combo_match_forbidden_next(&key, pinyin) else {
                         continue;
-                    }
+                    };
                     for (word, freq) in words {
-                        note!(word, (*freq).max(USER_LAYER_FREQ), 2);
+                        note!(word, (*freq).max(USER_LAYER_FREQ), 2, forbidden_mask);
                     }
                 }
             }
         }
-        self.sort_abbrev_candidates(&key, best, limit)
+        let plain: HashMap<String, (u32, u8, u32)> = best
+            .into_iter()
+            .map(|(w, (f, l, m, _))| (w, (f, l, m)))
+            .collect();
+        self.sort_abbrev_candidates_with_mask(&key, plain, limit)
     }
 
     /// 精确键词频查询：返回 `(pinyin, word)` 在系统词库 `full_index` 中的真实词频。
@@ -6697,6 +6772,97 @@ fn combo_rec_slices(input: &[u8], syls: &[&str], idx: usize) -> bool {
     false
 }
 
+#[inline]
+fn has_vowel_byte(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v'))
+}
+
+/// 逐音节段匹配（附末音节偷字禁止掩码，不改动 [`combo_match`] 的公共语义）：
+/// 若匹配失败返回 `None`；匹配成功返回 `Some(forbidden_next_mask)`。
+/// 当所有合法切分都让末音节 `S` 由含元音的严格前缀 `P` 匹配时，对 `S[P.len()]` 置位，
+/// 防止非末段混拼在音节中间切断偷字（如 `zhjuhu` 读成「这句话」把 `a` 漏给下一段 `aquan`→安全）。
+fn combo_match_forbidden_next(input: &str, word_pinyin: &str) -> Option<u32> {
+    if !combo_prefilter(input, word_pinyin) {
+        return None;
+    }
+    if word_pinyin.len() > input.len() * 6 {
+        return None;
+    }
+    if input.len() == 1 {
+        if !pinyin::is_valid_syllable(word_pinyin) {
+            return None;
+        }
+        let ib = input.as_bytes();
+        let wb = word_pinyin.as_bytes();
+        if ib.len() < wb.len() && has_vowel_byte(ib) && wb[ib.len()].is_ascii_lowercase() {
+            return Some(1u32 << (wb[ib.len()] - b'a'));
+        }
+        return Some(0);
+    }
+    let mut buf = [""; 16];
+    if let Some(n) = pinyin::split_syllables_into(word_pinyin, &mut buf) {
+        return if n > 0 {
+            combo_rec_forbidden(input.as_bytes(), &buf[..n], 0)
+        } else {
+            None
+        };
+    }
+    if word_pinyin.len() <= 16 {
+        return None;
+    }
+    match pinyin::split_syllables_slices(word_pinyin) {
+        Some(syls) if !syls.is_empty() => combo_rec_forbidden(input.as_bytes(), &syls, 0),
+        _ => None,
+    }
+}
+
+/// 零分配递归段匹配（带末音节偷字禁止掩码）：若存在任一合法切分不触发偷字，按位与收敛为 0。
+fn combo_rec_forbidden(input: &[u8], syls: &[&str], idx: usize) -> Option<u32> {
+    if input.is_empty() {
+        return (idx == syls.len()).then_some(0);
+    }
+    let rem_syls = syls.len() - idx;
+    if rem_syls == 0 || input.len() < rem_syls {
+        return None;
+    }
+    let sb = syls[idx].as_bytes();
+    if rem_syls == 1 {
+        if input.len() > sb.len() || !sb.starts_with(input) {
+            return None;
+        }
+        if input.len() == sb.len() || !has_vowel_byte(input) {
+            return Some(0);
+        }
+        let next_b = sb[input.len()];
+        let mask = if next_b.is_ascii_lowercase() {
+            1u32 << (next_b - b'a')
+        } else {
+            0
+        };
+        return Some(mask);
+    }
+    let max_match = sb.len().min(input.len() - (rem_syls - 1));
+    let mut lcp = 0usize;
+    while lcp < max_match && input[lcp] == sb[lcp] {
+        lcp += 1;
+    }
+    let mut combined: Option<u32> = None;
+    for i in (1..=lcp).rev() {
+        if let Some(m) = combo_rec_forbidden(&input[i..], syls, idx + 1) {
+            combined = Some(match combined {
+                None => m,
+                Some(prev) => prev & m,
+            });
+            if combined == Some(0) {
+                return Some(0);
+            }
+        }
+    }
+    combined
+}
+
 /// A2 阶段的扫描区间（V0.6，FIX-A2-SCAN）。
 ///
 /// 背景：group_rec 的 A2 阶段用 `full_index.range(seg..)` 找「seg 能读成哪个词」
@@ -8561,6 +8727,8 @@ pub fn word_hints(pinyin: &str, word: &str, freq: u32) -> (bool, Option<u32>) {
 
 type SpanEntryList = Vec<(String, u32, u8)>;
 type SpanCacheMap = HashMap<String, std::sync::Arc<SpanEntryList>>;
+type AbbrevSpanEntryList = Vec<(String, u32, u8, u32)>;
+type AbbrevSpanCacheMap = HashMap<String, std::sync::Arc<AbbrevSpanEntryList>>;
 
 /// 整句解码的格子缓存：`"limit:pinyin"` → 命中词。
 ///
@@ -8572,9 +8740,18 @@ fn span_cache() -> &'static std::sync::RwLock<SpanCacheMap> {
     CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
 }
 
+fn abbrev_span_cache() -> &'static std::sync::RwLock<AbbrevSpanCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<AbbrevSpanCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
 /// 清空整句格子缓存（词库/用户词变更后调用）。
 pub fn clear_span_cache() {
     if let Ok(mut guard) = span_cache().write() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = abbrev_span_cache().write() {
         guard.clear();
     }
 }
@@ -8637,6 +8814,37 @@ pub fn abbrev_span_candidates(seg: &str, limit: usize) -> Vec<(String, u32, u8)>
     })
 }
 
+/// 整句解码的混拼段查词（附末音节偷字禁止掩码，带独立缓存）。见 [`Dictionary::abbrev_span_candidates_with_mask`]。
+pub fn abbrev_span_candidates_with_mask(seg: &str, limit: usize) -> Vec<(String, u32, u8, u32)> {
+    let cache_key = format!("{limit}:^{seg}");
+    if let Ok(guard) = abbrev_span_cache().read()
+        && let Some(hit) = guard.get(&cache_key)
+    {
+        return (**hit).clone();
+    }
+    let words = {
+        let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+        match dict.as_ref() {
+            Some(d) => d.abbrev_span_candidates_with_mask(seg, limit),
+            None => {
+                drop(dict);
+                init(None);
+                let dict = DICT.lock().unwrap();
+                dict.as_ref()
+                    .unwrap()
+                    .abbrev_span_candidates_with_mask(seg, limit)
+            }
+        }
+    };
+    if let Ok(mut guard) = abbrev_span_cache().write() {
+        if guard.len() > SPAN_CACHE_CAPACITY {
+            guard.clear();
+        }
+        guard.insert(cache_key, std::sync::Arc::new(words.clone()));
+    }
+    words
+}
+
 /// 整句解码的纯声母段 O(1) 精确索引查词（自动触发延迟初始化）。见 [`Dictionary::pure_initial_span_candidates`]。
 pub fn pure_initial_span_candidates(seg: &str, limit: usize) -> Vec<(String, u32, u8)> {
     cached_span_query(format!("{limit}:#{seg}"), |d| {
@@ -8673,6 +8881,127 @@ pub fn exact_word_freqs(pinyin: &str, words: &[&str]) -> Vec<Option<u32>> {
         Some(d) => d.exact_word_freqs(pinyin, words),
         None => vec![None; words.len()],
     }
+}
+
+/// P2-1 多音字误读表小索引：仅做精确键查询，不参与前缀/混拼扩展，单键硬上限与总量上限受控。
+type PolyphoneMisreadMap = HashMap<String, Vec<(String, Option<String>)>>;
+const POLYPHONE_MISREAD_MAX_ENTRIES: usize = 20_000;
+
+fn polyphone_misread_index() -> &'static std::sync::RwLock<PolyphoneMisreadMap> {
+    static INDEX: std::sync::OnceLock<std::sync::RwLock<PolyphoneMisreadMap>> =
+        std::sync::OnceLock::new();
+    INDEX.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+fn normalize_polyphone_key(raw: &str) -> String {
+    let stripped: String = raw
+        .trim()
+        .bytes()
+        .filter(|b| b.is_ascii_alphabetic())
+        .map(|b| (b as char).to_ascii_lowercase())
+        .collect();
+    crate::pinyin::normalize_v(&stripped)
+}
+
+fn is_ascii_pinyin_col(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+}
+
+/// 解析 `polyphone_misread.txt` 文本内容并写入独立精确键小索引。
+/// 兼容 `词\t误读拼音[\t正确拼音]` 与 `误读拼音\t词[\t正确拼音]` 两种列序，忽略注释与空行。
+pub fn load_polyphone_misread_str(content: &str) -> usize {
+    let mut map: PolyphoneMisreadMap = HashMap::new();
+    let mut count = 0usize;
+    for raw_line in content.lines() {
+        if count >= POLYPHONE_MISREAD_MAX_ENTRIES {
+            break;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let (word, misread_raw, correct_raw) =
+            if is_ascii_pinyin_col(cols[0]) && !is_ascii_pinyin_col(cols[1]) {
+                (cols[1], cols[0], cols.get(2).copied())
+            } else if !is_ascii_pinyin_col(cols[0]) && is_ascii_pinyin_col(cols[1]) {
+                (cols[0], cols[1], cols.get(2).copied())
+            } else {
+                continue;
+            };
+        let key = normalize_polyphone_key(misread_raw);
+        if key.is_empty() || word.is_empty() {
+            continue;
+        }
+        let correct = correct_raw
+            .filter(|s| is_ascii_pinyin_col(s))
+            .map(normalize_polyphone_key)
+            .filter(|s| !s.is_empty() && s != &key);
+        let bucket = map.entry(key).or_default();
+        if !bucket.iter().any(|(w, _)| w == word) {
+            bucket.push((word.to_string(), correct));
+            count += 1;
+        }
+    }
+    if let Ok(mut guard) = polyphone_misread_index().write() {
+        *guard = map;
+    }
+    count
+}
+
+/// 从磁盘文件加载多音字误读表（`resources/polyphone_misread.txt`）。文件不存在返回 0。
+pub fn load_polyphone_misread_file(path: &Path) -> usize {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let n = load_polyphone_misread_str(&text);
+            crate::log::info(&format!(
+                "polyphone_misread 加载成功: {} ({n} 条)",
+                path.display()
+            ));
+            n
+        }
+        Err(_) => 0,
+    }
+}
+
+/// 直接注入多音字误读表条目（`(misread_pinyin, word, optional_correct_pinyin)`，测试/热更新用）。
+pub fn set_polyphone_misread_entries(entries: Vec<(String, String, Option<String>)>) {
+    let mut map: PolyphoneMisreadMap = HashMap::new();
+    for (misread, word, correct) in entries.into_iter().take(POLYPHONE_MISREAD_MAX_ENTRIES) {
+        let key = normalize_polyphone_key(&misread);
+        if key.is_empty() || word.is_empty() {
+            continue;
+        }
+        let corr = correct
+            .map(|s| normalize_polyphone_key(&s))
+            .filter(|s| !s.is_empty() && s != &key);
+        let bucket = map.entry(key).or_default();
+        if !bucket.iter().any(|(w, _)| w == &word) {
+            bucket.push((word, corr));
+        }
+    }
+    if let Ok(mut guard) = polyphone_misread_index().write() {
+        *guard = map;
+    }
+}
+
+/// 精确键查询多音字误读候选（只做精确键查询，不参与前缀/混拼扩展）。
+pub fn lookup_polyphone_misread(key: &str, limit: usize) -> Vec<(String, Option<String>)> {
+    if limit == 0 || key.is_empty() {
+        return Vec::new();
+    }
+    let norm = normalize_polyphone_key(key);
+    let Ok(guard) = polyphone_misread_index().read() else {
+        return Vec::new();
+    };
+    guard
+        .get(&norm)
+        .map(|list| list.iter().take(limit).cloned().collect())
+        .unwrap_or_default()
 }
 
 /// 查询候选词（自动触发延迟初始化）
@@ -11225,5 +11554,31 @@ mod tests {
             )
             .ok();
         assert_eq!(flag, None, "备份失败时不得写入 user_dict_heal_v1 标记");
+    }
+
+    #[test]
+    fn combo_match_forbidden_next_blocks_vowel_prefix_steal_only() {
+        // zhjuhu -> zhe|ju|hua：末音节 hu 是 hua 的含元音严格前缀，应禁止后接 'a'
+        let mask_zhjuhu = combo_match_forbidden_next("zhjuhu", "zhejuhua");
+        assert_eq!(mask_zhjuhu, Some(1u32 << (b'a' - b'a')));
+        // zhjuhua -> zhe|ju|hua：末音节完整匹配，不禁止任何后续字母
+        assert_eq!(combo_match_forbidden_next("zhjuhua", "zhejuhua"), Some(0));
+        // nim -> ni|men：末音节 m 为纯声母（不含元音），不得误伤简拼
+        assert_eq!(combo_match_forbidden_next("nim", "nimen"), Some(0));
+        // wozhda -> wo|zhi|dao：末音节 da 是 dao 的含元音严格前缀，禁止后接 'o'
+        assert_eq!(
+            combo_match_forbidden_next("wozhda", "wozhidao"),
+            Some(1u32 << (b'o' - b'a'))
+        );
+        // wozhdao -> wo|zhi|dao：完整末音节，允许
+        assert_eq!(combo_match_forbidden_next("wozhdao", "wozhidao"), Some(0));
+        // beiji -> bei|jing：末音节 ji 是 jing 的含元音严格前缀，禁止后接 'n'
+        assert_eq!(
+            combo_match_forbidden_next("beiji", "beijing"),
+            Some(1u32 << (b'n' - b'a'))
+        );
+        // 公共 combo_match 语义不变
+        assert!(combo_match("zhjuhu", "zhejuhua"));
+        assert!(combo_match("nim", "nimen"));
     }
 }

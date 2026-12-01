@@ -87,6 +87,22 @@ bool InBuiltinSelfDraw(const std::wstring& proc)
     return false;
 }
 
+/// 获取当前本进程映像名（小写，如 "notepad++.exe"）。
+/// P0-2 D2：per-app 状态记忆以本进程映像名为键，杜绝后台实例把 B 进程状态错记到前台 A 进程名下。
+std::wstring GetCurrentProcessImageName()
+{
+    wchar_t path[MAX_PATH] = {0};
+    const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (len == 0) {
+        return std::wstring();
+    }
+    std::wstring full(path, len);
+    const size_t slash = full.find_last_of(L"\\/");
+    std::wstring file = (slash == std::wstring::npos) ? full : full.substr(slash + 1);
+    std::transform(file.begin(), file.end(), file.begin(), ::towlower);
+    return file;
+}
+
 /// 获取当前前台窗口进程名（小写，如 "cmd.exe"）。失败返回空串。
 std::wstring GetForegroundProcessName()
 {
@@ -183,7 +199,7 @@ bool AppStateShouldSelfDrawWhenSuppressed(const ImeConfig& cfg, bool hostReadDat
 AppStateResult ApplyAppStateCore(const ImeConfig& cfg, bool& ioAscii, bool syncLocalEngine)
 {
     AppStateResult result;
-    const std::wstring proc = GetForegroundProcessName();
+    const std::wstring proc = GetCurrentProcessImageName();
     if (proc.empty()) {
         return result;
     }
@@ -273,7 +289,7 @@ AppStateResult AppStateApplyRemote(const ImeConfig& cfg, bool& ioAsciiMode)
 
 void UpdateProcAsciiMemory(bool ascii, const char* logTag)
 {
-    const std::wstring proc = GetForegroundProcessName();
+    const std::wstring proc = GetCurrentProcessImageName();
     if (proc.empty()) {
         return;
     }
@@ -305,7 +321,7 @@ void AppStateSetAsciiRemote(bool ascii)
 
 bool AppStateGetAsciiRemote(bool fallback)
 {
-    const std::wstring proc = GetForegroundProcessName();
+    const std::wstring proc = GetCurrentProcessImageName();
     if (proc.empty()) {
         return fallback;
     }

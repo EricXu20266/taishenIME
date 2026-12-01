@@ -181,6 +181,7 @@ STDMETHODIMP_(ULONG) CTextService::CEditSessionGetCaret::Release()
 STDMETHODIMP CTextService::CEditSessionGetCaret::DoEditSession(TfEditCookie ec)
 {
     HRESULT hr = E_FAIL;
+    bool resolved = false;
     if (m_pic != nullptr && m_pOwner != nullptr) {
         TF_SELECTION selection = {};
         ULONG fetched = 0;
@@ -200,12 +201,16 @@ STDMETHODIMP CTextService::CEditSessionGetCaret::DoEditSession(TfEditCookie ec)
                         if (hostWnd != nullptr) {
                             taishen::CaretToPhysicalPixel(hostWnd, &rc);
                         }
+                        resolved = true;
                         m_pOwner->OnCaretRectResolved(m_seq, rc);
                     }
                 }
             }
             selection.range->Release();
         }
+    }
+    if (!resolved && m_pOwner != nullptr) {
+        m_pOwner->OnCaretRectFailed(m_seq);
     }
     return hr;
 }

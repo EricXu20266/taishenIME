@@ -133,14 +133,15 @@ bool IsKeypadKey(int rawVk);
 /// 否则小键盘 + 会被当成 '='（原 bug）、小键盘 * 会被当成数字 8。
 bool KeypadShiftEquivalent(int rawVk);
 
-/// P1-2 / S2.3 数字分隔符状态：最近一次输入/提交以数字结尾 → , . : 直通半角。
+/// P1-2 / S2.3 数字小数点状态：最近一次输入/提交以数字结尾 → 仅 '.' 保持半角。
 /// 定义于 tsf_keyevent.cpp，提交文本及数字/非数字透传后由 tsf_module 更新。
 extern bool g_lastCommitEndsWithDigit;
 
-/// S2.3 若键位属于「数字后应直通半角」的三类标点（, . :），返回对应 ASCII 串，否则 nullptr
+/// P1-2 若键位属于「数字后应保半角」的小数点（主键盘 VK_OEM_PERIOD / 小键盘 VK_DECIMAL），
+/// 返回 "."，其余标点（含 , : ! ?）返回 nullptr
 const char* DigitFollowHalfWidthPunct(int vk, bool shift);
 
-/// S2.3 当前键是否为「数字后应直通半角」的分隔标点（, . :）
+/// P1-2 当前键是否为「数字后应保半角」的小数点（.）
 bool IsDigitFollowPunctKey(int vk, bool shift);
 
 /// S2.3 透传键经 OnTestKeyDown 放行后更新数字尾随状态（纯修饰键保持状态不变）

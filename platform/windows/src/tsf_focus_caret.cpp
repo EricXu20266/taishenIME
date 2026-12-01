@@ -14,10 +14,21 @@
 
 namespace {
 
-/// 二级光标兜底：取前台线程的 Win32 caret（GetGUIThreadInfo）
-bool GetCaretRectFromGuiThread(RECT* pRect)
+/// 二级光标兜底：取前台线程的 Win32 caret（GetGUIThreadInfo），
+/// P1-3：强制校验 gti.hwndCaret 与目标 TSF 上下文的宿主窗口一致（相等或为其子窗口），
+/// 防止切窗首键瞬间前台窗口/TSF 上下文错位拿到旧窗体的残留光标坐标。
+bool GetCaretRectFromGuiThread(ITfContext* caretCtx, RECT* pRect)
 {
-    if (pRect == nullptr) {
+    if (caretCtx == nullptr || pRect == nullptr) {
+        return false;
+    }
+    HWND expectedWnd = nullptr;
+    ITfContextView* pView = nullptr;
+    if (SUCCEEDED(caretCtx->GetActiveView(&pView)) && pView != nullptr) {
+        pView->GetWnd(&expectedWnd);
+        pView->Release();
+    }
+    if (expectedWnd == nullptr) {
         return false;
     }
     const HWND fg = GetForegroundWindow();
@@ -31,6 +42,13 @@ bool GetCaretRectFromGuiThread(RECT* pRect)
     GUITHREADINFO gti{};
     gti.cbSize = sizeof(gti);
     if (!GetGUIThreadInfo(tid, &gti) || gti.hwndCaret == nullptr) {
+        return false;
+    }
+    if (gti.hwndCaret != expectedWnd && !IsChild(expectedWnd, gti.hwndCaret)) {
+        return false;
+    }
+    if (gti.rcCaret.left == 0 && gti.rcCaret.top == 0 &&
+        gti.rcCaret.right == 0 && gti.rcCaret.bottom == 0) {
         return false;
     }
     POINT topLeft{gti.rcCaret.left, gti.rcCaret.top};
@@ -412,10 +430,9 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus,
                 " remote=1");
         }
     }
-    if (!taishen::IsAppContainerProcess()) {
-        ReloadConfigIfChanged();
-    }
     m_hasLastCaretRect = false;
+    m_lastCaretIsFallback = false;
+    m_hasPendingShow = false;
     ++m_caretSeq;
     m_inputScopeAscii = false;
     m_lastInputScopeContext = nullptr;
@@ -423,20 +440,33 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus,
         m_pFocusContext->Release();
         m_pFocusContext = nullptr;
     }
-    if (pdimFocus != nullptr) {
-        pdimFocus->GetTop(&m_pFocusContext);
-    } else {
+    // P0-2 D1：失焦分支（pdimFocus == nullptr）仅清理本实例状态并隐藏候选 UI，
+    // 禁止读取配置、触发应用记忆或向共享 TSF Compartment 写值。
+    if (pdimFocus == nullptr) {
         HideCandidateUi();
+        return S_OK;
     }
-    const taishen::AppStateResult appRes =
-        taishen::AppStateApplyRemote(m_appCfg, m_remoteState.asciiMode);
+    pdimFocus->GetTop(&m_pFocusContext);
+    if (!taishen::IsAppContainerProcess()) {
+        ReloadConfigIfChanged();
+    }
+    const bool hasThreadFocus = IsThreadHoldingFocus();
+    taishen::AppStateResult appRes{};
+    if (hasThreadFocus) {
+        appRes = taishen::AppStateApplyRemote(m_appCfg, m_remoteState.asciiMode);
+    }
     if (IsSecureMode()) {
         m_remoteState.asciiMode = true;
     }
     if (m_pFocusContext != nullptr) {
         QueryContextInputScope(m_pFocusContext);
     }
-    SyncCompartmentsFromState();
+    if (hasThreadFocus) {
+        m_pendingCompartmentSync = false;
+        SyncCompartmentsFromState("OnSetFocus");
+    } else {
+        m_pendingCompartmentSync = true;
+    }
     if (appRes.ascii_changed) {
         RefreshLangBarItem();
     }
@@ -462,6 +492,7 @@ STDMETHODIMP CTextService::OnPopContext(ITfContext* /*pic*/)
 
 void CTextService::HideRemoteCandidateWindow()
 {
+    m_hasPendingShow = false;
     m_renderClient.SendHide(m_renderSessionId);
 }
 
@@ -478,11 +509,55 @@ void CTextService::OnCaretRectResolved(uint64_t seq, const RECT& rect)
     }
     m_lastCaretRect = rect;
     m_hasLastCaretRect = true;
+    m_lastCaretIsFallback = false;
     m_lastResolvedCaretSeq = seq;
+
+    if (m_hasPendingShow && m_pendingShowCaretSeq == seq) {
+        m_hasPendingShow = false;
+        if (!m_candidates.empty() && !m_lastDisplayPinyin.empty()) {
+            m_pendingShowCmd.caret = rect;
+            const bool sent = m_renderClient.SendShow(m_pendingShowCmd);
+            if (!sent) {
+                static std::atomic<ULONGLONG> s_lastDeferredShowLogTick{0};
+                if (TaishenShouldEmitRateLimitedLog(s_lastDeferredShowLogTick, 30000)) {
+                    taishen::ForceLog("OnCaretRectResolved: deferred SendShow failed");
+                }
+            }
+        }
+        return;
+    }
 
     if (!m_candidates.empty() && !m_lastDisplayPinyin.empty()) {
         m_renderClient.SendMove(m_renderSessionId, rect);
     }
+}
+
+void CTextService::OnCaretRectFailed(uint64_t seq)
+{
+    if (seq != m_caretSeq || !m_hasPendingShow || m_pendingShowCaretSeq != seq) {
+        return;
+    }
+    m_hasPendingShow = false;
+    if (m_candidates.empty() || m_lastDisplayPinyin.empty()) {
+        return;
+    }
+    RECT caretRect = {0, 0, 0, 0};
+    if (GetCaretRectFromGuiThread(m_pFocusContext, &caretRect)) {
+        m_lastCaretRect = caretRect;
+        m_hasLastCaretRect = true;
+        m_lastCaretIsFallback = false;
+    } else {
+        POINT pt = {};
+        GetCursorPos(&pt);
+        caretRect.left = pt.x;
+        caretRect.top = pt.y;
+        caretRect.right = pt.x;
+        caretRect.bottom = pt.y;
+        // 标记为临时兜底坐标：不锁定 m_hasLastCaretRect，后续有效 Move/Resolve 无条件覆盖。
+        m_lastCaretIsFallback = true;
+    }
+    m_pendingShowCmd.caret = caretRect;
+    m_renderClient.SendShow(m_pendingShowCmd);
 }
 
 HRESULT CTextService::GetCaretRectFromContext(ITfContext* pic, RECT* pRect)
@@ -511,7 +586,10 @@ HRESULT CTextService::GetCaretRectFromContext(ITfContext* pic, RECT* pRect)
         *pRect = m_lastCaretRect;
         return S_OK;
     }
-    return hrSession;
+    if (hrSession == TF_S_ASYNC) {
+        return TF_S_ASYNC;
+    }
+    return FAILED(hrSession) ? hrSession : E_FAIL;
 }
 
 void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
@@ -570,35 +648,6 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
                           " first3=" + preview);
     }
 
-    RECT caretRect = {0, 0, 0, 0};
-    bool gotCaret = false;
-    ITfContext* caretCtx =
-        (caretContext != nullptr) ? caretContext : m_pFocusContext;
-    if (caretCtx != nullptr) {
-        if (GetCaretRectFromContext(caretCtx, &caretRect) == S_OK) {
-            gotCaret = true;
-        }
-    }
-    if (!gotCaret && m_hasLastCaretRect) {
-        caretRect = m_lastCaretRect;
-        gotCaret = true;
-    }
-    if (!gotCaret && GetCaretRectFromGuiThread(&caretRect)) {
-        gotCaret = true;
-    }
-    if (!gotCaret) {
-        POINT pt = {};
-        GetCursorPos(&pt);
-        caretRect.left = pt.x;
-        caretRect.top = pt.y;
-        caretRect.bottom = pt.y;
-        caretRect.right = pt.x;
-    }
-    taishen::DebugLog("UpdateCandidateWindow: gotCaret=" +
-                      std::string(gotCaret ? "T" : "F") + " remote=1 caret=(" +
-                      std::to_string(caretRect.left) + "," +
-                      std::to_string(caretRect.top) + ")");
-
     const int page = m_remoteState.page;
     const int totalPages = m_remoteState.totalPages;
     const bool inlinePreedit =
@@ -616,13 +665,66 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
     cmd.hostPid = GetCurrentProcessId();
     cmd.pinyin = displayPinyin;
     cmd.candidates = m_candidates;
-    cmd.caret = caretRect;
     cmd.page = page;
     cmd.totalPages = totalPages;
     cmd.selectedIndex = 0;
     cmd.cursorPos = cursorPos;
     cmd.inlinePreedit = inlinePreedit;
     cmd.multiRow = m_multiRowExpanded;
+
+    RECT caretRect = {0, 0, 0, 0};
+    bool gotCaret = false;
+    HRESULT hrCaret = E_FAIL;
+    ITfContext* caretCtx =
+        (caretContext != nullptr) ? caretContext : m_pFocusContext;
+    if (caretCtx != nullptr) {
+        hrCaret = GetCaretRectFromContext(caretCtx, &caretRect);
+        if (hrCaret == S_OK) {
+            gotCaret = true;
+            m_lastCaretIsFallback = false;
+            m_hasPendingShow = false;
+        }
+    }
+    // P1-3：切窗首键（无有效缓存光标）且宿主异步返回光标坐标时，
+    // 暂存本帧 Show 命令等待 OnCaretRectResolved 一次性精准展示，杜绝首帧先闪在旧位置/鼠标处再跳回。
+    if (!gotCaret && hrCaret == TF_S_ASYNC && !m_hasLastCaretRect) {
+        m_pendingShowCmd = std::move(cmd);
+        m_pendingShowCaretSeq = m_caretSeq;
+        m_hasPendingShow = true;
+        taishen::DebugLog("UpdateCandidateWindow: deferring first-frame Show until async caret resolves");
+        return;
+    }
+    m_hasPendingShow = false;
+    if (!gotCaret && m_hasLastCaretRect && !m_lastCaretIsFallback) {
+        caretRect = m_lastCaretRect;
+        gotCaret = true;
+    }
+    if (!gotCaret && GetCaretRectFromGuiThread(caretCtx, &caretRect)) {
+        m_lastCaretRect = caretRect;
+        m_hasLastCaretRect = true;
+        m_lastCaretIsFallback = false;
+        gotCaret = true;
+    }
+    if (!gotCaret && m_hasLastCaretRect) {
+        caretRect = m_lastCaretRect;
+        gotCaret = true;
+    }
+    if (!gotCaret) {
+        POINT pt = {};
+        GetCursorPos(&pt);
+        caretRect.left = pt.x;
+        caretRect.top = pt.y;
+        caretRect.bottom = pt.y;
+        caretRect.right = pt.x;
+        // 鼠标位置仅作临时兜底，后续任一有效 Move/Resolve 无条件覆盖。
+        m_lastCaretIsFallback = true;
+    }
+    taishen::DebugLog("UpdateCandidateWindow: gotCaret=" +
+                      std::string(gotCaret ? "T" : "F") + " remote=1 caret=(" +
+                      std::to_string(caretRect.left) + "," +
+                      std::to_string(caretRect.top) + ")");
+
+    cmd.caret = caretRect;
     const bool sent = m_renderClient.SendShow(cmd);
     if (isContainer) {
         taishen::ForceLog(

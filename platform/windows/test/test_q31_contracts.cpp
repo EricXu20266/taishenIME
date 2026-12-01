@@ -234,6 +234,7 @@ public:
     }
 
     size_t SinkCount() const { return m_sinks.size(); }
+    int SetCount() const { return m_setCount; }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override
     {
@@ -260,6 +261,7 @@ public:
     STDMETHODIMP SetValue(TfClientId, const VARIANT* pv) override
     {
         if (!pv) return E_POINTER;
+        ++m_setCount;
         VariantClear(&m_val);
         VariantCopy(&m_val, pv);
         auto copy = m_sinks;
@@ -303,6 +305,7 @@ private:
     GUID m_guid;
     VARIANT m_val;
     DWORD m_nextCookie = 0;
+    int m_setCount = 0;
     std::map<DWORD, ITfCompartmentEventSink*> m_sinks;
 };
 
@@ -551,11 +554,13 @@ class MockThreadMgr final : public ITfThreadMgr,
                             public ITfSource,
                             public ITfSourceSingle,
                             public ITfKeystrokeMgr,
-                            public ITfUIElementMgr {
+                            public ITfUIElementMgr,
+                            public ITfInputProcessorProfileMgr {
 public:
     MockThreadMgr()
         : m_cRef(1), m_doc(nullptr), m_funcProv(nullptr), m_keySink(nullptr),
-          m_activeUiElement(nullptr), m_lastUiElement(nullptr)
+          m_activeUiElement(nullptr), m_lastUiElement(nullptr),
+          m_activeProfileClsid(CLSID_TAISHEN_IME)
     {
     }
     ~MockThreadMgr()
@@ -573,6 +578,8 @@ public:
         m_doc = d;
         if (m_doc) m_doc->AddRef();
     }
+    void SetThreadFocus(BOOL f) { m_threadFocus = f; }
+    void SetActiveProfileClsid(REFCLSID clsid) { m_activeProfileClsid = clsid; }
     MockCompartment* Compartment(REFGUID g) { return m_comps.Get(g); }
     MockCompartment* FindCompartment(REFGUID g) const { return m_comps.Find(g); }
     ITfFunctionProvider* AdvisedFunctionProvider() const { return m_funcProv; }
@@ -610,6 +617,8 @@ public:
             *ppv = static_cast<ITfKeystrokeMgr*>(this);
         } else if (IsEqualIID(riid, IID_ITfUIElementMgr)) {
             *ppv = static_cast<ITfUIElementMgr*>(this);
+        } else if (IsEqualIID(riid, IID_ITfInputProcessorProfileMgr)) {
+            *ppv = static_cast<ITfInputProcessorProfileMgr*>(this);
         } else {
             return E_NOINTERFACE;
         }
@@ -638,7 +647,7 @@ public:
     }
     STDMETHODIMP SetFocus(ITfDocumentMgr*) override { return S_OK; }
     STDMETHODIMP AssociateFocus(HWND, ITfDocumentMgr*, ITfDocumentMgr**) override { return S_OK; }
-    STDMETHODIMP IsThreadFocus(BOOL* pf) override { if (pf) *pf = TRUE; return S_OK; }
+    STDMETHODIMP IsThreadFocus(BOOL* pf) override { if (pf) *pf = m_threadFocus; return S_OK; }
     STDMETHODIMP GetFunctionProvider(REFCLSID, ITfFunctionProvider** pp) override
     {
         if (!pp) return E_POINTER;
@@ -827,6 +836,23 @@ public:
     }
     STDMETHODIMP EnumUIElements(IEnumTfUIElements**) override { return E_NOTIMPL; }
 
+    // ITfInputProcessorProfileMgr
+    STDMETHODIMP ActivateProfile(DWORD, LANGID, REFCLSID, REFGUID, HKL, DWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP DeactivateProfile(DWORD, LANGID, REFCLSID, REFGUID, HKL, DWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP GetProfile(DWORD, LANGID, REFCLSID, REFGUID, HKL, TF_INPUTPROCESSORPROFILE*) override { return E_NOTIMPL; }
+    STDMETHODIMP EnumProfiles(LANGID, IEnumTfInputProcessorProfiles**) override { return E_NOTIMPL; }
+    STDMETHODIMP ReleaseInputProcessor(REFCLSID, DWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP RegisterProfile(REFCLSID, LANGID, REFGUID, const WCHAR*, ULONG, const WCHAR*, ULONG, ULONG, HKL, DWORD, BOOL, DWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP UnregisterProfile(REFCLSID, LANGID, REFGUID, DWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP GetActiveProfile(REFGUID /*catid*/, TF_INPUTPROCESSORPROFILE* pProfile) override
+    {
+        if (!pProfile) return E_POINTER;
+        ZeroMemory(pProfile, sizeof(*pProfile));
+        pProfile->dwProfileType = TF_PROFILETYPE_INPUTPROCESSOR;
+        pProfile->clsid = m_activeProfileClsid;
+        return S_OK;
+    }
+
 private:
     LONG m_cRef;
     MockDocumentMgr* m_doc;
@@ -837,6 +863,8 @@ private:
     ITfKeyEventSink* m_keySink;
     ITfUIElement* m_activeUiElement;
     ITfUIElement* m_lastUiElement;
+    CLSID m_activeProfileClsid;
+    BOOL m_threadFocus = TRUE;
     DWORD m_nextUiElementId = 0;
     DWORD m_activeUiElementId = 0;
     int m_uiBeginCount = 0;
@@ -1248,6 +1276,100 @@ void TestStep2And3ComContracts()
             }
             retainedElem->Release();
         }
+    }
+
+    // D) P0-2 跨 IME 共享 Compartment 防污染（D1 失焦不写 / D4 快照与条件还原 / OnChange 活跃 TIP 防御）
+    {
+        static const CLSID kOtherImeClsid = {
+            0x11111111, 0x2222, 0x3333,
+            {0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB}};
+
+        // D-1 & D-4a & OnChange 防御
+        ITfTextInputProcessorEx* pTip = nullptr;
+        Check(SUCCEEDED(pFactory->CreateInstance(nullptr, IID_ITfTextInputProcessorEx,
+                                                 reinterpret_cast<void**>(&pTip))) && pTip,
+              "P0-2 CreateInstance #4");
+        auto* tm = new MockThreadMgr();
+        auto* ctx = new MockContext(IS_DEFAULT);
+        auto* doc = new MockDocumentMgr(ctx);
+        tm->SetDocMgr(doc);
+        MockCompartment* oc = tm->Compartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE);
+        MockCompartment* conv = tm->Compartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION);
+        // 激活前预设其它 IME 留下的状态（含扩展位 1041 = 1025 | 0x10）
+        WriteCompInt(oc, 1);
+        WriteCompInt(conv, 1041);
+
+        Check(SUCCEEDED(pTip->ActivateEx(tm, 10, 0)), "P0-2 ActivateEx(0)");
+        // InitCompartments 记录快照（1, 1041）并将 CONV 归一写入 1025
+        Check(ReadCompInt(oc) == 1 && ReadCompInt(conv) == 1025,
+              "P0-2 ActivateEx normalizes CONV 1041 -> 1025 while snapshotting");
+
+        ITfThreadMgrEventSink* pTmSink = nullptr;
+        Check(SUCCEEDED(pTip->QueryInterface(IID_ITfThreadMgrEventSink,
+                                             reinterpret_cast<void**>(&pTmSink))) && pTmSink,
+              "P0-2 QI ITfThreadMgrEventSink");
+
+        // D1：OnSetFocus(nullptr) 失焦分支绝对不写 Compartment
+        const int ocWritesBeforeBlur = oc->SetCount();
+        const int convWritesBeforeBlur = conv->SetCount();
+        Check(SUCCEEDED(pTmSink->OnSetFocus(nullptr, doc)), "P0-2 OnSetFocus(nullptr)");
+        Check(oc->SetCount() == ocWritesBeforeBlur && conv->SetCount() == convWritesBeforeBlur,
+              "P0-2 D1 OnSetFocus(nullptr) performs 0 compartment writes");
+        Check(SUCCEEDED(pTmSink->OnSetFocus(doc, nullptr)), "P0-2 restore focus");
+
+        // OnChange 活跃 TIP 防御：当系统活跃 TIP 不是泰深时，忽略外部写入，不回写 OPENCLOSE
+        tm->SetActiveProfileClsid(kOtherImeClsid);
+        const int ocWritesBeforeOther = oc->SetCount();
+        WriteCompInt(conv, 0);
+        Check(oc->SetCount() == ocWritesBeforeOther && ReadCompInt(oc) == 1,
+              "P0-2 OnChange ignored when active TIP != Taishen");
+
+        // 切回活跃 TIP = 泰深，验证 OnChange 重新生效并恢复 CONV=1025（等于泰深最后写入值）
+        tm->SetActiveProfileClsid(CLSID_TAISHEN_IME);
+        WriteCompInt(conv, 1025);
+        Check(ReadCompInt(oc) == 1 && ReadCompInt(conv) == 1025,
+              "P0-2 OnChange active again when TIP == Taishen");
+
+        // D4a：若失活前 CONV 仍等于泰深最后写入值（1025），Deactivate 条件还原至激活前快照（1041）
+        pTmSink->Release();
+        Check(SUCCEEDED(pTip->Deactivate()), "P0-2 Deactivate #1");
+        Check(ReadCompInt(oc) == 1 && ReadCompInt(conv) == 1041,
+              "P0-2 D4a Deactivate restores pre-activation snapshot 1041 when untouched");
+        oc->Release();
+        conv->Release();
+        pTip->Release();
+        doc->Release();
+        ctx->Release();
+        tm->Release();
+
+        // D4b：若失活前新 IME 已接管并改写 Compartment，Deactivate 不得回覆盖
+        ITfTextInputProcessorEx* pTip2 = nullptr;
+        Check(SUCCEEDED(pFactory->CreateInstance(nullptr, IID_ITfTextInputProcessorEx,
+                                                 reinterpret_cast<void**>(&pTip2))) && pTip2,
+              "P0-2 CreateInstance #5");
+        auto* tm2 = new MockThreadMgr();
+        auto* ctx2 = new MockContext(IS_DEFAULT);
+        auto* doc2 = new MockDocumentMgr(ctx2);
+        tm2->SetDocMgr(doc2);
+        MockCompartment* oc2 = tm2->Compartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE);
+        MockCompartment* conv2 = tm2->Compartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION);
+        WriteCompInt(oc2, 1);
+        WriteCompInt(conv2, 1041);
+
+        Check(SUCCEEDED(pTip2->ActivateEx(tm2, 11, 0)), "P0-2 ActivateEx #2");
+        Check(ReadCompInt(conv2) == 1025, "P0-2 ActivateEx #2 writes CONV=1025");
+        // 模拟切换到另一 IME 后对方将 CONV 设为 9
+        tm2->SetActiveProfileClsid(kOtherImeClsid);
+        WriteCompInt(conv2, 9);
+        Check(SUCCEEDED(pTip2->Deactivate()), "P0-2 Deactivate #2");
+        Check(ReadCompInt(conv2) == 9,
+              "P0-2 D4b Deactivate does NOT clobber value modified by incoming IME");
+        oc2->Release();
+        conv2->Release();
+        pTip2->Release();
+        doc2->Release();
+        ctx2->Release();
+        tm2->Release();
     }
 
     pFactory->Release();

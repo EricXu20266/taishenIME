@@ -173,7 +173,7 @@ void CTextService::OnLangBarToggleAsciiPunct()
     const bool next = !m_remoteState.asciiPunct;
     m_remoteState.asciiPunct = next;
     m_appCfg.ascii_punct = next;
-    SyncCompartmentsFromState();
+    SyncCompartmentsFromState("LangBarPunct");
     if (!taishen::IsAppContainerProcess()) {
         const std::wstring dllDir = TaishenTsfGetDllDir();
         if (!dllDir.empty()) {
@@ -246,8 +246,10 @@ void CTextService::ToggleAsciiMode()
         ClearRemoteState();
     }
     m_remoteState.asciiMode = next;
-    taishen::AppStateSetAsciiRemote(next);
-    SyncCompartmentsFromState();
+    if (IsThreadHoldingFocus()) {
+        taishen::AppStateSetAsciiRemote(next);
+    }
+    SyncCompartmentsFromState("LangBarAscii");
     RefreshLangBarItem();
     HideCandidateUi();
 }

@@ -109,6 +109,7 @@ private:
     void UpdateCandidateWindow(ITfContext* caretContext = nullptr);
     HRESULT GetCaretRectFromContext(ITfContext* pic, RECT* pRect);
     void OnCaretRectResolved(uint64_t seq, const RECT& rect);
+    void OnCaretRectFailed(uint64_t seq);
     // 关闭全部候选 UI：结束宿主托管的 ITfUIElement 并隐藏进程外候选窗
     void HideCandidateUi();
     // 仅隐藏进程外自绘候选窗，保留宿主托管的 ITfUIElement（用于宿主接管绘制时避免误关）
@@ -272,6 +273,10 @@ private:
     uint64_t m_lastResolvedCaretSeq = 0;
     RECT m_lastCaretRect = {0, 0, 0, 0};
     bool m_hasLastCaretRect = false;
+    bool m_lastCaretIsFallback = false;
+    bool m_hasPendingShow = false;
+    uint64_t m_pendingShowCaretSeq = 0;
+    taishen::ipc::RenderCommand m_pendingShowCmd;
     std::string m_lastDisplayPinyin;
     int m_lastPage = 0;
     int m_lastTotalPages = 0;
@@ -303,10 +308,14 @@ private:
     void StopConfigWatch();
     void ReloadConfigIfChanged();
 
-    // Q3.1 契约：Compartment / InputScope / ActivateEx dwFlags / Reconversion
+    // Q3.1 / P0-2 契约：Compartment / InputScope / ActivateEx dwFlags / Reconversion
     void InitCompartments();
     void UninitCompartments();
-    void SyncCompartmentsFromState();
+    void SyncCompartmentsFromState(const char* source = "SyncCompartmentsFromState");
+    bool WriteCompartmentInt(ITfCompartmentMgr* pMgr, REFGUID rguid, LONG val,
+                             const char* source, bool trackLastWritten = true);
+    bool IsThreadHoldingFocus() const;
+    bool IsTaishenActiveKeyboardTip() const;
     void ApplyExternalAsciiMode(bool wantAscii, bool syncOpenClose, bool syncConv);
     bool IsContextKeyboardDisabled(ITfContext* pic) const;
     void QueryContextInputScope(ITfContext* pic);
@@ -333,6 +342,17 @@ private:
     DWORD m_dwOpenCloseSinkCookie = TF_INVALID_COOKIE;
     DWORD m_dwConvModeSinkCookie = TF_INVALID_COOKIE;
     bool m_updatingCompartments = false;
+    // P0-2 D4: Compartment 原值快照与泰深最后写入值（Deactivate 时仅在未被他人修改时恢复）
+    bool m_hasOpenCloseSnapshot = false;
+    LONG m_openCloseSnapshot = 0;
+    bool m_hasLastWrittenOpenClose = false;
+    LONG m_lastWrittenOpenClose = 0;
+    bool m_hasConvModeSnapshot = false;
+    LONG m_convModeSnapshot = 0;
+    bool m_hasLastWrittenConvMode = false;
+    LONG m_lastWrittenConvMode = 0;
+    // P0-2 D3: 非焦点实例热加载配置后推迟同步，待下次获焦时补齐
+    bool m_pendingCompartmentSync = false;
     bool m_inputScopeAscii = false;
     ITfContext* m_lastInputScopeContext = nullptr;
     bool m_funcProviderAdvised = false;

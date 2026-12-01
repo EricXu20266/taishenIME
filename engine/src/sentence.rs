@@ -134,11 +134,10 @@ const MAX_SEGMENTATIONS: usize = 8;
 const MAX_EDITS: u8 = 3;
 /// 容错切分里单次编辑的候选上限（每段只试这么多个音节）。
 const NEAR_TAKE: usize = 3;
-/// 伪段（含元音的混拼字母串，如 `wm`、`tqi`、`zhongw`、`shurf`）的最大长度。
-/// 6 覆盖「完整音节 + 单字母」的混拼（zhongw=中文、shurf=输入法），
-/// 同时避免长未成词前缀（zhonggzhong...）在每个起点反复扫区间。
-/// 更深一层的上限是 `dictionary::ABBREV_SEG_MAX_LEN`（8）。
-const ABBREV_MAX_LEN: usize = 6;
+/// 伪段（含元音的混拼字母串，如 `wm`、`tqi`、`zhongw`、`shurf`、`zhjuhua`）的最大长度。
+/// 与 `dictionary::ABBREV_SEG_MAX_LEN`（8）对齐，覆盖 `zhjuhua`→这句话 等 7–8 字节混拼词边；
+/// 延迟由 `abbrev_budget` 兜底，非末段并叠加偷字截断过滤（禁止在含元音音节前缀处切断）。
+const ABBREV_MAX_LEN: usize = 8;
 /// 纯声母伪段（无 `a/e/i/o/u/v`）的最大长度（与 `dictionary::ABBREV_SEG_MAX_LEN` 对齐）。
 /// 纯声母走 O(1) `pure_initial_span_candidates` 精确索引，不扫区间，可安全放宽至 8。
 const ABBREV_PURE_INITIALS_MAX_LEN: usize = 8;
@@ -196,6 +195,8 @@ struct Node {
     back: usize,
     /// 本条边是否无编辑/无混拼惩罚（精确拼音全覆盖）。
     clean_edge: bool,
+    /// 本条边是否来自简拼/混拼伪段通道（用于辅修 C 比较路径混拼词边数）。
+    abbrev_edge: bool,
 }
 
 /// 整句解码带元数据结果（供排序 v2 取得切分段数与覆盖率，不改解码算法）。
@@ -212,6 +213,8 @@ pub struct SentenceEntry {
     pub segment_count: u8,
     /// 是否全部由精确拼音边覆盖（无容错编辑/无混拼伪段惩罚）。
     pub clean_coverage: bool,
+    /// 路径中来自简拼/混拼伪段通道的词边数量（供 `alt_split_ok` 阻止混拼更宽松的路径借结构歧义挤进 #2）。
+    pub abbrev_edge_count: u8,
     /// 2 音节解码下是否存在强二元语言模型搭配证据（用于区分真实口语双字词与模糊音错拼如 zongguo）。
     pub strong_bigram: bool,
     /// `score` 是否已叠加字级神经 LM 对数似然（`true` 时严格模式走 `neural_sentence_lm_floor`，
@@ -231,6 +234,7 @@ pub fn decode(input: &str, prev: Option<&str>, limit: usize) -> Vec<String> {
 }
 
 type SpanWordCache = HashMap<String, std::rc::Rc<Vec<(String, u32, u8)>>>;
+type AbbrevSpanWordCache = HashMap<String, std::rc::Rc<Vec<(String, u32, u8, u32)>>>;
 
 /// 整句解码（带元数据版本）：与 [`decode`] 同算法、同排序、同去重，额外返回
 /// 每条整句的内部块数与是否全精确覆盖。
@@ -573,6 +577,7 @@ pub fn decode_two_syllables(
                             seg_mask: 1u64 << (w1.chars().count().min(63)),
                             segment_count: 2,
                             clean_coverage: true,
+                            abbrev_edge_count: 0,
                             strong_bigram: direct_hit && total >= two_char_strong_score,
                             neural_scored: false,
                         },
@@ -893,6 +898,7 @@ fn viterbi(
         score: 0.0,
         back: 0,
         clean_edge: true,
+        abbrev_edge: false,
     });
     let prev_lm = prev.and_then(crate::lm::prepare_context);
     for start in 0..n {
@@ -967,6 +973,7 @@ fn viterbi(
                     *layer,
                     penalty,
                     edits == 0 && !abbrev,
+                    abbrev,
                     n >= 4,
                     false,
                     t,
@@ -985,7 +992,7 @@ fn viterbi(
     if std::env::var("TS_SENTENCE_DEBUG").is_ok() {
         eprintln!("[sentence] n={n}");
         for (index, node) in nodes[n].iter().take(8).enumerate() {
-            let (text, _, words, _, _) = backtrack(&nodes, n, index);
+            let (text, _, words, _, _, _) = backtrack(&nodes, n, index);
             eprintln!(
                 "   {:>8.3} start={} word={} -> {text} ({words}词) [{}]",
                 node.score,
@@ -1004,7 +1011,7 @@ fn viterbi(
         if out.len() >= limit {
             break;
         }
-        let (text, score, words, clean, seg_mask) = backtrack(&nodes, n, index);
+        let (text, score, words, clean, abbrev_edges, seg_mask) = backtrack(&nodes, n, index);
         // 整段读成一个词交给词级候选，这里只出自造的整句
         if words < 2 {
             continue;
@@ -1017,6 +1024,7 @@ fn viterbi(
                 seg_mask,
                 segment_count: words.min(u8::MAX as usize) as u8,
                 clean_coverage: clean,
+                abbrev_edge_count: abbrev_edges,
                 strong_bigram: false,
                 neural_scored: false,
             });
@@ -1025,19 +1033,23 @@ fn viterbi(
     out
 }
 
-/// 从一个末尾节点回溯整条路径，返回 (整句文本, 得分, 词数, 是否全精确覆盖, 词边界位图)。
+/// 从一个末尾节点回溯整条路径，返回 (整句文本, 得分, 词数, 是否全精确覆盖, 混拼词边数, 词边界位图)。
 fn backtrack(
     nodes: &[Vec<Node>],
     mut position: usize,
     mut index: usize,
-) -> (String, f64, usize, bool, u64) {
+) -> (String, f64, usize, bool, u8, u64) {
     let score = nodes[position][index].score;
     let mut words: Vec<&str> = Vec::new();
     let mut clean = true;
+    let mut abbrev_edges = 0u8;
     while position > 0 {
         let node = &nodes[position][index];
         words.push(&node.text);
         clean &= node.clean_edge;
+        if node.abbrev_edge {
+            abbrev_edges = abbrev_edges.saturating_add(1);
+        }
         index = node.back;
         position = node.start;
     }
@@ -1051,7 +1063,7 @@ fn backtrack(
             seg_mask |= 1u64 << char_pos;
         }
     }
-    (words.concat(), score, count, clean, seg_mask)
+    (words.concat(), score, count, clean, abbrev_edges, seg_mask)
 }
 
 /// 回溯出一条路径的分词序列（诊断用，只在 TS_SENTENCE_DEBUG 下调用）。
@@ -1153,12 +1165,14 @@ fn char_graph(
     let mut near_cache: HashMap<String, Vec<(String, u8)>> = HashMap::new();
     // 混拼查询预算：只按未命中缓存的新段扣减，确保长句与虚词简拼全覆盖。
     let mut abbrev_budget = abbrev_query_budget();
+    let mut abbrev_cache: AbbrevSpanWordCache = HashMap::new();
     nodes[0].push(Node {
         start: 0,
         text: String::new(),
         score: 0.0,
         back: 0,
         clean_edge: true,
+        abbrev_edge: false,
     });
     let prev_lm = prev.and_then(crate::lm::prepare_context);
     for start in 0..n {
@@ -1201,6 +1215,7 @@ fn char_graph(
                         penalty,
                         false,
                         true,
+                        true,
                         false,
                         t,
                     );
@@ -1210,11 +1225,23 @@ fn char_graph(
         }
         for end in start + 1..=n.min(start + MAX_EDGE_CHARS) {
             let seg = &input[start..end];
+            // 非末段下一字母位掩码：用于禁止混拼伪段在含元音音节中间切断偷字（主修 A）。
+            let next_bit = if end < n {
+                let nb = input.as_bytes()[end];
+                if nb.is_ascii_lowercase() {
+                    1u32 << (nb - b'a')
+                } else {
+                    0u32
+                }
+            } else {
+                0u32
+            };
             // 候选来源按信度递减：整段全拼 → 纯声母/混拼伪段 → 单段纠错。
-            let mut sources: Vec<(String, u32, u8, f64, String)> = Vec::new();
+            // 元组：(word, freq, layer, penalty, edge_seg, is_abbrev)
+            let mut sources: Vec<(String, u32, u8, f64, String, bool)> = Vec::new();
             if !(seg.len() == 1 && !matches!(seg, "a" | "o" | "e")) {
                 for (word, freq, layer) in seg_words(cache, seg, false).iter() {
-                    sources.push((word.clone(), *freq, *layer, 0.0, seg.to_string()));
+                    sources.push((word.clone(), *freq, *layer, 0.0, seg.to_string(), false));
                 }
             }
             if sources.is_empty() && !exact_clean {
@@ -1227,7 +1254,7 @@ fn char_graph(
                     };
                     for (word, freq, layer) in seg_pure_initial_words(cache, seg).iter() {
                         let penalty = base_penalty + pure_initial_drop_penalty(seg.len(), word);
-                        sources.push((word.clone(), *freq, *layer, penalty, seg.to_string()));
+                        sources.push((word.clone(), *freq, *layer, penalty, seg.to_string(), true));
                     }
                 } else if (1..=ABBREV_MAX_LEN).contains(&seg.len()) && abbrev_budget > 0 {
                     let allow = if seg.len() == 1 {
@@ -1236,11 +1263,10 @@ fn char_graph(
                         true
                     };
                     if allow {
-                        let abbrev_key = format!("{ABBREV_MARK}{seg}");
-                        let was_cached = cache.contains_key(&abbrev_key);
-                        let mixed = seg_words(cache, seg, true);
-                        // 空结果同样消耗预算：段长上限放宽到 6 后，未成词前缀的
-                        // 区间扫描次数会翻倍，只对「有结果」扣预算会让长串尾延迟失控。
+                        let was_cached = abbrev_cache.contains_key(seg);
+                        let mixed = seg_abbrev_words(&mut abbrev_cache, seg);
+                        // 空结果同样消耗预算：段长上限放宽后，未成词前缀的
+                        // 区间扫描次数会增加，只对「有结果」扣预算会让长串尾延迟失控。
                         if !was_cached {
                             abbrev_budget = abbrev_budget.saturating_sub(1);
                         }
@@ -1249,8 +1275,18 @@ fn char_graph(
                         } else {
                             abbrev_penalty * 0.5
                         };
-                        for (word, freq, layer) in mixed.iter() {
-                            sources.push((word.clone(), *freq, *layer, penalty, seg.to_string()));
+                        for (word, freq, layer, forbidden_mask) in mixed.iter() {
+                            if (forbidden_mask & next_bit) != 0 {
+                                continue;
+                            }
+                            sources.push((
+                                word.clone(),
+                                *freq,
+                                *layer,
+                                penalty,
+                                seg.to_string(),
+                                true,
+                            ));
                         }
                     }
                 }
@@ -1265,22 +1301,28 @@ fn char_graph(
                 // 还允许同为 2 字的末音节未打完词「有些[youxie]」入图，不引入多字超长扩展）。
                 let max_exact_chars = sources
                     .iter()
-                    .map(|(w, _, _, _, _)| w.chars().count())
+                    .map(|(w, _, _, _, _, _)| w.chars().count())
                     .max()
                     .unwrap_or(0);
                 if max_exact_chars >= 2 {
-                    let abbrev_key = format!("{ABBREV_MARK}{seg}");
-                    let was_cached = cache.contains_key(&abbrev_key);
-                    let mixed = seg_words(cache, seg, true);
+                    let was_cached = abbrev_cache.contains_key(seg);
+                    let mixed = seg_abbrev_words(&mut abbrev_cache, seg);
                     if !was_cached {
                         abbrev_budget = abbrev_budget.saturating_sub(1);
                     }
                     let penalty = abbrev_penalty * 0.5;
-                    for (word, freq, layer) in mixed.iter() {
+                    for (word, freq, layer, _) in mixed.iter() {
                         if word.chars().count() <= max_exact_chars
-                            && !sources.iter().any(|(w, _, _, _, _)| w == word)
+                            && !sources.iter().any(|(w, _, _, _, _, _)| w == word)
                         {
-                            sources.push((word.clone(), *freq, *layer, penalty, seg.to_string()));
+                            sources.push((
+                                word.clone(),
+                                *freq,
+                                *layer,
+                                penalty,
+                                seg.to_string(),
+                                true,
+                            ));
                         }
                     }
                 }
@@ -1296,7 +1338,7 @@ fn char_graph(
                         continue;
                     }
                     for (word, freq, layer) in seg_words(cache, syl, false).iter() {
-                        sources.push((word.clone(), *freq, *layer, edit_cost, syl.clone()));
+                        sources.push((word.clone(), *freq, *layer, edit_cost, syl.clone(), false));
                     }
                 }
             }
@@ -1320,7 +1362,7 @@ fn char_graph(
                         continue;
                     };
                     let words_ref: Vec<&str> =
-                        sources.iter().map(|(w, _, _, _, _)| w.as_str()).collect();
+                        sources.iter().map(|(w, _, _, _, _, _)| w.as_str()).collect();
                     let mask =
                         dictionary::words_match_syllable_prefix(&words_ref, &sub_syls, false);
                     let mut keep_it = mask.into_iter();
@@ -1330,7 +1372,7 @@ fn char_graph(
                     }
                 }
             }
-            for (word, freq, layer, penalty, edge_seg) in sources {
+            for (word, freq, layer, penalty, edge_seg, is_abbrev) in sources {
                 push_top_two_preds(
                     &mut nodes[end],
                     start,
@@ -1343,6 +1385,7 @@ fn char_graph(
                     layer,
                     penalty,
                     penalty == 0.0,
+                    is_abbrev,
                     true,
                     exact_clean && n < 11,
                     t,
@@ -1393,7 +1436,7 @@ fn char_graph(
         .unwrap_or(f64::NEG_INFINITY);
     let min_words = if pure_initials && n >= 6 { 1 } else { 2 };
     for index in 0..nodes[n].len() {
-        let (text, score, words, clean, seg_mask) = backtrack(&nodes, n, index);
+        let (text, score, words, clean, abbrev_edges, seg_mask) = backtrack(&nodes, n, index);
         // 整段全拼只出一词时交给词级候选；6–8 字母纯声母词级往往未覆整词，允许 1 词直出。
         if words < min_words {
             if skipped_refs.len() < 4
@@ -1412,12 +1455,27 @@ fn char_graph(
                 seg_mask,
                 segment_count: words.min(u8::MAX as usize) as u8,
                 clean_coverage: clean,
+                abbrev_edge_count: abbrev_edges,
                 strong_bigram: false,
                 neural_scored: false,
             });
         }
     }
     (out, skipped_refs)
+}
+
+/// 取一段字母的混拼候选词（带缓存与末音节偷字禁止掩码）。
+fn seg_abbrev_words(
+    cache: &mut AbbrevSpanWordCache,
+    seg: &str,
+) -> std::rc::Rc<Vec<(String, u32, u8, u32)>> {
+    if let Some(hit) = cache.get(seg) {
+        return hit.clone();
+    }
+    let take = span_take();
+    let words = std::rc::Rc::new(dictionary::abbrev_span_candidates_with_mask(seg, take));
+    cache.insert(seg.to_string(), words.clone());
+    words
 }
 
 /// 取一段字母的候选词（带缓存）：`abbrev` 为真时走混拼段匹配。
@@ -1550,6 +1608,7 @@ fn prune_at(nodes: &mut [Vec<Node>], pos: usize) {
                 score: node.score,
                 back: node.back,
                 clean_edge: node.clean_edge,
+                abbrev_edge: node.abbrev_edge,
             });
         }
 
@@ -1576,6 +1635,7 @@ fn prune_at(nodes: &mut [Vec<Node>], pos: usize) {
                     score: node.score,
                     back: node.back,
                     clean_edge: node.clean_edge,
+                    abbrev_edge: node.abbrev_edge,
                 });
             }
         }
@@ -1628,6 +1688,7 @@ fn push_top_two_preds(
     layer: u8,
     penalty: f64,
     clean_edge: bool,
+    abbrev_edge: bool,
     allow_second: bool,
     dedup_pronoun_alt: bool,
     t: &crate::tuning::Tuning,
@@ -1699,6 +1760,7 @@ fn push_top_two_preds(
             score: pred.0,
             back: pred.1,
             clean_edge,
+            abbrev_edge,
         });
     };
     if b1.0.is_finite() {
@@ -2136,6 +2198,7 @@ mod tests {
                 score: 0.0,
                 back: 0,
                 clean_edge: true,
+                abbrev_edge: false,
             }],
             Vec::new(),
             Vec::new(),
@@ -2147,6 +2210,7 @@ mod tests {
                 score: -(i as f64) * 0.1,
                 back: 0,
                 clean_edge: true,
+                abbrev_edge: false,
             });
             nodes[2].push(Node {
                 start: 1,
@@ -2154,6 +2218,7 @@ mod tests {
                 score: -10.0 - (i as f64) * 0.1,
                 back: i,
                 clean_edge: true,
+                abbrev_edge: false,
             });
         }
         nodes[2].push(Node {
@@ -2162,6 +2227,7 @@ mod tests {
             score: -12.0,
             back: 0,
             clean_edge: true,
+            abbrev_edge: false,
         });
         nodes[2].push(Node {
             start: 1,
@@ -2169,6 +2235,7 @@ mod tests {
             score: -12.5,
             back: 1,
             clean_edge: true,
+            abbrev_edge: false,
         });
 
         prune_at(&mut nodes, 2);
@@ -2189,6 +2256,7 @@ mod tests {
                     score: 0.0,
                     back: 0,
                     clean_edge: true,
+                    abbrev_edge: false,
                 }],
                 Vec::new(),
                 Vec::new(),
@@ -2200,6 +2268,7 @@ mod tests {
                     score: -(i as f64) * 0.1,
                     back: 0,
                     clean_edge: true,
+                    abbrev_edge: false,
                 });
                 nodes[2].push(Node {
                     start: 1,
@@ -2207,6 +2276,7 @@ mod tests {
                     score: -10.0 - (i as f64) * 0.1,
                     back: i,
                     clean_edge: true,
+                    abbrev_edge: false,
                 });
             }
             nodes[2].push(Node {
@@ -2215,6 +2285,7 @@ mod tests {
                 score: zai2_score,
                 back: 0,
                 clean_edge: true,
+                abbrev_edge: false,
             });
             prune_at(&mut nodes, 2);
             nodes[2].iter().map(|n| n.text.clone()).collect::<Vec<_>>()
@@ -2241,6 +2312,7 @@ mod tests {
                 score: 0.0,
                 back: 0,
                 clean_edge: true,
+                abbrev_edge: false,
             }],
             Vec::new(),
             Vec::new(),
@@ -2252,6 +2324,7 @@ mod tests {
                 score: 0.0,
                 back: 0,
                 clean_edge: true,
+                abbrev_edge: false,
             });
             nodes[2].push(Node {
                 start: 1,
@@ -2259,6 +2332,7 @@ mod tests {
                 score: -10.0 - (i as f64),
                 back: i,
                 clean_edge: true,
+                abbrev_edge: false,
             });
         }
         prune_at(&mut nodes, 2);
@@ -2308,6 +2382,7 @@ mod tests {
             seg_mask: 0,
             segment_count: 2,
             clean_coverage: true,
+            abbrev_edge_count: 0,
             strong_bigram: false,
             neural_scored: false,
         }

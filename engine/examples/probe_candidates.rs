@@ -53,10 +53,13 @@ fn is_ascii_word(s: &str) -> bool {
     s.chars().all(|c| c.is_ascii_graphic())
 }
 
-fn probe(engine: &mut Engine, input: &str, max_show: usize) {
+fn probe(engine: &mut Engine, input: &str, max_show: usize, page_idx: usize) {
     engine.reset();
     for ch in input.chars() {
         engine.process_key(ch);
+    }
+    for _ in 0..page_idx {
+        engine.page(1);
     }
     let n = engine.candidate_count();
     let take = n.min(max_show);
@@ -114,12 +117,18 @@ fn main() {
     let mut engine = Engine::new();
     // --page-size N：按平台候选窗宽度取候选（平台 config 常见 5 / 9）
     let mut page_size: Option<usize> = None;
+    let mut show_override: Option<usize> = None;
+    let mut page_idx = 0usize;
     let mut no_completion = false;
     let mut inputs: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--page-size" {
             page_size = it.next().and_then(|v| v.parse::<usize>().ok());
+        } else if a == "--show" {
+            show_override = it.next().and_then(|v| v.parse::<usize>().ok());
+        } else if a == "--page" {
+            page_idx = it.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         } else if a == "--no-completion" {
             no_completion = true;
         } else {
@@ -132,7 +141,7 @@ fn main() {
     if let Some(n) = page_size {
         engine.set_candidate_limit(n.max(1));
     }
-    let show = page_size.unwrap_or(8);
+    let show = show_override.or(page_size).unwrap_or(8);
 
     if inputs.first().map(|s| s.as_str()) == Some("--group") {
         for a in inputs.iter().skip(1) {
@@ -190,11 +199,11 @@ fn main() {
         println!("=== 内置用例集 ===");
         for (input, group) in CASES {
             println!("[{group}]");
-            probe(&mut engine, input, show);
+            probe(&mut engine, input, show, page_idx);
         }
     } else {
         for a in &inputs {
-            probe(&mut engine, a, show);
+            probe(&mut engine, a, show, page_idx);
         }
     }
 }

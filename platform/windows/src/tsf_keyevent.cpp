@@ -18,7 +18,7 @@
 
 namespace taishen {
 
-/// P1-2 / S2.3 数字分隔符状态：最近输入/提交以数字结尾 → , . : 直通半角
+/// P1-2 / S2.3 数字小数点状态：最近输入/提交以数字结尾 → 仅 '.' 保半角（其余标点中文）
 bool g_lastCommitEndsWithDigit = false;
 
 static bool IsPureModifierVk(int vk)
@@ -36,15 +36,10 @@ static bool IsPureModifierVk(int vk)
 
 const char* DigitFollowHalfWidthPunct(int vk, bool shift)
 {
-    if (!shift && vk == VK_OEM_PERIOD) {
+    // P1-2：收敛为仅小数点 '.'（主键盘 VK_OEM_PERIOD 与小键盘 VK_DECIMAL 一致）在数字后保半角，
+    // 逗号/冒号/感叹号/问号等其余标点在数字后一律输出中文全角。
+    if (!shift && (vk == VK_OEM_PERIOD || vk == VK_DECIMAL)) {
         return ".";
-    }
-    if (!shift && vk == VK_OEM_COMMA) {
-        return ",";
-    }
-    // S2.3：支持数字后半角冒号（如 14:30）
-    if (shift && vk == VK_OEM_1) {
-        return ":";
     }
     return nullptr;
 }
@@ -337,7 +332,7 @@ static bool EvalEngineKeyEat(int vk, int rawVk, const KeyEvalSnapshot& s)
         }
     }
 
-    // 中文模式标点全角化（含数字后 , . : 半角直通——在 KeyDown 提交阶段原子消费尾随数字状态）
+    // 中文模式标点全角化（含数字后仅 '.' 保半角——在 KeyDown 提交阶段原子消费尾随数字状态）
     if (!s.asciiMode && !s.asciiPunct) {
         const bool shift = shiftDown || keypadShift;
         if (MapFullWidthPunct(vk, shift) != nullptr || vk == VK_OEM_7) {
@@ -660,7 +655,7 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
             out.state_changed = true;
             return true;
         }
-        // 单值标点：有候选 → 先上屏默认候选，再接标点；数字紧跟后接半角 , . :
+        // 单值标点：有候选 → 先上屏默认候选，再接标点；数字紧跟后仅 '.' 保半角
         const wchar_t* punct = MapFullWidthPunct(vk, shift);
         if (punct != nullptr) {
             const char* digitHalfPunct = DigitFollowHalfWidthPunct(vk, shift);

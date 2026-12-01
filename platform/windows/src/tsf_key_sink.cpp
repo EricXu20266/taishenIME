@@ -17,12 +17,10 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground)
     taishen::DebugLog(std::string("OnSetFocus(fForeground=") +
                       (fForeground ? "TRUE" : "FALSE") + ")");
     const bool isContainer = taishen::IsAppContainerProcess();
-    if (!isContainer) {
-        // 切焦点时检查配置变更，跨进程同步不依赖定时器
-        ReloadConfigIfChanged();
-    }
     if (!fForeground) {
         m_hasLastCaretRect = false;
+        m_lastCaretIsFallback = false;
+        m_hasPendingShow = false;
         ++m_caretSeq;
         taishen::g_lastCommitEndsWithDigit = false;
         if (!m_remoteState.rawPinyin.empty() || m_remoteState.inCompose) {
@@ -34,6 +32,15 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground)
             ClearRemoteState();
         }
         HideCandidateUi();
+        return S_OK;
+    }
+    if (!isContainer) {
+        // P0-2 D3：仅在获焦时检查配置变更，失焦不再触发热重载/共享 Compartment 回写
+        ReloadConfigIfChanged();
+    }
+    if (m_pendingCompartmentSync && IsThreadHoldingFocus()) {
+        m_pendingCompartmentSync = false;
+        SyncCompartmentsFromState("OnKeySinkFocus");
     }
     return S_OK;
 }
@@ -236,6 +243,10 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             m_pFocusContext->Release();
         }
         m_pFocusContext = pic;
+        m_hasLastCaretRect = false;
+        m_lastCaretIsFallback = false;
+        m_hasPendingShow = false;
+        ++m_caretSeq;
         m_inputScopeAscii = false;
         m_lastInputScopeContext = nullptr;
         taishen::DebugLog("OnKeyDown(remote): focus context synced from key event");
@@ -277,7 +288,13 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         m_shiftTapArmed = false;
     }
 
-    taishen::AppStateApplyRemote(m_appCfg, m_remoteState.asciiMode);
+    if (IsThreadHoldingFocus()) {
+        taishen::AppStateApplyRemote(m_appCfg, m_remoteState.asciiMode);
+        if (m_pendingCompartmentSync) {
+            m_pendingCompartmentSync = false;
+            SyncCompartmentsFromState("OnKeyDownPending");
+        }
+    }
     const bool inlinePreedit = taishen::AppStateInlinePreeditEnabled(m_appCfg);
 
     const int effVk = taishen::NormalizeKeypad(rawVk);
@@ -321,8 +338,10 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             ClearRemoteState();
         }
         m_remoteState.asciiMode = !m_remoteState.asciiMode;
-        taishen::AppStateSetAsciiRemote(m_remoteState.asciiMode);
-        SyncCompartmentsFromState();
+        if (IsThreadHoldingFocus()) {
+            taishen::AppStateSetAsciiRemote(m_remoteState.asciiMode);
+        }
+        SyncCompartmentsFromState("CtrlSpace");
         RefreshLangBarItem();
         HideCandidateUi();
         m_shiftTapArmed = false;
@@ -331,14 +350,14 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
 
     if (effVk == VK_SPACE && shiftDown && !ctrlDown && kb.toggleFullwidth == 1) {
         taishen::SetFullWidthMode(!taishen::IsFullWidthMode());
-        SyncCompartmentsFromState();
+        SyncCompartmentsFromState("ShiftSpace");
         m_shiftTapArmed = false;
         return finish(true);
     }
 
     if (effVk == VK_OEM_PERIOD && ctrlDown && !shiftDown && kb.togglePunct == 1) {
         m_remoteState.asciiPunct = !m_remoteState.asciiPunct;
-        SyncCompartmentsFromState();
+        SyncCompartmentsFromState("CtrlPeriod");
         return finish(true);
     }
 
@@ -456,7 +475,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             }
             std::string prefix;
             consumePrefixForPunct(prefix);
-            // 候选前缀本身以 ASCII 数字结尾（如日期/计算器候选后紧跟 . , :）→ 直接接半角
+            // 候选前缀本身以 ASCII 数字结尾（如日期/计算器候选后紧跟 .）→ 直接接半角
             if (digitHalfPunct != nullptr && !prefix.empty() &&
                 prefix.back() >= '0' && prefix.back() <= '9') {
                 const std::wstring committed =
@@ -470,7 +489,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             int caretOffset = -1;
             taishen::ExpandPairPunct(std::wstring(punct), pair, caretOffset);
             const std::wstring committed = taishen::Utf8ToWide(prefix) + pair;
-            // 无拼音前缀的 , . : 传入半角兜底串，由编辑会话实时核对宿主光标前真实字符，
+            // 无拼音前缀的 . 传入半角兜底串，由编辑会话实时核对宿主光标前真实字符，
             // 解决 Chromium/Electron 或退格/点选后内存标志位失效导致 1.9 变 1。9 的问题。
             const std::string digitFallback =
                 (prefix.empty() && digitHalfPunct != nullptr)
@@ -834,17 +853,21 @@ STDMETHODIMP CTextService::OnKeyUp(ITfContext* pic, WPARAM wParam,
                     SendRemoteResetCommit();
                     ClearRemoteState();
                     m_remoteState.asciiMode = true;
-                    taishen::AppStateSetAsciiRemote(true);
+                    if (IsThreadHoldingFocus()) {
+                        taishen::AppStateSetAsciiRemote(true);
+                    }
                     if (pic != nullptr && !pinyin.empty()) {
                         CommitRemoteText(pic, taishen::Utf8ToWide(pinyin), -1);
                     }
                     HideCandidateUi();
                 } else {
                     m_remoteState.asciiMode = !m_remoteState.asciiMode;
-                    taishen::AppStateSetAsciiRemote(m_remoteState.asciiMode);
+                    if (IsThreadHoldingFocus()) {
+                        taishen::AppStateSetAsciiRemote(m_remoteState.asciiMode);
+                    }
                     HideCandidateUi();
                 }
-                SyncCompartmentsFromState();
+                SyncCompartmentsFromState("ShiftTap");
                 RefreshLangBarItem();
             }
         }
@@ -856,13 +879,15 @@ STDMETHODIMP CTextService::OnKeyUp(ITfContext* pic, WPARAM wParam,
         taishen::IsVimModeKey(static_cast<int>(wParam))) {
         if (!m_remoteState.asciiMode) {
             m_remoteState.asciiMode = true;
-            taishen::AppStateSetAsciiRemote(true);
+            if (IsThreadHoldingFocus()) {
+                taishen::AppStateSetAsciiRemote(true);
+            }
             if (!m_remoteState.rawPinyin.empty() || m_remoteState.inCompose) {
                 SendRemoteResetCommit();
                 ClearRemoteState();
             }
             HideCandidateUi();
-            SyncCompartmentsFromState();
+            SyncCompartmentsFromState("VimEsc");
             RefreshLangBarItem();
         }
     }

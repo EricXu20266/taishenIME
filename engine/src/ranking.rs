@@ -636,6 +636,8 @@ pub struct Attestation {
     pub has_clean_sentence: bool,
     /// 当前输入是否已存在可信简拼/混拼/声母整词候选（防止纠错/截断变体越权以 tier 0 压过真实 Shape 词）。
     pub has_credible_shape: bool,
+    /// 是否来自 P2-1 多音字误读纠错通道（受保护层约束：绝不抢占 tier 0 / 首屏）。
+    pub is_polyphone: bool,
 }
 
 impl Default for Attestation {
@@ -668,6 +670,7 @@ impl Default for Attestation {
             has_exact_word: false,
             has_clean_sentence: false,
             has_credible_shape: false,
+            is_polyphone: false,
         }
     }
 }
@@ -749,9 +752,16 @@ impl Attestation {
             }
             Match::Extension => {
                 // 仅提权用户词/常用前缀补全（如 hou→后面、niha→你好、zai→再见）升至 tier 3，
-                // 避免非高常用系统词或未提权低频用户别名反超精确单字。
+                // 避免非高常用系统词或未提权低频用户别名反超精确单字；
+                // 当输入是 ≥2 个完整音节且无精确多字词但已有全精确强整句（如 douhui→都|会、niha→你哈）时，
+                // 常用补全落到 tier 4（extent_rank=2）：严格排在全精确整句（tier 4, extent_rank=1）之后，
+                // 同时仍高于纠错变体（tier 4, extent_rank=3，确保 niha 下 你哈 > 你好 > 你帮）。
                 if self.is_completion && (self.user_boosted || self.is_common) {
-                    3
+                    if !self.has_exact_word && self.has_clean_sentence {
+                        4
+                    } else {
+                        3
+                    }
                 } else if (exact_has_credible
                     && self.context_lift < 2
                     && (!cred
@@ -800,6 +810,10 @@ impl Attestation {
                 }
             }
             Match::Inferred => {
+                if self.is_polyphone {
+                    // P2-1 保护层：多音字误读纠错恒定低权重（tier 7），不与正常精确/补全/整句竞争首屏。
+                    return 7;
+                }
                 let variant_ok = if self.has_exact_word {
                     !self.is_variant_prefix && (self.is_common || self.user_boosted)
                 } else {
