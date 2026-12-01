@@ -125,13 +125,21 @@ if ($domainSource) {
 }
 $lmDest = Join-Path $dest "lm"
 New-Item -ItemType Directory -Path $lmDest -Force | Out-Null
-Move-Aside-Mapped (Join-Path $lmDest "lm_cache.bin")
-foreach ($f in @("lm_cache.bin", "lm_data.bin", "lm_words.json")) {
+foreach ($mappedLm in @("lm_cache.bin", "lm_ours.bin", "neural_lm.bin")) {
+    Move-Aside-Mapped (Join-Path $lmDest $mappedLm)
+}
+foreach ($f in @("lm_cache.bin", "lm_data.bin", "lm_words.json", "lm_ours.bin", "neural_lm.bin")) {
     $lmSrc = @(
         (Join-Path $src "lm\$f"),
         (Join-Path $repoRoot "resources\lm\$f")
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($lmSrc) { Copy-Item $lmSrc (Join-Path $lmDest $f) -Force }
+    if ($lmSrc) {
+        Copy-Item $lmSrc (Join-Path $lmDest $f) -Force
+        if ($f -in @("lm_ours.bin", "neural_lm.bin")) {
+            $mb = [math]::Round((Get-Item $lmSrc).Length/1MB, 2)
+            Write-Host "[OK] lm\$f ($mb MB)"
+        }
+    }
 }
 Copy-Dict "common.db" "Common dict"
 Copy-Dict "bigram.db" "Bigram table"
@@ -210,6 +218,7 @@ if (-not $DisableAppContainerAcl) {
         'system_dict.db', 'system_dict.db.bin',
         'domains\domains.db', 'domains\domains.db.bin',
         'lm\lm_data.bin', 'lm\lm_words.json', 'lm\lm_cache.bin',
+        'lm\lm_ours.bin', 'lm\neural_lm.bin',
         'common.db',
         'bigram.db', 'bigram.db.bin',
         'context_prior.db'

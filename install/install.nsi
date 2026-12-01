@@ -74,6 +74,8 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !define SRC_LM_CACHE "..\resources\lm\lm_cache.bin"
 !define SRC_LM_DATA  "..\resources\lm\lm_data.bin"
 !define SRC_LM_WORDS "..\resources\lm\lm_words.json"
+!define SRC_LM_OURS  "..\resources\lm\lm_ours.bin"
+!define SRC_NEURAL_LM "..\resources\lm\neural_lm.bin"
 !define SRC_COMMON   "..\resources\common.db"
 !define SRC_BIGRAM   "..\resources\bigram.db"
 
@@ -202,6 +204,16 @@ Section "Install"
         Rename "$INSTDIR\lm\lm_cache.bin" "$INSTDIR\lm\lm_cache.bin.old.$0"
         Delete /REBOOTOK "$INSTDIR\lm\lm_cache.bin.old.$0"
     ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\lm\lm_ours.bin"
+        Delete /REBOOTOK "$INSTDIR\lm\lm_ours.bin.old.*"
+        Rename "$INSTDIR\lm\lm_ours.bin" "$INSTDIR\lm\lm_ours.bin.old.$0"
+        Delete /REBOOTOK "$INSTDIR\lm\lm_ours.bin.old.$0"
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\lm\neural_lm.bin"
+        Delete /REBOOTOK "$INSTDIR\lm\neural_lm.bin.old.*"
+        Rename "$INSTDIR\lm\neural_lm.bin" "$INSTDIR\lm\neural_lm.bin.old.$0"
+        Delete /REBOOTOK "$INSTDIR\lm\neural_lm.bin.old.$0"
+    ${EndIf}
 
     ; 先停掉旧版进程外渲染服务，确保覆盖写入不被占用
     ExecWait 'taskkill /F /IM taishen_server.exe'
@@ -246,6 +258,8 @@ Section "Install"
     File /nonfatal "${SRC_LM_CACHE}"
     File /nonfatal "${SRC_LM_DATA}"
     File /nonfatal "${SRC_LM_WORDS}"
+    File /nonfatal "${SRC_LM_OURS}"
+    File /nonfatal "${SRC_NEURAL_LM}"
 
     SetOutPath "$INSTDIR"
     File /nonfatal "${SRC_COMMON}"
@@ -402,6 +416,10 @@ Section "Install"
           ExecWait 'icacls "$INSTDIR\lm\lm_data.bin" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
         IfFileExists "$INSTDIR\lm\lm_words.json" 0 +2
           ExecWait 'icacls "$INSTDIR\lm\lm_words.json" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
+        IfFileExists "$INSTDIR\lm\lm_ours.bin" 0 +2
+          ExecWait 'icacls "$INSTDIR\lm\lm_ours.bin" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
+        IfFileExists "$INSTDIR\lm\neural_lm.bin" 0 +2
+          ExecWait 'icacls "$INSTDIR\lm\neural_lm.bin" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
         IfFileExists "$INSTDIR\common.db" 0 +2
           ExecWait 'icacls "$INSTDIR\common.db" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
         IfFileExists "$INSTDIR\bigram.db" 0 +2
@@ -566,6 +584,18 @@ Section "Uninstall"
     Delete /REBOOTOK "$INSTDIR\lm\lm_cache.bin.old.*"
     Delete "$INSTDIR\lm\lm_data.bin"
     Delete "$INSTDIR\lm\lm_words.json"
+    ${If} ${FileExists} "$INSTDIR\lm\lm_ours.bin"
+        Rename "$INSTDIR\lm\lm_ours.bin" "$INSTDIR\lm\lm_ours.bin.old"
+    ${EndIf}
+    Delete /REBOOTOK "$INSTDIR\lm\lm_ours.bin"
+    Delete /REBOOTOK "$INSTDIR\lm\lm_ours.bin.old"
+    Delete /REBOOTOK "$INSTDIR\lm\lm_ours.bin.old.*"
+    ${If} ${FileExists} "$INSTDIR\lm\neural_lm.bin"
+        Rename "$INSTDIR\lm\neural_lm.bin" "$INSTDIR\lm\neural_lm.bin.old"
+    ${EndIf}
+    Delete /REBOOTOK "$INSTDIR\lm\neural_lm.bin"
+    Delete /REBOOTOK "$INSTDIR\lm\neural_lm.bin.old"
+    Delete /REBOOTOK "$INSTDIR\lm\neural_lm.bin.old.*"
     RMDir "$INSTDIR\lm"
     Delete "$INSTDIR\common.db"
     Delete "$INSTDIR\bigram.db"

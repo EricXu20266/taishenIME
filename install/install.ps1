@@ -180,8 +180,10 @@ Copy-DomainDict
 # 语言模型：容器（首启秒开）+ 重建源（容器失效时可重建而非失去能力）
 $lmDest = Join-Path $dest "lm"
 New-Item -ItemType Directory -Path $lmDest -Force | Out-Null
-Move-Aside-Mapped (Join-Path $lmDest "lm_cache.bin")
-foreach ($f in @("lm_cache.bin", "lm_data.bin", "lm_words.json")) {
+foreach ($mappedLm in @("lm_cache.bin", "lm_ours.bin", "neural_lm.bin")) {
+    Move-Aside-Mapped (Join-Path $lmDest $mappedLm)
+}
+foreach ($f in @("lm_cache.bin", "lm_data.bin", "lm_words.json", "lm_ours.bin", "neural_lm.bin")) {
     $p = @(
         (Join-Path $src "lm\$f"),
         (Join-Path $PSScriptRoot "..\resources\lm\$f")
@@ -238,6 +240,7 @@ if (-not $DisableAppContainerAcl) {
         'system_dict.db', 'system_dict.db.bin',
         'domains\domains.db', 'domains\domains.db.bin',
         'lm\lm_cache.bin', 'lm\lm_data.bin', 'lm\lm_words.json',
+        'lm\lm_ours.bin', 'lm\neural_lm.bin',
         'common.db',
         'bigram.db', 'bigram.db.bin',
         'context_prior.db'

@@ -452,6 +452,20 @@ if (Test-Path $bigramDb) {
     Write-Host "[WARN] bigram.db not found — 拆组搭配排序将降级" -ForegroundColor Yellow
 }
 
+# 语言模型（自建多域 n-gram lm_ours.bin + 字级神经 LM neural_lm.bin + 兜底旧 LM）
+$lmSrcDir = Join-Path $repoRoot "resources\lm"
+if (Test-Path $lmSrcDir) {
+    $outLmDir = Join-Path $outDir "lm"
+    New-Item -ItemType Directory -Path $outLmDir -Force | Out-Null
+    foreach ($lmFile in @("lm_ours.bin", "neural_lm.bin", "lm_cache.bin", "lm_data.bin", "lm_words.json")) {
+        $fp = Join-Path $lmSrcDir $lmFile
+        if (Test-Path $fp) {
+            Copy-Item $fp (Join-Path $outLmDir $lmFile) -Force
+            Write-Host "[OK] lm\$lmFile ($([math]::Round((Get-Item $fp).Length/1MB,2)) MB)"
+        }
+    }
+}
+
 # 32 位 TSF DLL（32 位宿主进程用）：缺它则战网等 32 位应用里完全不出现输入法
 $dllX86Src = Join-Path $buildDir "out\taishen_ime_x86.dll"
 if (Test-Path $dllX86Src) {
