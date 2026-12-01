@@ -11,8 +11,8 @@
 //!   并保留 100% 等价纯标量回退（兼供 `i686` 编译与跨端一致性自检）。
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::dictionary::mapped::{Backing, ContainerView};
 
@@ -55,6 +55,203 @@ pub const UNK_ID: u16 = 3;
 pub const DEFAULT_MAX_TRIE_NODES: usize = 128;
 /// 生产默认跨按键前缀 LRU 槽位数（`E5 d=256, L=2` 约 2.7 MB <= 4 MB 硬上限）。
 pub const DEFAULT_LRU_CAPACITY: usize = 512;
+/// 传入神经 LM 的已上屏上文最大汉字数（保证 `1 + ctx + 30 <= max_seq_len(64)`，永不触发左截断回退）。
+pub const MAX_NEURAL_CONTEXT_CHARS: usize = 16;
+
+/// 全局只读神经 LM 单例：`None` 表示未启用、文件缺失或校验失败（静默回退纯 n-gram）。
+static NEURAL_LM: OnceLock<Option<NeuralLm>> = OnceLock::new();
+/// 全局单线程复用推理会话（承载 512 槽跨按键 LRU，仅在 `neural_lm_weight > 0` 首次打分时惰性分配）。
+static GLOBAL_SESSION: OnceLock<Mutex<Option<NeuralLmSession>>> = OnceLock::new();
+/// 紧急环境变量熔断开关：`TS_NEURAL_LM_OFF` 存在时强制关闭。
+static NEURAL_ENABLED: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn env_enabled() -> bool {
+    *NEURAL_ENABLED.get_or_init(|| std::env::var_os("TS_NEURAL_LM_OFF").is_none())
+}
+
+/// `TAISHEN_NEURAL_LM_FILE` 覆盖策略（对齐 `lm::LmOverride`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NeuralLmOverride {
+    /// 未设置或为空：尝试读取 `<lm_dir>/neural_lm.bin`，缺文件时静默降级纯 n-gram。
+    Default,
+    /// `off` / `none` / `0`（不区分大小写）：显式禁用神经 LM。
+    Disabled,
+    /// 显式指定 `TSNL0001` 容器路径：**fail-closed**，打开或校验失败绝不静默回退默认文件。
+    File(PathBuf),
+}
+
+/// 纯解析函数：将 `TAISHEN_NEURAL_LM_FILE` 原始字符串解析为覆盖策略。
+pub fn parse_neural_lm_override(raw: Option<&str>) -> NeuralLmOverride {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return NeuralLmOverride::Default;
+    };
+    if s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("0")
+    {
+        NeuralLmOverride::Disabled
+    } else {
+        NeuralLmOverride::File(PathBuf::from(s))
+    }
+}
+
+/// 提取已上屏前文的尾部连续汉字（上限 [`MAX_NEURAL_CONTEXT_CHARS`]），
+/// 句末标点或英文结尾返回空串，确保不将非汉字噪声送入字级 LM 且绝不记录日志。
+pub fn sanitize_context(prev: Option<&str>) -> String {
+    let Some(s) = prev else {
+        return String::new();
+    };
+    let mut rev_cjk: Vec<char> = Vec::with_capacity(MAX_NEURAL_CONTEXT_CHARS);
+    for ch in s.chars().rev() {
+        let code = ch as u32;
+        if (CJK_BASE..=CJK_END).contains(&code) {
+            rev_cjk.push(ch);
+            if rev_cjk.len() >= MAX_NEURAL_CONTEXT_CHARS {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    rev_cjk.reverse();
+    rev_cjk.into_iter().collect()
+}
+
+/// 初始化全局神经 LM（幂等）。
+///
+/// 严格遵守手册 §7.3：
+/// - `tuning().neural_lm_weight <= 0.0` 时立即返回，**不做磁盘 IO、不 `mmap`、不分配任何缓存**；
+/// - 显式指定 `TAISHEN_NEURAL_LM_FILE` 时 fail-closed（失败报 ERROR 且不回退默认文件）；
+/// - 默认路径缺文件或校验失败时记录 WARN 并静默降级纯 n-gram，绝不 panic。
+pub fn init(lm_dir: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !env_enabled() {
+        ONCE.call_once(|| crate::log::info("[neural_lm] 已禁用（TS_NEURAL_LM_OFF）"));
+        return;
+    }
+    if crate::tuning::tuning().neural_lm_weight <= 0.0 {
+        return;
+    }
+    let loaded = NEURAL_LM.get_or_init(|| {
+        let env_val = std::env::var("TAISHEN_NEURAL_LM_FILE").ok();
+        match parse_neural_lm_override(env_val.as_deref()) {
+            NeuralLmOverride::Disabled => {
+                crate::log::info("[neural_lm] TAISHEN_NEURAL_LM_FILE=off，禁用神经重排");
+                None
+            }
+            NeuralLmOverride::File(path) => match NeuralLm::open(&path) {
+                Ok(lm) => {
+                    crate::log::info(&format!(
+                        "[neural_lm] 已按 TAISHEN_NEURAL_LM_FILE 加载 {} (d={} L={} H={} V={} quant={} mmap={} backend={:?})",
+                        path.display(),
+                        lm.meta().d_model,
+                        lm.meta().n_layers,
+                        lm.meta().n_heads,
+                        lm.meta().vocab_size,
+                        lm.meta().quant_scheme,
+                        lm.is_mmap(),
+                        lm.backend()
+                    ));
+                    Some(lm)
+                }
+                Err(e) => {
+                    crate::log::error(&format!(
+                        "[neural_lm] TAISHEN_NEURAL_LM_FILE={} 加载失败（fail-closed 不回退）: {e}",
+                        path.display()
+                    ));
+                    None
+                }
+            },
+            NeuralLmOverride::Default => {
+                let path = lm_dir.join("neural_lm.bin");
+                if !path.is_file() {
+                    crate::log::warn(&format!(
+                        "[neural_lm] 未找到 {}，降级纯 n-gram",
+                        path.display()
+                    ));
+                    return None;
+                }
+                match NeuralLm::open(&path) {
+                    Ok(lm) => {
+                        crate::log::info(&format!(
+                            "[neural_lm] 已加载 {} (d={} L={} H={} V={} quant={} mmap={} backend={:?})",
+                            path.display(),
+                            lm.meta().d_model,
+                            lm.meta().n_layers,
+                            lm.meta().n_heads,
+                            lm.meta().vocab_size,
+                            lm.meta().quant_scheme,
+                            lm.is_mmap(),
+                            lm.backend()
+                        ));
+                        Some(lm)
+                    }
+                    Err(e) => {
+                        crate::log::warn(&format!(
+                            "[neural_lm] {} 校验失败，降级纯 n-gram: {e}",
+                            path.display()
+                        ));
+                        None
+                    }
+                }
+            }
+        }
+    });
+
+    ONCE.call_once(|| {
+        if let Some(lm) = loaded.as_ref()
+            && std::env::var_os("TS_MEM_REPORT").is_some()
+        {
+            let file_mb = lm.inner.backing.len() as f64 / (1024.0 * 1024.0);
+            let heap_kb = lm.resident_heap_bytes() as f64 / 1024.0;
+            crate::log::info(&format!(
+                "[mem] {:<12} V={:<8} mmap={:.2} MB heap={:.1} KB backend={:?}",
+                "neural_lm",
+                lm.vocab_size(),
+                file_mb,
+                heap_kb,
+                lm.backend()
+            ));
+        }
+    });
+}
+
+/// 当前进程内神经 LM 是否已启用且成功加载。
+#[inline]
+pub fn available() -> bool {
+    env_enabled()
+        && crate::tuning::tuning().neural_lm_weight > 0.0
+        && matches!(NEURAL_LM.get(), Some(Some(_)))
+}
+
+/// 使用全局神经 LM 与复用跨按键 LRU 会话执行带节点熔断的前缀 Trie 批量打分。
+///
+/// 返回 `None` 表示未启用/未加载，或内部 Trie 节点超过 `max_trie_nodes` 触发熔断。
+pub fn score_candidates_global(
+    context: &str,
+    candidates: &[&str],
+    max_trie_nodes: usize,
+) -> Option<TrieScoreReport> {
+    if !available() {
+        return None;
+    }
+    let lm = NEURAL_LM.get()?.as_ref()?;
+    let mtx = GLOBAL_SESSION.get_or_init(|| Mutex::new(None));
+    let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let sess = guard.get_or_insert_with(|| lm.new_session());
+    sess.score_candidates_capped(lm, context, candidates, max_trie_nodes)
+}
+
+/// 清空全局跨按键 LRU 缓存（进入密码框/英文模式或关闭上下文联想时调用，零分配）。
+pub fn clear_global_cache() {
+    if let Some(mtx) = GLOBAL_SESSION.get() {
+        let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = guard.as_mut() {
+            sess.clear_cache();
+        }
+    }
+}
 
 const META_LEN: usize = 128;
 const TENSOR_DESC_LEN: usize = 64;
@@ -4610,5 +4807,48 @@ mod tests {
             (ls - la).abs() < 1e-5,
             "logsumexp diff: scalar={ls}, avx2={la}"
         );
+    }
+
+    #[test]
+    fn parse_neural_lm_override_handles_default_disabled_and_file() {
+        assert_eq!(parse_neural_lm_override(None), NeuralLmOverride::Default);
+        assert_eq!(
+            parse_neural_lm_override(Some("")),
+            NeuralLmOverride::Default
+        );
+        assert_eq!(
+            parse_neural_lm_override(Some("   ")),
+            NeuralLmOverride::Default
+        );
+        assert_eq!(
+            parse_neural_lm_override(Some("off")),
+            NeuralLmOverride::Disabled
+        );
+        assert_eq!(
+            parse_neural_lm_override(Some("NONE")),
+            NeuralLmOverride::Disabled
+        );
+        assert_eq!(
+            parse_neural_lm_override(Some(" 0 ")),
+            NeuralLmOverride::Disabled
+        );
+        assert_eq!(
+            parse_neural_lm_override(Some("tmp/lm_runs/g3/neural_lm_e5_hybrid.bin")),
+            NeuralLmOverride::File(PathBuf::from("tmp/lm_runs/g3/neural_lm_e5_hybrid.bin"))
+        );
+    }
+
+    #[test]
+    fn sanitize_context_extracts_trailing_cjk_and_caps_length() {
+        assert_eq!(sanitize_context(None), "");
+        assert_eq!(sanitize_context(Some("")), "");
+        assert_eq!(sanitize_context(Some("北京")), "北京");
+        assert_eq!(sanitize_context(Some("hello世界")), "世界");
+        assert_eq!(sanitize_context(Some("你好。")), "");
+        assert_eq!(sanitize_context(Some("abc")), "");
+        let long = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸";
+        let out = sanitize_context(Some(long));
+        assert_eq!(out.chars().count(), MAX_NEURAL_CONTEXT_CHARS);
+        assert_eq!(out, "五六七八九十甲乙丙丁戊己庚辛壬癸");
     }
 }

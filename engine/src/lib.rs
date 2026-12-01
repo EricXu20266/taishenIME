@@ -375,6 +375,7 @@ struct Candidate {
     dict_layer: Option<u8>,
     dict_freq: Option<u32>,
     sentence_score: Option<f64>,
+    sentence_neural_scored: bool,
     /// 是否是简码显式日期（rq/sj/xq/nl）；自然语言日期（shijian→14:47）为 false，置尾不抢首位。
     explicit_datetime: bool,
     /// 是否来自宽松音节组合（query_combo），区别于简拼/混拼精确模式。
@@ -414,6 +415,7 @@ impl Candidate {
             dict_layer: None,
             dict_freq: None,
             sentence_score: None,
+            sentence_neural_scored: false,
             explicit_datetime: false,
             is_loose_combo: false,
             is_exact_deletion: false,
@@ -443,6 +445,7 @@ impl Candidate {
             dict_layer: None,
             dict_freq: None,
             sentence_score: None,
+            sentence_neural_scored: false,
             explicit_datetime: false,
             is_loose_combo: false,
             is_exact_deletion: false,
@@ -1473,6 +1476,10 @@ impl Engine {
     /// shift 切换后原 composition 仍在，空格仍可选词上屏，用户可"将已打的词输入"）。
     /// 进程记忆恢复（AppStateApply）由平台层先 engine_reset 清空，避免残留。
     pub fn set_ascii_mode(&mut self, enabled: bool) {
+        if !self.ascii_mode && enabled {
+            // 切入英文/密码框模式时清空神经 LM 上下文 KV 缓存（手册 §4.5 隐私边界）
+            crate::neural_lm::clear_global_cache();
+        }
         self.ascii_mode = enabled;
         // 注意：不再 reset()——保留拼音串与候选（问题 9 修复）
     }
@@ -2279,6 +2286,9 @@ impl Engine {
 
     /// 设置上下文联想开关（P1-1，默认关）
     pub fn set_context_enabled(&mut self, enabled: bool) {
+        if !enabled {
+            crate::neural_lm::clear_global_cache();
+        }
         self.context_enabled = enabled;
     }
 
@@ -2627,6 +2637,7 @@ impl Engine {
                     existing.segment_count = entry.segment_count;
                     existing.clean_coverage = entry.clean_coverage;
                     existing.sentence_score = Some(entry.score);
+                    existing.sentence_neural_scored = entry.neural_scored;
                     existing.is_secondary_sentence = secondary;
                 }
                 existing.strong_two_char |= entry.strong_bigram;
@@ -2638,6 +2649,7 @@ impl Engine {
             cand.segment_count = entry.segment_count;
             cand.clean_coverage = entry.clean_coverage;
             cand.sentence_score = Some(entry.score);
+            cand.sentence_neural_scored = entry.neural_scored;
             cand.is_secondary_sentence = secondary;
             cand.strong_two_char = entry.strong_bigram;
             candidates.insert(0, cand);
@@ -4723,13 +4735,18 @@ impl Engine {
                 && fact.exact_freq.is_none()
                 && fact.sys_freq.is_none();
             // 整句单独判：用 sentence_score / 汉字数（平均每字分）而非词库词频。
-            // 总 log 概率随句长线性变负，必须归一化。实测平均分界：
-            // 正确整句 -4.0~-5.4，垃圾整句 -8.9 以下；floor 默认 -6.5。
+            // 总 log 概率随句长线性变负，必须归一化。按是否叠加神经 LM 分离两套量纲地板：
+            // 1) 纯粗排/2 音节整句：正确约 -4.0~-5.4，垃圾约 -8.9 以下，走 sentence_lm_floor（默认 -6.5）；
+            // 2) 神经重排整句（s_coarse + w_nn * log P_nn）：走独立标定的 neural_sentence_lm_floor。
+            let lm_floor = if c.sentence_neural_scored {
+                crate::tuning::tuning().neural_sentence_lm_floor
+            } else {
+                crate::tuning::tuning().sentence_lm_floor
+            };
             let is_low_quality_sentence = c.source == Source::Sentence
                 && char_count > 0
-                && c.sentence_score.is_some_and(|sc| {
-                    sc / char_count as f64 <= crate::tuning::tuning().sentence_lm_floor
-                });
+                && c.sentence_score
+                    .is_some_and(|sc| sc / char_count as f64 <= lm_floor);
             let demote_this = if c.source == Source::Sentence {
                 is_low_quality_sentence
             } else {
@@ -4825,7 +4842,7 @@ impl Engine {
             ) = if is_sentence {
                 let score_freq = c
                     .sentence_score
-                    .map(|sc| ((sc + 200.0).clamp(0.0, 400.0) * 1000.0) as u32);
+                    .map(|sc| ((sc + 1000.0).clamp(0.0, 2000.0) * 1000.0) as u32);
                 (false, false, 3u8, 0u32, None, score_freq, 2u8, false)
             } else {
                 let raw_is_user = fact.is_user || (c.reasons & reason::USER_WORD != 0);

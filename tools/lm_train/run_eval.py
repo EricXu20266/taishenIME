@@ -85,6 +85,11 @@ def main() -> int:
     parser.add_argument("--name", required=True, help="实验运行标识")
     parser.add_argument("--lm", required=True, help="legacy 或 TSLM 容器路径")
     parser.add_argument(
+        "--neural-lm",
+        default="off",
+        help="神经 LM TSNL0001 容器路径，或 off 禁用（默认 off，防止本机环境串扰）",
+    )
+    parser.add_argument(
         "--tuning",
         default="tmp/tuning-eval-lm.json",
         help="TAISHEN_TUNING JSON 路径（默认 tmp/tuning-eval-lm.json）",
@@ -114,6 +119,16 @@ def main() -> int:
         lm_env_val = str(lm_path)
         lm_sha = sha256_file(lm_path)
 
+    if args.neural_lm.strip().lower() in ("off", "none", "0", ""):
+        neural_env_val = "off"
+        neural_sha = None
+    else:
+        neural_path = resolve_path(root, args.neural_lm)
+        if not neural_path.is_file():
+            raise FileNotFoundError(f"神经 LM 容器文件不存在: {neural_path}")
+        neural_env_val = str(neural_path)
+        neural_sha = sha256_file(neural_path)
+
     out_dir = resolve_path(root, args.out_dir) if args.out_dir else (root / "tmp" / "lm_runs" / args.name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -137,10 +152,11 @@ def main() -> int:
             )
 
     env = os.environ.copy()
-    for stale_key in ("TS_LM_OFF", "TS_SENTENCE_LEGACY", "TAISHEN_BIGRAM"):
+    for stale_key in ("TS_LM_OFF", "TS_NEURAL_LM_OFF", "TS_SENTENCE_LEGACY", "TAISHEN_BIGRAM"):
         env.pop(stale_key, None)
     env["TAISHEN_TUNING"] = str(tuning_path)
     env["TAISHEN_LM_FILE"] = lm_env_val
+    env["TAISHEN_NEURAL_LM_FILE"] = neural_env_val
     env["TS_BEAM_WIDTH"] = str(args.beam)
 
     results: dict[str, dict[str, object]] = {}
@@ -218,6 +234,8 @@ def main() -> int:
         "tuning_sha256": tuning_sha,
         "lm_spec": args.lm,
         "lm_sha256": lm_sha,
+        "neural_lm_spec": args.neural_lm,
+        "neural_lm_sha256": neural_sha,
         "beam_width": args.beam,
         "decode_top": args.decode_top,
         "eval_file": (

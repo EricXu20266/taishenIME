@@ -38,10 +38,23 @@ fn span_take() -> usize {
     *V.get_or_init(|| env_usize("TS_SPAN_TAKE", SPAN_TAKE_DEFAULT))
 }
 
-/// 束宽。`TS_BEAM_WIDTH` 可覆盖。
+/// 束宽。`TS_BEAM_WIDTH` 环境变量最高优先；否则启用神经 LM 时取 `tuning().neural_beam_width`，
+/// 默认关闭时恒为 [`BEAM_WIDTH_DEFAULT`]。
 fn beam_width() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_usize("TS_BEAM_WIDTH", BEAM_WIDTH_DEFAULT))
+    static ENV_V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(v) = *ENV_V.get_or_init(|| {
+        std::env::var("TS_BEAM_WIDTH")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+    }) {
+        return v;
+    }
+    if crate::neural_lm::available() {
+        crate::tuning::tuning().neural_beam_width
+    } else {
+        BEAM_WIDTH_DEFAULT
+    }
 }
 /// 一次编辑（多打 / 打错 / 漏打）的代价（自然对数尺度）。
 ///
@@ -201,6 +214,9 @@ pub struct SentenceEntry {
     pub clean_coverage: bool,
     /// 2 音节解码下是否存在强二元语言模型搭配证据（用于区分真实口语双字词与模糊音错拼如 zongguo）。
     pub strong_bigram: bool,
+    /// `score` 是否已叠加字级神经 LM 对数似然（`true` 时严格模式走 `neural_sentence_lm_floor`，
+    /// `false` 时走原始粗排量纲 `sentence_lm_floor`，杜绝 2 音节整句与神经整句跨量纲混用）。
+    pub neural_scored: bool,
 }
 
 /// 整句解码入口：返回得分最高的前 `limit` 条整句（文本去重）。
@@ -247,6 +263,14 @@ pub fn decode_meta_with_boundaries(
     }
     let mut cache: SpanWordCache = HashMap::new();
     let mut scored: Vec<SentenceEntry> = Vec::new();
+    let mut skipped_refs: Vec<(String, f64)> = Vec::new();
+    let t = crate::tuning::tuning();
+    let neural_active = t.neural_lm_weight > 0.0 && crate::neural_lm::available();
+    let pool_limit = if neural_active {
+        limit.max(t.neural_rerank_top_n)
+    } else {
+        limit
+    };
     if std::env::var("TS_SENTENCE_LEGACY").is_ok() && boundaries.is_empty() {
         // 旧路径：先切音节，再在音节图上走 Viterbi。保留一个版本用于对照回归，
         // 确认字符级图在所有既有用例上不退化后再删除。
@@ -265,7 +289,7 @@ pub fn decode_meta_with_boundaries(
             if syls.len() > MAX_SYLLABLES {
                 continue;
             }
-            scored.extend(viterbi(syls, prev, limit, &mut cache));
+            scored.extend(viterbi(syls, prev, pool_limit, &mut cache));
         }
     } else {
         // 音节数下限（旧路径在切分之后判断）：两三音节的输入交给词级候选，
@@ -290,7 +314,9 @@ pub fn decode_meta_with_boundaries(
             }
             clean
         };
-        scored = char_graph(&input, prev, exact_clean, boundaries, &mut cache);
+        let (entries, refs) = char_graph(&input, prev, exact_clean, boundaries, &mut cache);
+        scored = entries;
+        skipped_refs = refs;
     }
     if scored.is_empty() {
         return Vec::new();
@@ -303,7 +329,7 @@ pub fn decode_meta_with_boundaries(
     });
     let mut out: Vec<SentenceEntry> = Vec::new();
     for entry in &scored {
-        if out.len() >= limit {
+        if out.len() >= pool_limit {
             break;
         }
         if entry.text.is_empty() || out.iter().any(|e| e.text == entry.text) {
@@ -311,16 +337,101 @@ pub fn decode_meta_with_boundaries(
         }
         out.push(entry.clone());
     }
+    if neural_active && !out.is_empty() {
+        let nn_ctx = crate::neural_lm::sanitize_context(prev);
+        apply_neural_rerank(
+            &mut out,
+            &skipped_refs,
+            t.neural_lm_weight,
+            t.neural_rerank_top_n,
+            |cands| {
+                crate::neural_lm::score_candidates_global(
+                    &nn_ctx,
+                    cands,
+                    crate::neural_lm::DEFAULT_MAX_TRIE_NODES,
+                )
+                .map(|r| r.scores)
+            },
+        );
+    }
+    out.truncate(limit);
     if std::env::var("TS_SENTENCE_DEBUG").is_ok() {
         let out_texts: Vec<&str> = out.iter().map(|e| e.text.as_str()).collect();
-        let top6: Vec<(&str, f64, u8, bool)> = scored
+        let top6: Vec<(&str, f64, u8, bool)> = out
             .iter()
             .take(6)
             .map(|e| (e.text.as_str(), e.score, e.segment_count, e.clean_coverage))
             .collect();
-        eprintln!("[decode] {input} -> {out_texts:?}  (scored 前 6: {top6:?})");
+        eprintln!("[decode] {input} -> {out_texts:?}  (out 前 6: {top6:?})");
     }
     out
+}
+
+/// 使用字级神经 LM 对粗排整句候选池 Top-N 与同次路径图被跳过的单块精确词参照同步融合重排。
+///
+/// 核心不变式（手册 §7.1 / §7.3）：
+/// 1. `s_final(y) = s_coarse(y) + w_nn * log P_nn(y | ctx)`；
+/// 2. 将同次路径图因 `words < min_words` 跳过的最佳单块精确词（如 `shurufa -> 输入法`）并入同一次
+///    前缀 Trie 批量打分，同步重算 `ref_score = max(best_reranked_ref, max_reranked_entry, entry.score)`，
+///    杜绝多词整句与单块参照量纲错位导致 `sentence_delta_limit` 误剪整句；
+/// 3. 仅在 `entries[..rerank_n]` 内重排，保持 `entries[rerank_n..]` 粗排尾序供宽池诊断；
+/// 4. `w_nn <= 0.0` 或打分回调返回 `None`（未加载 / 超 `DEFAULT_MAX_TRIE_NODES` 熔断）时零改动直通。
+fn apply_neural_rerank<F>(
+    entries: &mut [SentenceEntry],
+    skipped_refs: &[(String, f64)],
+    w_nn: f64,
+    top_n: usize,
+    score_fn: F,
+) -> bool
+where
+    F: FnOnce(&[&str]) -> Option<Vec<f32>>,
+{
+    if !(w_nn > 0.0 && w_nn.is_finite()) || entries.is_empty() || top_n == 0 {
+        return false;
+    }
+    let rerank_n = entries.len().min(top_n);
+    let mut batch: Vec<&str> = Vec::with_capacity(rerank_n + skipped_refs.len());
+    for e in &entries[..rerank_n] {
+        batch.push(e.text.as_str());
+    }
+    for (ref_text, _) in skipped_refs {
+        batch.push(ref_text.as_str());
+    }
+    let Some(nn_scores) = score_fn(&batch) else {
+        return false;
+    };
+    if nn_scores.len() != batch.len() {
+        return false;
+    }
+
+    let mut best_reranked_ref = f64::NEG_INFINITY;
+    for (idx, (_, raw_ref_score)) in skipped_refs.iter().enumerate() {
+        let nn = nn_scores[rerank_n + idx] as f64;
+        if nn.is_finite() {
+            best_reranked_ref = best_reranked_ref.max(*raw_ref_score + w_nn * nn);
+        }
+    }
+
+    let mut best_all = best_reranked_ref;
+    for (e, &nn_f32) in entries[..rerank_n].iter_mut().zip(nn_scores.iter()) {
+        let nn = nn_f32 as f64;
+        if nn.is_finite() {
+            e.score += w_nn * nn;
+            e.neural_scored = true;
+        }
+        best_all = best_all.max(e.score);
+    }
+    for e in &mut entries[..rerank_n] {
+        e.ref_score = best_all.max(e.score);
+    }
+
+    entries[..rerank_n].sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.text.cmp(&b.text))
+    });
+    true
 }
 
 /// 2 音节解码强二元搭配默认得分门槛（nats，可由 `tuning.json` 覆盖）。
@@ -463,6 +574,7 @@ pub fn decode_two_syllables(
                             segment_count: 2,
                             clean_coverage: true,
                             strong_bigram: direct_hit && total >= two_char_strong_score,
+                            neural_scored: false,
                         },
                         direct_hit,
                     ));
@@ -906,6 +1018,7 @@ fn viterbi(
                 segment_count: words.min(u8::MAX as usize) as u8,
                 clean_coverage: clean,
                 strong_bigram: false,
+                neural_scored: false,
             });
         }
     }
@@ -1013,7 +1126,7 @@ fn char_graph(
     exact_clean: bool,
     boundaries: &[usize],
     cache: &mut SpanWordCache,
-) -> Vec<SentenceEntry> {
+) -> (Vec<SentenceEntry>, Vec<(String, f64)>) {
     let t = crate::tuning::tuning();
     let abbrev_penalty = t.abbrev_penalty;
     let edit_cost = t.edit_cost;
@@ -1273,6 +1386,7 @@ fn char_graph(
         );
     }
     let mut out: Vec<SentenceEntry> = Vec::new();
+    let mut skipped_refs: Vec<(String, f64)> = Vec::new();
     let best_all_score = nodes[n]
         .first()
         .map(|node| node.score)
@@ -1282,6 +1396,12 @@ fn char_graph(
         let (text, score, words, clean, seg_mask) = backtrack(&nodes, n, index);
         // 整段全拼只出一词时交给词级候选；6–8 字母纯声母词级往往未覆整词，允许 1 词直出。
         if words < min_words {
+            if skipped_refs.len() < 4
+                && !text.is_empty()
+                && !skipped_refs.iter().any(|(t, _)| t == &text)
+            {
+                skipped_refs.push((text, score));
+            }
             continue;
         }
         if !out.iter().any(|e| e.text == text) {
@@ -1293,10 +1413,11 @@ fn char_graph(
                 segment_count: words.min(u8::MAX as usize) as u8,
                 clean_coverage: clean,
                 strong_bigram: false,
+                neural_scored: false,
             });
         }
     }
-    out
+    (out, skipped_refs)
 }
 
 /// 取一段字母的候选词（带缓存）：`abbrev` 为真时走混拼段匹配。
@@ -2177,5 +2298,107 @@ mod tests {
         assert!(decode_two_syllables("xian", None, 6, &[]).is_empty());
         assert!(decode_two_syllables("yuan", None, 6, &[]).is_empty());
         assert!(decode_two_syllables("ni", None, 6, &[]).is_empty());
+    }
+
+    fn make_entry(text: &str, score: f64, ref_score: f64) -> SentenceEntry {
+        SentenceEntry {
+            text: text.to_string(),
+            score,
+            ref_score,
+            seg_mask: 0,
+            segment_count: 2,
+            clean_coverage: true,
+            strong_bigram: false,
+            neural_scored: false,
+        }
+    }
+
+    #[test]
+    fn neural_rerank_syncs_ref_score_and_preserves_dimension() {
+        // 模拟 shurufa：单块精确词「输入法」(-7.2) 被 words<2 跳过进入 skipped_refs，
+        // 多词候选「输入法」(输入|法, -10.5) 与「书儒发」(-11.0) 进入 entries。
+        let mut entries = vec![
+            make_entry("书儒发", -10.0, -7.2),
+            make_entry("输入法", -10.5, -7.2),
+            make_entry("尾池候选", -15.0, -7.2),
+        ];
+        let skipped_refs = vec![("输入法".to_string(), -7.2)];
+
+        // w_nn = 0.0 时严格无操作，回调不得被调用
+        let changed0 = apply_neural_rerank(&mut entries, &skipped_refs, 0.0, 2, |_| {
+            panic!("w_nn=0 不应触发神经打分");
+        });
+        assert!(!changed0);
+        assert_eq!(entries[0].text, "书儒发");
+
+        // 熔断返回 None 时保持粗排顺序与分值原样
+        let changed_cb = apply_neural_rerank(&mut entries, &skipped_refs, 1.2, 2, |_| None);
+        assert!(!changed_cb);
+        assert_eq!(entries[0].text, "书儒发");
+        assert!((entries[0].score - (-10.0)).abs() < 1e-12);
+
+        // 正常融合重排 top_n=2：
+        // - 书儒发: -10.0 + 1.2*(-22.0) = -36.4
+        // - 输入法(多词): -10.5 + 1.2*(-8.0) = -20.1
+        // - 输入法(单块参照): -7.2 + 1.2*(-8.0) = -16.8
+        // 同步更新后 delta = ref_score - score = 3.3（与粗排分差 -7.2 - (-10.5) 严格同量纲，绝不暴涨！）
+        let changed = apply_neural_rerank(&mut entries, &skipped_refs, 1.2, 2, |cands| {
+            assert_eq!(cands, &["书儒发", "输入法", "输入法"]);
+            Some(vec![-22.0f32, -8.0f32, -8.0f32])
+        });
+        assert!(changed);
+        assert_eq!(entries[0].text, "输入法");
+        assert_eq!(entries[1].text, "书儒发");
+        // 超出 top_n=2 的尾池条目留在原地不参与跨量纲比较
+        assert_eq!(entries[2].text, "尾池候选");
+        assert!((entries[2].score - (-15.0)).abs() < 1e-12);
+
+        assert!((entries[0].score - (-20.1)).abs() < 1e-6);
+        assert!((entries[0].ref_score - (-16.8)).abs() < 1e-6);
+        assert!(entries[0].neural_scored);
+        assert!(entries[1].neural_scored);
+        assert!(
+            !entries[2].neural_scored,
+            "未重排尾池条目不应标记 neural_scored"
+        );
+        let delta = entries[0].ref_score - entries[0].score;
+        assert!(
+            (delta - 3.3).abs() < 1e-6,
+            "ref_score 必须同步重排保持同量纲，实得 delta={delta}"
+        );
+    }
+
+    #[test]
+    fn neural_rerank_works_with_ci_tiny_tsnl_fixture() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/neural_lm/tiny_tf_hybrid.tsnl");
+        let lm = crate::neural_lm::NeuralLm::open(&fixture).expect("打开 CI 合成 TSNL 夹具失败");
+        let mut sess = lm.new_session();
+
+        let mut entries = vec![
+            make_entry("今天天气真好", -12.0, -10.0),
+            make_entry("明天上午去公司开会", -11.5, -10.0),
+        ];
+        let skipped = vec![("今天天气".to_string(), -10.0)];
+
+        let ok = apply_neural_rerank(&mut entries, &skipped, 1.2, 16, |cands| {
+            sess.score_candidates_capped(&lm, "", cands, crate::neural_lm::DEFAULT_MAX_TRIE_NODES)
+                .map(|r| r.scores)
+        });
+        assert!(ok);
+        for e in &entries {
+            assert!(e.score.is_finite());
+            assert!(e.ref_score.is_finite());
+            assert!(e.ref_score >= e.score - 1e-9);
+        }
+
+        // 验证节点熔断（max_trie_nodes=1）优雅回退
+        let before = entries[0].score;
+        let ok_capped = apply_neural_rerank(&mut entries, &skipped, 1.2, 16, |cands| {
+            sess.score_candidates_capped(&lm, "", cands, 1)
+                .map(|r| r.scores)
+        });
+        assert!(!ok_capped, "节点超上限应触发熔断回退");
+        assert!((entries[0].score - before).abs() < 1e-12);
     }
 }

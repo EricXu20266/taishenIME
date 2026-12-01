@@ -59,6 +59,15 @@ pub struct Tuning {
     /// 整句候选的 LM 分下限（v2）：`sentence_score <= floor` 的整句判为低质，
     /// 在严格模式下压掉。默认 -20.0（正确整句约 -14~-16，垃圾整句约 -26 以下）。
     pub sentence_lm_floor: f64,
+    /// 字级神经 LM 整句重排权重（v3，默认 0.0 关闭；`dev-2000` 标定最优 1.2，范围 0.0..=10.0）。
+    pub neural_lm_weight: f64,
+    /// 字级神经 LM 参与精排的粗排 Top-N 候选上限（v3，默认 16，范围 1..=64）。
+    pub neural_rerank_top_n: usize,
+    /// 开启字级神经 LM 重排时的内部束宽（v3，默认 12，范围 4..=64；`TS_BEAM_WIDTH` 环境变量仍优先）。
+    pub neural_beam_width: usize,
+    /// 经神经 LM 重排后的整句严格模式每字分下限（v3，默认 -12.5，范围 -60.0..=0.0）。
+    /// 未经神经 LM 打分的 2 音节整句与熔断回退整句仍使用 `sentence_lm_floor`（-6.5），避免两套量纲混用。
+    pub neural_sentence_lm_floor: f64,
 }
 
 impl Default for Tuning {
@@ -87,6 +96,10 @@ impl Default for Tuning {
             // 待词表扩张完成后可回调 0 或 1。
             english_prefix_demote_oov: 2,
             sentence_lm_floor: -6.5,
+            neural_lm_weight: 0.0,
+            neural_rerank_top_n: 16,
+            neural_beam_width: 12,
+            neural_sentence_lm_floor: -12.5,
         }
     }
 }
@@ -261,6 +274,38 @@ const FIELDS: &[FieldSpec] = &[
         max: 0.0,
         default: -6.5,
     },
+    FieldSpec {
+        key: "neural_lm_weight",
+        kind: FieldKind::Float,
+        min_schema: 3,
+        min: 0.0,
+        max: 10.0,
+        default: 0.0,
+    },
+    FieldSpec {
+        key: "neural_rerank_top_n",
+        kind: FieldKind::Int,
+        min_schema: 3,
+        min: 1.0,
+        max: 64.0,
+        default: 16.0,
+    },
+    FieldSpec {
+        key: "neural_beam_width",
+        kind: FieldKind::Int,
+        min_schema: 3,
+        min: 4.0,
+        max: 64.0,
+        default: 12.0,
+    },
+    FieldSpec {
+        key: "neural_sentence_lm_floor",
+        kind: FieldKind::Float,
+        min_schema: 3,
+        min: -60.0,
+        max: 0.0,
+        default: -12.5,
+    },
 ];
 
 impl Tuning {
@@ -285,18 +330,19 @@ impl Tuning {
             }
         };
         let effective_schema = match map.get("schema_version") {
-            None => 2,
+            None => 3,
+            Some(v) if v.as_u64() == Some(3) => 3,
             Some(v) if v.as_u64() == Some(2) => 2,
             Some(v) if v.as_u64() == Some(1) => {
                 warnings.push(
-                    "schema_version=1 为旧版格式，仅按 7 个 v1 字段解析，建议升级到 schema_version=2"
+                    "schema_version=1 为旧版格式，仅按 7 个 v1 字段解析，建议升级到 schema_version=2/3"
                         .to_string(),
                 );
                 1
             }
             Some(v) => {
-                warnings.push(format!("schema_version={v} 非当前支持的 2，仍按 2 解析"));
-                2
+                warnings.push(format!("schema_version={v} 非当前支持的 3，仍按 3 解析"));
+                3
             }
         };
 
@@ -343,6 +389,8 @@ impl Tuning {
                         "english_prefix_demote_oov" => {
                             tuning.english_prefix_demote_oov = clamped as u32
                         }
+                        "neural_rerank_top_n" => tuning.neural_rerank_top_n = clamped,
+                        "neural_beam_width" => tuning.neural_beam_width = clamped,
                         _ => {}
                     }
                 }
@@ -372,6 +420,8 @@ impl Tuning {
                         "two_char_strong_score" => tuning.two_char_strong_score = clamped,
                         "two_char_margin_score" => tuning.two_char_margin_score = clamped,
                         "sentence_lm_floor" => tuning.sentence_lm_floor = clamped,
+                        "neural_lm_weight" => tuning.neural_lm_weight = clamped,
+                        "neural_sentence_lm_floor" => tuning.neural_sentence_lm_floor = clamped,
                         _ => {}
                     }
                 }
@@ -393,14 +443,15 @@ impl Tuning {
                 }
                 if tuning != Self::default() {
                     crate::log::info(&format!(
-                        "[tuning] 已加载 {}（context_weight_cap={} demote_position={} sentence_delta_limit={} abbrev_penalty={} edit_cost={} credible_exact_freq={}）",
+                        "[tuning] 已加载 {}（context_weight_cap={} demote_position={} sentence_delta_limit={} sentence_lm_floor={} neural_lm_weight={} neural_rerank_top_n={} neural_beam_width={}）",
                         path.display(),
                         tuning.context_weight_cap,
                         tuning.demote_position,
                         tuning.sentence_delta_limit,
-                        tuning.abbrev_penalty,
-                        tuning.edit_cost,
-                        tuning.credible_exact_freq
+                        tuning.sentence_lm_floor,
+                        tuning.neural_lm_weight,
+                        tuning.neural_rerank_top_n,
+                        tuning.neural_beam_width
                     ));
                 }
                 tuning
@@ -520,9 +571,45 @@ mod tests {
 
     #[test]
     fn parse_unknown_schema_version_warns() {
-        let (t, w) = Tuning::parse(r#"{"schema_version":3,"abbrev_penalty":2.5}"#);
+        let (t, w) = Tuning::parse(r#"{"schema_version":4,"abbrev_penalty":2.5}"#);
         assert_eq!(t.abbrev_penalty, 2.5);
         assert_eq!(w.len(), 1, "未知 schema_version 应告警: {w:?}");
+    }
+
+    #[test]
+    fn parse_v3_neural_fields_and_v2_compat() {
+        let def = Tuning::default();
+        assert_eq!(def.neural_lm_weight, 0.0);
+        assert_eq!(def.neural_rerank_top_n, 16);
+        assert_eq!(def.neural_beam_width, 12);
+        assert_eq!(def.neural_sentence_lm_floor, -12.5);
+
+        // schema_version=3 正常解析且无告警
+        let (t3, w3) = Tuning::parse(
+            r#"{"schema_version":3,"neural_lm_weight":1.2,"neural_rerank_top_n":20,"neural_beam_width":24,"neural_sentence_lm_floor":-13.0}"#,
+        );
+        assert!(w3.is_empty(), "v3 合法配置不应告警: {w3:?}");
+        assert!((t3.neural_lm_weight - 1.2).abs() < 1e-12);
+        assert_eq!(t3.neural_rerank_top_n, 20);
+        assert_eq!(t3.neural_beam_width, 24);
+        assert!((t3.neural_sentence_lm_floor - (-13.0)).abs() < 1e-12);
+
+        // schema_version=2 保持向后兼容，无告警且不启用 v3 字段
+        let (t2, w2) = Tuning::parse(
+            r#"{"schema_version":2,"english_prefix_demote_oov":0,"neural_lm_weight":1.2}"#,
+        );
+        assert!(w2.is_empty(), "v2 合法配置不应告警: {w2:?}");
+        assert_eq!(t2.english_prefix_demote_oov, 0);
+        assert_eq!(t2.neural_lm_weight, 0.0, "v2 不应启用 v3 字段");
+
+        // 越界钳制与告警
+        let (tc, wc) = Tuning::parse(
+            r#"{"schema_version":3,"neural_lm_weight":99.0,"neural_rerank_top_n":0,"neural_beam_width":200}"#,
+        );
+        assert_eq!(tc.neural_lm_weight, 10.0);
+        assert_eq!(tc.neural_rerank_top_n, 1);
+        assert_eq!(tc.neural_beam_width, 64);
+        assert_eq!(wc.len(), 3, "v3 越界应逐条告警: {wc:?}");
     }
 
     #[test]

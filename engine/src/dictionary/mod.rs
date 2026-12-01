@@ -7087,7 +7087,9 @@ pub(crate) static TEST_DICT_LOCK: Mutex<()> = Mutex::new(());
 pub fn init(dict_path: Option<&Path>) {
     // 语言模型数据（可选）：与被调库同目录的 lm/ 子目录，缺文件时静默降级。
     if let Some(dir) = dict_path.and_then(|p| p.parent()) {
-        crate::lm::init(&dir.join("lm"));
+        let lm_dir = dir.join("lm");
+        crate::lm::init(&lm_dir);
+        crate::neural_lm::init(&lm_dir);
     }
     // 词库可能换了一本：整句格子缓存全部作废（不赌路径不变）
     clear_span_cache();
@@ -7312,7 +7314,9 @@ fn load_dict_async(path_str: Option<String>, generation: u64) {
 /// 运行时路径请用 init()（异步）。
 pub fn init_blocking(dict_path: Option<&Path>) {
     if let Some(dir) = dict_path.and_then(|p| p.parent()) {
-        crate::lm::init(&dir.join("lm"));
+        let lm_dir = dir.join("lm");
+        crate::lm::init(&lm_dir);
+        crate::neural_lm::init(&lm_dir);
     }
     let path_str = dict_path.map(|p| p.to_string_lossy().into_owned());
     // 幂等检查：词库已加载且路径相同 → 跳过（Activate/Deactivate 反复切换不重载）
