@@ -3914,37 +3914,9 @@ impl Engine {
                 }
             }
         }
-        // P2-1 多音字误读纠错通道（有界生成 + 保护层）：
-        // 仅在启用纠错且完整拼音输入下查 `polyphone_misread.txt` 独立小索引（精确键、硬上限 2 条）；
-        // 归入 Source::Correction + reason::POLYPHONE，不进精确层、不占首屏（原输入有可信候选时压入第二屏起），
-        // 选中时不以误读键写 user_dict。
-        const POLYPHONE_HARD_CAP: usize = 2;
-        if self.correction_enabled
-            && self.polyphone_correction_enabled
-            && is_full_pinyin
-            && !suppress_pinyin_correction
-            && !in_compose
-            && !has_delims
-        {
-            let mut added_poly = 0usize;
-            for (word, correct_py) in
-                dictionary::lookup_polyphone_misread(&norm_str, POLYPHONE_HARD_CAP * 2)
-            {
-                if added_poly >= POLYPHONE_HARD_CAP {
-                    break;
-                }
-                if cand_seen.insert(word.clone()) {
-                    let (py_opt, py_len) = match correct_py {
-                        Some(ref cp) => (Some(std::sync::Arc::<str>::from(cp.as_str())), cp.len()),
-                        None => (None, 0),
-                    };
-                    let cand = Candidate::with_reason(word, Source::Correction, reason::POLYPHONE)
-                        .with_pinyin(py_opt, py_len);
-                    candidates.push(cand);
-                    added_poly += 1;
-                }
-            }
-        }
+        // P2-1 多音字误读纠错通道（有界生成）见下方 `strong_two_char` 过滤之后：
+        // 必须放在前置过滤之后，否则同文本候选被下游删除时本通道仍会因「历史存在」跳过。
+
         // query_combo 已退役（2026-11-27 A/B 实测）：
         // 44 输入 × 3 屏 + 组词态对照显示，它的独占可见贡献只有 29 条噪声候选
         // （depl→得票率/德佩罗/得普利麻、wert→维尔特等人名、json→解送/夹送、heshenm→和圣玛、
@@ -4129,6 +4101,38 @@ impl Engine {
                     || (c.is_variant_prefix && dictionary::is_common_word(&c.text))
             });
             cand_seen = candidates.iter().map(|c| c.text.clone()).collect();
+        }
+        // P2-1 多音字误读纠错通道（有界生成）：放在 strong_two_char 等前置过滤之后，
+        // 只在「当前仍存活候选」里做文本去重；归入 Source::Correction + reason::POLYPHONE，
+        // 不进精确层，首屏保护层负责压到第 2 页起，选中时不以误读键写 user_dict。
+        const POLYPHONE_HARD_CAP: usize = 2;
+        if self.correction_enabled
+            && self.polyphone_correction_enabled
+            && is_full_pinyin
+            && !suppress_pinyin_correction
+            && !in_compose
+            && !has_delims
+        {
+            let mut added_poly = 0usize;
+            for (word, correct_py) in
+                dictionary::lookup_polyphone_misread(&norm_str, POLYPHONE_HARD_CAP * 2)
+            {
+                if added_poly >= POLYPHONE_HARD_CAP {
+                    break;
+                }
+                if candidates.iter().any(|c| c.text == word) {
+                    continue;
+                }
+                let (py_opt, py_len) = match correct_py {
+                    Some(ref cp) => (Some(std::sync::Arc::<str>::from(cp.as_str())), cp.len()),
+                    None => (None, 0),
+                };
+                candidates.push(
+                    Candidate::with_reason(word, Source::Correction, reason::POLYPHONE)
+                        .with_pinyin(py_opt, py_len),
+                );
+                added_poly += 1;
+            }
         }
         // 显式隔音符全候选过滤：确保后续补入的补全/模糊/纠错/拆组候选同样满足隔音边界
         if !delim_syls.is_empty() {

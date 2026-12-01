@@ -330,6 +330,12 @@ probe_candidates douhui
 - `diaojiao` 在第二屏内出现「调教」，首屏不变；`exam` 正向零退化；`blind-2000` 全拼 Top-1 不降。
 - 数据文件：`resources/polyphone_misread.txt` 由 `taishen-dict/tools/gen_polyphone_misread.py` 从 `system_dict` 反推生成（首批 300 个多音字、总量上限 2 万条、单误读键最多 2 条），经 `sync_to_ime.py` 同步；2026-12-01 已产出（20000 条）并同步。
 - 首屏口径（2026-12-01 实测）：`diaojiao` 首屏 5 条为「调角/吊脚/吊脚楼/调/掉」，`调教` 固定落在第 6 位（第二页首位）。保护层不只依赖 `exact_has_credible`（调角词频 401 低于 1600），而是「首屏已有任一非纠错中文候选即不抢占」。
+- 误纠率与召回评估（2026-12-01，`engine/examples/probe_polyphone_eval.rs`）：
+  - 正例 200 条（表内等距抽样）、负例 1000 条（`system_dict` 高频词规范拼音）。
+  - `page_size=5`：前两屏命中 189/200（94.5%），三屏 7，更后/缺失 4。
+  - `page_size=9`：前两屏命中 197/200（98.5%），更后/缺失 0。
+  - 两种 page_size 下负例首屏出现 POLYPHONE 候选均为 0 条（0.00%，门槛 ≤ 0.5%）。
+  - 修复记录：P2-1 生成移到 `strong_two_char` 过滤之后，去重只看存活候选。此前 `cand_seen` 与候选列表不同步，删字变体加入的同文本候选被下游删除后仍占用去重位，导致 `jinduo→进度`、`puduo→普度` 等条目从未生成。
 - 纠错专项集召回率提升，误纠率（正常输入首屏出现纠错候选的比例）≤ 0.5%。
 - 关闭纠错通道时，行为与当前版本 100% 一致。
 
