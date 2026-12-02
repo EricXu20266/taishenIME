@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [0.1.99] — 2026-12-02
+
+### Changed
+- **安装包瘦身（`-26.2%`）**：移除已废弃旧 LM（`lm_cache.bin` / `lm_data.bin` / `lm_words.json`，约 `51.44 MB`），仅随包分发自建多域 `lm_ours.bin`（`31.54 MB`）与字级神经 LM `neural_lm.bin`（`5.47 MB`）；`TaishenIME-Setup-0.1.99.exe` 体积由 `135.13 MB` 降至 **`99.78 MB`**（较未含神经 LM 的 `v0.1.91` `108.37 MB` 更轻），覆盖升级与卸载自动回收存量旧 LM 残留。
+- **CI 提速与门禁加固**：`ci-verify.yml` 改为 `cargo test --release --lib --tests` 避免 LTO 编 53 个 examples；`windows-build.yml` 无 `SIGNPATH_ORG_ID` 时补 `-NoUiAccess` 避免 CTest 报 740。
+- **后二期升级计划书 v2.0**：更新 `docs/engine/PLAN-POST-P2-OPTIMIZATION-2026-12-02.md` 为覆盖 P0–P3 的全项目商业化对标施工图。
+
+### Fixed
+- **严格模式三连误杀修复**：
+  - 豁免繁体模式原生词典条目与 `domains.db`（`layer == 4`）干净全拼精确词的 `is_oov_candidate` 误降权（修复 `panming→拚命` 落 `Foreign` 与 `zhonghuarenmingongheguo→中华人民共和国` #8→#1）；
+  - 豁免 ≥5 音节干净全拼长句的 `neural_sentence_lm_floor` 压杀（挽救含专名长句坍缩，`sentence-blind-500 tech_dev 1-CER` `87.8% → 89.4%`）；
+  - 已被 `lm_floor` 压入 `Foreign` 的低质整句不再误设 `suppress_variant_tier0`（修复 `zongguo→中国` #3→#1），OOV 低质次优整句按 M2 仅留 1 条。
+- **首屏保护误拉低质猜测**：`apply_first_page_protections` 规则 1 禁止拉起 `is_variant_prefix` 与 `Match::Foreign` 候选顶掉合法补全（修复 `xuya→选题` 抢占 `需要`）。
+- **内置短语与安装器细节**：移除劫持高频简拼「我的」的 `wd→文档` 及拼错键 `gsz`/`zgs`/`wns`；`install/install.nsi` 补齐 `polyphone_misread.txt` 的 AppContainer `icacls` 只读授权与卸载清理。
+- **代码质量与测试全绿**：清零 `neural_lm.rs` 21 处 clippy 错误与全仓 `cargo fmt`，Rust 479 单元 + 13/13 集成测试 + Python 22/22 全绿，`exam` 升至 **`285/290 (98.3%)`**（`L1 96/96 = 100%`），`corpus_eval` 负例 `T1-OOV 1.5% / T5-OOV 2.3%` 零恶化。
+
 ## [0.1.91] — 2026-11-25
 
 ### Changed
