@@ -20,7 +20,7 @@
 | **G3** | 扩集至 `dev/blind >= 2,000` + INT8 量化 + `TSNL0001` + `neural_lm.rs` + `blind` 单次封板 | ✅ **已通过（封板，见 §M12）** | G3-0/G3-2/G3-3 与 Plan A 二次逐条清洗重建 `blind-2000.tsv` v2（SHA256 `32d4ab20...`，独立三语料双口径零泄露）完成；**单次封板盲测（锁定 `dev-2000` 权重 `w=1.2`，零调参）**：`B2_multi + E5_hybrid` 达 **`59.25% (1,185/2,000)`**，相对 `B2_multi (51.00%)` **`+8.25pp / +165` 句**（`b=219/c=54`, $p=9.75\times 10^{-25}$），相对现网 `B0 (50.20%)` **`+9.05pp / +181` 句**（`b=315/c=134`, $p=7.06\times 10^{-18}$）；**8 个分域全正无退化**；`hybrid` vs FP32 仅 `-0.05pp`（`1/2000`, `≤0.2pp` 过门）；Rust `neural_lm.rs` 与 Python 精确一致（`1,185/2,000`），`blind-2000` 连续打字延迟 `p50 0.388 ms / p99 1.230 ms`（§8.1 四项硬预算全绿） | `81ab3b4` · `1866b70` · `a37d22f` · `8ee9832` · `9924417` · `1459145` | — |
 | **G4** | `sentence::decode_meta` 集成（同步 `ref_score`）+ 重标定 `sentence_lm_floor` + `i686`/性能门禁 | ✅ **已通过（默认关闭，见 §M13）** | 接入 `sentence::decode_meta_with_boundaries`（同步重排单块参照 `ref_score` + `Tuning` v3 默认关闭 `neural_lm_weight=0.0` + `TAISHEN_NEURAL_LM_FILE` fail-closed + 隐私清缓存）；默认关闭与历史 100% 一致零 IO；开启 `w=1.2` 纯排序实跑 `dev-2000` **`992/2,000 (49.60%)`** 零流失、`blind-500` **`72.4% (362/500, +13.0pp)`**、`exam` `284→285/290`；双量纲严格模式锁定 `neural_sentence_lm_floor = -12.5`（非神经/2 音节保 `-6.5`），`blind-500` **`72.0%`** 压过 `B0 63.2%`、负例 `T1-OOV 1.1%` / `T5-OOV 2.0%` 同步优于 `B0 (1.3%/2.2%)` 与 `B2 (2.0%/2.9%)`；真机私密内存增量 **`+1.88 MB ≤ 16 MB`**、`cargo test --lib` **476/476** + `i686` Release 零告警 + 32 位 19/19 全绿 | `b57701b` | — |
 | **G5 / G6** | 本机原子部署 + 默认开启发布（用户拍板跳过单人 DF 直接进 G6 与二期） | ✅ **G6 已默认开启（见 §M15）** | `v0.1.97` 本机原子部署完成（`f7b0700`）；`Tuning::default()` 切为 `neural_lm_weight=1.2`、`neural_sentence_lm_floor=-13.1`（保留三条一键回退通道），同步修正 `sentence_delta_limit` 与短混拼共识量纲归一化；零配置默认态 `blind-500` `72.2%` / `EngT3 82.0% (+2.2pp)`、`dev-2000` `EngT1 49.7%` / `EngT3 58.4% (+3.3pp)`、`exam 283/290`、负例 `T1-OOV 1.3% / T5-OOV 2.2%`（追平 `B0`）、`476/476` 单测 + `i686` 零告警全绿 | `f7b0700` · `248f1ed` | — |
-| **二期（P2）** | §5.4 判别式微调 + §5.5 软标签蒸馏（零延迟/零体积增量） | 🚀 **训练套件已就绪（见 §M15）** | 从 `lccc+c4` 挖掘 36 万句（强化 `的/得/地`、`她/它/他/哪/那`、`再/在`、`abbrev_mixed`），四重去污 0 泄露；多线程 `dump_disc_pool` 产出 **`284,062` 条可达 Top-16 难负例池**（`B2` 错题 `79,404` 条，独立复核 0 泄露）；交付 `train_disc.py` + `score_teacher_local.py` + `run_p2_gpu.sh`（Python 22/22 单测 + 真 `E5` 冒烟通过）并打包 `p2_train_kit.tar`（`43` 文件 / `1,438.9 MB`，SHA256 全验通过） | `248f1ed` | — |
+| **二期（P2）** | §5.4 判别式微调 + §5.5 软标签蒸馏（零延迟/零体积增量） | ✅ **已验收并部署（`v0.1.98`，见 §M16）** | Colab Pro（T4 + L4，累计仅耗 `~17 CU`）完成 7 槽位完整消融（`P2_D1..D4` + `P2_D6..D8`）及 `Qwen/Qwen3-8B-Base` `284,062` 组（`449.8 万`候选）精确老师打分；冠军 **`P2_D2_disc_lr2e5_upw`** 导出 `hybrid` `TSNL0001`（`5.468 MB`，SHA256 `32475b2e...`，FP32 vs `hybrid` `0.000pp` 零损）；真实 Rust 引擎 **`dev-2000 51.5% (1,030/2,000, +36 句)`**、**`blind-500 74.2% (371/500, +2.0pp)`**、`exam 283/290`、`corpus_eval T1 72.9%`；`nf` 精调 `-13.2` 保障 `shurus -> 输入时` 与 479/479 单测全绿，已打包 `v0.1.98` 并本机原子部署 | `248f1ed` · 待提交 | — |
 
 ---
 
@@ -38,7 +38,7 @@
 | **G2-R 多域主基座与许可隔离** | `B2_multi`（`MIT + ODC-BY`） | `lccc + c4`（`7,800,000` 边，`33.07 MB`，SHA256 `209505e7f1546f3f...`）：`Eng T1 = 59.40% (297/500)`、`DecTop-16 = 85.20% (426/500)`；`wiki`（`CC-BY-SA-4.0`）仅限 `B2_multi_wiki` / `E4_all_d192` 科学对照 | G2-R 锁定（严禁混入发行权重） |
 | **G2-R 过门红线（不可事后更改）** | 双条件与 `T0_multi_150` 目标 | ① 全量与 5-Fold OOF 相对 `B2_multi (59.40%)` 精确 $p < 0.05$；② 500 句 OOF $\ge 72.30\%$（整句 $\ge 362/500 = 72.40\%$，净增 $\ge +65$）**且** `T0_multi_150` OOF $\ge 73.33\%$（$\ge 110/150$，净增 $\ge +15$） | G2-R 事前锁定（150 句上限 `83.33%`） |
 | **G3 封板盲测集与锁定权重** | `blind-2000.tsv` v2 / `w_nn` / 容器 | `<项目根>/tmp/lm_g3_eval/final/blind-2000.tsv`（SHA256 `32d4ab20b1d11848...`，2,000 句 8 域精确配额，独立三语料零泄露）；`dev-2000` 5 折一致锁定 **`w_nn = 1.2`**（盲测严禁调参）；`neural_lm_e5_hybrid.bin`（`5.468 MB`，SHA256 `c9536cd5583102ce...`） | G3 封板锁定（`M12`） |
-| **G4 / G6 集成开关与双量纲地板** | `Tuning` v3 / `TAISHEN_NEURAL_LM_FILE` | `schema_version = 3`（兼容 v1/v2）：G6 默认开启 `neural_lm_weight = 1.2`（`tuning.json` 置 `0.0` / `TS_NEURAL_LM_OFF=1` / `TAISHEN_NEURAL_LM_FILE=off` 三路一键回退）、`neural_rerank_top_n = 16`、`neural_beam_width = 12`、`neural_sentence_lm_floor = -13.1`（神经整句专用），非神经/2 音节保 `sentence_lm_floor = -6.5`；次优剪枝分差按 `(1 + w_nn)` 归一回纯 n-gram 尺度 | G4（`M13`）/ G6 锁定（`M15`） |
+| **G4 / G6 / P2 集成开关与双量纲地板** | `Tuning` v3 / `TAISHEN_NEURAL_LM_FILE` | `schema_version = 3`（兼容 v1/v2）：默认开启 `neural_lm_weight = 1.2`（`tuning.json` 置 `0.0` / `TS_NEURAL_LM_OFF=1` / `TAISHEN_NEURAL_LM_FILE=off` 三路一键回退）、`neural_rerank_top_n = 16`、`neural_beam_width = 12`、`neural_sentence_lm_floor = -13.2`（`v0.1.98` 适配 `P2_D2` 判别微调模型），非神经/2 音节保 `sentence_lm_floor = -6.5`；次优剪枝分差按 `(1 + w_nn)` 归一回纯 n-gram 尺度 | G4（`M13`）/ G6（`M15`）/ P2 锁定（`M16`） |
 
 ---
 
@@ -452,6 +452,35 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
    - [train_disc.py](../../tools/lm_train/train_disc.py) + [score_teacher_local.py](../../tools/lm_train/score_teacher_local.py) + [run_p2_gpu.sh](../../tools/lm_train/run_p2_gpu.sh) + [pack_train_kit.py](../../tools/lm_train/pack_train_kit.py)：Python 工具链单测 **`22/22 PASS`**（含 `score_disc_batch` 与逐条打分 `1e-5` 精确一致、§5.4/§5.5 全模式梯度与 `TSNL0001` 兼容导出验证）；真 `E5_d256_400M/best.pt` 局部 2 步冒烟验证 Step-0 与 G3/G4 精确 0 差（`dev-2000 992/2,000`, `T0_150 74.00%`），1 步微调即抬升至 `993` / `74.67%`；
    - **GPU 训练套件就绪**：`<项目根>/tmp/lm_p2/p2_train_kit.tar`（`43` 文件、`1,438.9 MB`，`kit_manifest.json` SHA256 全验通过，`run_p2_gpu.sh` 纯 Unix LF），可直接拷贝至独立 GPU 训练机运行 `P2_D1..D5` 消融实验。
 
+### M16：二期 7 槽位 GPU 消融、`P2_D2` 冠军模型零损导出与 `v0.1.98` 本机原子部署（待提交）【实测】
+
+1. **云端 GPU 消融总览（Google Colab Pro：T4 高 RAM + L4 24GB，累计仅耗 `~17 CU`，全程严守红线未触碰封板 `blind-2000.tsv`）**：
+   - 阶段 A（§5.5 老师打分）：使用 Apache-2.0 开源基座 **`Qwen/Qwen3-8B-Base`** 在 L4（`batch_cands=128`，显存 `20.0/22.5 GB`）完成全部 **`284,062`** 组（`4,498,094` 条候选句）精确对数似然打分（耗时 `18,453.7s` / `5.13h`）；
+   - 阶段 B（§5.4 判别微调 + §5.5 软标签蒸馏，全部 7 槽位从一期 `E5_d256_400M/best.pt` 热启动，`w_nn=1.2, ce_alpha=0.25, epochs=2`）：
+
+| 槽位 | 策略摘要 | 最优步 | `val_ppl` 漂移 | `dev-2000@w1.2` | `dev OOF` (`best_w`) | `blind-500@w1.2` |
+|---|---|---:|---:|---:|---:|---:|
+| 一期 `E5` 基线 | 预训练基线 | `0` | `47.37 (×1.000)` | `49.60% (992)` | `49.60% (1.2)` | `72.00% (360)` |
+| `P2_D1_disc_lr5e5` | 纯判别 `lr=5e-5` | `1479` | `51.37 (×1.084)` | `51.20% (1,024, +32)` | `51.20% (1.2)` | `73.80% (369)` |
+| **`P2_D2_disc_lr2e5_upw`** | **纯判别 `lr=2e-5` + 误差域加权 + `hard_boost=1.3`** | **`2958`** | **`51.35 (×1.084)`** | **`51.40% (1,028, +36)`** | **`51.40% (1.2)`** | **`74.00% (370)`** |
+| `P2_D3_kd_pure` | 强 KL `β=0.50, T=2, lr=5e-5` | `1479` | `55.00 (×1.161)` | `50.00% (1,000, +8)` | `49.55% (1.2)` | `73.00% (365)` |
+| `P2_D4_kd_fused` | 强融合 KL `β=0.50, T=2, lr=5e-5` | `1479` | `57.32 (×1.210)` | `49.70% (994, +2)` | `49.35% (2.5)` | `72.20% (361)` |
+| `P2_D6_upw_kd010_T3` | 轻 KL `β=0.10, T=3` + `D2` 配方 | `7395` | `52.14 (×1.101)` | `51.15% (1,023, +31)` | `51.15% (1.2)` | `74.20% (371)` |
+| `P2_D7_upw_kd015_T4` | 轻 KL `β=0.15, T=4` + `D2` 配方 | `4437` | `51.56 (×1.089)` | `50.95% (1,019, +27)` | `50.80% (1.2)` | `74.00% (370)` |
+| `P2_D8_upw_kd010_fused` | 轻融合 KL `β=0.10, T=3, tw=0.6` + `D2` 配方 | `4437` | `56.11 (×1.185)` | `51.20% (1,024, +32)` | `51.15% (1.2)` | `73.40% (367)` |
+
+   - **选模结论**：锁定 **`P2_D2_disc_lr2e5_upw`（`s2958`）** 为二期正式交付模型；在 `3.5M` 字级小模型 + 28.4 万精确标注可达难负例池上，纯判别微调配合低学习率与同音域加权已将判别容量推至极值，额外叠加 8B BPE 大模型 KL 软标签会引入轻微 PPL 漂移与次优候选噪声（降权至 `β=0.10` 后虽由 `+2/+8` 回升至 `+31/+32`，仍略低于纯判别 `P2_D2` 的 `+36`）。
+2. **容器零损导出与真实 Rust 引擎门禁实测（零延迟增量 / 零体积增量）**：
+   - `export_tsnl.py` 导出 `<项目根>/tmp/lm_p2/runs/P2_D2_disc_lr2e5_upw/neural_lm_p2_d2_hybrid.bin`（`5,734,080 B / 5.468 MB ≤ 6.0 MB`，SHA256 `32475b2e4823039d...`，`verify` 通过）；FP32 vs `hybrid` 回读 **`dev-2000 0.000pp`**（`51.40%` vs `51.40%`, `b=1/c=1`）、**`blind-500 0.000pp`**（`74.00%` vs `74.00%`, `b=0/c=0` 逐句零差），黄金 RMSE `0.0103`；
+   - **真实 Rust `Engine` 端到端实测**：
+     - **`dev-2000`（纯排序 `w=1.2`）**：`Eng T1 = 1,030/2,000 (51.5%)`（相对一期 `E5 994` **`+36 句 / +1.8pp`**）、`Eng T3 = 59.2% (1,185, +17 句)`；核心分域 `homophone_de` `38.9% → 47.8% (+8.9pp)`、`homophone_misc` `46.7% → 50.0% (+3.3pp)`、`news_knowledge` `52.7% → 55.0% (+2.3pp)`、`work_office` `56.3% → 58.4% (+2.1pp)`、`homophone_zai` `48.7% → 50.7% (+2.0pp)`；
+     - **`blind-500`（默认严格态）**：`Eng T1 = 371/500 (74.2%)`（相对一期 `E5 72.2%` **`+2.0pp / +10 句`**，相对现网 `B0 63.2%` **`+11.0pp`**）、`Eng T3 = 82.8% (+0.8pp)`、`Oracle = 415/500 (83.0%)`；
+     - **全局护栏与严格地板微调**：`exam = 283/290 (97.6%)`（已知缺陷 `11/11`）、`corpus_eval` 正例 `STOTAL T1 = 72.9% (+0.3pp) / T3 = 88.9% / T5 = 93.7%`；因 `P2_D2` 的 `val_ppl` 微移 `×1.084` 使短混拼 `shurus -> 输入时` 每字分略低于 `-13.1`，按 `ln(51.35/47.37)×1.2 ≈ 0.1` 将 [engine/src/tuning.rs](../../engine/src/tuning.rs) 默认 `neural_sentence_lm_floor` 由 `-13.1` 精调为 **`-13.2`**，保障 `shurus -> 输入时` 稳居 `#2` 且 `cargo test --lib -- --test-threads=1` **479 passed / 0 failed** 全绿。
+3. **`v0.1.98` 打包签名与本机原子部署**：
+   - [engine/Cargo.toml](../../engine/Cargo.toml) 升至 **`0.1.98`**，`resources/lm/neural_lm.bin` 切换为 `P2_D2_hybrid`（SHA256 `32475B2E4823...`）；`package.ps1` 全链路通过，五产物与 `TaishenIME-Setup-0.1.98.exe`（`135.1 MB`）签名全部 `Valid`；
+   - `install/install_latest.ps1` 本机原子部署完成：清理 M14 遗留 `<ProgramFiles>\TaishenIME\tuning.json` 令 `v0.1.98` 内置默认值生效；五产物版本号（`0.1.98.0`）、签名与 `platform/windows/out` SHA256、`lm_ours.bin` / `neural_lm.bin` SHA256 及 x64 / x86（`WOW6432Node`）TSF CLSID 注册路径全部校验一致；
+   - **Windows 隔离桌面收尾（`AGENTS.md`）**：检测到隐藏桌面 `exebox-*`，已立即结束 `taishen_server.exe` 并确认残留进程 `0`、命名管道 `\\.\pipe\taishen-ime-render` 已释放（`pipe_exists=False`），用户在交互桌面任意应用中直接打字即可自动拉起新版 `v0.1.98` 服务端。
+
 #### 【后续追加模板（完成 G2-R GPU 训练 / G3 / G4 / G5 / G6 时按此格式贴至本节下方）】
 
 ```markdown
@@ -484,3 +513,4 @@ LCCC 抽样 3,000 对话：11,671 轮 / 110,657 汉字 / 13,543 句，**单对�
 | `2026-12-01` | `M13 (G4 集成过门)` | `b57701b` | `sentence::decode_meta` 接入 `neural_lm.rs`（同步重排单块参照 `ref_score` + `Tuning` v3 默认关闭 `w=0` + `TAISHEN_NEURAL_LM_FILE` fail-closed + 双量纲严格地板 `neural_sentence_lm_floor=-12.5` + 隐私清缓存）；默认关闭 100% 等价零 IO；开启 `w=1.2` 纯排序 `dev-2000 992/2,000 (49.60%)` 零流失、`blind-500 72.4%`、`exam 285/290`；严格模式 `blind-500 72.0%`、负例 `T1-OOV 1.1%` 优于 `B0 1.3%`；私密内存增量 `+1.88 MB ≤ 16 MB`、`cargo test --lib` 476/476 + `i686` Release 零告警 + 32 位 19/19 全绿；正式解锁 G5 |
 | `2026-12-01` | `M14 (G5 本机部署)` | `f7b0700` | 版本升至 `0.1.97`，打包/安装链补齐 `lm_ours.bin` 与 `neural_lm.bin` 部署、AppContainer ACL 与卸载清理；`package.ps1` 五产物 + NSIS 全签通过；`install_latest.ps1` 原子部署并写入 `<ProgramFiles>\TaishenIME\tuning.json`（`w=1.2, nf=-12.5`）且按 `AGENTS.md` 清理隔离桌面服务端与命名管道，进入 ≥ 1 周 Dogfood |
 | `2026-12-01` | `M15 (G6 默认开启 + 二期套件)` | `248f1ed` | 跳过单人 DF 完成 G6 默认开启（`neural_lm_weight=1.2, nf=-13.1` + `delta`/共识量纲归一化；`blind-500 72.2% / EngT3 82.0%`、`dev-2000 EngT3 58.4% (+3.3pp)`、`exam 283/290`、负例 `T1-OOV 1.3%` 追平 `B0`、`476/476` + `i686` 全绿）；交付二期 §5.4/§5.5 完整工具链（`22/22` 单测）与四重零泄露 `284,062` 条真实粗排难负例池，打包 `p2_train_kit.tar`（`1,438.9 MB`，SHA256 全验通过）就绪上 GPU 机 |
+| `2026-12-02` | `M16 (二期消融验收 + v0.1.98 部署)` | 待提交 | Colab Pro（T4+L4）完成 `Qwen3-8B-Base` 450 万候选打分与 7 槽位消融（`P2_D1..D4` + `P2_D6..D8`）；冠军 `P2_D2_disc_lr2e5_upw` 导出 `hybrid`（`5.468 MB`，`0.000pp` 零损），真引擎 `dev-2000 51.5% (+36 句)`、`blind-500 74.2% (+2.0pp)`、`exam 283/290`、`corpus_eval T1 72.9%`；`nf` 精调 `-13.2` 保 `479/479` 单测全绿，完成 `v0.1.98` 打包签名与本机原子部署（含隔离桌面清理） |
