@@ -44,7 +44,7 @@ jobs:
 
       - name: Rust unit and integration tests
         shell: pwsh
-        run: cargo test --release --manifest-path engine/Cargo.toml -- --test-threads=1
+        run: cargo test --release --lib --tests --manifest-path engine/Cargo.toml -- --test-threads=1
 
       - name: Architecture boundary check
         shell: pwsh

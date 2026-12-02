@@ -19,7 +19,10 @@ fn run_input(engine: &mut Engine, input: &str) -> Vec<(String, u32)> {
     (0..n)
         .filter_map(|i| {
             let text = engine.candidate_global(i)?.to_string();
-            let reasons = engine.candidate_meta_global(i).map(|m| m.reasons).unwrap_or(0);
+            let reasons = engine
+                .candidate_meta_global(i)
+                .map(|m| m.reasons)
+                .unwrap_or(0);
             Some((text, reasons))
         })
         .collect()
@@ -92,19 +95,19 @@ fn main() {
         if cols.len() < 3 {
             continue;
         }
-        let key: String = cols[1].bytes().filter(|b| b.is_ascii_alphabetic()).map(|b| b as char).collect();
+        let key: String = cols[1]
+            .bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .map(|b| b as char)
+            .collect();
         if key.is_empty() {
             continue;
         }
         cases.push((cols[0].to_string(), key));
     }
     let step = (cases.len() / pos_n.max(1)).max(1);
-    let positives: Vec<(String, String)> = cases
-        .iter()
-        .step_by(step)
-        .take(pos_n)
-        .cloned()
-        .collect();
+    let positives: Vec<(String, String)> =
+        cases.iter().step_by(step).take(pos_n).cloned().collect();
 
     let mut engine = Engine::new();
     engine.set_candidate_limit(page_size);
@@ -163,7 +166,12 @@ fn main() {
         .query_map([], |r| r.get::<_, String>(0))
         .expect("query 失败")
         .filter_map(|r| r.ok())
-        .map(|p| p.bytes().filter(|b| b.is_ascii_alphabetic()).map(|b| b as char).collect::<String>())
+        .map(|p| {
+            p.bytes()
+                .filter(|b| b.is_ascii_alphabetic())
+                .map(|b| b as char)
+                .collect::<String>()
+        })
         .filter(|p| !p.is_empty())
         .collect();
     let neg_step = (rows.len() / neg_n.max(1)).max(1);

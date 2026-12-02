@@ -3648,10 +3648,8 @@ impl Dictionary {
         best: HashMap<String, (u32, u8)>,
         limit: usize,
     ) -> Vec<(String, u32, u8)> {
-        let with_mask: HashMap<String, (u32, u8, u32)> = best
-            .into_iter()
-            .map(|(w, (f, l))| (w, (f, l, 0)))
-            .collect();
+        let with_mask: HashMap<String, (u32, u8, u32)> =
+            best.into_iter().map(|(w, (f, l))| (w, (f, l, 0))).collect();
         self.sort_abbrev_candidates_with_mask(key, with_mask, limit)
             .into_iter()
             .map(|(w, f, l, _)| (w, f, l))

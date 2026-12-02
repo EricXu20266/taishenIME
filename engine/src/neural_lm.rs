@@ -786,7 +786,7 @@ fn parse_meta_section(sec: &[u8]) -> Result<NeuralLmMeta, String> {
     if n_layers == 0 || n_layers > 32 {
         return Err(format!("非法 n_layers={n_layers}"));
     }
-    if n_heads == 0 || d_model % n_heads != 0 {
+    if n_heads == 0 || !d_model.is_multiple_of(n_heads) {
         return Err(format!(
             "非法 n_heads={n_heads}（无法整除 d_model={d_model}）"
         ));
@@ -879,11 +879,10 @@ fn parse_and_verify_vocab(
         }
         hasher.update(tok_bytes);
 
-        if id < 4 {
-            if tok != EXPECTED_SPECIAL[id] {
+        if let Some(&expected) = EXPECTED_SPECIAL.get(id) {
+            if tok != expected {
                 return Err(format!(
-                    "VOCAB 特殊符号槽位 {id} 不符: 期望 {}, 实得 {tok}",
-                    EXPECTED_SPECIAL[id]
+                    "VOCAB 特殊符号槽位 {id} 不符: 期望 {expected}, 实得 {tok}"
                 ));
             }
         } else {
@@ -971,7 +970,7 @@ fn parse_weights_directory(
         let data_end = data_off
             .checked_add(data_bytes)
             .ok_or_else(|| format!("张量 {name} 数据偏移溢出"))?;
-        if data_off < w_dir_end || data_end > sec_w.len() || data_off % 64 != 0 {
+        if data_off < w_dir_end || data_end > sec_w.len() || !data_off.is_multiple_of(64) {
             return Err(format!(
                 "张量 {name} 数据区越界或未 64B 对齐: off={data_off}, len={data_bytes}"
             ));
@@ -1012,13 +1011,14 @@ fn parse_weights_directory(
                 let scale_end = scale_off
                     .checked_add(scale_bytes)
                     .ok_or_else(|| format!("张量 {name} scale 偏移溢出"))?;
-                if scale_off < w_dir_end || scale_end > sec_w.len() || scale_off % 64 != 0 {
+                if scale_off < w_dir_end || scale_end > sec_w.len() || !scale_off.is_multiple_of(64)
+                {
                     return Err(format!("张量 {name} scale 区越界或未 64B 对齐"));
                 }
                 TensorDtype::I8PerRowSym
             }
             DTYPE_I8_G32_SYM => {
-                if cols % GROUP_SIZE_G32 != 0 {
+                if !cols.is_multiple_of(GROUP_SIZE_G32) {
                     return Err(format!(
                         "张量 {name} i8_g32 列数 {cols} 无法整除 {GROUP_SIZE_G32}"
                     ));
@@ -1036,7 +1036,8 @@ fn parse_weights_directory(
                 let scale_end = scale_off
                     .checked_add(scale_bytes)
                     .ok_or_else(|| format!("张量 {name} scale 偏移溢出"))?;
-                if scale_off < w_dir_end || scale_end > sec_w.len() || scale_off % 64 != 0 {
+                if scale_off < w_dir_end || scale_end > sec_w.len() || !scale_off.is_multiple_of(64)
+                {
                     return Err(format!("张量 {name} scale 区越界或未 64B 对齐"));
                 }
                 TensorDtype::I8G32Sym
@@ -1744,10 +1745,10 @@ impl NeuralLmSession {
 
         let mut node_log_z: Vec<f32> = vec![0.0; total_nodes];
         for (dag_idx, &loc) in locations.iter().enumerate() {
-            if let NodeLocation::Cached(slot) = loc {
-                if let Some(lz) = self.cache.slot_log_z(slot) {
-                    node_log_z[dag_idx] = lz;
-                }
+            if let NodeLocation::Cached(slot) = loc
+                && let Some(lz) = self.cache.slot_log_z(slot)
+            {
+                node_log_z[dag_idx] = lz;
             }
         }
 
@@ -2506,16 +2507,16 @@ fn dot_weight_row(
         TensorDtype::F32 => {
             let base = row * k * 4;
             let mut acc = 0.0f64;
-            for i in 0..k {
-                acc += (read_f32_le(data, base + i * 4) as f64) * (x[i] as f64);
+            for (i, &xi) in x.iter().enumerate().take(k) {
+                acc += (read_f32_le(data, base + i * 4) as f64) * (xi as f64);
             }
             acc as f32
         }
         TensorDtype::F16 => {
             let base = row * k * 2;
             let mut acc = 0.0f64;
-            for i in 0..k {
-                acc += (f16_to_f32_scalar(read_u16_le(data, base + i * 2)) as f64) * (x[i] as f64);
+            for (i, &xi) in x.iter().enumerate().take(k) {
+                acc += (f16_to_f32_scalar(read_u16_le(data, base + i * 2)) as f64) * (xi as f64);
             }
             acc as f32
         }
@@ -2591,8 +2592,8 @@ fn linear_batch_scalar(
                 for m in 0..bsz {
                     let xm = &x[m * k..(m + 1) * k];
                     let mut acc = 0.0f64;
-                    for i in 0..k {
-                        acc += (read_f32_le(data, w_off + i * 4) as f64) * (xm[i] as f64);
+                    for (i, &xi) in xm.iter().enumerate().take(k) {
+                        acc += (read_f32_le(data, w_off + i * 4) as f64) * (xi as f64);
                     }
                     y[m * n + row] = (acc + b_val) as f32;
                 }
@@ -2605,9 +2606,9 @@ fn linear_batch_scalar(
                 for m in 0..bsz {
                     let xm = &x[m * k..(m + 1) * k];
                     let mut acc = 0.0f64;
-                    for i in 0..k {
+                    for (i, &xi) in xm.iter().enumerate().take(k) {
                         acc += (f16_to_f32_scalar(read_u16_le(data, w_off + i * 2)) as f64)
-                            * (xm[i] as f64);
+                            * (xi as f64);
                     }
                     y[m * n + row] = (acc + b_val) as f32;
                 }
@@ -2701,8 +2702,8 @@ mod avx2 {
         let in_range = _mm256_cmp_ps::<_CMP_GE_OQ>(z, min_z);
         let zc = _mm256_min_ps(_mm256_max_ps(z, min_z), max_z);
 
-        let log2e = _mm256_set1_ps(1.442_695_040_888_963_4);
-        let ln2_hi = _mm256_set1_ps(0.693_359_375);
+        let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+        let ln2_hi = _mm256_set1_ps(0.693_359_4);
         let ln2_lo = _mm256_set1_ps(-2.121_944_4e-4);
 
         let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
@@ -2793,11 +2794,11 @@ mod avx2 {
             let one = _mm256_set1_ps(1.0);
             let sign_mask = _mm256_set1_ps(-0.0);
             let p_const = _mm256_set1_ps(0.327_591_1);
-            let a1 = _mm256_set1_ps(0.254_829_592);
-            let a2 = _mm256_set1_ps(-0.284_496_736);
-            let a3 = _mm256_set1_ps(1.421_413_741);
-            let a4 = _mm256_set1_ps(-1.453_152_027);
-            let a5 = _mm256_set1_ps(1.061_405_429);
+            let a1 = _mm256_set1_ps(0.254_829_6);
+            let a2 = _mm256_set1_ps(-0.284_496_72);
+            let a3 = _mm256_set1_ps(1.421_413_8);
+            let a4 = _mm256_set1_ps(-1.453_152_1);
+            let a5 = _mm256_set1_ps(1.061_405_4);
 
             let mut i = 0usize;
             while i + 8 <= len {
@@ -4223,9 +4224,9 @@ mod avx2 {
                     let mut i = 0usize;
                     while i < k_vec {
                         let w0 = _mm256_loadu_ps(w0p.add(i * 4) as *const f32);
-                        for dm in 0..rem {
+                        for (dm, acc) in accs.iter_mut().enumerate().take(rem) {
                             let vx = _mm256_loadu_ps(px.add((m + dm) * k + i));
-                            accs[dm] = _mm256_fmadd_ps(vx, w0, accs[dm]);
+                            *acc = _mm256_fmadd_ps(vx, w0, *acc);
                         }
                         i += 8;
                     }
@@ -4355,14 +4356,14 @@ impl Sha256 {
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let t1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);

@@ -79,7 +79,11 @@ fn main() {
         u64le(meta, 12),
         meta.len()
     );
-    assert_eq!(meta.len(), 4 + 8 + 8 + 256 * 4 + 16 * 4 + 256 * 4, "meta 长度不对");
+    assert_eq!(
+        meta.len(),
+        4 + 8 + 8 + 256 * 4 + 16 * 4 + 256 * 4,
+        "meta 长度不对"
+    );
     assert_eq!(seg_a.len() / 5, node_count, "seg_a 与 node_count 不符");
     let edge_count = seg_b.len() / 3;
     println!("seg_a: {} 字节 → {node_count} 节点", seg_a.len());
@@ -144,7 +148,10 @@ fn main() {
         deg_sum as f64 / node_count as f64,
         zero as f64 / node_count as f64 * 100.0
     );
-    assert_eq!(deg_sum as usize, edge_count, "出度合计 ≠ 边数，seg_a 索引错乱");
+    assert_eq!(
+        deg_sum as usize, edge_count,
+        "出度合计 ≠ 边数，seg_a 索引错乱"
+    );
 
     // 抽样前 3 个节点
     println!("\n前 3 节点:");
@@ -161,7 +168,10 @@ fn main() {
     let (s0, _, _) = decode_a(seg_a, 2);
     for k in s0..(s0 + 5).min(edge_count as u32) {
         let (w, lvl) = decode_b(seg_b, k as usize);
-        println!("  后继 id={w} bigram_idx={lvl} → {:.4}", bg_tab[lvl as usize]);
+        println!(
+            "  后继 id={w} bigram_idx={lvl} → {:.4}",
+            bg_tab[lvl as usize]
+        );
     }
 
     println!("\n结构校验通过。");

@@ -77,7 +77,7 @@ jobs:
           if ("${{ vars.SIGNPATH_ORG_ID }}" -ne "") {
             .\package.ps1 -SkipNSIS -SkipSign -UiAccess
           } else {
-            .\package.ps1 -SkipNSIS -SkipSign
+            .\package.ps1 -SkipNSIS -SkipSign -NoUiAccess
           }
 
       - name: Run platform tests (CTest)

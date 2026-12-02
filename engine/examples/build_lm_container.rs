@@ -23,7 +23,10 @@ const SEC_W2I: u32 = 33;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let dir = args.get(1).cloned().unwrap_or_else(|| "tmp/lm_build".to_string());
+    let dir = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "tmp/lm_build".to_string());
     let out = args
         .get(2)
         .cloned()
@@ -65,13 +68,28 @@ fn main() {
     let mut uni_tab = [0f32; 256];
     let mut bg_tab = [0f32; 16];
     let mut bo_tab = [0f32; 256];
-    for (i, v) in tables["uni_tab"].as_array().expect("uni_tab 缺失").iter().enumerate() {
+    for (i, v) in tables["uni_tab"]
+        .as_array()
+        .expect("uni_tab 缺失")
+        .iter()
+        .enumerate()
+    {
         uni_tab[i] = v.as_f64().unwrap_or(0.0) as f32;
     }
-    for (i, v) in tables["bg_tab"].as_array().expect("bg_tab 缺失").iter().enumerate() {
+    for (i, v) in tables["bg_tab"]
+        .as_array()
+        .expect("bg_tab 缺失")
+        .iter()
+        .enumerate()
+    {
         bg_tab[i] = v.as_f64().unwrap_or(0.0) as f32;
     }
-    for (i, v) in tables["bo_tab"].as_array().expect("bo_tab 缺失").iter().enumerate() {
+    for (i, v) in tables["bo_tab"]
+        .as_array()
+        .expect("bo_tab 缺失")
+        .iter()
+        .enumerate()
+    {
         bo_tab[i] = v.as_f64().unwrap_or(0.0) as f32;
     }
 
@@ -100,10 +118,9 @@ fn main() {
     }
 
     // ---------- w2i 段 ----------
-    let w2i_sec = mapped::build_u32_list_map_section(
-        w2i.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
-    )
-    .expect("构建 w2i 段失败");
+    let w2i_sec =
+        mapped::build_u32_list_map_section(w2i.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
+            .expect("构建 w2i 段失败");
 
     // ---------- 组装 ----------
     let bytes = mapped::build_container_with_header(

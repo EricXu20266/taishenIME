@@ -2647,6 +2647,26 @@ impl Engine {
                 // M2：3+ 音节 OOV 整句最多 3 条；首位必留，#2~#3 按分差严格剪枝；
                 // 对 #2 等段数异边界结构歧义（如 他|回来 vs 他会|来）放宽至 SENTENCE_ALT_SPLIT_DELTA_LIMIT，
                 // 但要求覆盖类型一致且混拼词边数不多于首选（辅修 C：防止混拼更宽松的路径挤进 #2）。
+                // 若次优整句本身已跌破严格模式每字分地板（非 ≥5 音节干净全拼长句，如 OOV 4 音节 `jitoubailian`），
+                // 不再往候选列表堆砌 2~3 条同级别低质 Foreign 整句，仅保留首条兜底。
+                let lm_floor = if entry.neural_scored {
+                    t.neural_sentence_lm_floor
+                } else {
+                    t.sentence_lm_floor
+                };
+                let char_count = entry.text.chars().filter(|ch| is_hanzi(*ch)).count();
+                let is_long_clean_sent = is_complete
+                    && char_count >= 5
+                    && !(self.mix_mode_enabled
+                        && crate::english::is_strong_prefix(pinyin_str, 0.5, 5000))
+                    && !crate::pinyin::is_keyboard_run(pinyin_str);
+                let is_low_quality_oov = t.english_prefix_demote_oov >= 2
+                    && !is_long_clean_sent
+                    && char_count > 0
+                    && entry.score / char_count as f64 <= lm_floor;
+                if rank >= 1 && is_low_quality_oov {
+                    continue;
+                }
                 let alt_split_ok = rank == 1
                     && entry.seg_mask != top_seg_mask
                     && entry.segment_count <= top_seg_count
@@ -4534,15 +4554,21 @@ impl Engine {
             .any(|c| !is_polyphone(c) && c.text.chars().any(is_hanzi));
         let poly_blocked = exact_has_credible || has_cn_anchor;
 
-        // 规则 1：若首位是补全且后方存在非补全、非误读、非英文、非降权的多字中文候选，让出首位
+        // 规则 1：若首位是补全且后方存在非补全、非误读、非英文、非降权、非 Foreign、非变体前缀猜测的多字中文候选，让出首位
+        // （严禁从后排拉起 `is_variant_prefix` 删除/邻键前缀猜测如 `xuya→xua→选题` 或 `Foreign` 候选顶掉合法补全「需要」）
         if is_completion_like(&candidates[0])
             && let Some(pos) = candidates.iter().enumerate().skip(1).find_map(|(i, c)| {
                 let not_demoted = !c.attest.is_some_and(|a| a.demoted);
+                let not_foreign = !c
+                    .attest
+                    .is_some_and(|a| a.match_level == ranking::Match::Foreign);
                 let multi_hanzi = c.text.chars().filter(|ch| is_hanzi(*ch)).count() >= 2;
                 (!is_completion_like(c)
+                    && !c.is_variant_prefix
                     && !(poly_blocked && is_polyphone(c))
                     && c.source != Source::English
                     && not_demoted
+                    && not_foreign
                     && multi_hanzi)
                     .then_some(i)
             })
@@ -4867,24 +4893,8 @@ impl Engine {
                 && c.text.chars().filter(|ch| is_hanzi(*ch)).count() >= 2
         });
 
-        // 是否已有整句解码候选（已有整句时，启发式 phrase_group_guess 不再抢占 tier 5 槽位）。
-        let has_sentence = sentence_flags.iter().any(|&f| f);
-        // 是否已有全精确覆盖的整句候选（全串 100% 合法拼音且无编辑/混拼惩罚），
-        // 用于约束 Match::Inferred 纠错/模糊音不得以 tier 0 反杀精确覆盖的未登录组合词；
-        // 对 2 音节解码要求至少存在强二元 TSLM 证据（区分 henlei→很累/shuati→刷题 与
-        // 拼错串 zhonggou→中狗/zongguo→总国，确保 zhonggou→中国、zongguo→中国 仍可升 tier 0）。
-        let has_clean_sentence = sentence_flags
-            .iter()
-            .zip(match_levels.iter())
-            .any(|(&is_sent, ml)| is_sent && *ml == ranking::Match::Exact);
-        let is_two_syl_full = shape.splits_clean && shape.best_split.len() == 2;
-        let has_strong_two_char = candidates.iter().any(|c| c.strong_two_char);
-        let suppress_variant_tier0 = (has_clean_sentence
-            && (!is_two_syl_full || has_strong_two_char))
-            || (is_two_syl_full && has_strong_two_char);
-        let mut has_credible_shape = false;
-
-        // 4. 第二遍：逐条写入 Attestation
+        // 4. 第二遍准备：严格模式开关 + 长全拼整句护栏（需先于 has_clean_sentence / has_strong_two_char，
+        // 避免已被 lm_floor 压入 Foreign 的低质整句如 `zongguo→总过` 误设 suppress_variant_tier0 阻断模糊音「中国」）。
         // P3.1（英文强前缀 + 词库外候选准入，开关 Tuning.english_prefix_demote_oov）：
         // 负例基线显示 Top-1 侵入 49.7% 中只有 7.0pp 是词库查不到的拼装/专名词
         // （`kubec -> 库背刺`、`qwe -> 为什么`），其余 29.4pp 是合法高频词（`searc -> 色`）。
@@ -4906,30 +4916,80 @@ impl Engine {
             }
             _ => true,
         };
+        // 合法 ≥5 音节完整全拼（非高频英文前缀、非键盘滑键）属于确定中文长句输入：
+        // 即使句中含冷门专名/地名拉低单字均分，也不得被严格地板整句压杀回单字。
+        let is_long_clean_pinyin_sentence = shape.splits_clean
+            && shape.best_split.len() >= 5
+            && !(self.mix_mode_enabled && crate::english::is_strong_prefix(&shape.norm, 0.5, 5000))
+            && !crate::pinyin::is_keyboard_run(&shape.norm);
+        let tuning_cfg = crate::tuning::tuning();
+        let sentence_is_low_quality = |c: &Candidate, char_count: usize| -> bool {
+            let lm_floor = if c.sentence_neural_scored {
+                tuning_cfg.neural_sentence_lm_floor
+            } else {
+                tuning_cfg.sentence_lm_floor
+            };
+            c.source == Source::Sentence
+                && !is_long_clean_pinyin_sentence
+                && char_count > 0
+                && c.sentence_score
+                    .is_some_and(|sc| sc / char_count as f64 <= lm_floor)
+        };
 
+        // 是否已有整句解码候选（已有整句时，启发式 phrase_group_guess 不再抢占 tier 5 槽位）。
+        let has_sentence = sentence_flags.iter().any(|&f| f);
+        // 是否已有未被严格地板压杀的全精确覆盖整句候选（全串 100% 合法拼音且无编辑/混拼惩罚），
+        // 用于约束 Match::Inferred 纠错/模糊音不得以 tier 0 反杀精确覆盖的未登录组合词；
+        // 对 2 音节解码要求至少存在强二元 TSLM 证据且未跌破地板（区分 henlei→很累/shuati→刷题 与
+        // 拼错串 zhonggou→中狗/zongguo→总过，确保 zhonggou→中国、zongguo→中国 仍可升 tier 0）。
+        let has_clean_sentence = candidates
+            .iter()
+            .zip(sentence_flags.iter())
+            .zip(match_levels.iter())
+            .any(|((c, &is_sent), ml)| {
+                if !(is_sent && *ml == ranking::Match::Exact) {
+                    return false;
+                }
+                let cc = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
+                !(demote_oov && sentence_is_low_quality(c, cc))
+            });
+        let is_two_syl_full = shape.splits_clean && shape.best_split.len() == 2;
+        let has_strong_two_char = candidates.iter().any(|c| {
+            if !c.strong_two_char {
+                return false;
+            }
+            let cc = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
+            !(demote_oov && sentence_is_low_quality(c, cc))
+        });
+        let suppress_variant_tier0 = (has_clean_sentence
+            && (!is_two_syl_full || has_strong_two_char))
+            || (is_two_syl_full && has_strong_two_char);
+        let mut has_credible_shape = false;
+
+        // 4. 第二遍：逐条写入 Attestation
         for (i, (c, fact)) in candidates.iter_mut().zip(facts.iter()).enumerate() {
             let ctx_lift = context_lifts[i];
             let char_count = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
             let total_chars = c.text.chars().count();
+            // 豁免两类受控词库合法条目：
+            // 1) 繁体模式下由 `system_dict_trad`/`domain_words_trad` 查出的原生繁体词（`query_trad_meta` freq=0）；
+            // 2) 完整全拼精确命中的领域词库词条（`domains.db` layer==4，如 `zhonghuarenmingongheguo→中华人民共和国`）。
+            let is_native_trad_dict =
+                self.traditional_mode && c.source == Source::Dictionary && c.dict_layer.is_some();
+            let is_exact_domain_full = c.source == Source::Dictionary
+                && c.dict_layer == Some(4)
+                && (c.reasons & reason::EXACT_PINYIN != 0)
+                && shape.splits_clean;
             // 词库外判据：系统无词频、非常用词表、非用户词 —— 与 corpus_eval 的 OOV 分档同口径。
             let is_oov_candidate = !fact.is_common
                 && !fact.is_user
+                && !is_native_trad_dict
+                && !is_exact_domain_full
                 && c.dict_freq.is_none()
                 && fact.exact_freq.is_none()
                 && fact.sys_freq.is_none();
             // 整句单独判：用 sentence_score / 汉字数（平均每字分）而非词库词频。
-            // 总 log 概率随句长线性变负，必须归一化。按是否叠加神经 LM 分离两套量纲地板：
-            // 1) 纯粗排/2 音节整句：正确约 -4.0~-5.4，垃圾约 -8.9 以下，走 sentence_lm_floor（默认 -6.5）；
-            // 2) 神经重排整句（s_coarse + w_nn * log P_nn）：走独立标定的 neural_sentence_lm_floor。
-            let lm_floor = if c.sentence_neural_scored {
-                crate::tuning::tuning().neural_sentence_lm_floor
-            } else {
-                crate::tuning::tuning().sentence_lm_floor
-            };
-            let is_low_quality_sentence = c.source == Source::Sentence
-                && char_count > 0
-                && c.sentence_score
-                    .is_some_and(|sc| sc / char_count as f64 <= lm_floor);
+            let is_low_quality_sentence = sentence_is_low_quality(c, char_count);
             let demote_this = if c.source == Source::Sentence {
                 is_low_quality_sentence
             } else {
@@ -5406,13 +5466,10 @@ impl Engine {
         m.insert("zj".to_string(), "再见".to_string());
         m.insert("wx".to_string(), "微信".to_string());
         m.insert("hy".to_string(), "会议".to_string());
-        m.insert("wd".to_string(), "文档".to_string());
+        // 移除抢占高频简拼「我的」的 `wd→文档` 及拼错键 `gsz/zgs/wns`（用户可按需在自定义短语配置）。
         m.insert("bg".to_string(), "报告".to_string());
         m.insert("ht".to_string(), "合同".to_string());
         m.insert("fp".to_string(), "发票".to_string());
-        m.insert("gsz".to_string(), "工作总结".to_string());
-        m.insert("zgs".to_string(), "早上好".to_string());
-        m.insert("wns".to_string(), "晚安".to_string());
         m.insert("xiex".to_string(), "谢谢".to_string());
         m
     }
@@ -9646,13 +9703,43 @@ mod tests {
             c
         };
         let mut cands = vec![
-            make_cand("都悔青", Source::Completion, reason::COMPLETION, ranking::Match::Extension),
-            make_cand("都会区", Source::Completion, reason::COMPLETION, ranking::Match::Extension),
+            make_cand(
+                "都悔青",
+                Source::Completion,
+                reason::COMPLETION,
+                ranking::Match::Extension,
+            ),
+            make_cand(
+                "都会区",
+                Source::Completion,
+                reason::COMPLETION,
+                ranking::Match::Extension,
+            ),
             make_cand("都会", Source::Sentence, 0, ranking::Match::Exact),
-            make_cand("调教", Source::Correction, reason::POLYPHONE, ranking::Match::Inferred),
-            make_cand("都", Source::Dictionary, reason::PREFIX_CHAR, ranking::Match::Truncation),
-            make_cand("斗", Source::Dictionary, reason::PREFIX_CHAR, ranking::Match::Truncation),
-            make_cand("豆", Source::Dictionary, reason::PREFIX_CHAR, ranking::Match::Truncation),
+            make_cand(
+                "调教",
+                Source::Correction,
+                reason::POLYPHONE,
+                ranking::Match::Inferred,
+            ),
+            make_cand(
+                "都",
+                Source::Dictionary,
+                reason::PREFIX_CHAR,
+                ranking::Match::Truncation,
+            ),
+            make_cand(
+                "斗",
+                Source::Dictionary,
+                reason::PREFIX_CHAR,
+                ranking::Match::Truncation,
+            ),
+            make_cand(
+                "豆",
+                Source::Dictionary,
+                reason::PREFIX_CHAR,
+                ranking::Match::Truncation,
+            ),
         ];
         Engine::apply_first_page_protections(&mut cands, 5, true);
         let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
@@ -9704,7 +9791,11 @@ mod tests {
             e.process_key(ch);
         }
         let pos = e.all_candidates.iter().position(|w| w == "调教");
-        assert!(pos.is_some(), "开启后应产出「调教」: {:?}", e.all_candidates);
+        assert!(
+            pos.is_some(),
+            "开启后应产出「调教」: {:?}",
+            e.all_candidates
+        );
         let idx = pos.unwrap();
         assert_eq!(e.candidate_src[idx], Source::Correction);
         assert_ne!(e.candidate_meta[idx].reasons & reason::POLYPHONE, 0);

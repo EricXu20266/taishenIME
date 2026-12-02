@@ -71,9 +71,6 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !define SRC_DICT_BIN "..\resources\system_dict.db.bin"
 !define SRC_DOMAINS  "..\resources\domains\domains.db"
 !define SRC_DOMAINS_BIN "..\resources\domains\domains.db.bin"
-!define SRC_LM_CACHE "..\resources\lm\lm_cache.bin"
-!define SRC_LM_DATA  "..\resources\lm\lm_data.bin"
-!define SRC_LM_WORDS "..\resources\lm\lm_words.json"
 !define SRC_LM_OURS  "..\resources\lm\lm_ours.bin"
 !define SRC_NEURAL_LM "..\resources\lm\neural_lm.bin"
 !define SRC_COMMON   "..\resources\common.db"
@@ -253,12 +250,11 @@ Section "Install"
     ; 领域零拷贝容器：缺失时首启会从 domains.db 重建，加载时间与内存峰值都会退化
     File /nonfatal "${SRC_DOMAINS_BIN}"
 
-    ; 语言模型：lm_cache.bin 是预生成容器（首启秒开）；
-    ; lm_data.bin / lm_words.json 是重建源，cache 失效时可重建而不是直接失去能力。
+    ; 语言模型：现网仅分发自建多域 n-gram (lm_ours.bin) + 字级神经 LM (neural_lm.bin)；
+    ; 覆盖升级时顺手回收旧版本残留的 51.4 MB 废弃旧 LM 文件。
     SetOutPath "$INSTDIR\lm"
-    File /nonfatal "${SRC_LM_CACHE}"
-    File /nonfatal "${SRC_LM_DATA}"
-    File /nonfatal "${SRC_LM_WORDS}"
+    Delete "$INSTDIR\lm\lm_data.bin"
+    Delete "$INSTDIR\lm\lm_words.json"
     File /nonfatal "${SRC_LM_OURS}"
     File /nonfatal "${SRC_NEURAL_LM}"
 
@@ -414,18 +410,14 @@ Section "Install"
           ExecWait 'icacls "$INSTDIR\domains\domains.db" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
         IfFileExists "$INSTDIR\domains\domains.db.bin" 0 +2
           ExecWait 'icacls "$INSTDIR\domains\domains.db.bin" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
-        IfFileExists "$INSTDIR\lm\lm_cache.bin" 0 +2
-          ExecWait 'icacls "$INSTDIR\lm\lm_cache.bin" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
-        IfFileExists "$INSTDIR\lm\lm_data.bin" 0 +2
-          ExecWait 'icacls "$INSTDIR\lm\lm_data.bin" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
-        IfFileExists "$INSTDIR\lm\lm_words.json" 0 +2
-          ExecWait 'icacls "$INSTDIR\lm\lm_words.json" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
         IfFileExists "$INSTDIR\lm\lm_ours.bin" 0 +2
           ExecWait 'icacls "$INSTDIR\lm\lm_ours.bin" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
         IfFileExists "$INSTDIR\lm\neural_lm.bin" 0 +2
           ExecWait 'icacls "$INSTDIR\lm\neural_lm.bin" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
         IfFileExists "$INSTDIR\common.db" 0 +2
           ExecWait 'icacls "$INSTDIR\common.db" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
+        IfFileExists "$INSTDIR\polyphone_misread.txt" 0 +2
+          ExecWait 'icacls "$INSTDIR\polyphone_misread.txt" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
         IfFileExists "$INSTDIR\bigram.db" 0 +2
           ExecWait 'icacls "$INSTDIR\bigram.db" /grant "*S-1-15-2-1:(R)" /grant "*S-1-15-2-2:(R)" /Q'
     ${Else}
@@ -602,6 +594,7 @@ Section "Uninstall"
     Delete /REBOOTOK "$INSTDIR\lm\neural_lm.bin.old.*"
     RMDir "$INSTDIR\lm"
     Delete "$INSTDIR\common.db"
+    Delete "$INSTDIR\polyphone_misread.txt"
     Delete "$INSTDIR\bigram.db"
     Delete "$INSTDIR\bigram.db.bin"
     Delete "$INSTDIR\config.ini"

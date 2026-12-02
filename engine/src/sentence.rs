@@ -1361,8 +1361,10 @@ fn char_graph(
                     else {
                         continue;
                     };
-                    let words_ref: Vec<&str> =
-                        sources.iter().map(|(w, _, _, _, _, _)| w.as_str()).collect();
+                    let words_ref: Vec<&str> = sources
+                        .iter()
+                        .map(|(w, _, _, _, _, _)| w.as_str())
+                        .collect();
                     let mask =
                         dictionary::words_match_syllable_prefix(&words_ref, &sub_syls, false);
                     let mut keep_it = mask.into_iter();

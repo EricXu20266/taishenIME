@@ -452,12 +452,16 @@ if (Test-Path $bigramDb) {
     Write-Host "[WARN] bigram.db not found — 拆组搭配排序将降级" -ForegroundColor Yellow
 }
 
-# 语言模型（自建多域 n-gram lm_ours.bin + 字级神经 LM neural_lm.bin + 兜底旧 LM）
+# 语言模型（自建多域 n-gram lm_ours.bin + 字级神经 LM neural_lm.bin；已移除 51.4 MB 废弃旧 LM）
 $lmSrcDir = Join-Path $repoRoot "resources\lm"
 if (Test-Path $lmSrcDir) {
     $outLmDir = Join-Path $outDir "lm"
     New-Item -ItemType Directory -Path $outLmDir -Force | Out-Null
-    foreach ($lmFile in @("lm_ours.bin", "neural_lm.bin", "lm_cache.bin", "lm_data.bin", "lm_words.json")) {
+    foreach ($legacyLm in @("lm_cache.bin", "lm_data.bin", "lm_words.json")) {
+        $staleLm = Join-Path $outLmDir $legacyLm
+        if (Test-Path $staleLm) { Remove-Item $staleLm -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($lmFile in @("lm_ours.bin", "neural_lm.bin")) {
         $fp = Join-Path $lmSrcDir $lmFile
         if (Test-Path $fp) {
             Copy-Item $fp (Join-Path $outLmDir $lmFile) -Force
