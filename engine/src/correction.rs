@@ -101,48 +101,154 @@ pub fn nearby_keys(ch: char) -> Vec<char> {
 /// 最大变体数（防膨胀）
 const MAX_VARIANTS: usize = 24;
 
-/// 生成纠错变体：相邻交换优先 + 单键替换，去重，最多 MAX_VARIANTS 个（不含原串）
+/// 计算输入串中非法音节边界窗口 `[err_start, err_end)`：
+/// 先从左贪心跳过合法音节前缀，再从右跳过可完整切分的合法后缀，
+/// 使纠错变体优先集中在断节/错键区域（消除词尾错键如 `jiucup→jiucuo` 被 `MAX_VARIANTS` 从左截断）。
+fn illegal_boundary_window(input: &str) -> (usize, usize) {
+    let n = input.len();
+    if n == 0 || !input.is_ascii() {
+        return (0, n);
+    }
+    if crate::pinyin::is_complete_pinyin(input) {
+        return (0, n);
+    }
+    // 1. 左端最长可贪心切分的合法音节前缀
+    let mut prefix_ok = 0usize;
+    let mut rest = input;
+    while !rest.is_empty() {
+        if let Some((syl, tail)) = crate::pinyin::split_first_syllable(rest) {
+            prefix_ok += syl.len();
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    // 2. 右端最长可完整切分的合法音节后缀（仅当存在明显合法后缀如 zhpng+guo 时收缩右界）
+    let mut err_end = n;
+    for split in (prefix_ok.max(1)..n).rev() {
+        let suffix = &input[split..];
+        if suffix.len() >= 2 && crate::pinyin::is_complete_pinyin(suffix) {
+            err_end = split + 1;
+        }
+    }
+    // 窗口向左扩 1 字节，覆盖错键落入前一个合法音节尾部的情形（如 jiucup 在 jiu|cup 边界）
+    let err_start = prefix_ok.saturating_sub(1).min(n);
+    let err_end = err_end.max(err_start.saturating_add(1)).min(n);
+    (err_start, err_end)
+}
+
+/// 生成优先位置序列：非法音节边界窗口 `[err_start, err_end)` 内位置优先（靠右错尾优先），其余位置随后。
+fn prioritized_positions(n: usize, err_start: usize, err_end: usize) -> Vec<usize> {
+    let mut pos = Vec::with_capacity(n);
+    // 窗口内从右到左：快速打字词尾手滑最高频（jiucup/nihap/shurufs/pengyoi）
+    for i in (err_start..err_end.min(n)).rev() {
+        pos.push(i);
+    }
+    for i in 0..err_start.min(n) {
+        pos.push(i);
+    }
+    for i in err_end.min(n)..n {
+        pos.push(i);
+    }
+    pos
+}
+
+/// 生成纠错变体（P1-A3 升级）：
+/// 1. 优先产出能完整切分为合法拼音（`is_complete_pinyin`）的变体，杜绝无效乱码耗尽 `MAX_VARIANTS=24` 截断词尾错键；
+/// 2. 按非法音节边界窗口优先生成相邻交换与单键邻键替换（`jiucup→jiucuo` 必中）；
+/// 3. 若仍有剩余配额，再补非完整变体保持向后兼容。
 pub fn correction_variants(input: &str) -> Vec<String> {
     if input.len() < 3 {
         return Vec::new();
     }
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let (err_start, err_end) = illegal_boundary_window(input);
+    let prio_pos = prioritized_positions(n, err_start, err_end);
+    let prio_swaps: Vec<usize> = {
+        let mut s = Vec::with_capacity(n.saturating_sub(1));
+        for i in err_start..err_end.min(n.saturating_sub(1)) {
+            s.push(i);
+        }
+        for i in 0..n.saturating_sub(1) {
+            if !s.contains(&i) {
+                s.push(i);
+            }
+        }
+        s
+    };
+
     let mut variants: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut fallback: Vec<String> = Vec::new();
 
-    // 1. 相邻交换优先（打字顺序错的最高频错因，logn→long）
-    let chars: Vec<char> = input.chars().collect();
-    for i in 0..chars.len().saturating_sub(1) {
+    // 1. 相邻交换（错误边界窗口优先；合法完整拼音进主表，其余暂存 fallback）
+    for &i in &prio_swaps {
+        if i + 1 >= n {
+            continue;
+        }
         let mut v: String = chars[..i].iter().collect();
         v.push(chars[i + 1]);
         v.push(chars[i]);
         v.extend(chars[i + 2..].iter());
-        if v != input && !seen.contains(&v) {
-            seen.insert(v.clone());
-            variants.push(v);
-            if variants.len() >= MAX_VARIANTS {
-                return variants;
+        if v != input && seen.insert(v.clone()) {
+            if crate::pinyin::is_complete_pinyin(&v) {
+                variants.push(v);
+                if variants.len() >= MAX_VARIANTS {
+                    return variants;
+                }
+            } else if fallback.len() < MAX_VARIANTS {
+                fallback.push(v);
             }
         }
     }
 
-    // 2. 单键替换：任一位字符 → 相邻键
-    for (i, ch) in input.char_indices() {
+    // 2. 单键邻键替换（非法音节边界优先，保证词尾错键如 jiucup→jiucuo 永不被截断）
+    for &idx in &prio_pos {
+        let ch = chars[idx];
         for near in nearby_keys(ch) {
             let mut v = String::with_capacity(input.len());
-            v.push_str(&input[..i]);
+            for &c in &chars[..idx] {
+                v.push(c);
+            }
             v.push(near);
-            v.push_str(&input[i + ch.len_utf8()..]);
-            if v != input && !seen.contains(&v) {
-                seen.insert(v.clone());
-                variants.push(v);
-                if variants.len() >= MAX_VARIANTS {
-                    return variants;
+            for &c in &chars[idx + 1..] {
+                v.push(c);
+            }
+            if v != input && seen.insert(v.clone()) {
+                if crate::pinyin::is_complete_pinyin(&v) {
+                    variants.push(v);
+                    if variants.len() >= MAX_VARIANTS {
+                        return variants;
+                    }
+                } else if fallback.len() < MAX_VARIANTS {
+                    fallback.push(v);
                 }
             }
         }
     }
 
+    // 3. 剩余配额补入非完整变体（兼容诊断与非完整前缀场景）
+    for v in fallback {
+        if variants.len() >= MAX_VARIANTS {
+            break;
+        }
+        variants.push(v);
+    }
+
     variants
+}
+
+/// 2 字母高频手滑误触白名单（P1-A3）：
+/// 仅收录高频虚词/代词在 QWERTY 上极高发、无英文冲突的邻键误触，
+/// 返回 `(规范拼音, 目标单字)`，供查询层在不抢占精确简拼首位的前提下保活于首屏。
+pub fn two_letter_typo_variants(input: &str) -> &'static [(&'static str, &'static str)] {
+    match input {
+        "lr" | "lw" => &[("le", "了")],
+        "dr" | "dw" => &[("de", "的")],
+        "wp" => &[("wo", "我")],
+        _ => &[],
+    }
 }
 
 /// 是否需要纠错（快速预判：长度 >= 3 且含可替换字符）
@@ -171,9 +277,9 @@ pub fn may_need_correction(input: &str) -> bool {
 /// 输入以错误后缀结尾且前缀末字符在类中 → 错误后缀替换为正确后缀。
 /// 例：("wia") → 末字符 w ∈ [wghk]，ia→ai → "wai"
 const SUFFIX_RULES: &[(&str, &str, &str)] = &[
-    ("wghk", "ia", "ai"),   // wia → wai
-    ("wfghkz", "ie", "ei"), // wie → wei
-    ("jqx", "ei", "ie"),    // jei → jie
+    ("wghktzcs", "ia", "ai"), // wia → wai, tia → tai, zia → zai 等（排除 b/d/p/m/n 避免误伤 bian/dian/pian/mian/nian 混拼）
+    ("wfghkz", "ie", "ei"),   // wie → wei
+    ("jqx", "ei", "ie"),      // jei → jie
     ("rtypsdghklzcbnm", "oa", "ao"),
     ("ypfm", "uo", "ou"),
     ("wrtypsdfghklzcbnm", "nag", "ang"),
@@ -307,7 +413,7 @@ pub fn spelling_variants(input: &str) -> Vec<String> {
 // ─────────────────────────────────────────────────────────────
 
 /// 生成删除一个字符的拼音变体（多打字母容错）。
-/// 每个位置删除一个字符，保留长度 ≥ 3 且全为 ASCII 字母的变体。
+/// 按非法音节边界窗口与重复连打字符优先排序，保留长度 ≥ 2 且全为 ASCII 字母的变体。
 pub fn deletion_variants(input: &str) -> Vec<String> {
     if input.len() < 3 {
         return Vec::new();
@@ -317,8 +423,22 @@ pub fn deletion_variants(input: &str) -> Vec<String> {
         return Vec::new();
     }
     let n = b.len();
+    let (err_start, err_end) = illegal_boundary_window(input);
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    // 1. 相邻重复字符优先（zhongguoo / zhinengg / keyyi 等多打一键）
+    for i in (1..n).rev() {
+        if b[i] == b[i - 1] && !order.contains(&i) {
+            order.push(i);
+        }
+    }
+    // 2. 非法音节边界窗口内位置优先，随后其余位置
+    for i in prioritized_positions(n, err_start, err_end) {
+        if !order.contains(&i) {
+            order.push(i);
+        }
+    }
     let mut out: Vec<String> = Vec::new();
-    for i in 0..n {
+    for i in order {
         let variant: String = b[..i]
             .iter()
             .chain(b[i + 1..].iter())
@@ -437,6 +557,35 @@ mod tests {
             variants.iter().any(|v| v == "nihao"),
             "nihap 应生成 nihao 变体, got {variants:?}"
         );
+    }
+
+    #[test]
+    fn test_correction_tail_key_not_truncated_jiucup() {
+        // P1-A3：词尾错键不得被 MAX_VARIANTS=24 从左截断
+        for (typo, expected) in [
+            ("jiucup", "jiucuo"),
+            ("shurufs", "shurufa"),
+            ("mingtisn", "mingtian"),
+            ("pengyoi", "pengyou"),
+            ("diannso", "diannao"),
+            ("zhpngguo", "zhongguo"),
+        ] {
+            let variants = correction_variants(typo);
+            assert!(
+                variants.iter().any(|v| v == expected),
+                "{typo} 应生成 {expected}, got {variants:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_spelling_tia_to_tai_and_two_letter_whitelist() {
+        let v = spelling_variants("tia");
+        assert!(v.iter().any(|s| s == "tai"), "tia 应纠为 tai, got {v:?}");
+        assert_eq!(two_letter_typo_variants("lr"), &[("le", "了")]);
+        assert_eq!(two_letter_typo_variants("dr"), &[("de", "的")]);
+        assert_eq!(two_letter_typo_variants("wp"), &[("wo", "我")]);
+        assert!(two_letter_typo_variants("ni").is_empty());
     }
 
     #[test]

@@ -638,6 +638,10 @@ pub struct Attestation {
     pub has_credible_shape: bool,
     /// 是否来自 P2-1 多音字误读纠错通道（受保护层约束：绝不抢占 tier 0 / 首屏）。
     pub is_polyphone: bool,
+    /// P1-A3 等长单音节拼写错位精确命中（如 tia→tai→太、wia→wai→外），且非英文强前缀。
+    pub is_exact_spelling_single: bool,
+    /// P1-A3 2 字母高频手滑误触白名单（lr→了 / dr→的 / wp→我）。
+    pub is_two_letter_typo: bool,
 }
 
 impl Default for Attestation {
@@ -671,6 +675,8 @@ impl Default for Attestation {
             has_clean_sentence: false,
             has_credible_shape: false,
             is_polyphone: false,
+            is_exact_spelling_single: false,
+            is_two_letter_typo: false,
         }
     }
 }
@@ -814,6 +820,11 @@ impl Attestation {
                     // P2-1 保护层：多音字误读纠错恒定低权重（tier 7），不与正常精确/补全/整句竞争首屏。
                     return 7;
                 }
+                if self.is_two_letter_typo {
+                    // P1-A3 2 字母高频手滑白名单（lr→了 / dr→的 / wp→我）：
+                    // 严格排在可信 Shape 简拼词（tier 1，如 例如/当然）之后，永不抢占首位。
+                    return 4;
+                }
                 let variant_ok = if self.has_exact_word {
                     !self.is_variant_prefix && (self.is_common || self.user_boosted)
                 } else {
@@ -825,7 +836,14 @@ impl Attestation {
                     && !self.has_credible_shape
                     && self.is_variant
                     && variant_ok
-                    && self.char_count >= 2
+                    && (self.char_count >= 2
+                        || (self.is_exact_spelling_single
+                            && !self.is_variant_prefix
+                            && !self.has_exact_word
+                            && !self.has_clean_sentence
+                            && (self.is_common
+                                || self.user_boosted
+                                || self.high_freq_single_char())))
                 {
                     if self.is_variant_prefix {
                         if !self.has_clean_sentence

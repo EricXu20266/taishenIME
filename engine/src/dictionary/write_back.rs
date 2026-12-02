@@ -127,6 +127,32 @@ pub fn close() {
     buf.reset();
 }
 
+/// 批量从磁盘 `user_dict` 删除被 LRU 淘汰的 `(pinyin, word)` 条目，并记录整理时间戳（V0.8.2–0.8.3）。
+pub fn delete_user_words(path: &Path, entries: &[(String, String)], prune_ts: i64) {
+    if entries.is_empty() || path.as_os_str().is_empty() {
+        return;
+    }
+    flush(true);
+    let Ok(mut conn) = open_user_db(path) else {
+        return;
+    };
+    let Ok(tx) = conn.transaction() else {
+        return;
+    };
+    let _ = tx.execute_batch("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);");
+    for (pinyin, word) in entries {
+        let _ = tx.execute(
+            "DELETE FROM user_dict WHERE pinyin = ?1 AND word = ?2",
+            rusqlite::params![pinyin, word],
+        );
+    }
+    let _ = tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('user_dict_last_prune_ts', ?1)",
+        rusqlite::params![prune_ts.to_string()],
+    );
+    let _ = tx.commit();
+}
+
 /// 当前待写条数（诊断与测试用）
 pub fn pending_count() -> usize {
     BUFFER.lock().unwrap_or_else(|e| e.into_inner()).pending()

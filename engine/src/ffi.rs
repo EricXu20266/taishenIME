@@ -561,6 +561,71 @@ pub extern "C" fn engine_clear_user_dict(db_path: *const c_char) -> i32 {
     })
 }
 
+/// 设置用户词库容量上限 `max_entries`（V0.8.2–0.8.3，0=不限）。返回 0 成功 / -1 非法参数。
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_user_dict_max_entries(max_entries: i32) -> i32 {
+    ffi_guard!(-1, {
+        if max_entries < 0 {
+            return -1;
+        }
+        crate::dictionary::set_user_dict_max_entries(max_entries as usize);
+        0
+    })
+}
+
+/// 清空 16 字滚动上下文、末词上下文与神经 LM KV 缓存（焦点切换 / 跨输入框重置，P1-A2）。
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_clear_context() -> i32 {
+    ffi_guard!(-1, {
+        let mut engine = engine_lock();
+        if let Some(e) = engine.as_mut() {
+            e.clear_context();
+            0
+        } else {
+            -1
+        }
+    })
+}
+
+/// 标点输入通知（Unicode 码点）：遇句末标点自动清空 16 字滚动上下文（P1-A2）。
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_notify_punctuation(ch: u32) -> i32 {
+    ffi_guard!(-1, {
+        let Some(c) = char::from_u32(ch) else {
+            return -1;
+        };
+        let mut engine = engine_lock();
+        if let Some(e) = engine.as_mut() {
+            e.notify_punctuation(c);
+            0
+        } else {
+            -1
+        }
+    })
+}
+
+/// P1-A4：设置当前前台宿主进程名（如 `Code.exe`/`excel.exe`/`steam.exe`，NULL 或空串清除）。
+/// 用于领域热度上下文轻量加权；返回 0=成功 -1=异常。
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_foreground_app(app: *const c_char) -> i32 {
+    ffi_guard!(-1, {
+        let name = if app.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(app) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut engine = engine_lock();
+        if let Some(e) = engine.as_mut() {
+            e.set_foreground_app(&name);
+        } else {
+            crate::dictionary::set_foreground_app(&name);
+        }
+        0
+    })
+}
+
 /// 候选裁决元数据 C ABI 结构体（供 V4 D3 服务端打包协议帧）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]

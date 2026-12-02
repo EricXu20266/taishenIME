@@ -229,10 +229,144 @@ pub struct Dictionary {
     /// 领域热度（热词探测 v2，索引 = domain_id）：选词命中 +1，查询加权
     #[serde(skip)]
     domain_heat: Vec<i64>,
+    /// 领域命中累计次数（P1-A4 跨领域缓慢衰减用，防止单领域长期锁死）
+    #[serde(skip)]
+    domain_hit_counter: u64,
+    /// 前台宿主应用名（P1-A4，如 `Code.exe`/`excel.exe`/`steam.exe`），不参与持久化
+    #[serde(skip)]
+    foreground_app: String,
+    /// 前台应用对应的领域偏好档位（P1-A4）
+    #[serde(skip)]
+    foreground_profile: AppDomainProfile,
     /// 用户词库文件路径（learn 写回用）
     #[serde(skip)]
     user_dict_path: Option<PathBuf>,
 }
+
+/// 前台宿主应用对应的领域偏好档位（P1-A4：仅在显式提供应用名时给同域多字词温和加权）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AppDomainProfile {
+    #[default]
+    None,
+    DevIde,
+    Finance,
+    Gaming,
+}
+
+impl AppDomainProfile {
+    fn from_app_name(app: &str) -> Self {
+        let raw = app.trim();
+        if raw.is_empty() {
+            return Self::None;
+        }
+        // 取路径末段并去掉 `.exe` 后缀，统一小写匹配
+        let base = raw
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(raw)
+            .to_ascii_lowercase();
+        let stem = base.strip_suffix(".exe").unwrap_or(&base);
+        if matches!(
+            stem,
+            "code"
+                | "code - insiders"
+                | "cursor"
+                | "windsurf"
+                | "antigravity"
+                | "devenv"
+                | "idea"
+                | "idea64"
+                | "clion"
+                | "clion64"
+                | "pycharm"
+                | "pycharm64"
+                | "webstorm"
+                | "webstorm64"
+                | "goland"
+                | "goland64"
+                | "rider"
+                | "rider64"
+                | "rustrover"
+                | "rustrover64"
+                | "studio64"
+                | "androidstudio"
+                | "zed"
+                | "sublime_text"
+                | "notepad++"
+                | "vim"
+                | "nvim"
+                | "windowsterminal"
+                | "wt"
+                | "powershell"
+                | "pwsh"
+                | "cmd"
+                | "mintty"
+                | "wezterm"
+                | "alacritty"
+                | "kitty"
+        ) {
+            Self::DevIde
+        } else if matches!(
+            stem,
+            "excel"
+                | "et"
+                | "tonghuashun"
+                | "hexin"
+                | "tdxw"
+                | "eastmoney"
+                | "futunn"
+                | "wind"
+                | "xueqiu"
+        ) {
+            Self::Finance
+        } else if matches!(
+            stem,
+            "steam"
+                | "steamwebhelper"
+                | "wegame"
+                | "epicgameslauncher"
+                | "genshinimpact"
+                | "yuanshen"
+                | "starrail"
+                | "leagueclient"
+                | "league of legends"
+                | "valorant"
+                | "cs2"
+                | "dota2"
+                | "naraka"
+                | "blackmyth"
+                | "minecraft"
+                | "roblox"
+        ) {
+            Self::Gaming
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    fn domain_bonus(self, domain_name: &str) -> f64 {
+        match self {
+            Self::None => 0.0,
+            Self::DevIde => match domain_name {
+                "computer" | "computer_extra" | "thuocl_it" | "sci_extra" | "math" => 0.70,
+                _ => 0.0,
+            },
+            Self::Finance => match domain_name {
+                "economics" | "thuocl_caijing" | "law" | "thuocl_law" => 0.65,
+                _ => 0.0,
+            },
+            Self::Gaming => match domain_name {
+                "game" | "network_slang" | "forum_slang" => 0.55,
+                _ => 0.0,
+            },
+        }
+    }
+}
+
+/// 热路径无锁快速判断：当前是否存在活跃领域热度（超过基础初始值）或已匹配的前台应用档位。
+/// 未激活时 `sentence.rs` 直接零开销跳过，确保基线基准零回归且无额外锁竞争。
+static DOMAIN_CONTEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 带元数据的词库查询条目（排序 v2 生成侧携带，避免归约阶段回查词库）。
 #[derive(Debug, Clone)]
@@ -462,6 +596,17 @@ fn sort_by_exact_then_freq_user(entries: &mut [(String, u32, i64, usize)], key_l
 }
 
 // ─── V0.2.30 常用词层 + 用户词热度学习 ───
+
+/// 用户词库默认最大词条数（V0.8.2–0.8.3：超限时按连续衰减分 + LRU 裁剪）。
+pub const DEFAULT_USER_DICT_MAX_ENTRIES: usize = 10_000;
+
+static USER_DICT_MAX_ENTRIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_USER_DICT_MAX_ENTRIES);
+
+/// 获取当前用户词库容量上限（0 表示不限）。
+pub fn user_dict_max_entries() -> usize {
+    USER_DICT_MAX_ENTRIES.load(Ordering::Relaxed)
+}
 
 /// 热词/温词默认近窗（秒）：7 天（单次偶发词 7 天内保持活跃，超期后由连续指数衰减决定）。
 const HOT_WINDOW_SECS: i64 = 7 * 24 * 3600;
@@ -917,6 +1062,9 @@ impl Dictionary {
             word_domain: mapped::MappedU32Map::empty(),
             domain_names: Vec::new(),
             domain_heat: Vec::new(),
+            domain_hit_counter: 0,
+            foreground_app: String::new(),
+            foreground_profile: AppDomainProfile::None,
         };
         // V0.2.30：加载常用词表（common_dict.txt，与词库同目录；无文件用内置兜底）
         load_common(&mut dict, path.parent());
@@ -1426,6 +1574,9 @@ impl Dictionary {
             word_domain: mapped::MappedU32Map::empty(),
             domain_names: Vec::new(),
             domain_heat: Vec::new(),
+            domain_hit_counter: 0,
+            foreground_app: String::new(),
+            foreground_profile: AppDomainProfile::None,
             user_dict_path: None,
         }
     }
@@ -1638,6 +1789,9 @@ impl Dictionary {
             word_domain: mapped::MappedU32Map::empty(),
             domain_names: Vec::new(),
             domain_heat: Vec::new(),
+            domain_hit_counter: 0,
+            foreground_app: String::new(),
+            foreground_profile: AppDomainProfile::None,
         };
         // V0.2.30：内置词库场景用内置常用词兜底表
         load_common(&mut dict, None);
@@ -2364,6 +2518,7 @@ impl Dictionary {
         self.word_domain = mapped::MappedU32Map::empty();
         self.domain_names.clear();
         self.domain_heat.clear();
+        self.domain_hit_counter = 0;
     }
 
     /// 加载用户词库（V0.2.2）：从独立 SQLite 文件读入 user_index。
@@ -2408,7 +2563,19 @@ impl Dictionary {
                         raw_rows
                     };
                     for (py, word, freq, last_used) in final_rows {
-                        self.add_user_entry(py, word, freq, last_used);
+                        self.add_user_entry_inner(py, word, freq, last_used, false);
+                    }
+                    self.sort_all_user_prefixes();
+                    let max_entries = user_dict_max_entries();
+                    if max_entries > 0 && self.user_entry_count() > max_entries {
+                        // V0.8.3：启动时检测超限即执行一次 LRU + 衰减整理
+                        let evicted = self.prune_user_dict_lru(max_entries);
+                        if evicted > 0 {
+                            crate::log::info(&format!(
+                                "用户词库启动整理: 淘汰 {evicted} 条低活词条，保留 {} 条（上限 {max_entries}）",
+                                self.user_entry_count()
+                            ));
+                        }
                     }
                     crate::log::info(&format!(
                         "用户词库加载成功: {} 条",
@@ -2801,12 +2968,102 @@ impl Dictionary {
         self.add_user_entry(pinyin_str.to_string(), word.to_string(), 1, now);
         // 磁盘：进写入队列，按 20 条 / 2 秒批量合并落盘（见 write_back 模块）
         write_back::enqueue_user_word(&path, pinyin_str, word, now);
+        // V0.8.2：在线容量上限守卫（超 max_entries 按衰减分 + LRU 淘汰最不常用词条，
+        // 同时保护本次刚学入的新词，防止新词首次入库即因同秒/低频并列被当场淘汰）。
+        let max_entries = user_dict_max_entries();
+        if max_entries > 0 && self.user_entry_count() > max_entries {
+            let norm_py = crate::pinyin::normalize_v(&pinyin_str.to_lowercase());
+            self.prune_user_dict_lru_protect(max_entries, Some((&norm_py, word)));
+        }
+    }
+
+    /// 当前内存中唯一 `(pinyin, word)` 用户词条总数。
+    pub fn user_entry_count(&self) -> usize {
+        self.user_word_readings.values().map(Vec::len).sum()
+    }
+
+    fn sort_all_user_prefixes(&mut self) {
+        for (prefix, entries) in self.user_index.iter_mut() {
+            sort_by_exact_then_freq_user(entries, prefix.len());
+        }
+    }
+
+    /// 按连续衰减分 + LRU（`effective_user_decay` 优先，再 `last_used` / `frequency`）
+    /// 将用户词库裁剪至 `max_entries` 以内，并同步删除磁盘超限条目（V0.8.2–0.8.3）。
+    pub fn prune_user_dict_lru(&mut self, max_entries: usize) -> usize {
+        self.prune_user_dict_lru_protect(max_entries, None)
+    }
+
+    fn prune_user_dict_lru_protect(
+        &mut self,
+        max_entries: usize,
+        protect: Option<(&str, &str)>,
+    ) -> usize {
+        if max_entries == 0 {
+            return 0;
+        }
+        let mut all: Vec<(String, String, u32, i64)> = Vec::new();
+        for (word, readings) in &self.user_word_readings {
+            for (py, freq, last_used) in readings {
+                all.push((py.clone(), word.clone(), *freq, *last_used));
+            }
+        }
+        if all.len() <= max_entries {
+            return 0;
+        }
+        let now = unix_now();
+        all.sort_by(|a, b| {
+            let a_prot = protect.is_some_and(|(p, w)| a.0 == p && a.1 == w);
+            let b_prot = protect.is_some_and(|(p, w)| b.0 == p && b.1 == w);
+            let sa = effective_user_decay(a.2, a.3, now).1;
+            let sb = effective_user_decay(b.2, b.3, now).1;
+            b_prot
+                .cmp(&a_prot)
+                .then_with(|| sb.cmp(&sa))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let evicted = all.split_off(max_entries);
+        let evicted_count = evicted.len();
+
+        self.user_index.clear();
+        self.user_short_index.clear();
+        self.user_short_full_index.clear();
+        self.user_full_index.clear();
+        self.user_word_readings.clear();
+        self.user_words.clear();
+        for (py, word, freq, last_used) in all {
+            self.add_user_entry_inner(py, word, freq, last_used, false);
+        }
+        self.sort_all_user_prefixes();
+
+        if let Some(path) = self.user_dict_path.clone() {
+            let pairs: Vec<(String, String)> = evicted
+                .into_iter()
+                .map(|(py, word, _, _)| (py, word))
+                .collect();
+            write_back::delete_user_words(&path, &pairs, now);
+        }
+        evicted_count
     }
 
     /// 向内存 user_index 添加词条（前缀展开，与系统词库同构）
     /// V0.2.30：记录 last_used（热度判定用），重复学习时频率累加 + last_used 取最新
     /// V0.5+：同步建声母索引（user_short_index）——组词学习进化：ts → 泰深
     fn add_user_entry(&mut self, pinyin_str: String, word: String, frequency: u32, last_used: i64) {
+        self.add_user_entry_inner(pinyin_str, word, frequency, last_used, true);
+    }
+
+    fn add_user_entry_inner(
+        &mut self,
+        pinyin_str: String,
+        word: String,
+        frequency: u32,
+        last_used: i64,
+        sort_now: bool,
+    ) {
         self.user_words.insert(word.clone());
         for i in 1..=pinyin_str.len() {
             let prefix = &pinyin_str[..i];
@@ -2876,8 +3133,8 @@ impl Dictionary {
             readings.push((pinyin_str.clone(), frequency, last_used));
         }
         // 每前缀按"精确拼音优先 + 词频降序"排序
-        for (prefix, entries) in self.user_index.iter_mut() {
-            sort_by_exact_then_freq_user(entries, prefix.len());
+        if sort_now {
+            self.sort_all_user_prefixes();
         }
     }
 
@@ -3002,14 +3259,108 @@ impl Dictionary {
         }
     }
 
-    /// 记录领域命中（热词探测 v2）：word 属于某领域 → 该领域热度 +1。
-    /// 由 select_candidate 选词时调用；多个领域可同时升温。
+    /// 记录领域命中（热词探测 v2 + P1-A4 有界平滑与跨领域衰减）：
+    /// word 属于某领域 → 该领域热度 +1（上限 64）；每累计 8 次命中对其他超出基准热度的领域各衰减 1，
+    /// 防止单领域长期锁死。返回热度是否发生变化。
     pub fn record_domain_hit(&mut self, word: &str) {
-        if let Some(id) = self.word_domain.get(word).map(|x| x as usize)
-            && id < self.domain_heat.len()
-        {
-            self.domain_heat[id] += 1;
+        let _ = self.record_domain_hit_changed(word);
+    }
+
+    fn record_domain_hit_changed(&mut self, word: &str) -> bool {
+        const DOMAIN_HEAT_CAP: i64 = 64;
+        const DOMAIN_DECAY_INTERVAL: u64 = 8;
+        let Some(id) = self.word_domain.get(word).map(|x| x as usize) else {
+            return false;
+        };
+        if id >= self.domain_heat.len() {
+            return false;
         }
+        let prev = self.domain_heat[id];
+        self.domain_heat[id] = (prev + 1).min(DOMAIN_HEAT_CAP);
+        let mut changed = self.domain_heat[id] != prev;
+        self.domain_hit_counter = self.domain_hit_counter.saturating_add(1);
+        if self
+            .domain_hit_counter
+            .is_multiple_of(DOMAIN_DECAY_INTERVAL)
+        {
+            for (idx, heat) in self.domain_heat.iter_mut().enumerate() {
+                if idx == id {
+                    continue;
+                }
+                let base = self
+                    .domain_names
+                    .get(idx)
+                    .map(|name| if is_hot_domain(name) { 1i64 } else { 0i64 })
+                    .unwrap_or(0);
+                if *heat > base {
+                    *heat -= 1;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// 设置前台宿主应用名（P1-A4），返回领域偏好档位是否发生变化。
+    pub fn set_foreground_app(&mut self, app: &str) -> bool {
+        let trimmed = app.trim();
+        let next_profile = AppDomainProfile::from_app_name(trimmed);
+        let changed = self.foreground_profile != next_profile;
+        self.foreground_app.clear();
+        self.foreground_app.push_str(trimmed);
+        self.foreground_profile = next_profile;
+        changed
+    }
+
+    /// 获取当前前台宿主应用名（P1-A4）。
+    pub fn foreground_app(&self) -> &str {
+        &self.foreground_app
+    }
+
+    /// 当前词典是否具备任何激活的领域上下文信号（超出默认热度的领域或匹配的前台应用）。
+    fn has_active_domain_context(&self) -> bool {
+        if self.domain_names.is_empty() {
+            return false;
+        }
+        if self.foreground_profile != AppDomainProfile::None {
+            return true;
+        }
+        self.domain_names
+            .iter()
+            .zip(self.domain_heat.iter())
+            .any(|(name, &heat)| {
+                let base = if is_hot_domain(name) { 1i64 } else { 0i64 };
+                heat > base
+            })
+    }
+
+    /// 计算领域热度 + 前台应用上下文对多字词的先验加分（P1-A4，单位 nats，上限 1.5）。
+    /// 零配置基线下（无活跃领域命中且无前台应用）恒为 0.0，确保基线零漂移；单字恒为 0.0。
+    pub fn domain_context_bonus_for_word(&self, word: &str) -> f64 {
+        if self.domain_names.is_empty() || word.chars().count() < 2 {
+            return 0.0;
+        }
+        let Some(id) = self.word_domain.get(word).map(|x| x as usize) else {
+            return 0.0;
+        };
+        let (Some(domain_name), Some(&heat)) =
+            (self.domain_names.get(id), self.domain_heat.get(id))
+        else {
+            return 0.0;
+        };
+        let base_heat = if is_hot_domain(domain_name) {
+            1i64
+        } else {
+            0i64
+        };
+        let active_hits = (heat - base_heat).max(0) as f64;
+        let heat_bonus = if active_hits > 0.0 {
+            (0.38 * (1.0 + active_hits).ln()).min(1.2)
+        } else {
+            0.0
+        };
+        let app_bonus = self.foreground_profile.domain_bonus(domain_name);
+        (heat_bonus + app_bonus).min(1.5)
     }
 
     /// 查询领域热度（供调试/测试）
@@ -3283,8 +3634,9 @@ impl Dictionary {
     /// 在这里是噪声（会把更长拼音的词算进来），所以单独走完整拼音索引。
     /// 层级：0 系统词 / 1 常用词 / 2 用户词 / 3 领域词——用户在长句里学过的词
     /// 必须能进格子，否则整句永远按系统词频拼。
-    /// 判断单字 `word` 在完整拼音 `pinyin` 下是否为主要读音，避免 `liao→了`/`ji→给`
-    /// 等次要读音借用常用读音的高频 LM 与常用词加分。
+    /// 判断词条 `word` 在完整拼音 `key` 下是否为主要读音，避免：
+    /// 1) 单字次要读音借用常用读音的高频 LM 与常用词加分（`liao→了` / `ji→给`）；
+    /// 2) 多字极低频旧读音借用高频口语读音的 LM 与常用词加分（如 `bianyi→便宜(30)` 压死 `编译(2131)`）。
     fn is_primary_reading_norm(
         &self,
         key: &str,
@@ -3294,7 +3646,23 @@ impl Dictionary {
         common_for_key: Option<&Vec<(String, u32)>>,
         full_for_key: Option<mapped::EntriesView<'_>>,
     ) -> bool {
-        if !is_complete || word.chars().count() != 1 {
+        if !is_complete {
+            return true;
+        }
+        let char_len = word.chars().count();
+        if char_len >= 2 {
+            let in_common_here = common_for_key.is_some_and(|es| es.iter().any(|(w, _)| w == word));
+            if !in_common_here
+                && freq > 0
+                && freq < 200
+                && full_for_key
+                    .is_some_and(|es| es.iter().any(|e| e.word != word && e.freq >= 1500))
+            {
+                return false;
+            }
+            return true;
+        }
+        if char_len != 1 {
             return true;
         }
         // 结构助词「地」(de，系统词频 3400；常用表仅录作 di) 是标准语法主读之一，不能判作次要读音。
@@ -3320,7 +3688,7 @@ impl Dictionary {
     pub fn is_primary_reading(&self, pinyin: &str, word: &str, freq: u32) -> bool {
         let key = crate::pinyin::normalize_v(&pinyin.to_lowercase());
         let is_complete = crate::pinyin::is_complete_pinyin(&key);
-        if !is_complete || word.chars().count() != 1 {
+        if !is_complete {
             return true;
         }
         self.is_primary_reading_norm(
@@ -3374,22 +3742,26 @@ impl Dictionary {
         } else {
             None
         };
-        let full_for_key = if is_complete && word.chars().count() == 1 {
+        let full_for_key = if is_complete && (word.chars().count() == 1 || (freq > 0 && freq < 200))
+        {
             self.full_index.get(&key)
         } else {
             None
         };
-        (
-            self.is_primary_reading_norm(
-                &key,
-                is_complete,
-                word,
-                freq,
-                common_for_key,
-                full_for_key,
-            ),
-            self.common_rank_for_pinyin_norm(is_complete, word, common_for_key),
-        )
+        let primary = self.is_primary_reading_norm(
+            &key,
+            is_complete,
+            word,
+            freq,
+            common_for_key,
+            full_for_key,
+        );
+        let rank = if primary {
+            self.common_rank_for_pinyin_norm(is_complete, word, common_for_key)
+        } else {
+            None
+        };
+        (primary, rank)
     }
 
     fn is_glue_domain_fragment(&self, word: &str) -> bool {
@@ -3444,13 +3816,17 @@ impl Dictionary {
         if layer == 2 && char_len >= 2 {
             s += 6.0;
         }
-        if let Some(rank) = self.common_rank_for_pinyin_norm(is_complete, word, common_for_key) {
+        if primary
+            && let Some(rank) = self.common_rank_for_pinyin_norm(is_complete, word, common_for_key)
+        {
             let decay = (-f64::from(rank) / 300.0).exp();
             s += 2.2 * decay;
             if char_len >= 2 {
                 s += 1.2 + 1.5 * (-f64::from(rank) / 800.0).exp();
             }
         }
+        // P1-A4：活跃领域热度 + 前台应用上下文温和加权（零配置基线下恒为 0.0，多字词上限 1.5 nats）
+        s += self.domain_context_bonus_for_word(word);
         s
     }
 
@@ -3462,7 +3838,8 @@ impl Dictionary {
         } else {
             None
         };
-        let full_for_key = if is_complete && word.chars().count() == 1 {
+        let full_for_key = if is_complete && (word.chars().count() == 1 || (freq > 0 && freq < 200))
+        {
             self.full_index.get(key)
         } else {
             None
@@ -7272,6 +7649,7 @@ pub fn init(dict_path: Option<&Path>) {
     {
         let mut dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
         *dict = Some(Dictionary::from_builtin());
+        DOMAIN_CONTEXT_ACTIVE.store(false, Ordering::Release);
         DICT_READY.store(false, Ordering::SeqCst);
         DICT_STATUS.store(LOAD_STATUS_LOADING, Ordering::SeqCst);
         paths().pending_domain = None;
@@ -7401,6 +7779,8 @@ fn load_dict_async(path_str: Option<String>, generation: u64) {
         // 若用户库在异步换入前已先行加载（当时 full_index 仍为 34 词内置兜底，未触发自愈），
         // 此时大词库与领域词库均已就绪，补跑一次带备份的幂等自愈并完整重建内存索引。
         if let Some(old) = dict.as_ref() {
+            d.foreground_app = old.foreground_app.clone();
+            d.foreground_profile = old.foreground_profile;
             d.user_dict_path = old.user_dict_path.clone();
             let need_post_swap_heal = d.full_index.len() >= 1000
                 && d.user_dict_path
@@ -7426,8 +7806,10 @@ fn load_dict_async(path_str: Option<String>, generation: u64) {
         // 否则大词库就绪后同一拼音仍返回内置结果，直到用户碰巧触发一次清空。
         let entry_count: usize = d.full_index.entry_count();
         let prefix_count = d.index.len();
+        let domain_ctx_active = d.has_active_domain_context();
         clear_span_cache();
         *dict = Some(d);
+        DOMAIN_CONTEXT_ACTIVE.store(domain_ctx_active, Ordering::Release);
         DICT_READY.store(true, Ordering::SeqCst);
         DICT_STATUS.store(LOAD_STATUS_READY, Ordering::SeqCst);
         crate::log::info(&format!(
@@ -7494,6 +7876,7 @@ pub fn init_blocking(dict_path: Option<&Path>) {
 
     DICT_GENERATION.fetch_add(1, Ordering::SeqCst);
     let mut dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    DOMAIN_CONTEXT_ACTIVE.store(false, Ordering::Release);
     paths().pending_domain = None;
     DICT_STATUS.store(
         if dict_path.is_some() {
@@ -7625,6 +8008,47 @@ pub fn word_source(word: &str) -> i32 {
         Some(d) => d.word_source(word),
         None => 0,
     }
+}
+
+/// 设置用户词库容量上限 `max_entries`（V0.8.2–0.8.3；0 = 不限）。
+/// 若当前已加载词条数超限则立即执行一次 LRU + 衰减裁剪。
+pub fn set_user_dict_max_entries(max_entries: usize) {
+    USER_DICT_MAX_ENTRIES.store(max_entries, Ordering::SeqCst);
+    if max_entries > 0 {
+        let evicted = {
+            let mut dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+            dict.as_mut()
+                .map(|d| d.prune_user_dict_lru(max_entries))
+                .unwrap_or(0)
+        };
+        if evicted > 0 {
+            clear_span_cache();
+        }
+    }
+}
+
+/// 查询当前已加载用户词条数（唯一 `(pinyin, word)` 对数）。
+pub fn user_dict_entry_count() -> usize {
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    dict.as_ref().map(|d| d.user_entry_count()).unwrap_or(0)
+}
+
+/// 立即按当前 `user_dict_max_entries` 执行一次 LRU + 衰减裁剪，返回淘汰条数。
+pub fn prune_user_dict_lru() -> usize {
+    let max_entries = user_dict_max_entries();
+    if max_entries == 0 {
+        return 0;
+    }
+    let evicted = {
+        let mut dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+        dict.as_mut()
+            .map(|d| d.prune_user_dict_lru(max_entries))
+            .unwrap_or(0)
+    };
+    if evicted > 0 {
+        clear_span_cache();
+    }
+    evicted
 }
 
 /// 清空内存用户词索引（三个索引全清，保留 user_dict_path）。
@@ -8465,15 +8889,27 @@ pub fn set_domain_dict_path(path: Option<&Path>) {
     match dict.as_mut() {
         Some(d) => match path {
             Some(p) => match data {
-                Some(Some(dd)) => d.merge_domains(dd),
+                Some(Some(dd)) => {
+                    d.merge_domains(dd);
+                    DOMAIN_CONTEXT_ACTIVE.store(d.has_active_domain_context(), Ordering::Release);
+                    clear_span_cache();
+                }
                 Some(None) => {
                     d.clear_domain();
+                    DOMAIN_CONTEXT_ACTIVE.store(false, Ordering::Release);
+                    clear_span_cache();
                     crate::log::error("专业词库构建失败，领域已禁用");
                 }
-                None => d.load_domains_from_dir(p), // txt 回退（domains.db 缺失）
+                None => {
+                    d.load_domains_from_dir(p); // txt 回退（domains.db 缺失）
+                    DOMAIN_CONTEXT_ACTIVE.store(d.has_active_domain_context(), Ordering::Release);
+                    clear_span_cache();
+                }
             },
             None => {
                 d.clear_domain();
+                DOMAIN_CONTEXT_ACTIVE.store(false, Ordering::Release);
+                clear_span_cache();
                 crate::log::info("专业词库已禁用");
             }
         },
@@ -8482,12 +8918,53 @@ pub fn set_domain_dict_path(path: Option<&Path>) {
     paths().domain = path_str;
 }
 
-/// 记录领域命中（热词探测 v2）：选词时调用，词所属领域热度 +1。
+/// 记录领域命中（热词探测 v2 + P1-A4）：选词时调用，词所属领域热度 +1 并按间隔跨领域衰减。
 pub fn record_domain_hit(word: &str) {
     let mut dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
     if let Some(d) = dict.as_mut() {
-        d.record_domain_hit(word);
+        changed = d.record_domain_hit_changed(word);
+        if changed {
+            DOMAIN_CONTEXT_ACTIVE.store(d.has_active_domain_context(), Ordering::Release);
+        }
     }
+    drop(dict);
+    if changed {
+        clear_span_cache();
+    }
+}
+
+/// 设置前台宿主应用名（P1-A4，如 `Code.exe`/`excel.exe`/`steam.exe`，传空串清除）。
+pub fn set_foreground_app(app: &str) {
+    let mut dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
+    if let Some(d) = dict.as_mut() {
+        changed = d.set_foreground_app(app);
+        DOMAIN_CONTEXT_ACTIVE.store(d.has_active_domain_context(), Ordering::Release);
+    }
+    drop(dict);
+    if changed {
+        clear_span_cache();
+    }
+}
+
+/// 读取当前前台宿主应用名（P1-A4）。
+pub fn foreground_app() -> String {
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    dict.as_ref()
+        .map(|d| d.foreground_app().to_string())
+        .unwrap_or_default()
+}
+
+/// 查询多字词的活跃领域上下文加分（P1-A4，无活跃领域信号时零锁返回 0.0）。
+pub fn word_domain_context_bonus(word: &str) -> f64 {
+    if !DOMAIN_CONTEXT_ACTIVE.load(Ordering::Acquire) || word.chars().count() < 2 {
+        return 0.0;
+    }
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    dict.as_ref()
+        .map(|d| d.domain_context_bonus_for_word(word))
+        .unwrap_or(0.0)
 }
 
 /// 领域名全列表（调试/测试用）
@@ -8723,6 +9200,23 @@ pub fn word_hints(pinyin: &str, word: &str, freq: u32) -> (bool, Option<u32>) {
     }
 }
 
+/// 单次加锁返回整句打分所需的读音提示及活跃领域加分 `(primary, common_rank, domain_bonus)`（P1-A4）。
+pub fn word_hints_with_domain(pinyin: &str, word: &str, freq: u32) -> (bool, Option<u32>, f64) {
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    match dict.as_ref() {
+        Some(d) => {
+            let (primary, rank) = d.word_hints(pinyin, word, freq);
+            let bonus = if DOMAIN_CONTEXT_ACTIVE.load(Ordering::Acquire) {
+                d.domain_context_bonus_for_word(word)
+            } else {
+                0.0
+            };
+            (primary, rank, bonus)
+        }
+        None => (true, None, 0.0),
+    }
+}
+
 type SpanEntryList = Vec<(String, u32, u8)>;
 type SpanCacheMap = HashMap<String, std::sync::Arc<SpanEntryList>>;
 type AbbrevSpanEntryList = Vec<(String, u32, u8, u32)>;
@@ -8884,11 +9378,18 @@ pub fn exact_word_freqs(pinyin: &str, words: &[&str]) -> Vec<Option<u32>> {
 /// P2-1 多音字误读表小索引：仅做精确键查询，不参与前缀/混拼扩展，单键硬上限与总量上限受控。
 type PolyphoneMisreadMap = HashMap<String, Vec<(String, Option<String>)>>;
 const POLYPHONE_MISREAD_MAX_ENTRIES: usize = 20_000;
+static POLYPHONE_NON_EMPTY: AtomicBool = AtomicBool::new(false);
 
 fn polyphone_misread_index() -> &'static std::sync::RwLock<PolyphoneMisreadMap> {
     static INDEX: std::sync::OnceLock<std::sync::RwLock<PolyphoneMisreadMap>> =
         std::sync::OnceLock::new();
     INDEX.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+/// 快速无锁判断多音字误读表是否非空（供 `sentence.rs` 词图热路径剪枝）。
+#[inline]
+pub fn has_polyphone_misread() -> bool {
+    POLYPHONE_NON_EMPTY.load(Ordering::Acquire)
 }
 
 fn normalize_polyphone_key(raw: &str) -> String {
@@ -8945,8 +9446,10 @@ pub fn load_polyphone_misread_str(content: &str) -> usize {
             count += 1;
         }
     }
+    let non_empty = !map.is_empty();
     if let Ok(mut guard) = polyphone_misread_index().write() {
         *guard = map;
+        POLYPHONE_NON_EMPTY.store(non_empty, Ordering::Release);
     }
     count
 }
@@ -8982,14 +9485,16 @@ pub fn set_polyphone_misread_entries(entries: Vec<(String, String, Option<String
             bucket.push((word, corr));
         }
     }
+    let non_empty = !map.is_empty();
     if let Ok(mut guard) = polyphone_misread_index().write() {
         *guard = map;
+        POLYPHONE_NON_EMPTY.store(non_empty, Ordering::Release);
     }
 }
 
 /// 精确键查询多音字误读候选（只做精确键查询，不参与前缀/混拼扩展）。
 pub fn lookup_polyphone_misread(key: &str, limit: usize) -> Vec<(String, Option<String>)> {
-    if limit == 0 || key.is_empty() {
+    if limit == 0 || key.is_empty() || !has_polyphone_misread() {
         return Vec::new();
     }
     let norm = normalize_polyphone_key(key);
@@ -9000,6 +9505,53 @@ pub fn lookup_polyphone_misread(key: &str, limit: usize) -> Vec<(String, Option<
         .get(&norm)
         .map(|list| list.iter().take(limit).cloned().collect())
         .unwrap_or_default()
+}
+
+/// 整句词图多音字误读查询（P1-A3）：返回 `(word, correct_pinyin, sys_freq)`，
+/// 仅保留 ≥2 字词，并用正确读音回查系统词库真实词频（避免误读词无词频导致失真）。
+pub fn lookup_polyphone_misread_with_freq(key: &str, limit: usize) -> Vec<(String, String, u32)> {
+    if limit == 0 || key.is_empty() || !has_polyphone_misread() {
+        return Vec::new();
+    }
+    let norm = normalize_polyphone_key(key);
+    let raw: Vec<(String, Option<String>)> = {
+        let Ok(guard) = polyphone_misread_index().read() else {
+            return Vec::new();
+        };
+        let Some(list) = guard.get(&norm) else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter(|(w, _)| w.chars().count() >= 2)
+            .take(limit)
+            .cloned()
+            .collect()
+    };
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(raw.len());
+    for (word, correct_opt) in raw {
+        let corr_py = correct_opt.unwrap_or_else(|| norm.clone());
+        let freq = dict
+            .as_ref()
+            .and_then(|d| {
+                d.full_index
+                    .get(&corr_py)
+                    .and_then(|e| e.find_word_freq(&word))
+                    .or_else(|| {
+                        Some(if d.common_words.contains(&word) {
+                            2400
+                        } else {
+                            1200
+                        })
+                    })
+            })
+            .unwrap_or(1800);
+        out.push((word, corr_py, freq));
+    }
+    out
 }
 
 /// 查询候选词（自动触发延迟初始化）

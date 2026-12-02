@@ -485,9 +485,9 @@ composition / presentation / context-assoc 三份 SPEC 修订，新增 `modules/
 
 | # | 需求 | Root | 状态 | 工时 | 说明 |
 |---|------|------|------|------|------|
-| 0.8.1 | 词频衰减（time-decay） | #1 #2 | ⬜ 待开始 | 6h | 老词条按时间降权：N 天未使用词频逐步衰减（如每 30 天 ×0.5），衰减到阈值以下进入淘汰候选。user_dict 原「不做」清单的"词频衰减"转正 |
-| 0.8.2 | 词库容量上限 max_entries | #1 | ⬜ 待开始 | 4h | 词条数超阈值（默认可配，如 10000）淘汰最不常用（frequency 低 + last_used 久），保留高频常用 |
-| 0.8.3 | 定期整理（启动/每日惰性检查） | #1 #3 | ⬜ 待开始 | 3h | 启动或每日首次激活执行清理；淘汰候选集提示用户确认（可恢复，避免误删）；与 AI 复盘任务③联动 |
+| 0.8.1 | 词频衰减（time-decay） | #1 #2 | ✅ 完成 | 6h | 连续指数衰减 `effective_user_decay` 已落地并用于活跃度判定与排序 |
+| 0.8.2 | 词库容量上限 max_entries | #1 | ✅ 完成（2026-12-02 P1-A2） | 4h | 默认 `DEFAULT_USER_DICT_MAX_ENTRIES=10000`（FFI `engine_set_user_dict_max_entries` 可配），超限按 `effective_user_decay` + LRU 淘汰并保护刚学入新词，同步事务清理磁盘 SQLite |
+| 0.8.3 | 定期整理（启动/每日惰性检查） | #1 #3 | ✅ 完成（2026-12-02 P1-A2） | 3h | `load_user_dict` 启动加载时自动触发超限 LRU 整理并在 `meta.user_dict_last_prune_ts` 记录最近整理时间戳 |
 
 **V0.8 估计总工时**：~13h
 

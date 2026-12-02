@@ -70,16 +70,18 @@
 
 ---
 
-### 阶段 P1-A（1–2 周）：核心输入引擎功能断层补齐（零训练成本、最高商业体感）
+### 阶段 P1-A（✅ 已完成引擎全链落地与回归验收 — 2026-12-02）
+
+> **P1-A 实测验收快照（2026-12-02）**：`cargo fmt --check` ✅、`cargo clippy -- -D warnings` ✅、`i686-pc-windows-msvc` ✅、`cargo test --release --lib --tests` **484 单元 + 全部集成测试（含新增 `p1a_features` 4/4）100% 全绿**；`exam` 保持 **`285/290 (98.3%)`**（已知缺陷 `11/11`，全档零退化）；`article_exam` 跃升至 **`ok 58 / late 4 / page 6 / miss 1`**（较基线 `+4 ok / -3 miss`），其中 **`typo` 段达到 `12/12`（100% ok）**；`sentence-blind-500` **`Eng T1 371/500 (74.2%)` / `EngT3 83.0%` / `1-CER 95.2%`** 零回退，**`Oracle` 由 `83.0% → 85.0%`（`+2.0pp`，`+10` 句，首屏严守 `≤3` 整句零污染）**；`corpus_eval` 正例 `word/full` 多字 `98.3%`、`Oracle 97.0% → 97.3%`，负例 **`T1-OOV 1.5% / T5-OOV 2.3%`** 零恶化；`probe_polyphone_eval` 负例 1000 条首屏误杀 **`0.00%`**；实测双拼四方案（微软/搜狗/小鹤/自然码）长句直出首位、16 字滚动上下文使跨句指代 `这只小猫特别可爱 → tahenxihuanchiyu` 翻转首位为 `它很喜欢吃鱼`（`小猫很可爱` 下 `neural_lm` 边际增益 `+1.96 nats`）、用户词库 `max_entries` LRU 裁剪（含新词保护与磁盘持久化）闭环 `V0.8.2–0.8.3`。
 
 **目标**：一次性补齐与主流商业输入法最显著的 4 项功能断层，把已建成的 `neural_lm` 与词库能力全链路贯通。
 
 | 编号 | 工作项 | 落点文件 | 具体改造与验收标准 |
 |---|---|---|---|
-| **P1-A1** | **双拼全链路接入整句解码 + 神经 LM** | `engine/src/lib.rs`、`engine/src/shuangpin.rs`、`engine/src/sentence.rs` | 将双拼成对码流转为音节序列格（保留单键多韵母分支），直连 `sentence::decode_meta_with_boundaries` + `neural_lm` 重排 + 组词态。**验收**：微软/小鹤/自然码双拼长句（`jntmtqvhhc → 今天天气真好`、`womfzdbyjk → 我们在北京`）首选命中，新增双拼整句集成测试全绿 |
-| **P1-A2** | **16 字滚动上下文 + 整句切分在线学习** | `engine/src/lib.rs`、`engine/src/dictionary/` | 1. 新增引擎级 `rolling_cjk_context`（最多 16 汉字，遇句末标点/焦点切换/超时重置），单词与整句上屏均追加写入，真正喂满 `neural_lm.rs` `MAX_NEURAL_CONTEXT_CHARS=16`；<br>2. 整句上屏按解码词边界对高确信词块与相邻词对执行限频在线学习，并实现 `user_dict` `max_entries` LRU 裁剪（闭环 `V0.8.2–0.8.3`）。**验收**：跨句指代探针（`小猫很可爱` → `ta喜欢吃鱼` 首选 `它`）与专名 2 次学习置顶通过 |
-| **P1-A3** | **修复尾键纠错截断 + 整句多音误读联动** | `engine/src/correction.rs`、`engine/src/sentence.rs` | 1. `correction_variants` 改按**非法音节边界优先**生成邻键替换/删除变体，消除 `MAX_VARIANTS=24` 从左截断词尾错键的缺陷（`jiucup→纠错` 命中）；补全 `t+ia→tai` 与 2 字母高频误触白名单（`lr→了`）；<br>2. 探索将词级 `polyphone_misread.txt` 接入 `sentence.rs` 词格（加惩罚防误触）。**验收**：手滑纠错探针由 `4/12 → ≥9/12`、`article_exam typo ≥10/12`，负例 `T1-OOV` 不涨 |
-| **P1-A4** | **放开长句翻页槽位上限 + `domain_heat` 接入整句** | `engine/src/lib.rs`、`engine/src/dictionary/mod.rs` | 1. 长句（≥5 音节）允许翻页保留 6–8 条次优整句（首屏仍严控 ≤3 槽，不挤占前缀词）；<br>2. 将已统计的 `domain_heat` 与前台应用上下文接入 `span_prior_score_precomputed`（温和有界加权，防止单领域锁死）。**验收**：长句翻页 Oracle 净增 `+2~3pp`，无首屏污染 |
+| **P1-A1** | ✅ **双拼全链路接入整句解码 + 神经 LM** | `engine/src/lib.rs`、`engine/src/shuangpin.rs`、`engine/src/sentence.rs` | 将双拼成对码流转为 `ShuangpinLattice` 音节序列格（保留单键多韵母分支），新增 `decode_syllable_lattice` 直连整句解码 + `neural_lm` 重排 + 增量组词态。**实测**：微软/搜狗/小鹤/自然码双拼长句（`今天天气真好`、`我们在北京`）全部首选命中，`xi'an` 边界、奇数键、英文混输与前缀增量组词集成测试全绿 |
+| **P1-A2** | ✅ **16 字滚动上下文 + 整句切分在线学习** | `engine/src/lib.rs`、`engine/src/dictionary/`、`engine/src/ffi.rs` | 1. 新增引擎级 `rolling_cjk_context`（最多 16 汉字，遇句末标点/焦点切换/闲置超时重置，并导出 `engine_clear_context`/`engine_notify_punctuation`），单词/外部提交/整句上屏均追加写入，真正喂满 `neural_lm` 16 字窗口；<br>2. 整句上屏按 `SentenceWordSpan` 词边界对高确信干净词块与相邻词对执行限频在线学习（多音字误读边严禁入库），并实现 `user_dict` `max_entries` LRU 裁剪（带刚学入新词保护与磁盘同步清理，导出 `engine_set_user_dict_max_entries`，闭环 `V0.8.2–0.8.3`）。**实测**：跨句指代与 LRU 内存/磁盘持久化测试全绿 |
+| **P1-A3** | ✅ **修复尾键纠错截断 + 整句多音误读联动** | `engine/src/correction.rs`、`engine/src/sentence.rs`、`engine/src/dictionary/mod.rs`、`engine/src/ranking.rs`、`engine/src/lib.rs` | 1. `correction_variants` 与 `deletion_variants` 改按**完整拼音 + 非法音节边界优先**生成变体，消除 `MAX_VARIANTS=24` 从左截断词尾错键（`jiucup→纠错`）；补齐 `tia→太`、重复末键容错豁免（`zhinengg→智能`）与 2 字母高频误触白名单（`lr→了` 保活首屏且不抢 `例如` 首位）；<br>2. 将 `polyphone_misread.txt` 接入 `sentence.rs` 词图边（`5.0/5.8 nats` 分档惩罚 + 多字极低频旧读音次要读音防护修复 `bianyi→编译`）。**实测**：12 项手滑探针 `12/12`、`article_exam typo 12/12`，整句误读救回且正常读音（`手机要充电了`/`代码编译失败`/`请记住这个数字`/`我们集中精力`）与 `probe_polyphone_eval` 零误伤，负例 `T1-OOV` 保持 `1.5%` |
+| **P1-A4** | ✅ **放开长句翻页槽位上限 + `domain_heat` 接入整句** | `engine/src/lib.rs`、`engine/src/dictionary/mod.rs`、`engine/src/sentence.rs`、`engine/src/ffi.rs` | 1. `≥5` 音节长句放开至 10 条候选（首屏保护层严守 `≤3` 主整句零污染，额外最多 7 条次优整句顺延至第 2 页起始位）；<br>2. 将 `domain_heat`（上限 64 + 每 8 次命中跨领域衰减防锁死）与前台应用上下文（`set_foreground_app` / `engine_set_foreground_app`）以零基线偏差的温和有界加权接入 `span_prior_score_precomputed` 与整句先验。**实测**：500 句盲测 Oracle `83.0% → 85.0%`（`+2.0pp`），首屏指标零回退 |
 
 ---
 

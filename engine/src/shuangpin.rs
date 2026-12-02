@@ -275,6 +275,122 @@ fn is_shengmu_key(c: char) -> bool {
     c == 'v' || c == 'i' || c == 'u' || SINGLE_SHENGMU.contains(c)
 }
 
+/// 双拼解码后的音节格：每个已完成 2 键槽位保留全部合法全拼音节分支（单键多韵母不丢弃），
+/// 若输入为奇数键则额外保留末尾声母提示（`v→zh`、`i→ch`、`u→sh`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShuangpinLattice {
+    /// 每个成对码位对应的去重合法全拼音节列表（每个槽位均非空）。
+    pub slots: Vec<Vec<String>>,
+    /// 末尾奇数单键映射的声母/字母提示，偶数键输入为 `None`。
+    pub tail_initial: Option<String>,
+}
+
+impl ShuangpinLattice {
+    /// 取每个槽位首选合法音节组成的主音节序列。
+    pub fn primary_syllables(&self) -> Vec<String> {
+        self.slots
+            .iter()
+            .filter_map(|opts| opts.first().cloned())
+            .collect()
+    }
+
+    /// 主路径无分隔拼接全拼串（如 `jintiantianqizhenhao`）。
+    pub fn primary_joined(&self) -> String {
+        self.primary_syllables().concat()
+    }
+
+    /// 主路径显式隔音分隔全拼串（如 `jin'tian'tian'qi'zhen'hao`），供 `InputShape` 锁边界。
+    pub fn primary_delimited(&self) -> String {
+        self.primary_syllables().join("'")
+    }
+
+    /// 主路径各音节间的内部字节边界偏移列表。
+    pub fn primary_boundaries(&self) -> Vec<usize> {
+        let mut bounds = Vec::with_capacity(self.slots.len().saturating_sub(1));
+        let mut off = 0usize;
+        for (idx, opts) in self.slots.iter().enumerate() {
+            if let Some(syl) = opts.first() {
+                off += syl.len();
+                if idx + 1 < self.slots.len() {
+                    bounds.push(off);
+                }
+            }
+        }
+        bounds
+    }
+
+    /// 展开全部多分支全拼路径（上限 `limit` 条），每条返回 `(无分隔全拼, 内部边界, 音节序列)`。
+    pub fn expand_paths(&self, limit: usize) -> Vec<(String, Vec<usize>, Vec<String>)> {
+        if self.slots.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, Vec<usize>, Vec<String>)> = Vec::new();
+        let mut chosen: Vec<&str> = Vec::with_capacity(self.slots.len());
+        fn dfs<'a>(
+            slots: &'a [Vec<String>],
+            idx: usize,
+            chosen: &mut Vec<&'a str>,
+            out: &mut Vec<(String, Vec<usize>, Vec<String>)>,
+            limit: usize,
+        ) {
+            if out.len() >= limit {
+                return;
+            }
+            if idx == slots.len() {
+                let mut joined = String::new();
+                let mut bounds = Vec::with_capacity(chosen.len().saturating_sub(1));
+                let mut syls = Vec::with_capacity(chosen.len());
+                for (i, &s) in chosen.iter().enumerate() {
+                    joined.push_str(s);
+                    syls.push(s.to_string());
+                    if i + 1 < chosen.len() {
+                        bounds.push(joined.len());
+                    }
+                }
+                out.push((joined, bounds, syls));
+                return;
+            }
+            for opt in &slots[idx] {
+                chosen.push(opt.as_str());
+                dfs(slots, idx + 1, chosen, out, limit);
+                chosen.pop();
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        dfs(&self.slots, 0, &mut chosen, &mut out, limit);
+        out
+    }
+}
+
+/// 小鹤 / 自然码零声母标准两键映射（如 `aa→a`、`ai→ai`、`an→an`、`ah→ang`、`eg→eng`、`ou→ou`）。
+fn zero_initial_ae_pair(sheng_key: char, yun_key: char) -> Option<&'static str> {
+    match (sheng_key, yun_key) {
+        ('a', 'a') => Some("a"),
+        ('a', 'i') => Some("ai"),
+        ('a', 'n') => Some("an"),
+        ('a', 'h') => Some("ang"),
+        ('a', 'o') => Some("ao"),
+        ('e', 'e') => Some("e"),
+        ('e', 'i') => Some("ei"),
+        ('e', 'n') => Some("en"),
+        ('e', 'g') => Some("eng"),
+        ('e', 'r') => Some("er"),
+        _ => None,
+    }
+}
+
+/// 将单键声母码转为显示/前缀串（`v→zh`、`i→ch`、`u→sh`）。
+pub fn initial_key_to_prefix(c: char) -> String {
+    match c {
+        'v' => "zh".to_string(),
+        'i' => "ch".to_string(),
+        'u' => "sh".to_string(),
+        _ => c.to_string(),
+    }
+}
+
 impl Scheme {
     /// 将单个拼音音节编码为双拼（正向，测试/显示用）。零声母音节以 'o' 开头。
     pub fn encode(&self, syllable: &str) -> Option<String> {
@@ -347,6 +463,18 @@ impl Scheme {
                         result.push(y.to_string());
                     }
                 }
+                if yun_key == 'u'
+                    && matches!(self.id, "flypy" | "zrm")
+                    && !result.iter().any(|s| s == "ou")
+                {
+                    result.push("ou".to_string());
+                }
+                return result;
+            }
+            if matches!(self.id, "flypy" | "zrm")
+                && let Some(zero_syl) = zero_initial_ae_pair(sheng_key, yun_key)
+            {
+                result.push(zero_syl.to_string());
                 return result;
             }
             if !is_shengmu_key(sheng_key) {
@@ -369,12 +497,57 @@ impl Scheme {
         result
     }
 
+    /// 解码单个 2 键双拼码为去重后的全部合法全拼音节（保留单键多韵母全部合法分支）。
+    pub fn decode_pair_valid(&self, code: &str) -> Vec<String> {
+        let mut valid: Vec<String> = Vec::new();
+        for raw in self.decode(code) {
+            let norm = crate::pinyin::normalize_v(&raw);
+            if crate::pinyin::is_valid_syllable(&norm) && !valid.iter().any(|s| s == &norm) {
+                valid.push(norm);
+            }
+        }
+        valid
+    }
+
+    /// 将双拼码流解码为音节序列格（O(N) 线性按槽位过滤合法音节，消除长串笛卡尔积爆炸）。
+    ///
+    /// - 任一成对码位解不出合法音节时返回 `None`（交英文混输或兜底路径处理）；
+    /// - 空串返回 `None`；单键输入返回 `slots = []` + `tail_initial = Some(...)`。
+    pub fn decode_lattice(&self, input: &str) -> Option<ShuangpinLattice> {
+        let chars: Vec<char> = input.chars().collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let pairs_len = chars.len() / 2 * 2;
+        let mut slots: Vec<Vec<String>> = Vec::with_capacity(pairs_len / 2);
+        let mut i = 0;
+        while i < pairs_len {
+            let pair: String = chars[i..i + 2].iter().collect();
+            let valid = self.decode_pair_valid(&pair);
+            if valid.is_empty() {
+                return None;
+            }
+            slots.push(valid);
+            i += 2;
+        }
+        let tail_initial = if pairs_len < chars.len() {
+            Some(initial_key_to_prefix(chars[pairs_len]))
+        } else {
+            None
+        };
+        Some(ShuangpinLattice {
+            slots,
+            tail_initial,
+        })
+    }
+
     /// 这套方案是否把 `;` 当编码键（微软/搜狗把 ing 放在分号上）。
     pub fn uses_semicolon(&self) -> bool {
         self.key_to_yunmu.iter().any(|(k, _)| *k == ';')
     }
 
     /// 将双拼码串切分为音节解码（成对切分，最后不足 2 键作为前缀）。
+    /// 对 2 键成对段优先过滤合法音节（避免长串因无效音节产生 2^N 笛卡尔积爆炸）。
     pub fn decode_string(&self, input: &str) -> Vec<String> {
         let mut results = vec![String::new()];
         let chars: Vec<char> = input.chars().collect();
@@ -382,7 +555,16 @@ impl Scheme {
         while i < chars.len() {
             let end = (i + 2).min(chars.len());
             let code: String = chars[i..end].iter().collect();
-            let options = self.decode(&code);
+            let options = if end - i == 2 {
+                let valid = self.decode_pair_valid(&code);
+                if valid.is_empty() {
+                    self.decode(&code)
+                } else {
+                    valid
+                }
+            } else {
+                self.decode(&code)
+            };
             if options.is_empty() {
                 return Vec::new();
             }
@@ -390,6 +572,12 @@ impl Scheme {
             for prefix in &results {
                 for opt in &options {
                     next.push(format!("{}{}", prefix, opt));
+                    if next.len() >= 64 {
+                        break;
+                    }
+                }
+                if next.len() >= 64 {
+                    break;
                 }
             }
             results = next;
@@ -623,5 +811,93 @@ mod tests {
         for id in ["mspy", "flypy", "sogou", "zrm"] {
             assert!(find_scheme(id).is_some(), "{id} 应可用");
         }
+    }
+
+    #[test]
+    fn test_decode_lattice_long_sentences_all_schemes() {
+        // 今天天气真好 = jin tian tian qi zhen hao
+        let ms_lat = ms().decode_lattice("jntmtmqivfhk").expect("mspy 应解码");
+        assert_eq!(
+            ms_lat.primary_syllables(),
+            vec!["jin", "tian", "tian", "qi", "zhen", "hao"]
+        );
+        assert_eq!(ms_lat.primary_delimited(), "jin'tian'tian'qi'zhen'hao");
+        assert!(ms_lat.tail_initial.is_none());
+
+        let fy_lat = fy().decode_lattice("jbtmtmqivfhc").expect("flypy 应解码");
+        assert_eq!(
+            fy_lat.primary_syllables(),
+            vec!["jin", "tian", "tian", "qi", "zhen", "hao"]
+        );
+
+        let zr_lat = zr().decode_lattice("jntmtmqivfhk").expect("zrm 应解码");
+        assert_eq!(
+            zr_lat.primary_syllables(),
+            vec!["jin", "tian", "tian", "qi", "zhen", "hao"]
+        );
+
+        // 我们在北京 = wo men zai bei jing
+        assert_eq!(
+            ms().decode_lattice("womfzlbzj;")
+                .unwrap()
+                .primary_syllables(),
+            vec!["wo", "men", "zai", "bei", "jing"]
+        );
+        assert_eq!(
+            fy().decode_lattice("womfzdbwjk")
+                .unwrap()
+                .primary_syllables(),
+            vec!["wo", "men", "zai", "bei", "jing"]
+        );
+        assert_eq!(
+            zr().decode_lattice("womfzlbzjy")
+                .unwrap()
+                .primary_syllables(),
+            vec!["wo", "men", "zai", "bei", "jing"]
+        );
+
+        // 奇数键保留末尾声母提示
+        let odd = ms().decode_lattice("jntmv").expect("奇数键应解码");
+        assert_eq!(odd.primary_syllables(), vec!["jin", "tian"]);
+        assert_eq!(odd.tail_initial.as_deref(), Some("zh"));
+    }
+
+    #[test]
+    fn test_flypy_zrm_zero_initial_ae_pairs() {
+        for s in [fy(), zr()] {
+            assert_eq!(s.decode_pair_valid("aa"), vec!["a"]);
+            assert_eq!(s.decode_pair_valid("ai"), vec!["ai"]);
+            assert_eq!(s.decode_pair_valid("an"), vec!["an"]);
+            assert_eq!(s.decode_pair_valid("ah"), vec!["ang"]);
+            assert_eq!(s.decode_pair_valid("ao"), vec!["ao"]);
+            assert_eq!(s.decode_pair_valid("ee"), vec!["e"]);
+            assert_eq!(s.decode_pair_valid("ei"), vec!["ei"]);
+            assert_eq!(s.decode_pair_valid("en"), vec!["en"]);
+            assert_eq!(s.decode_pair_valid("eg"), vec!["eng"]);
+            assert_eq!(s.decode_pair_valid("er"), vec!["er"]);
+            assert_eq!(s.decode_pair_valid("ou"), vec!["ou"]);
+        }
+        // xi'an 保留硬边界
+        let xian = fy().decode_lattice("xian").expect("flypy xian");
+        assert_eq!(xian.primary_syllables(), vec!["xi", "an"]);
+        assert_eq!(xian.primary_boundaries(), vec![2]);
+    }
+
+    #[test]
+    fn test_lattice_expand_paths_multi_branch() {
+        let lat = ShuangpinLattice {
+            slots: vec![
+                vec!["lv".to_string(), "lve".to_string()],
+                vec!["you".to_string()],
+                vec!["qu".to_string()],
+            ],
+            tail_initial: None,
+        };
+        let paths = lat.expand_paths(8);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0].0, "lvyouqu");
+        assert_eq!(paths[0].1, vec![2, 5]);
+        assert_eq!(paths[1].0, "lveyouqu");
+        assert_eq!(paths[1].1, vec![3, 6]);
     }
 }
