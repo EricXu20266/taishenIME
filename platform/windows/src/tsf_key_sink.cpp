@@ -401,7 +401,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
                 }
             }
             taishen::ipc::CandidateListResponse resp;
-            if (m_renderClient.SendKeyInput(req, resp, 50) && resp.eaten) {
+            if (m_renderClient.SendKeyInput(req, resp, 200) && resp.eaten) {
                 if (!resp.committed.empty() && !resp.inCompose) {
                     outPrefixUtf8 = resp.committed;
                 } else if (resp.inCompose && !resp.composePrefix.empty()) {
@@ -691,7 +691,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         return finish(false);
     }
 
-    // 同步 SendKeyInput（50ms 严格上限，超时立即透传）
+    // 同步 SendKeyInput（200ms 上限，兼顾神经 LM 重排与选词落盘抖动）
     taishen::ipc::KeyInputRequest req;
     req.seq = ++m_ipcKeySeq;
     req.sessionId = m_renderSessionId;
@@ -722,7 +722,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
     QueryPerformanceFrequency(&qpcFreq);
     QueryPerformanceCounter(&qpcStart);
     taishen::ipc::CandidateListResponse resp;
-    const bool ipcOk = m_renderClient.SendKeyInput(req, resp, 50);
+    const bool ipcOk = m_renderClient.SendKeyInput(req, resp, 200);
     QueryPerformanceCounter(&qpcEnd);
     const double elapsedMs =
         (qpcFreq.QuadPart > 0)
@@ -731,6 +731,41 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             : 0.0;
 
     if (!ipcOk) {
+        // 空格/数字选词超时时优先用本地缓存候选上屏，避免直接吐出原始拼音
+        int fallbackIdx = -1;
+        if (!m_remoteState.inCompose && !m_remoteState.isSymbolPrefix) {
+            if (effVk == VK_SPACE) {
+                fallbackIdx = 0;
+            } else if (!keypad && effVk >= '1' && effVk <= '9') {
+                fallbackIdx = static_cast<int>(effVk - '1');
+            }
+        }
+        if (fallbackIdx >= 0 &&
+            static_cast<size_t>(fallbackIdx) < m_remoteState.candidates.size()) {
+            const auto& cand =
+                m_remoteState.candidates[static_cast<size_t>(fallbackIdx)];
+            taishen::ForceLog(
+                "RemoteKeyInput FAILED/TIMEOUT vk=" + std::to_string(rawVk) +
+                " fresh=" + (req.fresh ? "1" : "0") +
+                " ms=" + std::to_string(static_cast<int>(elapsedMs + 0.5)) +
+                " -> fallback cached candidate idx=" +
+                std::to_string(fallbackIdx));
+            CommitRemoteText(pic, taishen::Utf8ToWide(cand.text), -1);
+            const bool isPrefix =
+                (cand.reasons & taishen::ipc::kReasonPrefixWord) != 0;
+            taishen::ipc::CommitRequest cm;
+            cm.sessionId = m_renderSessionId;
+            cm.hostPid = GetCurrentProcessId();
+            cm.pinyin = m_remoteState.rawPinyin;
+            cm.word = cand.text;
+            cm.index = isPrefix ? -1 : fallbackIdx;
+            SendRemoteCommitWithLog(cm);
+            ClearRemoteState();
+            HideCandidateUi();
+            m_shiftTapArmed = false;
+            return finish(true);
+        }
+
         taishen::ForceLog(
             "RemoteKeyInput FAILED/TIMEOUT vk=" + std::to_string(rawVk) +
             " fresh=" + (req.fresh ? "1" : "0") +
