@@ -39,6 +39,23 @@ constexpr int kFooterH = 60;      // 底部按钮栏高（60 - padding 24 = 按�
 // 应用级配置：延迟删除行（0.2.34 fix——避免在按钮 OnClick 栈内自删除崩溃）
 constexpr UINT kMsgRemoveAppRow = WM_APP + 1;
 
+/// 后台进程（taishen_server.exe）拉起设置窗口时，SetForegroundWindow 会被 Windows
+/// 前台锁拒绝，窗口会落在其他窗口之下（用户看到「打开了但看不到」）。
+/// 用「临时 TOPMOST 抢占 → 激活 → 立即取消 TOPMOST」把窗口提到前台，
+/// 且不长期压住用户其他窗口。
+void ForceForegroundWindow(HWND hwnd)
+{
+    if (hwnd == nullptr) {
+        return;
+    }
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE);
+}
+
 // 双拼方案名（与 config_reader shuangpin_scheme 对应）
 const wchar_t* const kSchemes[] = { L"微软双拼", L"小鹤", L"搜狗", L"自然码",
                                     L"紫光(兼容)", L"加加(兼容)" };
@@ -497,6 +514,8 @@ int CSettingsWindow::Run()
     BuildCertPage();
     BuildDictPage();
     ApplyToUI();
+    // 后台进程创建：先强制提到前台再进模态循环，避免窗口被宿主/其他程序遮住
+    ForceForegroundWindow(Hwnd());
     return RunModal();
 }
 
@@ -1476,7 +1495,7 @@ void ShowSettingsDialog(HWND /*parent*/, const std::wstring& dllDir, int initial
     // P2-11：单实例互斥——跨进程已存在设置窗口时直接前置激活，防止并发写 config.ini
     if (HWND existing = FindWindowW(L"TaishenSettingsWindow", nullptr)) {
         ShowWindow(existing, SW_RESTORE);
-        SetForegroundWindow(existing);
+        ForceForegroundWindow(existing);
         return;
     }
     static std::atomic<bool> s_opening{ false };
@@ -1484,7 +1503,7 @@ void ShowSettingsDialog(HWND /*parent*/, const std::wstring& dllDir, int initial
     if (!s_opening.compare_exchange_strong(expected, true)) {
         if (HWND existing = FindWindowW(L"TaishenSettingsWindow", nullptr)) {
             ShowWindow(existing, SW_RESTORE);
-            SetForegroundWindow(existing);
+            ForceForegroundWindow(existing);
         }
         return;
     }
