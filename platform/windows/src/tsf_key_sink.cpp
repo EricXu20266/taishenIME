@@ -32,6 +32,7 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground)
             ClearRemoteState();
         }
         HideCandidateUi();
+        NotifyServerFocusState(true, false, false);
         return S_OK;
     }
     if (!isContainer) {
@@ -42,6 +43,7 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground)
         m_pendingCompartmentSync = false;
         SyncCompartmentsFromState("OnKeySinkFocus");
     }
+    NotifyServerFocusState(true, true, true);
     return S_OK;
 }
 
@@ -169,6 +171,9 @@ void CTextService::SyncRemoteModesFromPong()
     if (!m_remoteShuangpinOverride) {
         m_appCfg.shuangpin_mode = pong.shuangpin;
     }
+    m_remoteState.asciiPunct = pong.asciiPunct;
+    m_appCfg.ascii_punct = pong.asciiPunct;
+    m_appCfg.toolbar_enabled = pong.toolbarEnabled;
     m_remotePongSynced = true;
 }
 

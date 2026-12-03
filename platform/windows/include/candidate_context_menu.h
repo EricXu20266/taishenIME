@@ -22,11 +22,14 @@ namespace taishen {
 /// 右键菜单内置矢量图标（Direct2D 绘制，不依赖字体字形）
 enum class CandidateMenuIcon {
     None = 0,
-    Pin,     // 置顶（上箭头 + 顶线）
-    Unpin,   // 取消置顶（带斜杠的置顶标）
-    Demote,  // 降权（下箭头 + 底线）
-    Restore, // 恢复候选（上箭头）
-    Delete,  // 删除该词（×）
+    Pin,        // 置顶（上箭头 + 顶线）
+    Unpin,      // 取消置顶（带斜杠的置顶标）
+    Demote,     // 降权（下箭头 + 底线）
+    Restore,    // 恢复候选（上箭头）
+    Delete,     // 删除该词（×）
+    Check,      // 勾选标记（✓，开关项开启态）
+    ModeSwitch, // 中英切换双向箭头（⇄）
+    Settings,   // 属性设置滑块标
 };
 
 /// 单个菜单项描述

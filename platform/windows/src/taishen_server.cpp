@@ -33,6 +33,7 @@
 #include "engine_text.h"
 #include "render_ipc.h"
 #include "server_reconvert.h"
+#include "server_toolbar_menu.h"
 #include "settings_dialog.h"
 #include "theme.h"
 #include "voice_manager.h"
@@ -66,6 +67,10 @@ namespace {
 
 constexpr UINT WM_APP_RENDER_CMD = WM_APP + 101;
 constexpr UINT WM_APP_CANCEL_MENU = WM_APP + 102;
+constexpr UINT WM_APP_FOCUS_STATE = WM_APP + 103;
+constexpr UINT WM_APP_SHOW_LANGBAR_MENU = WM_APP + 104;
+constexpr UINT WM_APP_HOST_DISCONNECT = WM_APP + 105;
+constexpr UINT WM_APP_HOST_KEY_ACTIVITY = WM_APP + 106;
 constexpr UINT_PTR kTimerMaintenanceId = 1;
 constexpr UINT kTimerMaintenanceMs = 2000;
 constexpr wchar_t kServerMsgClass[] = L"TaishenImeServerMsgWindow";
@@ -90,8 +95,11 @@ constexpr uint32_t kMenuCmdDemote = 1002;
 constexpr uint32_t kMenuCmdDelete = 1003;
 
 struct ServerState {
+    enum class ActiveMenuKind { None, Candidate, LangBar };
+
     taishen::CCandidateWindow candidateWindow;
     taishen::CCandidateContextMenu contextMenu;
+    taishen::ServerToolbarController toolbar;
     std::wstring exeDir;
     std::wstring dictDir;
     std::wstring configDir;
@@ -105,6 +113,7 @@ struct ServerState {
     taishen::ipc::RenderCommand lastShow;
     bool hasLastShow = false;
     bool rightClickMenuOpen = false;
+    ActiveMenuKind activeMenuKind = ActiveMenuKind::None;
     PendingContextMenu pendingMenu;
     ULONGLONG suppressCandidateClickUntilTick = 0;
 
@@ -116,6 +125,8 @@ struct ServerState {
     std::atomic<uint32_t> windowBand{0};
     std::atomic<bool> curTraditional{false};
     std::atomic<bool> curShuangpin{false};
+    std::atomic<bool> curAsciiPunct{false};
+    std::atomic<bool> curToolbarEnabled{true};
     std::atomic<int> activeConnections{0};
     std::atomic<ULONGLONG> lastDictNotReadyLogTick{0};
     std::atomic<ULONGLONG> lastConnLimitLogTick{0};
@@ -146,6 +157,7 @@ void HideContextMenu(ServerState& st)
         g_rightClickMouseHook = nullptr;
     }
     st.rightClickMenuOpen = false;
+    st.activeMenuKind = ServerState::ActiveMenuKind::None;
     st.pendingMenu = {};
     st.contextMenu.Hide();
 }
@@ -364,6 +376,7 @@ void HandleCandidateRightClick(ServerState& st, int index)
     }
 
     st.rightClickMenuOpen = true;
+    st.activeMenuKind = ServerState::ActiveMenuKind::Candidate;
     g_rightClickMouseHook = SetWindowsHookExW(
         WH_MOUSE_LL, RightClickMenuMouseHook, GetModuleHandleW(nullptr), 0);
 }
@@ -655,6 +668,7 @@ void ApplyServerUiConfig(ServerState& st, const taishen::ImeConfig& cfg)
     st.candidateWindow.SetInlinePreedit(cfg.inline_preedit);
     st.candidateWindow.SetVerticalLayout(cfg.vertical_candidates);
     SyncContextMenuStyle(st);
+    st.toolbar.SyncConfigAndTheme(cfg, resolvedTheme);
 }
 
 void ApplyServerEngineConfig(ServerState& st, const taishen::ImeConfig& cfg)
@@ -680,6 +694,8 @@ void ApplyServerConfigAll(ServerState& st)
     {
         std::lock_guard<std::mutex> lock(st.engineMutex);
         st.cfg = cfg;
+        st.curAsciiPunct.store(cfg.ascii_punct);
+        st.curToolbarEnabled.store(cfg.toolbar_enabled);
         if (st.engineReady.load() || engine_get_ascii_mode() >= 0) {
             ApplyServerEngineConfig(st, cfg);
         } else {
@@ -1352,9 +1368,11 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                     std::to_string(fgPid) + ")");
                 break;
             }
-            if (g_state->rightClickMenuOpen) {
+            if (g_state->rightClickMenuOpen &&
+                g_state->activeMenuKind == ServerState::ActiveMenuKind::Candidate) {
                 HideContextMenu(*g_state);
             }
+            g_state->toolbar.OnHostKeyActivity(cmd->hostPid, false);
             const bool wasVisible = g_state->candidateWindow.IsVisible();
             const uint64_t prevSid = g_state->activeSessionId;
             g_state->activeSessionId = cmd->sessionId;
@@ -1400,6 +1418,7 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 (g_state->activeOwnerPid == 0 || cmd->hostPid == 0 ||
                  cmd->hostPid == g_state->activeOwnerPid)) {
                 if (g_state->rightClickMenuOpen &&
+                    g_state->activeMenuKind == ServerState::ActiveMenuKind::Candidate &&
                     !EqualRect(&g_state->lastShow.caret, &cmd->caret)) {
                     HideContextMenu(*g_state);
                 }
@@ -1416,7 +1435,9 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             if ((cmd->sessionId == 0 || g_state->activeSessionId == cmd->sessionId) &&
                 (g_state->activeOwnerPid == 0 || cmd->hostPid == 0 ||
                  cmd->hostPid == g_state->activeOwnerPid)) {
-                HideContextMenu(*g_state);
+                if (g_state->activeMenuKind == ServerState::ActiveMenuKind::Candidate) {
+                    HideContextMenu(*g_state);
+                }
                 g_state->hasLastShow = false;
                 g_state->activeOwnerPid = 0;
                 g_state->candidateWindow.Hide();
@@ -1437,14 +1458,45 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         HideContextMenu(*g_state);
         return 0;
     }
+    if (msg == WM_APP_FOCUS_STATE && g_state != nullptr) {
+        std::unique_ptr<taishen::ipc::FocusStateMessage> fm(
+            reinterpret_cast<taishen::ipc::FocusStateMessage*>(lParam));
+        if (fm) {
+            g_state->toolbar.OnFocusState(*fm);
+        }
+        return 0;
+    }
+    if (msg == WM_APP_SHOW_LANGBAR_MENU && g_state != nullptr) {
+        std::unique_ptr<taishen::ipc::LangBarMenuRequest> req(
+            reinterpret_cast<taishen::ipc::LangBarMenuRequest*>(lParam));
+        if (req) {
+            g_state->toolbar.OnShowLangBarMenu(*req);
+        }
+        return 0;
+    }
+    if (msg == WM_APP_HOST_DISCONNECT && g_state != nullptr) {
+        g_state->toolbar.OnHostThreadDisconnected(static_cast<uint32_t>(wParam));
+        return 0;
+    }
+    if (msg == WM_APP_HOST_KEY_ACTIVITY && g_state != nullptr) {
+        g_state->toolbar.OnHostKeyActivity(static_cast<uint32_t>(wParam), lParam != 0);
+        return 0;
+    }
     if (msg == WM_TIMER && wParam == kTimerMaintenanceId && g_state != nullptr) {
         ReloadServerConfigIfChanged(*g_state);
+        g_state->toolbar.RefreshToolbar();
         engine_flush_user_writes(0);
         return 0;
     }
     if (msg == WM_SETTINGCHANGE && g_state != nullptr) {
         g_state->candidateWindow.OnSystemThemeChanged();
         SyncContextMenuStyle(*g_state);
+        taishen::ImeConfig cfgCopy;
+        {
+            std::lock_guard<std::mutex> lock(g_state->engineMutex);
+            cfgCopy = g_state->cfg;
+        }
+        g_state->toolbar.SyncConfigAndTheme(cfgCopy, g_state->candidateWindow.Theme());
         return 0;
     }
     if (msg == WM_DESTROY) {
@@ -1534,6 +1586,7 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
 
     std::string payload;
     uint64_t connLastSid = 0;
+    uint32_t connLastTid = 0;
     uint32_t connVersion = 0;
     bool isFirstFrame = true;
 
@@ -1596,7 +1649,9 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 st->windowBand.load(),
                 st->curTraditional.load(),
                 st->curShuangpin.load(),
-                connVersion);
+                connVersion,
+                st->curAsciiPunct.load(),
+                st->curToolbarEnabled.load());
             if (!taishen::ipc::WritePipeFrameTimed(hPipe, reply, kServerWriteTimeoutMs)) {
                 break;
             }
@@ -1634,6 +1689,11 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                     hPipe, taishen::ipc::EncodeCandidateList(resp, connVersion),
                     kServerWriteTimeoutMs)) {
                 break;
+            }
+            if (st->msgHwnd != nullptr) {
+                PostMessageW(st->msgHwnd, WM_APP_HOST_KEY_ACTIVITY,
+                             static_cast<WPARAM>(req.hostPid),
+                             req.asciiMode ? 1 : 0);
             }
             continue;
         }
@@ -1741,6 +1801,62 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
             continue;
         }
 
+        if (op == "focus_state") {
+            auto fm = std::make_unique<taishen::ipc::FocusStateMessage>();
+            if (!taishen::ipc::DecodeFocusState(payload, *fm)) {
+                taishen::ForceLog("taishen_server: invalid focus_state payload clientPid=" +
+                                  std::to_string(clientPid));
+                break;
+            }
+            if (fm->hostPid != 0 && fm->hostPid != clientPid) {
+                taishen::ForceLog("taishen_server: hostPid mismatch on focus_state claimed=" +
+                                  std::to_string(fm->hostPid) +
+                                  " actual=" + std::to_string(clientPid));
+                break;
+            }
+            fm->hostPid = static_cast<uint32_t>(clientPid);
+            if (fm->threadId != 0) {
+                connLastTid = fm->active ? fm->threadId : 0;
+            }
+            if (st->msgHwnd != nullptr &&
+                PostMessageW(st->msgHwnd, WM_APP_FOCUS_STATE, 0,
+                             reinterpret_cast<LPARAM>(fm.get()))) {
+                fm.release();
+            }
+            continue;
+        }
+
+        if (op == "show_langbar_menu") {
+            auto req = std::make_unique<taishen::ipc::LangBarMenuRequest>();
+            if (!taishen::ipc::DecodeShowLangBarMenu(payload, *req)) {
+                taishen::ForceLog("taishen_server: invalid show_langbar_menu payload clientPid=" +
+                                  std::to_string(clientPid));
+                break;
+            }
+            if (req->hostPid != 0 && req->hostPid != clientPid) {
+                taishen::ForceLog("taishen_server: hostPid mismatch on show_langbar_menu claimed=" +
+                                  std::to_string(req->hostPid) +
+                                  " actual=" + std::to_string(clientPid));
+                break;
+            }
+            req->hostPid = static_cast<uint32_t>(clientPid);
+            if (req->threadId != 0) {
+                connLastTid = req->threadId;
+            }
+            const bool allowShow = !st->shuttingDown.load() && st->msgHwnd != nullptr;
+            if (!taishen::ipc::WritePipeFrameTimed(
+                    hPipe, taishen::ipc::EncodeAckReply(allowShow, false, connVersion),
+                    kServerWriteTimeoutMs)) {
+                break;
+            }
+            if (allowShow &&
+                PostMessageW(st->msgHwnd, WM_APP_SHOW_LANGBAR_MENU, 0,
+                             reinterpret_cast<LPARAM>(req.get()))) {
+                req.release();
+            }
+            continue;
+        }
+
         if (op == "reconvert") {
             if (!taishen::HandleServerReconvert(hPipe, payload, clientPid, connVersion, kServerWriteTimeoutMs)) break;
             continue;
@@ -1784,6 +1900,9 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
             }
         }
         PostHideForSession(st, connLastSid, static_cast<uint32_t>(clientPid));
+    }
+    if (connLastTid != 0 && st->msgHwnd != nullptr) {
+        PostMessageW(st->msgHwnd, WM_APP_HOST_DISCONNECT, static_cast<WPARAM>(connLastTid), 0);
     }
 
     CloseHandle(hPipe);
@@ -1988,6 +2107,87 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         return 1;
     }
 
+    state.toolbar.Init(taishen::ServerToolbarCallbacks{
+        [&state]() -> taishen::ImeConfig {
+            std::lock_guard<std::mutex> lock(state.engineMutex);
+            return state.cfg;
+        },
+        [&state](const taishen::ImeConfig& newCfg) {
+            taishen::SaveConfig(state.configDir, newCfg);
+            InitConfigWatch(state);
+            ApplyServerUiConfig(state, newCfg);
+            {
+                std::lock_guard<std::mutex> lock(state.engineMutex);
+                state.cfg = newCfg;
+                state.curAsciiPunct.store(newCfg.ascii_punct);
+                state.curToolbarEnabled.store(newCfg.toolbar_enabled);
+                if (state.engineReady.load() || engine_get_ascii_mode() >= 0) {
+                    ApplyServerEngineConfig(state, newCfg);
+                } else {
+                    state.curTraditional.store(newCfg.traditional_enabled);
+                    state.curShuangpin.store(newCfg.shuangpin_mode);
+                }
+            }
+        },
+        [&state](int tabIndex) {
+            const std::wstring cfgDir = state.configDir;
+            std::thread([cfgDir, tabIndex]() {
+                try {
+                    taishen::ShowSettingsDialog(nullptr, cfgDir, tabIndex);
+                } catch (const std::exception& e) {
+                    taishen::ForceLog(std::string("taishen_server settings dialog crashed: ") +
+                                      e.what());
+                } catch (...) {
+                    taishen::ForceLog("taishen_server settings dialog crashed: unknown exception");
+                }
+            }).detach();
+        },
+        []() {
+            auto& vm = taishen::VoiceManager::Instance();
+            const bool targetListening = !vm.IsListening();
+            std::thread([targetListening]() {
+                try {
+                    auto& inst = taishen::VoiceManager::Instance();
+                    if (!targetListening) {
+                        inst.Stop();
+                    } else {
+                        const std::wstring err = inst.Start();
+                        if (!err.empty()) {
+                            taishen::ForceLog("taishen_server VoiceManager start failed: " +
+                                              taishen::WideToUtf8(err));
+                            MessageBoxW(nullptr, err.c_str(), L"泰深输入法 - 语音输入",
+                                        MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    taishen::ForceLog(std::string("taishen_server VoiceManager crashed: ") +
+                                      e.what());
+                } catch (...) {
+                    taishen::ForceLog("taishen_server VoiceManager crashed: unknown exception");
+                }
+            }).detach();
+        },
+        [&state](POINT anchorPt,
+                 const std::vector<taishen::CandidateMenuItem>& items,
+                 taishen::CCandidateContextMenu::ActionCallback onAction) {
+            HideContextMenu(state);
+            SyncContextMenuStyle(state);
+            auto wrapped = [&state, cb = std::move(onAction)](uint32_t cmd) {
+                HideContextMenu(state);
+                if (cb) {
+                    cb(cmd);
+                }
+            };
+            if (!state.contextMenu.ShowAt(anchorPt, items, std::move(wrapped))) {
+                return;
+            }
+            state.rightClickMenuOpen = true;
+            state.activeMenuKind = ServerState::ActiveMenuKind::LangBar;
+            g_rightClickMouseHook = SetWindowsHookExW(
+                WH_MOUSE_LL, RightClickMenuMouseHook, GetModuleHandleW(nullptr), 0);
+        },
+    });
+
     ApplyServerConfigAll(state);
     // 预建隐藏候选窗，启动即观测实际 WindowBand（供 F3 Pong 与 F6 启动日志共用）
     if (state.candidateWindow.Initialize()) {
@@ -2039,6 +2239,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
 
     state.shuttingDown.store(true);
     HideContextMenu(state);
+    state.toolbar.Shutdown();
     taishen::VoiceManager::Instance().Stop();
     state.candidateWindow.Hide();
     {

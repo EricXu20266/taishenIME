@@ -4,11 +4,18 @@
 
 #include "tsf_text_service.h"
 
+#include <mutex>
 #include <new>
 
 #include "app_container.h"
 #include "app_state.h"
 #include "debug_log.h"
+
+namespace {
+
+constexpr wchar_t kTsfNotifyWndClass[] = L"TaishenTsfHostNotifyWindow";
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // 语言栏按钮挂载与刷新
@@ -99,10 +106,12 @@ void CTextService::RefreshLangBarItem()
         notified = m_pLangBarItem->NotifyUpdate() || notified;
     }
     if (notified) {
+        NotifyServerFocusState(true, IsThreadHoldingFocus(), false);
         return;
     }
     if (!m_brandAttached || !m_modeAttached) {
         AttachLangBarItem();
+        NotifyServerFocusState(true, IsThreadHoldingFocus(), false);
         return;
     }
     if (m_langBarMgr != nullptr) {
@@ -115,6 +124,7 @@ void CTextService::RefreshLangBarItem()
             m_brandAttached = SUCCEEDED(m_langBarMgr->AddItem(m_pLangBarItem));
         }
     }
+    NotifyServerFocusState(true, IsThreadHoldingFocus(), false);
 }
 
 // ---------------------------------------------------------------------------
@@ -199,6 +209,7 @@ void CTextService::OnLangBarToggleToolbar()
             m_renderClient.SendReloadConfig();
         }
     }
+    NotifyServerFocusState(true, IsThreadHoldingFocus(), true);
     taishen::DebugLog("LangBar: toolbar -> " + std::to_string(next ? 1 : 0));
 }
 
@@ -233,6 +244,158 @@ void CTextService::OpenSettingsWindow(int tabIndex)
 void CTextService::OnLangBarOpenSettings(int tabIndex)
 {
     OpenSettingsWindow(tabIndex);
+}
+
+void CTextService::EnsureNotifyWindow()
+{
+    if (m_notifyHwnd != nullptr && IsWindow(m_notifyHwnd)) {
+        return;
+    }
+    m_notifyHwnd = nullptr;
+    if (IsSecureMode() || IsUiElementOnlyMode()) {
+        return;
+    }
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        WNDCLASSEXW existing{};
+        if (GetClassInfoExW(g_hModule, kTsfNotifyWndClass, &existing)) {
+            return;
+        }
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = CTextService::NotifyWndProc;
+        wc.hInstance = g_hModule;
+        wc.lpszClassName = kTsfNotifyWndClass;
+        RegisterClassExW(&wc);
+    });
+    m_notifyHwnd = CreateWindowExW(
+        0, kTsfNotifyWndClass, L"", 0, 0, 0, 0, 0,
+        HWND_MESSAGE, nullptr, g_hModule, nullptr);
+    if (m_notifyHwnd != nullptr) {
+        SetWindowLongPtrW(m_notifyHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    }
+}
+
+void CTextService::DestroyNotifyWindow()
+{
+    if (m_notifyHwnd != nullptr) {
+        SetWindowLongPtrW(m_notifyHwnd, GWLP_USERDATA, 0);
+        DestroyWindow(m_notifyHwnd);
+        m_notifyHwnd = nullptr;
+    }
+}
+
+uint64_t CTextService::NotifyHwndValue() const
+{
+    if (m_notifyHwnd == nullptr) {
+        return 0;
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_notifyHwnd) & 0xFFFFFFFFULL);
+}
+
+LRESULT CALLBACK CTextService::NotifyWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == taishen::ipc::kMsgHostServerCmd) {
+        auto* self = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self != nullptr) {
+            self->OnServerHostCommand(static_cast<uint32_t>(wp));
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void CTextService::OnServerHostCommand(uint32_t cmd)
+{
+    if (!m_fActive) {
+        return;
+    }
+    switch (static_cast<taishen::ipc::HostServerCmd>(cmd)) {
+    case taishen::ipc::HostServerCmd::ToggleAscii:
+        ToggleAsciiMode();
+        break;
+    case taishen::ipc::HostServerCmd::SyncConfig:
+        if (!taishen::IsAppContainerProcess()) {
+            const std::wstring dllDir = TaishenTsfGetDllDir();
+            if (!dllDir.empty() && !IsSecureMode()) {
+                const taishen::ImeConfig cfg = taishen::LoadConfig(dllDir);
+                ApplyConfig(cfg, dllDir);
+                StartConfigWatch();
+            }
+        } else {
+            m_remoteTradOverride = false;
+            m_remoteShuangpinOverride = false;
+            m_remotePongSynced = false;
+            if (m_renderClient.Ping()) {
+                SyncRemoteModesFromPong();
+            }
+            if (IsThreadHoldingFocus()) {
+                SyncCompartmentsFromState("ServerSync");
+            }
+        }
+        RefreshLangBarItem();
+        break;
+    default:
+        break;
+    }
+}
+
+void CTextService::NotifyServerFocusState(bool active, bool focused, bool allowConnect)
+{
+    if (IsSecureMode() || IsUiElementOnlyMode()) {
+        return;
+    }
+    if (active) {
+        EnsureNotifyWindow();
+    }
+    taishen::ipc::FocusStateMessage msg;
+    msg.hostPid = GetCurrentProcessId();
+    msg.threadId = GetCurrentThreadId();
+    msg.notifyHwnd = active ? NotifyHwndValue() : 0;
+    msg.active = active;
+    msg.focused = focused;
+    msg.asciiMode = IsEffectiveAsciiMode();
+    msg.traditional = m_remoteState.traditional;
+    msg.shuangpin = m_appCfg.shuangpin_mode;
+    m_renderClient.SendFocusState(msg, allowConnect);
+}
+
+bool CTextService::OnLangBarShowQuickMenu(POINT /*pt*/)
+{
+    if (IsSecureMode() || IsUiElementOnlyMode()) {
+        return false;
+    }
+    EnsureNotifyWindow();
+    if (!taishen::IsAppContainerProcess()) {
+        ReloadConfigIfChanged();
+    }
+    taishen::ipc::LangBarMenuRequest req;
+    req.hostPid = GetCurrentProcessId();
+    req.threadId = GetCurrentThreadId();
+    req.notifyHwnd = NotifyHwndValue();
+    req.hasAnchor = false;
+    req.asciiMode = IsEffectiveAsciiMode();
+    req.traditional = m_remoteState.traditional;
+    req.shuangpin = m_appCfg.shuangpin_mode;
+    req.asciiPunct = m_remoteState.asciiPunct;
+    req.toolbarEnabled = m_appCfg.toolbar_enabled;
+
+    if (m_renderClient.SendShowLangBarMenu(req, 250)) {
+        return true;
+    }
+    if (!taishen::IsAppContainerProcess()) {
+        const std::wstring dllDir = TaishenTsfGetDllDir();
+        if (!dllDir.empty()) {
+            m_renderClient.EnsureServerRunning(dllDir);
+            for (int i = 0; i < 3; ++i) {
+                Sleep(80);
+                if (m_renderClient.SendShowLangBarMenu(req, 150)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 void CTextService::ToggleAsciiMode()

@@ -238,6 +238,68 @@ static bool TestWindowNoActivateAndRealClick()
     return true;
 }
 
+static bool TestLangBarQuickMenuAndTaskbarFlip()
+{
+    CCandidateContextMenu menu;
+    menu.SetTheme(LightTheme());
+    menu.SetFont(L"Microsoft YaHei", 16.0f);
+    menu.SetRadii(8.0f, 6.0f);
+
+    const std::vector<CandidateMenuItem> items = {
+        CandidateMenuItem{2001, L"切换到英文模式", L"当前: 中", CandidateMenuIcon::ModeSwitch, false, true},
+        CandidateMenuItem::Separator(),
+        CandidateMenuItem{2002, L"简繁转换", L"繁", CandidateMenuIcon::Check, false, true},
+        CandidateMenuItem{2003, L"双拼输入", L"", CandidateMenuIcon::None, false, true},
+        CandidateMenuItem{2004, L"英文标点", L"", CandidateMenuIcon::None, false, true},
+        CandidateMenuItem::Separator(),
+        CandidateMenuItem{2005, L"显示工具栏", L"", CandidateMenuIcon::Check, false, true},
+        CandidateMenuItem::Separator(),
+        CandidateMenuItem{2006, L"属性设置…", L"", CandidateMenuIcon::Settings, false, true},
+    };
+
+    int w = 0;
+    int h = 0;
+    uint32_t firedCmd = 0;
+    menu.PrepareLayoutForTest(items, w, h, [&](uint32_t cmd) { firedCmd = cmd; });
+    if (w < 160 || h < 200) {
+        printf("STEP5 FAIL: langbar menu size too small %dx%d\n", w, h);
+        return false;
+    }
+
+    // 验证任务栏右下角右键锚点 (1840, 1060) 相对工作区 (0,0,1920,1040) 自动向上/向左翻折，完全落在工作区内
+    const RECT workArea{ 0, 0, 1920, 1040 };
+    const RECT popup = CCandidateContextMenu::ComputePopupRect({ 1840, 1060 }, w, h, workArea);
+    if (popup.right > workArea.right || popup.bottom > workArea.bottom ||
+        popup.left < workArea.left || popup.top < workArea.top ||
+        popup.bottom != workArea.bottom) {
+        printf("STEP5 FAIL: taskbar popup rect out of workArea (%ld,%ld,%ld,%ld)\n",
+               popup.left, popup.top, popup.right, popup.bottom);
+        return false;
+    }
+
+    // 扫描各行中心点击「显示工具栏」(2005)
+    int toolbarY = -1;
+    const int midX = w / 2;
+    for (int y = 0; y < h; ++y) {
+        if (menu.CommandAtForTest(midX, y) == 2005) {
+            toolbarY = y;
+            break;
+        }
+    }
+    if (toolbarY < 0) {
+        printf("STEP5 FAIL: toolbar toggle item (2005) not hittable\n");
+        return false;
+    }
+    menu.SimulateMouseClickForTest(midX, toolbarY, midX, toolbarY);
+    if (firedCmd != 2005) {
+        printf("STEP5 FAIL: clicking toolbar item expected cmd=2005 got=%u\n", firedCmd);
+        return false;
+    }
+    printf("STEP5 OK langbar custom quick menu %dx%d & taskbar flip (%ld,%ld,%ld,%ld)\n",
+           w, h, popup.left, popup.top, popup.right, popup.bottom);
+    return true;
+}
+
 int main()
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -245,6 +307,7 @@ int main()
     if (!TestClickStateMachine()) return 2;
     if (!TestPopupRectClamping()) return 3;
     if (!TestWindowNoActivateAndRealClick()) return 4;
+    if (!TestLangBarQuickMenuAndTaskbarFlip()) return 5;
     printf("ALL PASS\n");
     return 0;
 }

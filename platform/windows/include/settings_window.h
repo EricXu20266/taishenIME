@@ -30,6 +30,13 @@ public:
     /// 运行模态，返回 IDOK / IDCANCEL
     int Run();
 
+    /// 无头布局回归测试用：在给定卡片宽度下构建模糊音区并布局，返回 9 组复选框矩形与标签区命中索引
+    void MeasureFuzzyGroupLayoutForTest(int cardWidth,
+                                        RECT outRects[9],
+                                        RECT* outMasterRect = nullptr,
+                                        int* outCardHeight = nullptr,
+                                        int outHitIndices[9] = nullptr);
+
 protected:
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp) override;
     /// 自绘标题栏 + 内容区

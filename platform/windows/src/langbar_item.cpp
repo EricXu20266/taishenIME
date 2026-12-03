@@ -368,13 +368,16 @@ static void ShowQuickMenu(ILangBarHost* host, POINT pt)
 STDMETHODIMP CLangBarItemButton::OnClick(TfLBIClick click, POINT pt,
                                         const RECT* /*prcArea*/)
 {
-    if (m_kind == Kind::Mode && m_pHost != nullptr)
+    if (m_pHost != nullptr)
     {
         if (click == TF_LBI_CLK_RIGHT)
         {
-            ShowQuickMenu(m_pHost, pt);
+            if (!m_pHost->OnLangBarShowQuickMenu(pt))
+            {
+                ShowQuickMenu(m_pHost, pt);
+            }
         }
-        else
+        else if (m_kind == Kind::Mode)
         {
             // 切换后由宿主统一刷新语言栏（重新挂载，系统重新调 GetIcon）
             m_pHost->OnLangBarToggleAscii();

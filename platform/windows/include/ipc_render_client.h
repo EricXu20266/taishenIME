@@ -51,6 +51,12 @@ public:
     /// V1.2：请求 server 切换语音输入开关
     bool SendToggleVoice(bool* outListening = nullptr, DWORD budgetMs = 150);
 
+    /// 上报当前宿主线程激活/焦点/模式状态（供服务端驱动悬浮工具栏显隐与按钮高亮）
+    bool SendFocusState(const ipc::FocusStateMessage& msg, bool allowConnect = true);
+
+    /// 请求服务端弹出自绘语言栏右键快捷菜单（非阻塞，替代系统原生 TrackPopupMenu）
+    bool SendShowLangBarMenu(const ipc::LangBarMenuRequest& req, DWORD budgetMs = 200);
+
     /// V4 D3：同步发送按键并取回候选列表（总往返预算 <= budgetMs，默认 50ms；超时立即断管并透传）
     bool SendKeyInput(const ipc::KeyInputRequest& req,
                       ipc::CandidateListResponse& outResp,

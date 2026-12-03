@@ -292,6 +292,16 @@ target_link_libraries(test_settings_dialog PRIVATE
     advapi32 ole32 user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32 comdlg32 crypt32 avrt
 )
 
+# 设置页模糊音 3×3 网格布局无头回归测试
+add_executable(test_settings_fuzzy_layout test/test_settings_fuzzy_layout.cpp ${SETTINGS_UI_SOURCES} src/config_reader.cpp src/debug_log.cpp src/theme.cpp src/ui_theme.cpp src/ui_render.cpp src/ui_control.cpp src/ui_layout.cpp src/ui_window.cpp src/ui_label.cpp src/ui_button.cpp src/ui_checkbox.cpp src/ui_edit.cpp src/ui_combobox.cpp src/ui_colorpicker.cpp src/audio_capture.cpp src/voice_manager.cpp)
+target_include_directories(test_settings_fuzzy_layout PRIVATE ${ENGINE_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_directories(test_settings_fuzzy_layout PRIVATE ${ENGINE_LIB_DIR})
+target_link_libraries(test_settings_fuzzy_layout PRIVATE
+    taishen_engine
+    d2d1 dwrite
+    advapi32 ole32 user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32 comdlg32 crypt32 avrt
+)
+
 # IMM32 兼容层加载冒烟测试（0.6.x：导出符号 + 输入链验证，虚拟 HIMC）
 add_executable(test_imm32_load test/test_imm32_load.cpp)
 target_include_directories(test_imm32_load PRIVATE ${ENGINE_INCLUDE_DIR})
@@ -335,6 +345,7 @@ target_link_libraries(test_ui_controls PRIVATE
         src/candidate_window.cpp
         src/candidate_uia.cpp
         src/server_reconvert.cpp
+        src/server_toolbar_menu.cpp
         ${SETTINGS_UI_SOURCES}
         src/banner_window.cpp
         src/audio_capture.cpp
@@ -428,13 +439,13 @@ target_link_libraries(test_ui_controls PRIVATE
         advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32
     )
 
-foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
+foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
     set_target_properties(${t} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     )
 endforeach()
 
-foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
+foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
     add_test(NAME ${t}
         COMMAND "${CMAKE_SOURCE_DIR}/out/${t}.exe"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/out"

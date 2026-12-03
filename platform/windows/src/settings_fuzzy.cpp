@@ -3,6 +3,7 @@
 /// 拆出本文件以保持 `settings_window.cpp` 不突破架构行数棘轮上限。
 
 #include "settings_window.h"
+#include "settings_ui_helpers.h"
 
 namespace taishen {
 
@@ -33,24 +34,21 @@ void CSettingsWindow::BuildFuzzyGroupRows(UILayout* parent)
     m_chkFuzzy->SetSwitchMode(true);
     parent->AddChild(m_chkFuzzy);
 
-    for (int row = 0; row < 3; ++row) {
-        auto* hbox = new UILayout(UILayout::Dir::H);
-        hbox->SetPadding(0);
-        hbox->SetGap(8);
-        for (int col = 0; col < 3; ++col) {
-            const int idx = row * 3 + col;
-            auto* chk = new UICheckBox(kFuzzyGroupMeta[idx].label);
-            chk->SetSwitchMode(false);
-            chk->SetOnChanged([this](bool on) {
-                if (on && m_chkFuzzy != nullptr) {
-                    m_chkFuzzy->SetChecked(true);
-                }
-            });
-            m_chkFuzzyGroups[idx] = chk;
-            hbox->AddChild(chk);
-        }
-        parent->AddChild(hbox);
+    auto* grid = new settings_ui::CheckGridLayout(3, 28);
+    grid->SetInsets(12, 8);
+    grid->SetCellGaps(12, 6);
+    for (int idx = 0; idx < 9; ++idx) {
+        auto* chk = new UICheckBox(kFuzzyGroupMeta[idx].label);
+        chk->SetSwitchMode(false);
+        chk->SetOnChanged([this](bool on) {
+            if (on && m_chkFuzzy != nullptr) {
+                m_chkFuzzy->SetChecked(true);
+            }
+        });
+        m_chkFuzzyGroups[idx] = chk;
+        grid->AddChild(chk);
     }
+    parent->AddChild(grid);
 }
 
 void CSettingsWindow::ApplyFuzzyGroupsToUI()
@@ -74,6 +72,51 @@ void CSettingsWindow::CollectFuzzyGroupsFromUI()
         if (m_chkFuzzyGroups[i] != nullptr) {
             m_cfg.*(kFuzzyGroupMeta[i].field) = m_chkFuzzyGroups[i]->IsChecked();
         }
+    }
+}
+
+void CSettingsWindow::MeasureFuzzyGroupLayoutForTest(int cardWidth,
+                                                     RECT outRects[9],
+                                                     RECT* outMasterRect,
+                                                     int* outCardHeight,
+                                                     int outHitIndices[9])
+{
+    auto* card = new settings_ui::CardLayout(L"输入模式");
+    BuildFuzzyGroupRows(card);
+    const int cardH = card->PreferredHeight(cardWidth);
+    card->SetRect({ 0, 0, cardWidth, cardH });
+    card->Layout();
+
+    if (outMasterRect != nullptr && m_chkFuzzy != nullptr) {
+        *outMasterRect = m_chkFuzzy->Rect();
+    }
+    if (outCardHeight != nullptr) {
+        *outCardHeight = cardH;
+    }
+    for (int i = 0; i < 9; ++i) {
+        outRects[i] = (m_chkFuzzyGroups[i] != nullptr) ? m_chkFuzzyGroups[i]->Rect() : RECT{};
+        if (outHitIndices != nullptr) {
+            outHitIndices[i] = -1;
+            if (m_chkFuzzyGroups[i] != nullptr) {
+                const RECT rc = outRects[i];
+                // 测试勾选框右侧标签区（box=16 + gap=8 + 20 = +44px）是否命中自身
+                const int probeX = rc.left + 44;
+                const int probeY = (rc.top + rc.bottom) / 2;
+                UIControl* hit = card->HitTestTree(probeX, probeY);
+                for (int j = 0; j < 9; ++j) {
+                    if (hit == m_chkFuzzyGroups[j]) {
+                        outHitIndices[i] = j;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    DeleteControlTree(card);
+    m_chkFuzzy = nullptr;
+    for (int i = 0; i < 9; ++i) {
+        m_chkFuzzyGroups[i] = nullptr;
     }
 }
 

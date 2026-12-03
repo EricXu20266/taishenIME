@@ -115,6 +115,52 @@ int main()
                   noCursorDst) &&
               noCursorDst.cursorPos == -1,
               "Legacy show without cursor defaults cursorPos to -1");
+
+        // focus_state / show_langbar_menu / pong(asciiPunct, toolbar) 编解码往返
+        taishen::ipc::FocusStateMessage fsSrc;
+        fsSrc.hostPid = 1234;
+        fsSrc.threadId = 5678;
+        fsSrc.notifyHwnd = 0x00123456ULL;
+        fsSrc.active = true;
+        fsSrc.focused = true;
+        fsSrc.asciiMode = true;
+        fsSrc.traditional = true;
+        fsSrc.shuangpin = false;
+        taishen::ipc::FocusStateMessage fsDst;
+        Check(taishen::ipc::DecodeFocusState(taishen::ipc::EncodeFocusState(fsSrc), fsDst) &&
+                  fsDst.hostPid == 1234 && fsDst.threadId == 5678 &&
+                  fsDst.notifyHwnd == 0x00123456ULL && fsDst.active && fsDst.focused &&
+                  fsDst.asciiMode && fsDst.traditional && !fsDst.shuangpin,
+              "FocusStateMessage encode/decode round-trip ok");
+
+        taishen::ipc::LangBarMenuRequest lmSrc;
+        lmSrc.hostPid = 4321;
+        lmSrc.threadId = 8765;
+        lmSrc.notifyHwnd = 0x00ABCDEFULL;
+        lmSrc.hasAnchor = true;
+        lmSrc.anchorX = 1840;
+        lmSrc.anchorY = 1060;
+        lmSrc.asciiMode = false;
+        lmSrc.traditional = true;
+        lmSrc.shuangpin = true;
+        lmSrc.asciiPunct = true;
+        lmSrc.toolbarEnabled = false;
+        taishen::ipc::LangBarMenuRequest lmDst;
+        Check(taishen::ipc::DecodeShowLangBarMenu(taishen::ipc::EncodeShowLangBarMenu(lmSrc), lmDst) &&
+                  lmDst.hostPid == 4321 && lmDst.threadId == 8765 &&
+                  lmDst.notifyHwnd == 0x00ABCDEFULL && lmDst.hasAnchor &&
+                  lmDst.anchorX == 1840 && lmDst.anchorY == 1060 &&
+                  !lmDst.asciiMode && lmDst.traditional && lmDst.shuangpin &&
+                  lmDst.asciiPunct && !lmDst.toolbarEnabled,
+              "LangBarMenuRequest encode/decode round-trip ok");
+
+        taishen::ipc::PongInfo pongDst;
+        const std::string pongEnc = taishen::ipc::EncodePongReply(
+            true, 100, "test", true, 2, true, false, taishen::ipc::kRenderIpcVersion, true, false);
+        Check(taishen::ipc::DecodePong(pongEnc, pongDst) &&
+                  pongDst.ok && pongDst.traditional && !pongDst.shuangpin &&
+                  pongDst.asciiPunct && !pongDst.toolbarEnabled,
+              "PongInfo asciiPunct/toolbar round-trip ok");
     }
 
     {

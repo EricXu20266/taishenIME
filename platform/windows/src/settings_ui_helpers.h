@@ -157,5 +157,101 @@ public:
     }
 };
 
+/// 等宽多列复选网格容器（如模糊音 9 组 3×3）：
+/// - 每列平分容器可用宽度（规避裸 UILayout::Dir::H 按 PreferredHeight=28 挤压子控件）
+/// - PreferredHeight 按可见行数 × 行高自适应（规避 CardLayout 按默认 32px 挤压多行）
+/// - 浅层圆角分组底框（t.bg + 1px t.border），视觉上与上方总开关形成清晰归属
+class CheckGridLayout : public UILayout
+{
+public:
+    explicit CheckGridLayout(int cols = 3, int rowH = 28)
+        : UILayout(UILayout::Dir::Grid)
+        , m_rowH(rowH > 0 ? rowH : 28)
+    {
+        SetCols(cols > 0 ? cols : 1);
+        SetPadding(0);
+        SetGap(12);
+    }
+
+    void SetInsets(int padX, int padY) { m_padX = padX; m_padY = padY; Invalidate(); }
+    void SetCellGaps(int colGap, int rowGap) { m_colGap = colGap; m_rowGap = rowGap; Invalidate(); }
+    void SetDrawPanel(bool on) { m_drawPanel = on; Invalidate(); }
+
+    int PreferredHeight(int /*width*/) const override
+    {
+        int visible = 0;
+        for (const UIControl* c : m_children) {
+            if (c->IsVisible()) {
+                ++visible;
+            }
+        }
+        if (visible == 0 || m_cols <= 0) {
+            return 2 * m_padY;
+        }
+        const int rows = (visible + m_cols - 1) / m_cols;
+        return 2 * m_padY + rows * m_rowH + (rows - 1) * m_rowGap;
+    }
+
+    void Draw(UIRenderer& r, const UITheme& t) override
+    {
+        if (m_drawPanel && Width() > 0 && Height() > 0) {
+            const D2D1_RECT_F rc = D2D1::RectF(
+                static_cast<float>(X()),
+                static_cast<float>(Y()),
+                static_cast<float>(X() + Width()),
+                static_cast<float>(Y() + Height()));
+            r.FillRoundedRect(rc, t.cornerRadius, t.bg);
+            r.DrawRoundedRect(rc, t.cornerRadius, t.border, 1.0f);
+        }
+        UILayout::Draw(r, t);
+    }
+
+    void Layout() override
+    {
+        const int visible = static_cast<int>(std::count_if(
+            m_children.begin(), m_children.end(),
+            [](const UIControl* c) { return c->IsVisible(); }));
+        if (visible == 0 || m_cols <= 0) {
+            return;
+        }
+        const int contentW = (m_rect.right - m_rect.left) - 2 * m_padX;
+        const int contentH = (m_rect.bottom - m_rect.top) - 2 * m_padY;
+        if (contentW <= 0 || contentH <= 0) {
+            return;
+        }
+        const int rows = (visible + m_cols - 1) / m_cols;
+        const int cellW = (std::max)(1, (contentW - (m_cols - 1) * m_colGap) / m_cols);
+        const int cellH = (std::max)(1, (contentH - (rows - 1) * m_rowGap) / rows);
+
+        int idx = 0;
+        for (UIControl* c : m_children) {
+            if (!c->IsVisible()) {
+                continue;
+            }
+            const int row = idx / m_cols;
+            const int col = idx % m_cols;
+            const int cx = m_rect.left + m_padX + col * (cellW + m_colGap);
+            const int cy = m_rect.top + m_padY + row * (cellH + m_rowGap);
+            const int contentRight = m_rect.right - m_padX;
+            const int right = (col == m_cols - 1 && contentRight >= cx + cellW)
+                ? contentRight
+                : (cx + cellW);
+            c->SetRect({ cx, cy, right, cy + cellH });
+            if (auto* sub = dynamic_cast<UILayout*>(c)) {
+                sub->Layout();
+            }
+            ++idx;
+        }
+    }
+
+private:
+    int m_rowH = 28;
+    int m_padX = 12;
+    int m_padY = 8;
+    int m_colGap = 12;
+    int m_rowGap = 6;
+    bool m_drawPanel = true;
+};
+
 } // namespace settings_ui
 } // namespace taishen

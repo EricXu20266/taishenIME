@@ -214,6 +214,7 @@ CTextService::CTextService()
 
 CTextService::~CTextService()
 {
+    DestroyNotifyWindow();
     EndCandidateUiElement();
     DetachLangBarItem();
     InterlockedDecrement(&g_cRefDll);
@@ -397,6 +398,8 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid,
     if (!isContainer && !secureMode) {
         StartConfigWatch();
     }
+    EnsureNotifyWindow();
+    NotifyServerFocusState(true, m_pFocusContext != nullptr && IsThreadHoldingFocus(), true);
     return S_OK;
 }
 
@@ -458,6 +461,8 @@ STDMETHODIMP CTextService::Deactivate()
     m_hasPendingShow = false;
     ++m_caretSeq;
     HideCandidateUi();
+    NotifyServerFocusState(false, false, false);
+    DestroyNotifyWindow();
     m_renderClient.Disconnect();
     m_composition.Reset();
     if (!taishen::IsAppContainerProcess()) {

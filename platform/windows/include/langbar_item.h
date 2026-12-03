@@ -46,6 +46,9 @@ public:
 
     /// 打开设置窗（V1.3：优先经 IPC 请求 taishen_server 打开，不可达时回落本地）
     virtual void OnLangBarOpenSettings(int tabIndex = 0) = 0;
+
+    /// 弹出自绘快捷菜单（优先经 IPC 由 taishen_server 绘制，返回 false 时回退系统 TrackPopupMenu）
+    virtual bool OnLangBarShowQuickMenu(POINT pt) { (void)pt; return false; }
 };
 
 class CLangBarItemButton : public ITfLangBarItemButton, public ITfSource

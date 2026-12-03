@@ -35,12 +35,12 @@ void UICheckBox::Draw(UIRenderer& r, const UITheme& t)
                                                 thumbX + thumb,
                                                 static_cast<float>(ty + margin + thumb));
         r.FillRoundedRect(thumbRc, thumb / 2.0f, t.switchThumb);
-        // 文字（轨道右侧，垂直居中）
+        // 文字（轨道右侧，垂直居中，禁止单行控件竖向折行）
         r.DrawText(m_text,
                    D2D1::RectF(static_cast<float>(x0 + trackW + 8), static_cast<float>(y0),
                                static_cast<float>(X() + Width()), static_cast<float>(Y() + Height())),
                    t.fontSize, !IsEnabled() ? t.textDim : t.text, false,
-                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
         return;
     }
 
@@ -64,12 +64,12 @@ void UICheckBox::Draw(UIRenderer& r, const UITheme& t)
         r.DrawLine(cx - 4.0f, ccy, cx - 1.0f, ccy + 3.0f, t.checkmark, 1.6f);
         r.DrawLine(cx - 1.0f, ccy + 3.0f, cx + 4.0f, ccy - 3.0f, t.checkmark, 1.6f);
     }
-    // 文字
+    // 文字（禁止单行控件竖向折行）
     r.DrawText(m_text,
                D2D1::RectF(static_cast<float>(x0 + box + 8), static_cast<float>(Y()),
                            static_cast<float>(X() + Width()), static_cast<float>(Y() + Height())),
                t.fontSize, !IsEnabled() ? t.textDim : t.text, false,
-               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 }
 
 void UICheckBox::OnClick(int /*x*/, int /*y*/)

@@ -600,7 +600,9 @@ bool CRenderIpcClient::SendHide(uint64_t sessionId)
 bool CRenderIpcClient::SendReloadConfig()
 {
     if (m_pipe == INVALID_HANDLE_VALUE) {
-        return false;
+        if (!EnsureConnected(true, 30, false)) {
+            return false;
+        }
     }
     return SendPayload(ipc::EncodeReloadCommand());
 }
@@ -665,6 +667,40 @@ bool CRenderIpcClient::SendToggleVoice(bool* outListening, DWORD budgetMs)
         *outListening = ack.listening;
     }
     return true;
+}
+
+bool CRenderIpcClient::SendFocusState(const ipc::FocusStateMessage& msg, bool allowConnect)
+{
+    if (m_pipe == INVALID_HANDLE_VALUE) {
+        if (!allowConnect || !EnsureConnected(false, 20, false)) {
+            return false;
+        }
+    }
+    ipc::FocusStateMessage out = msg;
+    if (out.hostPid == 0) {
+        out.hostPid = GetCurrentProcessId();
+    }
+    if (out.threadId == 0) {
+        out.threadId = GetCurrentThreadId();
+    }
+    if (ipc::WritePipeFrameTimed(m_pipe, ipc::EncodeFocusState(out), kWriteTimeoutMs)) {
+        return true;
+    }
+    Disconnect();
+    return false;
+}
+
+bool CRenderIpcClient::SendShowLangBarMenu(const ipc::LangBarMenuRequest& req, DWORD budgetMs)
+{
+    ipc::LangBarMenuRequest out = req;
+    if (out.hostPid == 0) {
+        out.hostPid = GetCurrentProcessId();
+    }
+    if (out.threadId == 0) {
+        out.threadId = GetCurrentThreadId();
+    }
+    ipc::AckReply ack;
+    return SendControlCommand(ipc::EncodeShowLangBarMenu(out), ack, budgetMs);
 }
 
 bool CRenderIpcClient::SendKeyInput(const ipc::KeyInputRequest& req,

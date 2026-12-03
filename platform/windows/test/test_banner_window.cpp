@@ -55,6 +55,40 @@ int wmain()
     }
     wprintf(L"STEP4 Singleton OK\n");
 
+    // 5. 服务端托管前景判定：切窗隐藏 + 任务栏点击保活 + 开关关闭必隐
+    {
+        const std::unordered_set<DWORD> emptyTids;
+        const std::unordered_set<DWORD> activeTids = { 101, 202 };
+        const std::unordered_set<DWORD> focus101 = { 101 };
+        if (taishen::CBannerWindow::ShouldBeVisibleForState(false, 101, false, activeTids, focus101)) {
+            wprintf(L"FAIL: enabled=false 时不应显示\n");
+            return 1;
+        }
+        if (!taishen::CBannerWindow::ShouldBeVisibleForState(true, 101, false, activeTids, focus101)) {
+            wprintf(L"FAIL: 前台命中已激活线程 101 时应显示\n");
+            return 1;
+        }
+        if (!taishen::CBannerWindow::ShouldBeVisibleForState(true, 202, false, activeTids, focus101)) {
+            wprintf(L"FAIL: 切到另一已激活线程 202 时不应受旧 focus101 干扰误隐\n");
+            return 1;
+        }
+        if (taishen::CBannerWindow::ShouldBeVisibleForState(true, 999, false, activeTids, focus101)) {
+            wprintf(L"FAIL: 前台切到非泰深线程 999 时应自动隐藏\n");
+            return 1;
+        }
+        if (!taishen::CBannerWindow::ShouldBeVisibleForState(true, 888, true, activeTids, emptyTids)) {
+            wprintf(L"FAIL: 点击任务栏右键菜单（Shell_TrayWnd）且有活跃宿主时应立即显示\n");
+            return 1;
+        }
+        if (taishen::CBannerWindow::ShouldBeVisibleForState(true, 888, true, emptyTids, emptyTids)) {
+            wprintf(L"FAIL: 无任何活跃泰深宿主时任务栏不应显示工具栏\n");
+            return 1;
+        }
+        tb.SetServerState(false, true, true);
+        tb.SetCommandHandler(nullptr);
+        wprintf(L"STEP5 Server Foreground Visibility Rules OK\n");
+    }
+
     CoUninitialize();
     wprintf(L"TOOLBAR TEST PASSED\n");
     return 0;

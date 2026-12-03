@@ -94,6 +94,45 @@ void DrawMenuIcon(UIRenderer& r,
         r.DrawLine(cx + d, cy - d, cx - d, cy + d, color, stroke);
         break;
     }
+    case CandidateMenuIcon::Check: {
+        // 勾选标 ✓（菜单开关项开启态）
+        const float checkStroke = (std::max)(1.5f, 1.65f * scale);
+        r.DrawLine(cx - 4.2f * scale, cy + 0.2f * scale,
+                   cx - 1.2f * scale, cy + 3.2f * scale, color, checkStroke);
+        r.DrawLine(cx - 1.2f * scale, cy + 3.2f * scale,
+                   cx + 4.4f * scale, cy - 3.2f * scale, color, checkStroke);
+        break;
+    }
+    case CandidateMenuIcon::ModeSwitch: {
+        // 中英切换双向箭头 ⇄
+        const float y1 = cy - 2.4f * scale;
+        const float y2 = cy + 2.4f * scale;
+        const float wing = 2.2f * scale;
+        r.DrawLine(cx - half, y1, cx + half, y1, color, stroke);
+        r.DrawLine(cx + half - wing, y1 - wing, cx + half, y1, color, stroke);
+        r.DrawLine(cx + half - wing, y1 + wing, cx + half, y1, color, stroke);
+        r.DrawLine(cx - half, y2, cx + half, y2, color, stroke);
+        r.DrawLine(cx - half + wing, y2 - wing, cx - half, y2, color, stroke);
+        r.DrawLine(cx - half + wing, y2 + wing, cx - half, y2, color, stroke);
+        break;
+    }
+    case CandidateMenuIcon::Settings: {
+        // 简洁双滑块图标（属性设置）
+        const float y1 = cy - 2.6f * scale;
+        const float y2 = cy + 2.6f * scale;
+        const float knob = 2.0f * scale;
+        r.DrawLine(cx - half, y1, cx + half, y1, color, stroke);
+        r.FillRoundedRect(
+            D2D1::RectF(cx - 2.8f * scale - knob * 0.6f, y1 - knob,
+                        cx - 2.8f * scale + knob * 0.6f, y1 + knob),
+            knob * 0.6f, color);
+        r.DrawLine(cx - half, y2, cx + half, y2, color, stroke);
+        r.FillRoundedRect(
+            D2D1::RectF(cx + 2.2f * scale - knob * 0.6f, y2 - knob,
+                        cx + 2.2f * scale + knob * 0.6f, y2 + knob),
+            knob * 0.6f, color);
+        break;
+    }
     default:
         break;
     }
@@ -238,7 +277,10 @@ public:
                     textLeft, row.top, textLeft + iconBoxW, row.bottom);
                 const D2D1_COLOR_F iconColor = !item.enabled
                     ? m_theme.dim
-                    : (hovered ? m_theme.highlight_text : m_theme.label);
+                    : (hovered ? m_theme.highlight_text
+                               : (item.icon == CandidateMenuIcon::Check
+                                      ? m_theme.highlight_bg
+                                      : m_theme.label));
                 DrawMenuIcon(r, item.icon, iconRc, iconColor, scale);
                 textLeft += iconBoxW + iconGap;
             }

@@ -71,6 +71,17 @@ enum class RenderOp : uint8_t {
     ToggleVoice,
     Reconvert,
     Ack,
+    FocusState,
+    ShowLangBarMenu,
+};
+
+/// 服务端通过 PostMessageW 回调宿主 TSF STA 隐藏消息窗的异步命令（跨 32/64 位与 AppContainer）
+constexpr UINT kMsgHostServerCmd = WM_APP + 0x54;
+
+enum class HostServerCmd : uint32_t {
+    None = 0,
+    ToggleAscii = 1,
+    SyncConfig = 2,
 };
 
 struct RenderCommand {
@@ -172,6 +183,35 @@ struct PongInfo {
     uint32_t windowBand = 0;
     bool traditional = false;
     bool shuangpin = false;
+    bool asciiPunct = false;
+    bool toolbarEnabled = true;
+};
+
+struct FocusStateMessage {
+    uint32_t version = kRenderIpcVersion;
+    uint32_t hostPid = 0;
+    uint32_t threadId = 0;
+    uint64_t notifyHwnd = 0;
+    bool active = false;
+    bool focused = false;
+    bool asciiMode = false;
+    bool traditional = false;
+    bool shuangpin = false;
+};
+
+struct LangBarMenuRequest {
+    uint32_t version = kRenderIpcVersion;
+    uint32_t hostPid = 0;
+    uint32_t threadId = 0;
+    uint64_t notifyHwnd = 0;
+    int32_t anchorX = 0;
+    int32_t anchorY = 0;
+    bool hasAnchor = false;
+    bool asciiMode = false;
+    bool traditional = false;
+    bool shuangpin = false;
+    bool asciiPunct = false;
+    bool toolbarEnabled = true;
 };
 
 struct ReconvertRequest {
@@ -333,10 +373,11 @@ inline std::string EncodeAckReply(bool ok, bool listening = false,
 inline std::string EncodePongReply(bool dictReady, int32_t entries, const std::string& build,
                                    bool uiAccess = false, uint32_t windowBand = 0,
                                    bool traditional = false, bool shuangpin = false,
-                                   uint32_t protocolVersion = kRenderIpcVersion)
+                                   uint32_t protocolVersion = kRenderIpcVersion,
+                                   bool asciiPunct = false, bool toolbarEnabled = true)
 {
     std::string j;
-    j.reserve(192 + build.size());
+    j.reserve(224 + build.size());
     j += "{\"v\":";
     j += std::to_string(protocolVersion);
     j += ",\"op\":\"pong\",\"ok\":1,\"dictReady\":";
@@ -353,6 +394,68 @@ inline std::string EncodePongReply(bool dictReady, int32_t entries, const std::s
     j += (traditional ? "1" : "0");
     j += ",\"shuangpin\":";
     j += (shuangpin ? "1" : "0");
+    j += ",\"asciiPunct\":";
+    j += (asciiPunct ? "1" : "0");
+    j += ",\"toolbar\":";
+    j += (toolbarEnabled ? "1" : "0");
+    j += "}";
+    return j;
+}
+
+inline std::string EncodeFocusState(const FocusStateMessage& msg)
+{
+    std::string j;
+    j.reserve(192);
+    j += "{\"v\":";
+    j += std::to_string(kRenderIpcVersion);
+    j += ",\"op\":\"focus_state\",\"pid\":";
+    j += std::to_string(msg.hostPid);
+    j += ",\"tid\":";
+    j += std::to_string(msg.threadId);
+    j += ",\"hwnd\":";
+    j += std::to_string(msg.notifyHwnd);
+    j += ",\"active\":";
+    j += (msg.active ? "1" : "0");
+    j += ",\"focused\":";
+    j += (msg.focused ? "1" : "0");
+    j += ",\"ascii\":";
+    j += (msg.asciiMode ? "1" : "0");
+    j += ",\"traditional\":";
+    j += (msg.traditional ? "1" : "0");
+    j += ",\"shuangpin\":";
+    j += (msg.shuangpin ? "1" : "0");
+    j += "}";
+    return j;
+}
+
+inline std::string EncodeShowLangBarMenu(const LangBarMenuRequest& req)
+{
+    std::string j;
+    j.reserve(256);
+    j += "{\"v\":";
+    j += std::to_string(kRenderIpcVersion);
+    j += ",\"op\":\"show_langbar_menu\",\"pid\":";
+    j += std::to_string(req.hostPid);
+    j += ",\"tid\":";
+    j += std::to_string(req.threadId);
+    j += ",\"hwnd\":";
+    j += std::to_string(req.notifyHwnd);
+    j += ",\"hasAnchor\":";
+    j += (req.hasAnchor ? "1" : "0");
+    j += ",\"x\":";
+    j += std::to_string(req.anchorX);
+    j += ",\"y\":";
+    j += std::to_string(req.anchorY);
+    j += ",\"ascii\":";
+    j += (req.asciiMode ? "1" : "0");
+    j += ",\"traditional\":";
+    j += (req.traditional ? "1" : "0");
+    j += ",\"shuangpin\":";
+    j += (req.shuangpin ? "1" : "0");
+    j += ",\"asciiPunct\":";
+    j += (req.asciiPunct ? "1" : "0");
+    j += ",\"toolbar\":";
+    j += (req.toolbarEnabled ? "1" : "0");
     j += "}";
     return j;
 }
@@ -978,6 +1081,12 @@ inline bool DecodePong(const std::string& json, PongInfo& out)
         if (key == "shuangpin") {
             return detail::ParseBoolOrInt(json, p, out.shuangpin);
         }
+        if (key == "asciiPunct") {
+            return detail::ParseBoolOrInt(json, p, out.asciiPunct);
+        }
+        if (key == "toolbar") {
+            return detail::ParseBoolOrInt(json, p, out.toolbarEnabled);
+        }
         if (key == "code") {
             return detail::ParseString(json, p, out.errorCode);
         }
@@ -1180,6 +1289,53 @@ inline bool DecodeReconvertResponse(const std::string& json, ReconvertResponse& 
         return detail::SkipValue(json, p);
     });
     return parsed && IsSupportedIpcVersion(out.version) && op == "reconvert_reply";
+}
+
+inline bool DecodeFocusState(const std::string& json, FocusStateMessage& out)
+{
+    out = FocusStateMessage{};
+    out.version = 0;
+    std::string op;
+    size_t pos = 0;
+    const bool parsed = detail::ParseJsonObject(json, pos, [&](const std::string& key, size_t& p) {
+        if (key == "v") return detail::ParseUint32(json, p, out.version);
+        if (key == "op") return detail::ParseString(json, p, op);
+        if (key == "pid") return detail::ParseUint32(json, p, out.hostPid);
+        if (key == "tid") return detail::ParseUint32(json, p, out.threadId);
+        if (key == "hwnd") return detail::ParseUint64(json, p, out.notifyHwnd);
+        if (key == "active") return detail::ParseBoolOrInt(json, p, out.active);
+        if (key == "focused") return detail::ParseBoolOrInt(json, p, out.focused);
+        if (key == "ascii") return detail::ParseBoolOrInt(json, p, out.asciiMode);
+        if (key == "traditional") return detail::ParseBoolOrInt(json, p, out.traditional);
+        if (key == "shuangpin") return detail::ParseBoolOrInt(json, p, out.shuangpin);
+        return detail::SkipValue(json, p);
+    });
+    return parsed && IsSupportedIpcVersion(out.version) && op == "focus_state";
+}
+
+inline bool DecodeShowLangBarMenu(const std::string& json, LangBarMenuRequest& out)
+{
+    out = LangBarMenuRequest{};
+    out.version = 0;
+    std::string op;
+    size_t pos = 0;
+    const bool parsed = detail::ParseJsonObject(json, pos, [&](const std::string& key, size_t& p) {
+        if (key == "v") return detail::ParseUint32(json, p, out.version);
+        if (key == "op") return detail::ParseString(json, p, op);
+        if (key == "pid") return detail::ParseUint32(json, p, out.hostPid);
+        if (key == "tid") return detail::ParseUint32(json, p, out.threadId);
+        if (key == "hwnd") return detail::ParseUint64(json, p, out.notifyHwnd);
+        if (key == "hasAnchor") return detail::ParseBoolOrInt(json, p, out.hasAnchor);
+        if (key == "x") return detail::ParseInt32(json, p, out.anchorX);
+        if (key == "y") return detail::ParseInt32(json, p, out.anchorY);
+        if (key == "ascii") return detail::ParseBoolOrInt(json, p, out.asciiMode);
+        if (key == "traditional") return detail::ParseBoolOrInt(json, p, out.traditional);
+        if (key == "shuangpin") return detail::ParseBoolOrInt(json, p, out.shuangpin);
+        if (key == "asciiPunct") return detail::ParseBoolOrInt(json, p, out.asciiPunct);
+        if (key == "toolbar") return detail::ParseBoolOrInt(json, p, out.toolbarEnabled);
+        return detail::SkipValue(json, p);
+    });
+    return parsed && IsSupportedIpcVersion(out.version) && op == "show_langbar_menu";
 }
 
 /// 发送长度前缀帧（4B LE + payload）

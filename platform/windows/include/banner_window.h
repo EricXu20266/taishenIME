@@ -79,6 +79,9 @@ public:
     /// V4 D3：服务端引擎模式下通知工具栏从远程记忆/配置读取状态，不访问进程内 engine_*。
     void SetRemoteEngineMode(bool enabled, bool traditional, bool shuangpin);
 
+    /// V4 服务端托管模式：直接由 taishen_server 注入中英/简繁/双拼状态（不访问进程局部 AppState）
+    void SetServerState(bool ascii, bool traditional, bool shuangpin);
+
     /// 前台归属变化回调（0.1.54）：true=前台窗口在泰深激活线程上。
     /// 供托盘图标跟随前台显隐，与工具栏开关解耦（工具栏隐藏不影响图标）。
     void SetForegroundCallback(std::function<void(bool)> cb);
@@ -88,12 +91,21 @@ public:
     /// 前台切换不再驱动工具栏，用户打字时主动重新评估恢复显示）
     void EvaluateForeground();
 
+    /// 纯逻辑判定（便于无头单测覆盖前台切窗与任务栏保活场景）
+    static bool ShouldBeVisibleForState(bool enabled,
+                                        DWORD fgTid,
+                                        bool fgIsShellChrome,
+                                        const std::unordered_set<DWORD>& tids,
+                                        const std::unordered_set<DWORD>& focusTids);
+
     /// V1.3 外部委托：返回 true 表示已由 taishen_server 接管处理；
     /// 未设置或返回 false 时降级走进程内本地逻辑。
     using OpenSettingsHandler = std::function<bool(int tabIndex)>;
     using ToggleVoiceHandler = std::function<bool()>;
+    using CommandHandler = std::function<bool(ToolbarCmd cmd)>;
     void SetOpenSettingsHandler(OpenSettingsHandler cb) { m_openSettingsHandler = std::move(cb); }
     void SetToggleVoiceHandler(ToggleVoiceHandler cb) { m_toggleVoiceHandler = std::move(cb); }
+    void SetCommandHandler(CommandHandler cb) { m_commandHandler = std::move(cb); }
 
 private:
     CBannerWindow();
@@ -138,9 +150,12 @@ private:
     bool m_remoteEngine = false;
     bool m_remoteTraditional = false;
     bool m_remoteShuangpin = false;
+    bool m_serverHosted = false;
+    bool m_serverAscii = false;
 
     OpenSettingsHandler m_openSettingsHandler;
     ToggleVoiceHandler m_toggleVoiceHandler;
+    CommandHandler m_commandHandler;
 
     HWINEVENTHOOK m_hook = nullptr;  // 前台切换监听
 };

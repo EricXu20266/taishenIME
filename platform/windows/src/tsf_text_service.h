@@ -299,10 +299,20 @@ private:
     void OnLangBarToggleAsciiPunct() override;
     void OnLangBarToggleToolbar() override;
     void OnLangBarOpenSettings(int tabIndex = 0) override;
+    bool OnLangBarShowQuickMenu(POINT pt) override;
     void OpenSettingsWindow(int tabIndex = 0);
     void ToggleAsciiMode();
     void ToggleTraditional();
     void ToggleShuangpin();
+
+    // 服务端工具栏/自绘右键菜单协同：STA 隐藏消息窗 + 焦点状态上报
+    void EnsureNotifyWindow();
+    void DestroyNotifyWindow();
+    uint64_t NotifyHwndValue() const;
+    void NotifyServerFocusState(bool active, bool focused, bool allowConnect = true);
+    void OnServerHostCommand(uint32_t cmd);
+    static LRESULT CALLBACK NotifyWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    HWND m_notifyHwnd = nullptr;
 
     // 配置热加载
     void ApplyConfig(const taishen::ImeConfig& cfg, const std::wstring& dllDir);

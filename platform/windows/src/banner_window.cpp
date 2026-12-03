@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <commctrl.h>
+#include <cwchar>
 #include <functional>
 #include <shellapi.h>
 #include <thread>
@@ -28,13 +29,16 @@ extern HMODULE g_hModule;
 
 namespace taishen {
 
-// 布局常量（P1-12 / P2-13：加宽至 280×36 DIP，去除偏心阴影偏移，补圆角裁剪）
-static constexpr int kToolbarWidth = 280;   // 工具栏宽
+// 布局常量（紧凑版：3 个文字按钮 + 3 个图标按钮，总宽 208 DIP）
+static constexpr int kToolbarWidth = 208;   // 工具栏宽
 static constexpr int kToolbarHeight = 36;   // 工具栏高
 static constexpr int kCornerRadius = 8;     // 圆角半径
 static constexpr int kMargin = 12;          // 距屏幕右下角边距
 static constexpr int kBtnGap = 4;           // 按钮间距
-static constexpr int kBtnCount = 6;         // 按钮数（中/简/全拼/麦/设置/×）
+static constexpr int kBtnPad = 6;           // 内容左右内边距
+static constexpr int kBtnCount = 6;         // 按钮数（中/简/全拼/麦克风/齿轮/眼睛）
+// 各按钮宽度（DIP）：文字按钮按字形宽度收紧，图标按钮固定方宽
+static constexpr float kBtnWidths[kBtnCount] = { 26.0f, 26.0f, 40.0f, 28.0f, 28.0f, 28.0f };
 
 static void ApplyToolbarRoundedRegion(HWND hwnd)
 {
@@ -86,6 +90,19 @@ public:
         SetRect({ 0, 0, kToolbarWidth, kToolbarHeight });
     }
 
+    /// 第 i 个按钮的绘制起点（与命中测试共用，保证布局一致）
+    static float BtnX(int i)
+    {
+        float x = static_cast<float>(kBtnPad);
+        for (int k = 0; k < i && k < kBtnCount; ++k) {
+            x += kBtnWidths[k] + static_cast<float>(kBtnGap);
+        }
+        return x;
+    }
+
+    /// 后三个按钮为图标（Segoe MDL2 Assets 字形），前三个为文字
+    static bool IsIconBtn(int i) { return i >= 3; }
+
     /// 按钮命令回调（CBannerWindow::HandleCommand）
     void SetCommandCallback(std::function<void(ToolbarCmd)> cb) { m_cmdCb = std::move(cb); }
 
@@ -95,9 +112,9 @@ public:
         m_texts[0] = ascii ? L"英" : L"中";
         m_texts[1] = trad ? L"繁" : L"简";
         m_texts[2] = shuangpin ? L"双拼" : L"全拼";
-        m_texts[3] = voiceActive ? L"🎤" : L"麦";
-        m_texts[4] = L"设置";
-        m_texts[5] = L"×";   // 隐藏工具栏
+        m_texts[3] = L"\uE720";   // 麦克风（录音中由 m_active[3] 高亮）
+        m_texts[4] = L"\uE713";   // 齿轮（设置）
+        m_texts[5] = L"\uE7B3";   // 眼睛（隐藏工具栏）
         m_active[0] = !ascii;    // 中文模式时"中"高亮
         m_active[1] = trad;
         m_active[2] = shuangpin;
@@ -118,16 +135,13 @@ public:
         r.FillRoundedRect(cardRc, radius, t.bg);
         r.DrawRoundedRect(cardRc, radius, t.border, 1.0f);
 
-        const float contentX = 6.0f;
-        const float contentW = w - 12.0f;
-        const float btnW = (contentW - kBtnGap * (kBtnCount - 1)) / kBtnCount;
         const float btnTop = 4.0f;
         const float btnH = h - 8.0f;
-        const float btnFont = 13.0f;
 
         for (int i = 0; i < kBtnCount; ++i) {
-            const float bx = contentX + i * (btnW + kBtnGap);
-            const D2D1_RECT_F rc = D2D1::RectF(bx, btnTop, bx + btnW, btnTop + btnH);
+            const float bx = BtnX(i);
+            const float bw = kBtnWidths[i];
+            const D2D1_RECT_F rc = D2D1::RectF(bx, btnTop, bx + bw, btnTop + btnH);
 
             // 按钮底色：激活=accent / 按下 / 悬停 / 普通
             D2D1_COLOR_F bg;
@@ -146,9 +160,16 @@ public:
                 fg = t.text;
             }
             r.FillRoundedRect(rc, 5.0f, bg);
-            r.DrawText(m_texts[i], rc, btnFont, fg, i != 5,
-                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                       true);
+            if (IsIconBtn(i)) {
+                // 图标用 Segoe MDL2 Assets 字形，字号略大以平衡视觉重量
+                r.DrawText(m_texts[i], rc, 15.0f, fg, false,
+                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                           true, L"Segoe MDL2 Assets");
+            } else {
+                r.DrawText(m_texts[i], rc, 13.0f, fg, true,
+                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                           true);
+            }
         }
     }
 
@@ -233,21 +254,21 @@ private:
     {
         const float w = static_cast<float>(Width());
         const float h = static_cast<float>(Height());
-        if (y < 4 || y > h - 4.0f || x < 6 || x > w - 6.0f) {
+        if (y < 4 || y > h - 4.0f || x < kBtnPad || x > w - kBtnPad) {
             return -1;
         }
-        const float contentW = w - 12.0f;
-        const float btnW = (contentW - kBtnGap * (kBtnCount - 1)) / kBtnCount;
-        const float relX = static_cast<float>(x) - 6.0f;
-        const int idx = static_cast<int>(relX / (btnW + kBtnGap));
-        if (idx >= 0 && idx < kBtnCount &&
-            relX - idx * (btnW + kBtnGap) < btnW) {
-            return idx;
+        const float relX = static_cast<float>(x) - static_cast<float>(kBtnPad);
+        for (int i = 0; i < kBtnCount; ++i) {
+            const float bx = BtnX(i) - static_cast<float>(kBtnPad);
+            if (relX >= bx && relX < bx + kBtnWidths[i]) {
+                return i;
+            }
         }
         return -1;
     }
 
-    std::wstring m_texts[kBtnCount] = { L"中", L"简", L"全拼", L"麦", L"设置", L"×" };
+    std::wstring m_texts[kBtnCount] = { L"中", L"简", L"全拼",
+                                        L"\uE720", L"\uE713", L"\uE7B3" };
     bool m_active[kBtnCount] = { true, false, false, false, false, false };
     int m_hoverBtn = -1;
     int m_pressedBtn = -1;
@@ -313,23 +334,79 @@ void CBannerWindow::SetRemoteEngineMode(bool enabled, bool traditional,
     Refresh();
 }
 
+void CBannerWindow::SetServerState(bool ascii, bool traditional, bool shuangpin)
+{
+    m_serverHosted = true;
+    m_serverAscii = ascii;
+    m_remoteTraditional = traditional;
+    m_remoteShuangpin = shuangpin;
+    Refresh();
+}
+
 void CBannerWindow::RefreshButtons()
 {
     if (m_panel == nullptr) {
         return;
     }
-    const bool ascii = m_remoteEngine ? taishen::AppStateGetAsciiRemote(false)
-                                      : (engine_get_ascii_mode() == 1);
-    const bool trad = m_remoteEngine ? m_remoteTraditional
-                                     : (engine_get_traditional() == 1);
-    const bool sp = m_remoteEngine ? m_remoteShuangpin
-                                   : (engine_get_shuangpin() == 1);
+    const bool ascii = m_serverHosted
+                           ? m_serverAscii
+                           : (m_remoteEngine ? taishen::AppStateGetAsciiRemote(false)
+                                             : (engine_get_ascii_mode() == 1));
+    const bool trad = (m_serverHosted || m_remoteEngine)
+                          ? m_remoteTraditional
+                          : (engine_get_traditional() == 1);
+    const bool sp = (m_serverHosted || m_remoteEngine)
+                        ? m_remoteShuangpin
+                        : (engine_get_shuangpin() == 1);
     // V0.5.8：语音按钮激活态 = 录音中
     const bool voiceActive = taishen::VoiceManager::Instance().IsListening();
     m_panel->SetState(ascii, trad, sp, voiceActive);
 }
 
 // ── 前台跟踪 ──
+
+namespace {
+
+bool IsTaskbarOrOwnChromeWindow(HWND fg, HWND selfHwnd)
+{
+    if (fg == nullptr) {
+        return false;
+    }
+    if (selfHwnd != nullptr && fg == selfHwnd) {
+        return true;
+    }
+    wchar_t cls[64] = {};
+    if (GetClassNameW(fg, cls, ARRAYSIZE(cls)) <= 0) {
+        return false;
+    }
+    return wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+           wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+           wcscmp(cls, L"TaishenBannerWindow") == 0 ||
+           wcscmp(cls, L"TaishenCandidateContextMenu") == 0;
+}
+
+} // namespace
+
+bool CBannerWindow::ShouldBeVisibleForState(bool enabled,
+                                            DWORD fgTid,
+                                            bool fgIsShellChrome,
+                                            const std::unordered_set<DWORD>& tids,
+                                            const std::unordered_set<DWORD>& focusTids)
+{
+    if (!enabled) {
+        return false;
+    }
+    const bool hasRegisteredHost = !tids.empty() || !focusTids.empty();
+    if (!hasRegisteredHost) {
+        return false;
+    }
+    if (fgTid != 0 && (tids.count(fgTid) > 0 || focusTids.count(fgTid) > 0)) {
+        return true;
+    }
+    // 点击任务栏「中/英」右键菜单时前台短暂落在 Shell_TrayWnd，保持已激活泰深态不误隐
+    return fgIsShellChrome;
+}
 
 void CALLBACK CBannerWindow::OnForegroundChanged(HWINEVENTHOOK /*hook*/, DWORD /*event*/,
                                                  HWND /*hwnd*/, LONG /*idObject*/,
@@ -347,10 +424,9 @@ void CBannerWindow::EvaluateForeground()
     if (fg != nullptr) {
         fgTid = GetWindowThreadProcessId(fg, nullptr);
     }
-    // 前台判定：优先基于当前持有键盘焦点的线程（m_focusTids）；
-    // 若尚未收到焦点事件（如初始激活阶段），兜底参考注册线程集合（m_tids）
-    const bool fgTaishen = fgTid != 0 && (m_focusTids.empty() ? (m_tids.count(fgTid) > 0)
-                                                              : (m_focusTids.count(fgTid) > 0));
+    const bool fgIsShellChrome = IsTaskbarOrOwnChromeWindow(fg, m_window.Hwnd());
+    const bool fgTaishen = ShouldBeVisibleForState(true, fgTid, fgIsShellChrome,
+                                                   m_tids, m_focusTids);
     // 托盘图标跟随前台（0.1.54）：状态变化才通知，避免切窗口时反复增删图标
     if (!m_fgKnown || fgTaishen != m_fgTaishen) {
         m_fgKnown = true;
@@ -373,7 +449,9 @@ void CBannerWindow::EvaluateForeground()
 
 void CBannerWindow::RegisterThread(DWORD tid)
 {
-    m_tids.insert(tid);
+    if (tid != 0) {
+        m_tids.insert(tid);
+    }
     // 首次注册时挂前台监听（每进程一次）
     if (m_hook == nullptr) {
         m_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
@@ -394,7 +472,15 @@ void CBannerWindow::UnregisterThread(DWORD tid)
 
 void CBannerWindow::OnServiceFocus(DWORD tid)
 {
-    m_focusTids.insert(tid);
+    if (tid != 0) {
+        m_tids.insert(tid);
+        m_focusTids.insert(tid);
+    }
+    if (m_hook == nullptr) {
+        m_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                                 nullptr, OnForegroundChanged, 0, 0,
+                                 WINEVENT_OUTOFCONTEXT);
+    }
     EvaluateForeground();
 }
 
@@ -407,6 +493,11 @@ void CBannerWindow::OnServiceLostFocus(DWORD tid)
 void CBannerWindow::SetEnabled(bool enabled)
 {
     m_enabled = enabled;
+    if (m_enabled && m_hook == nullptr) {
+        m_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                                 nullptr, OnForegroundChanged, 0, 0,
+                                 WINEVENT_OUTOFCONTEXT);
+    }
     taishen::DebugLog("Toolbar: SetEnabled=" + std::to_string(m_enabled));
     EvaluateForeground();
 }
@@ -420,6 +511,13 @@ void CBannerWindow::SetForegroundCallback(std::function<void(bool)> cb)
 
 void CBannerWindow::HandleCommand(ToolbarCmd cmd)
 {
+    if (m_commandHandler && m_commandHandler(cmd)) {
+        RefreshButtons();
+        if (m_window.Hwnd() != nullptr) {
+            m_window.Invalidate();
+        }
+        return;
+    }
     switch (cmd) {
     case ToolbarCmd::Ascii: {
         // V0.2.33：走 per-app 记忆，更新当前进程状态

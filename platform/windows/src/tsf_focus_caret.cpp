@@ -468,6 +468,7 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus,
     // 禁止读取配置、触发应用记忆或向共享 TSF Compartment 写值。
     if (pdimFocus == nullptr) {
         HideCandidateUi();
+        NotifyServerFocusState(true, false, false);
         return S_OK;
     }
     pdimFocus->GetTop(&m_pFocusContext);
@@ -494,6 +495,7 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus,
     if (appRes.ascii_changed) {
         RefreshLangBarItem();
     }
+    NotifyServerFocusState(true, hasThreadFocus, hasThreadFocus);
     return S_OK;
 }
 
