@@ -109,8 +109,8 @@ struct ImeConfig {
     KeyBindings keys;
     /// 语音输入配置（V0.5）
     VoiceConfig voice;
-    /// 候选词数量上限（默认 5）
-    int candidate_count = 5;
+    /// 候选词数量上限（默认 7）
+    int candidate_count = 7;
     /// 候选排序模式（P0-2，默认 0）：0=默认 1=单字优先 2=长词优先
     int sort_mode = 0;
     /// 智能联想开关（默认开）：按前文搭配与用户用词习惯调整候选顺序

@@ -932,7 +932,7 @@ impl Engine {
             all_candidates: Vec::new(),
             candidates: Vec::new(),
             page: 0,
-            page_size: 5,
+            page_size: 7,
             max_pages: 8,
             ascii_mode: false,
             ascii_punct: false,
@@ -7112,7 +7112,7 @@ mod tests {
         engine.process_key('n');
         engine.process_key('g');
         let default_count = engine.candidate_count();
-        assert!(default_count > 0 && default_count <= 5, "默认每页 5 个候选");
+        assert!(default_count > 0 && default_count <= 7, "默认每页 7 个候选");
 
         engine.set_candidate_limit(3);
         assert!(engine.candidate_count() <= 3);

@@ -60,8 +60,8 @@ int wmain()
     {
         const std::wstring missingDir = L"C:\\test\\missing\\";
         const taishen::ImeConfig cfg = taishen::LoadConfig(missingDir);
-        wprintf(L"默认 candidate_count=%d (期望 5)\n", cfg.candidate_count);
-        if (cfg.candidate_count != 5 || !cfg.dict_path.empty()) {
+        wprintf(L"默认 candidate_count=%d (期望 7)\n", cfg.candidate_count);
+        if (cfg.candidate_count != 7 || !cfg.dict_path.empty()) {
             wprintf(L"FAIL: 默认值错误\n");
             return 1;
         }
@@ -327,7 +327,7 @@ int wmain()
         dirty.app_no_self_draw_list = { L"wechat.exe" };
 
         const taishen::ImeConfig reset = taishen::ResetConfigToDefaultsPreservingApps(dirty);
-        if (reset.candidate_count != 5 || reset.vertical_candidates ||
+        if (reset.candidate_count != 7 || reset.vertical_candidates ||
             reset.fuzzy_enabled || reset.fuzzy_z_zh || reset.theme_mode != 0 ||
             reset.keys.page_comma_period) {
             wprintf(L"FAIL: ResetConfigToDefaultsPreservingApps 未把非应用设置重置回默认\n");

@@ -836,7 +836,7 @@ bool SaveConfig(const std::wstring& dllDir, const ImeConfig& cfg)
     line("# 泰深输入法配置（由设置窗口生成，可直接编辑）");
     line("# 修改保存后 2 秒内自动生效");
     line("");
-    line("# 候选词数量上限（1-20，默认 9）");
+    line("# 候选词数量上限（1-20，默认 7）");
     line("candidate_count=" + std::to_string(cfg.candidate_count));
     line("# 候选排序模式（0=默认 1=单字优先 2=长词优先）");
     line("sort_mode=" + std::to_string(cfg.sort_mode));
@@ -1089,7 +1089,7 @@ ImeConfig ResetConfigToDefaultsPreservingApps(const ImeConfig& current)
 void ApplyMigrationPreset(ImeConfig& cfg, MigrationPreset preset)
 {
     // 统一基线（保留 app_* 列表、词库路径、语音与主题配色不动）
-    cfg.candidate_count = 5;
+    cfg.candidate_count = 7;
     cfg.label_format = L"%d.";
     cfg.pair_punct = true;
     cfg.keys = KeyBindings();

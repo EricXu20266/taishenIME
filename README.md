@@ -128,7 +128,7 @@ taishenIME（消费）：  resources/ 下的词库产物 → 部署期生成零�
 安装后用户配置与个人词库默认保存在 `%APPDATA%\taishen-ime\`（`config.ini`、`user_dict.db`），修改保存后约 2 秒内热加载生效，无需重启软件。
 
 ```ini
-candidate_count=5                   # 每页候选数量（1-20）
+candidate_count=7                   # 每页候选数量（1-20）
 candidate_vertical=0                # 0=横排候选窗 1=竖排候选窗
 sort_mode=0                         # 0=默认 1=单字优先 2=长词优先
 context_assoc=1                     # 智能联想与跨句上下文

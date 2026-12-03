@@ -170,7 +170,7 @@ $cfgPath = Join-Path $dest "config.ini"
 if (-not (Test-Path $cfgPath)) {
     @(
         "# Taishen IME config template (%APPDATA%\taishen-ime\config.ini)",
-        "candidate_count=5",
+        "candidate_count=7",
         "dict_path=system_dict.db",
         "# user_dict_path=",
         "fuzzy=0",
