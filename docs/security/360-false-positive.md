@@ -12,8 +12,8 @@
 | 源码 | https://github.com/EricXu20266/taishenIME |
 | 发布页 | https://github.com/EricXu20266/taishenIME/releases |
 | 安装包 | TaishenIME-Setup-0.2.1.exe |
-| SHA256 | 待重打包后填写（每次构建哈希变化，以 Release 页为准） |
-| 大小 | 待重打包后填写 |
+| SHA256 | `0325C3D7E1E33B8165460C631A2D6989525201D7FDCC54F7E1BD6C7E0BBC5E38` |
+| 大小 | 104,884,648 字节 |
 | 签名证书 | CN=Taishen IME Dev（自签开发证书） |
 | 证书指纹 | `E940406690BC7898EEAE6889C5486C8AC9B053A6` |
 | 系统要求 | Windows 10 / 11，x64 与 x86 |

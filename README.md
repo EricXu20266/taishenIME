@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.97+-orange.svg)](https://www.rust-lang.org)
 [![C++](https://img.shields.io/badge/C++-17-blue.svg)](https://isocpp.org)
-[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](https://github.com/EricXu20266/taishenIME/releases)
+[![Version](https://img.shields.io/badge/version-0.2.1-blue.svg)](https://github.com/EricXu20266/taishenIME/releases)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 泰深输入法是一款从零自研的 Windows 中文拼音输入法：**100% 本地离线运行、零广告、零弹窗、不上传任何输入数据**。
@@ -186,7 +186,7 @@ Expand-Archive dict.zip -DestinationPath resources -Force
 .\package.ps1 -SkipSign
 ```
 
-生成产物位于 `install/TaishenIME-Setup-0.2.0.exe`（约 `100 MB`），默认安装至 `C:\Program Files\TaishenIME`。无需本地编译的用户可直接前往 [Releases](https://github.com/EricXu20266/taishenIME/releases) 下载现成安装包。
+生成产物位于 `install/TaishenIME-Setup-0.2.1.exe`（约 `100 MB`），默认安装至 `C:\Program Files\TaishenIME`。无需本地编译的用户可直接前往 [Releases](https://github.com/EricXu20266/taishenIME/releases) 下载现成安装包。
 
 ### 4. 代码签名与系统顶层窗口穿透
 
