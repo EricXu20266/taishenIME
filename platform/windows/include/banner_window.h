@@ -7,7 +7,7 @@
 /// 关键设计：
 /// 1. 进程级全局单例（跨 CTextService 实例共享）
 /// 2. 显示 = 托盘开关(enabled) && 前台窗口线程激活泰深
-///    （SetWinEventHook 监听前台切换 + 激活线程集合）
+///    （由 TSF 焦点/按键通知 + 服务端前台句柄轮询驱动，不使用全局 Hook）
 ///    → 切到游戏（英文输入法）工具栏自动隐藏
 /// 3. 托盘右键菜单可显示/隐藏工具栏（SetEnabled）
 
@@ -87,8 +87,7 @@ public:
     void SetForegroundCallback(std::function<void(bool)> cb);
 
     /// 评估显示条件：enabled && 前台线程激活泰深 → 显示/隐藏
-    /// 公开供 OnKeyDown 兜底调用（0.3.x：SetWinEventHook 回调失效时
-    /// 前台切换不再驱动工具栏，用户打字时主动重新评估恢复显示）
+    /// 由焦点事件、按键活动与服务端轻量前台轮询共同驱动（无全局钩子）
     void EvaluateForeground();
 
     /// 纯逻辑判定（便于无头单测覆盖前台切窗与任务栏保活场景）
@@ -110,12 +109,6 @@ public:
 private:
     CBannerWindow();
     ~CBannerWindow();
-
-    /// 前台窗口切换回调（SetWinEventHook，OUTOFCONTEXT）
-    static void CALLBACK OnForegroundChanged(HWINEVENTHOOK hook, DWORD event,
-                                             HWND hwnd, LONG idObject,
-                                             LONG idChild, DWORD idEventThread,
-                                             DWORD dwmsEventTime);
 
     /// 执行按钮命令（点击中/英/简繁/双拼/设置/隐）
     void HandleCommand(ToolbarCmd cmd);
@@ -156,8 +149,6 @@ private:
     OpenSettingsHandler m_openSettingsHandler;
     ToggleVoiceHandler m_toggleVoiceHandler;
     CommandHandler m_commandHandler;
-
-    HWINEVENTHOOK m_hook = nullptr;  // 前台切换监听
 };
 
 } // namespace taishen

@@ -289,18 +289,13 @@ CBannerWindow::CBannerWindow()
     : m_panelOwner(std::make_unique<ToolbarPanel>()),
       m_panel(m_panelOwner.get()),
       m_enabled(true),   // 0.1.54：工具栏默认显示（与 config 默认一致）
-      m_lightTheme(false),
-      m_hook(nullptr)
+      m_lightTheme(false)
 {
     m_panel->SetCommandCallback([this](ToolbarCmd cmd) { HandleCommand(cmd); });
 }
 
 CBannerWindow::~CBannerWindow()
 {
-    if (m_hook != nullptr) {
-        UnhookWinEvent(m_hook);
-        m_hook = nullptr;
-    }
     m_window.Destroy();
 }
 
@@ -408,15 +403,6 @@ bool CBannerWindow::ShouldBeVisibleForState(bool enabled,
     return fgIsShellChrome;
 }
 
-void CALLBACK CBannerWindow::OnForegroundChanged(HWINEVENTHOOK /*hook*/, DWORD /*event*/,
-                                                 HWND /*hwnd*/, LONG /*idObject*/,
-                                                 LONG /*idChild*/, DWORD /*idEventThread*/,
-                                                 DWORD /*dwmsEventTime*/)
-{
-    // 前台窗口切换 → 重新评估（回调在注册线程消息队列，无需加锁）
-    CBannerWindow::Instance().EvaluateForeground();
-}
-
 void CBannerWindow::EvaluateForeground()
 {
     const HWND fg = GetForegroundWindow();
@@ -452,14 +438,6 @@ void CBannerWindow::RegisterThread(DWORD tid)
     if (tid != 0) {
         m_tids.insert(tid);
     }
-    // 首次注册时挂前台监听（每进程一次）
-    if (m_hook == nullptr) {
-        m_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-                                 nullptr, OnForegroundChanged, 0, 0,
-                                 WINEVENT_OUTOFCONTEXT);
-        taishen::DebugLog("Toolbar: SetWinEventHook fg=" +
-                          std::to_string(m_hook != nullptr));
-    }
     EvaluateForeground();
 }
 
@@ -476,11 +454,6 @@ void CBannerWindow::OnServiceFocus(DWORD tid)
         m_tids.insert(tid);
         m_focusTids.insert(tid);
     }
-    if (m_hook == nullptr) {
-        m_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-                                 nullptr, OnForegroundChanged, 0, 0,
-                                 WINEVENT_OUTOFCONTEXT);
-    }
     EvaluateForeground();
 }
 
@@ -493,11 +466,6 @@ void CBannerWindow::OnServiceLostFocus(DWORD tid)
 void CBannerWindow::SetEnabled(bool enabled)
 {
     m_enabled = enabled;
-    if (m_enabled && m_hook == nullptr) {
-        m_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-                                 nullptr, OnForegroundChanged, 0, 0,
-                                 WINEVENT_OUTOFCONTEXT);
-    }
     taishen::DebugLog("Toolbar: SetEnabled=" + std::to_string(m_enabled));
     EvaluateForeground();
 }

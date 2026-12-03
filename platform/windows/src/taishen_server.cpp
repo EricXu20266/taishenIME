@@ -66,13 +66,16 @@ std::string WideToUtf8(const std::wstring& wide)
 namespace {
 
 constexpr UINT WM_APP_RENDER_CMD = WM_APP + 101;
-constexpr UINT WM_APP_CANCEL_MENU = WM_APP + 102;
 constexpr UINT WM_APP_FOCUS_STATE = WM_APP + 103;
 constexpr UINT WM_APP_SHOW_LANGBAR_MENU = WM_APP + 104;
 constexpr UINT WM_APP_HOST_DISCONNECT = WM_APP + 105;
 constexpr UINT WM_APP_HOST_KEY_ACTIVITY = WM_APP + 106;
 constexpr UINT_PTR kTimerMaintenanceId = 1;
 constexpr UINT kTimerMaintenanceMs = 2000;
+constexpr UINT_PTR kTimerContextMenuDismissId = 2;
+constexpr UINT kTimerContextMenuDismissMs = 25;
+constexpr UINT_PTR kTimerToolbarFgId = 3;
+constexpr UINT kTimerToolbarFgMs = 150;
 constexpr wchar_t kServerMsgClass[] = L"TaishenImeServerMsgWindow";
 
 constexpr int kMaxPipeConnections = 64;
@@ -116,6 +119,13 @@ struct ServerState {
     ActiveMenuKind activeMenuKind = ActiveMenuKind::None;
     PendingContextMenu pendingMenu;
     ULONGLONG suppressCandidateClickUntilTick = 0;
+    bool menuPrevLDown = false;
+    bool menuPrevRDown = false;
+    bool menuPrevMDown = false;
+    bool menuPrevEscDown = false;
+    HWND menuOpenFgHwnd = nullptr;
+    ULONGLONG menuOpenedTick = 0;
+    HWND lastObservedFgHwnd = nullptr;
 
     // 引擎互斥锁与活跃输入会话（管道工作线程 + 维护定时器共用）
     std::mutex engineMutex;
@@ -135,7 +145,6 @@ struct ServerState {
 };
 
 ServerState* g_state = nullptr;
-HHOOK g_rightClickMouseHook = nullptr;
 
 std::string StripCandidateCommentUtf8(const std::string& raw)
 {
@@ -152,39 +161,88 @@ void SyncContextMenuStyle(ServerState& st)
 
 void HideContextMenu(ServerState& st)
 {
-    if (g_rightClickMouseHook != nullptr) {
-        UnhookWindowsHookEx(g_rightClickMouseHook);
-        g_rightClickMouseHook = nullptr;
+    if (st.msgHwnd != nullptr) {
+        KillTimer(st.msgHwnd, kTimerContextMenuDismissId);
     }
     st.rightClickMenuOpen = false;
     st.activeMenuKind = ServerState::ActiveMenuKind::None;
     st.pendingMenu = {};
+    st.menuOpenFgHwnd = nullptr;
+    st.menuOpenedTick = 0;
     st.contextMenu.Hide();
 }
 
-LRESULT CALLBACK RightClickMenuMouseHook(int code, WPARAM wp, LPARAM lp)
+/// 仅在右键菜单打开期间启用轻量轮询监听外部点击/切窗/ESC（不使用 WH_MOUSE_LL 全局钩子，避免触发安全软件全局钩子拦截）
+void StartContextMenuDismissWatch(ServerState& st)
 {
-    if (code == HC_ACTION && g_state != nullptr && g_state->rightClickMenuOpen &&
-        (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN ||
-         wp == WM_NCLBUTTONDOWN || wp == WM_NCRBUTTONDOWN || wp == WM_MOUSEWHEEL)) {
-        const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-        if (ms != nullptr) {
-            if (!g_state->contextMenu.ScreenPointInMenu(ms->pt) &&
-                g_state->msgHwnd != nullptr) {
-                WPARAM suppressClick = 0;
-                if (wp == WM_LBUTTONDOWN) {
-                    const HWND candHwnd = g_state->candidateWindow.Hwnd();
-                    RECT candRc{};
-                    if (candHwnd != nullptr && g_state->candidateWindow.IsVisible() &&
-                        GetWindowRect(candHwnd, &candRc) && PtInRect(&candRc, ms->pt)) {
-                        suppressClick = 1;
-                    }
+    st.menuPrevLDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    st.menuPrevRDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    st.menuPrevMDown = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+    st.menuPrevEscDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    st.menuOpenFgHwnd = GetForegroundWindow();
+    st.menuOpenedTick = GetTickCount64();
+    if (st.msgHwnd != nullptr) {
+        SetTimer(st.msgHwnd, kTimerContextMenuDismissId, kTimerContextMenuDismissMs, nullptr);
+    }
+}
+
+void PollContextMenuDismiss(ServerState& st)
+{
+    if (!st.rightClickMenuOpen || !st.contextMenu.IsVisible()) {
+        HideContextMenu(st);
+        return;
+    }
+
+    const HWND curFg = GetForegroundWindow();
+    if (st.activeMenuKind == ServerState::ActiveMenuKind::LangBar &&
+        (GetTickCount64() - st.menuOpenedTick) < 250) {
+        // 任务栏右键弹出语言栏菜单瞬间前台可能在 Shell_TrayWnd 与宿主间短暂切换，250ms 内仅同步基线
+        st.menuOpenFgHwnd = curFg;
+    } else if (st.menuOpenFgHwnd != nullptr && curFg != st.menuOpenFgHwnd &&
+               curFg != st.contextMenu.Hwnd()) {
+        HideContextMenu(st);
+        return;
+    }
+
+    const SHORT lState = GetAsyncKeyState(VK_LBUTTON);
+    const SHORT rState = GetAsyncKeyState(VK_RBUTTON);
+    const SHORT mState = GetAsyncKeyState(VK_MBUTTON);
+    const SHORT escState = GetAsyncKeyState(VK_ESCAPE);
+
+    const bool lNow = (lState & 0x8000) != 0;
+    const bool rNow = (rState & 0x8000) != 0;
+    const bool mNow = (mState & 0x8000) != 0;
+    const bool escNow = (escState & 0x8000) != 0;
+
+    const bool lPressed = (!st.menuPrevLDown && (lNow || (lState & 0x0001) != 0));
+    const bool rPressed = (!st.menuPrevRDown && (rNow || (rState & 0x0001) != 0));
+    const bool mPressed = (!st.menuPrevMDown && (mNow || (mState & 0x0001) != 0));
+    const bool escPressed = (!st.menuPrevEscDown && (escNow || (escState & 0x0001) != 0));
+
+    st.menuPrevLDown = lNow;
+    st.menuPrevRDown = rNow;
+    st.menuPrevMDown = mNow;
+    st.menuPrevEscDown = escNow;
+
+    if (escPressed) {
+        HideContextMenu(st);
+        return;
+    }
+
+    if (lPressed || rPressed || mPressed) {
+        POINT pt{};
+        if (GetCursorPos(&pt) && !st.contextMenu.ScreenPointInMenu(pt)) {
+            if (lPressed && st.candidateWindow.IsVisible()) {
+                const HWND candHwnd = st.candidateWindow.Hwnd();
+                RECT candRc{};
+                if (candHwnd != nullptr && GetWindowRect(candHwnd, &candRc) &&
+                    PtInRect(&candRc, pt)) {
+                    st.suppressCandidateClickUntilTick = GetTickCount64() + 500;
                 }
-                PostMessageW(g_state->msgHwnd, WM_APP_CANCEL_MENU, suppressClick, 0);
             }
+            HideContextMenu(st);
         }
     }
-    return CallNextHookEx(g_rightClickMouseHook, code, wp, lp);
 }
 
 void ExecuteCandidateMenuCommand(ServerState& st, uint32_t cmd)
@@ -377,8 +435,7 @@ void HandleCandidateRightClick(ServerState& st, int index)
 
     st.rightClickMenuOpen = true;
     st.activeMenuKind = ServerState::ActiveMenuKind::Candidate;
-    g_rightClickMouseHook = SetWindowsHookExW(
-        WH_MOUSE_LL, RightClickMenuMouseHook, GetModuleHandleW(nullptr), 0);
+    StartContextMenuDismissWatch(st);
 }
 
 bool FileExistsW(const std::wstring& path)
@@ -1451,13 +1508,6 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         }
         return 0;
     }
-    if (msg == WM_APP_CANCEL_MENU && g_state != nullptr) {
-        if (wParam != 0) {
-            g_state->suppressCandidateClickUntilTick = GetTickCount64() + 500;
-        }
-        HideContextMenu(*g_state);
-        return 0;
-    }
     if (msg == WM_APP_FOCUS_STATE && g_state != nullptr) {
         std::unique_ptr<taishen::ipc::FocusStateMessage> fm(
             reinterpret_cast<taishen::ipc::FocusStateMessage*>(lParam));
@@ -1479,14 +1529,32 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return 0;
     }
     if (msg == WM_APP_HOST_KEY_ACTIVITY && g_state != nullptr) {
+        if (g_state->rightClickMenuOpen &&
+            g_state->activeMenuKind == ServerState::ActiveMenuKind::Candidate) {
+            HideContextMenu(*g_state);
+        }
         g_state->toolbar.OnHostKeyActivity(static_cast<uint32_t>(wParam), lParam != 0);
         return 0;
     }
-    if (msg == WM_TIMER && wParam == kTimerMaintenanceId && g_state != nullptr) {
-        ReloadServerConfigIfChanged(*g_state);
-        g_state->toolbar.RefreshToolbar();
-        engine_flush_user_writes(0);
-        return 0;
+    if (msg == WM_TIMER && g_state != nullptr) {
+        if (wParam == kTimerContextMenuDismissId) {
+            PollContextMenuDismiss(*g_state);
+            return 0;
+        }
+        if (wParam == kTimerToolbarFgId) {
+            const HWND fg = GetForegroundWindow();
+            if (fg != g_state->lastObservedFgHwnd) {
+                g_state->lastObservedFgHwnd = fg;
+                taishen::CBannerWindow::Instance().EvaluateForeground();
+            }
+            return 0;
+        }
+        if (wParam == kTimerMaintenanceId) {
+            ReloadServerConfigIfChanged(*g_state);
+            g_state->toolbar.RefreshToolbar();
+            engine_flush_user_writes(0);
+            return 0;
+        }
     }
     if (msg == WM_SETTINGCHANGE && g_state != nullptr) {
         g_state->candidateWindow.OnSystemThemeChanged();
@@ -1503,6 +1571,8 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         if (g_state != nullptr) {
             HideContextMenu(*g_state);
         }
+        KillTimer(hwnd, kTimerContextMenuDismissId);
+        KillTimer(hwnd, kTimerToolbarFgId);
         KillTimer(hwnd, kTimerMaintenanceId);
         PostQuitMessage(0);
         return 0;
@@ -2183,8 +2253,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
             }
             state.rightClickMenuOpen = true;
             state.activeMenuKind = ServerState::ActiveMenuKind::LangBar;
-            g_rightClickMouseHook = SetWindowsHookExW(
-                WH_MOUSE_LL, RightClickMenuMouseHook, GetModuleHandleW(nullptr), 0);
+            StartContextMenuDismissWatch(state);
         },
     });
 
@@ -2218,6 +2287,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         }
         SendVirtualKey(delta < 0 ? VK_NEXT : VK_PRIOR);
     });
+    state.lastObservedFgHwnd = GetForegroundWindow();
+    SetTimer(state.msgHwnd, kTimerToolbarFgId, kTimerToolbarFgMs, nullptr);
     SetTimer(state.msgHwnd, kTimerMaintenanceId, kTimerMaintenanceMs, nullptr);
 
     taishen::ForceLog("taishen_server: started v" + std::to_string(taishen::ipc::kRenderIpcVersion) +
