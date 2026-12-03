@@ -245,13 +245,16 @@ add_executable(test_tsf_load test/test_tsf_load.cpp)
 target_include_directories(test_tsf_load PRIVATE ${ENGINE_INCLUDE_DIR})
 target_link_libraries(test_tsf_load PRIVATE taishen_ime ole32)
 
+# Rust staticlib 在 Windows 10+ 所需系统库（新版 Rust std futex 直接静态导入 WaitOnAddress/WakeByAddress*，需要 synchronization.lib）
+set(TAISHEN_RUST_WIN_LIBS ws2_32 ntdll bcrypt userenv synchronization)
+
 # 中英文切换冒烟测试
 add_executable(test_ascii_mode test/test_ascii_mode.cpp ${ENGINE_SRC_FOR_TESTS})
 target_include_directories(test_ascii_mode PRIVATE ${ENGINE_INCLUDE_DIR})
 target_link_directories(test_ascii_mode PRIVATE ${ENGINE_LIB_DIR})
 target_link_libraries(test_ascii_mode PRIVATE
     taishen_engine
-    advapi32 ole32 user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv
+    advapi32 ole32 user32 gdi32 comctl32 ${TAISHEN_RUST_WIN_LIBS}
 )
 
 # 配置读取冒烟测试
@@ -262,7 +265,7 @@ target_link_directories(test_config_reader PRIVATE ${ENGINE_LIB_DIR})
 target_link_libraries(test_config_reader PRIVATE
     taishen_engine
     d2d1 dwrite
-    advapi32 ole32 user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv
+    advapi32 ole32 user32 gdi32 comctl32 ${TAISHEN_RUST_WIN_LIBS}
 )
 
 set(SETTINGS_UI_SOURCES
@@ -279,7 +282,7 @@ target_include_directories(test_banner_window PRIVATE ${ENGINE_INCLUDE_DIR})
 target_link_directories(test_banner_window PRIVATE ${ENGINE_LIB_DIR})
 target_link_libraries(test_banner_window PRIVATE
     taishen_engine
-    advapi32 ole32 user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32 comdlg32 d2d1 dwrite crypt32 avrt
+    advapi32 ole32 user32 gdi32 comctl32 ${TAISHEN_RUST_WIN_LIBS} shell32 comdlg32 d2d1 dwrite crypt32 avrt
 )
 
 # 设置窗体预览（独立 exe：弹窗验证 UI，不依赖 TSF 注册；V0.3.4 自绘窗体）
@@ -289,7 +292,7 @@ target_link_directories(test_settings_dialog PRIVATE ${ENGINE_LIB_DIR})
 target_link_libraries(test_settings_dialog PRIVATE
     taishen_engine
     d2d1 dwrite
-    advapi32 ole32 user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32 comdlg32 crypt32 avrt
+    advapi32 ole32 user32 gdi32 comctl32 ${TAISHEN_RUST_WIN_LIBS} shell32 comdlg32 crypt32 avrt
 )
 
 # 设置页模糊音 3×3 网格布局无头回归测试
@@ -299,7 +302,7 @@ target_link_directories(test_settings_fuzzy_layout PRIVATE ${ENGINE_LIB_DIR})
 target_link_libraries(test_settings_fuzzy_layout PRIVATE
     taishen_engine
     d2d1 dwrite
-    advapi32 ole32 user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32 comdlg32 crypt32 avrt
+    advapi32 ole32 user32 gdi32 comctl32 ${TAISHEN_RUST_WIN_LIBS} shell32 comdlg32 crypt32 avrt
 )
 
 # IMM32 兼容层加载冒烟测试（0.6.x：导出符号 + 输入链验证，虚拟 HIMC）
@@ -314,7 +317,7 @@ target_include_directories(test_voice PRIVATE ${ENGINE_INCLUDE_DIR} ${CMAKE_CURR
 target_link_directories(test_voice PRIVATE ${ENGINE_LIB_DIR})
 target_link_libraries(test_voice PRIVATE
     taishen_engine
-    advapi32 ole32 oleaut32 user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv d2d1 dwrite shell32 avrt
+    advapi32 ole32 oleaut32 user32 gdi32 comctl32 ${TAISHEN_RUST_WIN_LIBS} d2d1 dwrite shell32 avrt
 )
 
 # 窗体系统底座冒烟测试（0.3.0：主题/布局/命中/窗口生命周期/渲染）
@@ -375,7 +378,7 @@ target_link_libraries(test_ui_controls PRIVATE
         taishen_engine
         d2d1 dwrite dwmapi
         advapi32 shell32 crypt32 ole32 oleaut32 uuid user32 gdi32 comctl32 comdlg32 avrt
-        ws2_32 ntdll bcrypt userenv
+        ${TAISHEN_RUST_WIN_LIBS}
     )
     set_target_properties(taishen_server PROPERTIES
         LINK_DEPENDS "${ENGINE_LIB_FILE}"
@@ -401,7 +404,7 @@ target_link_libraries(test_ui_controls PRIVATE
     target_link_libraries(test_q22_usability PRIVATE
         taishen_engine
         d2d1 dwrite
-        advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32
+        advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ${TAISHEN_RUST_WIN_LIBS} shell32
     )
 
     # Q3.1 TSF 契约补全综合冒烟测试（Compartment / InputScope / dwFlags / Reconversion / UIA / FFI）
@@ -414,7 +417,7 @@ target_link_libraries(test_ui_controls PRIVATE
     target_link_libraries(test_q31_contracts PRIVATE
         taishen_engine
         d2d1 dwrite
-        advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32
+        advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ${TAISHEN_RUST_WIN_LIBS} shell32
     )
 
     # Q4.1 候选窗 IDWriteTextLayout LRU 缓存与布局快照冒烟测试
