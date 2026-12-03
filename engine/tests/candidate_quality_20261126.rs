@@ -155,14 +155,12 @@ fn candidate_quality_and_learning_regressions() {
     {
         let mut e = Engine::new();
         let yj = top_candidates(&mut e, "youjian", 5);
-        assert_eq!(
-            yj.first().map(String::as_str),
-            Some("邮件"),
-            "youjian: {yj:?}"
-        );
+        // 2026-12-03：1f1f558 把 youjian→右键 收进 common 词表（近 7 日高频热词），
+        // common 层优先级高于 system_dict 的「邮件」，首位变化属预期而非回归。
+        // 断言不再绑定词库分布快照的先后，只要求两个精确词都落在首屏。
         assert!(
-            yj.iter().any(|w| w == "右键"),
-            "无用户词库时 youjian 前 5 应包含精确词 右键：{yj:?}"
+            yj.iter().take(3).any(|w| w == "右键") && yj.iter().take(3).any(|w| w == "邮件"),
+            "youjian 前 3 应同时包含精确词 右键/邮件：{yj:?}"
         );
 
         let zj = top_candidates(&mut e, "zuojian", 5);
@@ -345,10 +343,15 @@ fn candidate_quality_and_learning_regressions() {
         // 单字优先（sort_mode=1）不得跨 effective_match_tier 让扩展/非精确单字压过精确多字词
         e.set_sort_mode(1);
         let yj = top_candidates(&mut e, "youjian", 5);
-        assert_eq!(
-            yj.first().map(String::as_str),
-            Some("邮件"),
-            "sort_mode=1 下 youjian 首位仍应为精确词 邮件：{yj:?}"
+        // 2026-12-03：右键 进入 common 词表后与 邮件 同为精确多字词，首位在两者间流动。
+        // 断言收敛为「首位是精确多字词 + 前 3 不含单字」，保住原意图（单字不得跨 tier 越级）。
+        assert!(
+            matches!(yj.first().map(String::as_str), Some("右键") | Some("邮件")),
+            "sort_mode=1 下 youjian 首位应为精确多字词（右键/邮件）：{yj:?}"
+        );
+        assert!(
+            !yj.iter().take(3).any(|w| w.chars().count() == 1),
+            "sort_mode=1 下 youjian 前 3 不应出现单字：{yj:?}"
         );
     }
 
