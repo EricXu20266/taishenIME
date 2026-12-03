@@ -1,18 +1,18 @@
 {
-  "version": "2026.11.26.2",
-  "built_at": "2026-11-26T19:22:12",
-  "git_commit": "944ccdd",
+  "version": "2026.12.03.1",
+  "built_at": "2026-12-03T13:28:33",
+  "git_commit": "80e335e",
   "dicts": {
     "system_dict.db": {
-      "sha256": "bc3440ca4ffebd1e618badfb73b0d0235edaba0b2f6053b440430e3a8fd7e1aa",
+      "sha256": "26110979e27d964ca335112f4954dc975d6f8ba37927023d94440aa1af6b9c58",
       "size": 34140160,
       "rows": {
-        "system_dict": 371811,
+        "system_dict": 371902,
         "system_dict_trad": 18669
       }
     },
     "domains/domains.db": {
-      "sha256": "e7956d89e9e63f18283f80f286b8e01531e47963e2883c90c9a1f3114bc2c7b0",
+      "sha256": "2d0f56702d2acbdf8c4633d9172ba488c10c145f89d4b80fb928dff7ba8c797b",
       "size": 26869760,
       "rows": {
         "domain_words": 176620,
@@ -20,10 +20,10 @@
       }
     },
     "common.db": {
-      "sha256": "c788fd273fd89569aedc6d003fdb153ab9444997c18551f2f51c86e8385ac42e",
+      "sha256": "88356d179682875b4f97268985bcde2731beed18a98a16a45b4d7ba7c4d655e2",
       "size": 73728,
       "rows": {
-        "common_words": 2619
+        "common_words": 2729
       }
     },
     "bigram.db": {
