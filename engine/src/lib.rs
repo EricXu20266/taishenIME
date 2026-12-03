@@ -4057,7 +4057,11 @@ impl Engine {
         // 本质区别：Combo 系是「把输入串硬拼成音节」（纯声母拼出来的是垃圾，
         // 如 sdfg→宋代法规），简拼系是「按声母前缀取词」（纯声母正是合法输入方式）。
         let combo_gate = crate::pinyin::is_combo_syllable_plausible(&pinyin_str);
-        let short_common_only = crate::pinyin::is_keyboard_run(&pinyin_str);
+        // 键盘连打门禁只作用于短串（与整句通道 `pinyin_str.len() <= 5` 口径一致）：
+        // 6+ 字母长简拼可能偶发相邻三键（如 zhrmghg 末尾的 ghg 被判连打），
+        // 不应因此强制要求命中常用词——否则「中华人民共和国」这类领域长词被整体过滤。
+        let short_common_only =
+            pinyin_str.len() <= 5 && crate::pinyin::is_keyboard_run(&pinyin_str);
         let short_keep = |w: &str| -> bool {
             if short_common_only && !dictionary::is_common_word(w) && !dictionary::is_user_word(w) {
                 return false;
