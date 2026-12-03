@@ -78,9 +78,9 @@ try {
     if ($Remove) {
         $removed = 0
         foreach ($storePath in @("Cert:\LocalMachine\Root", "Cert:\CurrentUser\Root")) {
-            $matches = Get-ChildItem $storePath -ErrorAction SilentlyContinue |
+            $foundCerts = Get-ChildItem $storePath -ErrorAction SilentlyContinue |
                 Where-Object { $_.Thumbprint -eq $kExpectedSha1 }
-            foreach ($m in $matches) {
+            foreach ($m in $foundCerts) {
                 Remove-Item -Path $m.PSPath -Force
                 $removed++
                 Write-Host "[OK] 已从 $storePath 移除证书 ($($m.Subject))" -ForegroundColor Green
@@ -158,6 +158,13 @@ try {
     }
 
     # ── 分支 C：源码开发树兜底路径（本地无预签证书，使用 Windows SDK 重嵌清单并自签）──
+    # 安全门：标准安装环境（%ProgramFiles% 下已有 taishen_server.exe）缺失证书时，
+    # 不进入自签/改 exe/写自启的重签流程——宁可报错让用户重装，也不做高危动作。
+    $pfServer = Join-Path $pfDir "taishen_server.exe"
+    if ((Test-Path $pfServer) -and -not (Test-Path (Join-Path $scriptParent "platform\windows\out\taishen_server.exe"))) {
+        throw "未找到 TaishenIME-Dev-Root.cer：安装目录中的证书文件可能被安全软件删除。请重新运行安装程序修复，或手动运行 tools\enable-uiaccess.ps1 -Remove 清理后重装。"
+    }
+
     $srcServer = Join-Path $scriptParent "platform\windows\out\taishen_server.exe"
     if (-not (Test-Path $srcServer)) {
         $srcServer = Join-Path $scriptParent "install\out\taishen_server.exe"

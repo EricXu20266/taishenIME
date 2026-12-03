@@ -240,7 +240,8 @@ Section "Install"
     ; 32 位老游戏进程只能加载 32 位 .ime（LOL 等）
     File /nonfatal "${SRC_IMM32_X86}"
 
-    ; 开发版自签证书（仅公钥）：由证书导入页按需写入受信任根，不自动导入
+    ; 开发版自签证书（仅公钥）：安装器只复制文件，不写入受信任根；
+    ; 需要 uiAccess 的用户在设置页或运行 tools\enable-uiaccess.ps1 主动导入
     DetailPrint "安装开发版证书..."
     File "${SRC_CERT}"
 
@@ -520,9 +521,8 @@ Section "Uninstall"
     ; === 0. 停止进程外渲染服务并移除自启项 ===
     ExecWait 'taskkill /F /IM taishen_server.exe'
     Sleep 200
-    ; 移除历史开发版自签证书（不存在时 certutil 返回非 0，忽略即可）
-    nsExec::ExecToLog 'certutil -delstore "Root" E940406690BC7898EEAE6889C5486C8AC9B053A6'
-    Pop $0
+    ; 卸载不再静默修改本机受信任根证书库（写/删 Root 都是安全软件的高危特征）。
+    ; 需要撤销证书时，由用户在设置页或运行 tools\enable-uiaccess.ps1 -Remove 主动完成。
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaishenIMEServer"
 
     ; === 1. 注销 TSF COM ===
