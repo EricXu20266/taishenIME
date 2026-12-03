@@ -65,6 +65,30 @@ bool GetCaretRectFromGuiThread(ITfContext* caretCtx, RECT* pRect)
     return true;
 }
 
+/// 取 TSF 上下文的 active view 窗口（校验缓存坐标归属用）。
+HWND GetContextViewWnd(ITfContext* ctx)
+{
+    if (ctx == nullptr) {
+        return nullptr;
+    }
+    HWND wnd = nullptr;
+    ITfContextView* view = nullptr;
+    if (SUCCEEDED(ctx->GetActiveView(&view)) && view != nullptr) {
+        view->GetWnd(&wnd);
+        view->Release();
+    }
+    return wnd;
+}
+
+/// 两个窗口是否同一宿主（相等或父子关系）。
+bool IsSameHostWindow(HWND a, HWND b)
+{
+    if (a == nullptr || b == nullptr) {
+        return a == b;
+    }
+    return a == b || IsChild(a, b) || IsChild(b, a);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -511,6 +535,7 @@ void CTextService::OnCaretRectResolved(uint64_t seq, const RECT& rect)
     m_hasLastCaretRect = true;
     m_lastCaretIsFallback = false;
     m_lastResolvedCaretSeq = seq;
+    m_lastCaretHostHwnd = GetContextViewWnd(m_pFocusContext);
 
     if (m_hasPendingShow && m_pendingShowCaretSeq == seq) {
         m_hasPendingShow = false;
@@ -546,6 +571,7 @@ void CTextService::OnCaretRectFailed(uint64_t seq)
         m_lastCaretRect = caretRect;
         m_hasLastCaretRect = true;
         m_lastCaretIsFallback = false;
+        m_lastCaretHostHwnd = GetContextViewWnd(m_pFocusContext);
     } else {
         POINT pt = {};
         GetCursorPos(&pt);
@@ -683,6 +709,20 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
             gotCaret = true;
             m_lastCaretIsFallback = false;
             m_hasPendingShow = false;
+            m_lastCaretHostHwnd = GetContextViewWnd(caretCtx);
+        }
+    }
+    // P1-3 第三分支：缓存坐标必须属于当前上下文窗口。
+    // OnSetFocus 可能晚于首个按键到达，此时 m_hasLastCaretRect 仍是上一个窗口的坐标；
+    // 直接采用会让首帧 SendShow 落在旧位置（A 点闪一帧），随后 SendMove 才修正到正确位置。
+    if (!gotCaret && m_hasLastCaretRect) {
+        const HWND currentHost = GetContextViewWnd(caretCtx);
+        if (currentHost != nullptr && m_lastCaretHostHwnd != nullptr &&
+            !IsSameHostWindow(m_lastCaretHostHwnd, currentHost)) {
+            m_hasLastCaretRect = false;
+            m_lastCaretIsFallback = false;
+            taishen::DebugLog(
+                "UpdateCandidateWindow: drop stale caret cache from another window");
         }
     }
     // P1-3：切窗首键（无有效缓存光标）且宿主异步返回光标坐标时，
@@ -703,6 +743,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
         m_lastCaretRect = caretRect;
         m_hasLastCaretRect = true;
         m_lastCaretIsFallback = false;
+        m_lastCaretHostHwnd = GetContextViewWnd(caretCtx);
         gotCaret = true;
     }
     if (!gotCaret && m_hasLastCaretRect) {

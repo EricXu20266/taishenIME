@@ -274,6 +274,8 @@ private:
     RECT m_lastCaretRect = {0, 0, 0, 0};
     bool m_hasLastCaretRect = false;
     bool m_lastCaretIsFallback = false;
+    /// 缓存坐标所属的宿主窗口（用于切窗后作废旧窗口坐标，防止首帧闪在旧位置）
+    HWND m_lastCaretHostHwnd = nullptr;
     bool m_hasPendingShow = false;
     uint64_t m_pendingShowCaretSeq = 0;
     taishen::ipc::RenderCommand m_pendingShowCmd;
