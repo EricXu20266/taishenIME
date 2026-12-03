@@ -74,6 +74,9 @@ endif()
 
 # ─── 版本资源（签名服务要求 ProductName / ProductVersion 存在且每次构建一致）───
 # 版本号唯一来源：engine/Cargo.toml 的 version 字段（package.ps1 用同一来源）
+# 声明配置依赖：Cargo.toml 的版本变更需触发 cmake 重新配置，否则版本资源停在旧值
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_SOURCE_DIR}/../../engine/Cargo.toml")
 file(STRINGS "${CMAKE_SOURCE_DIR}/../../engine/Cargo.toml" TAISHEN_VER_LINE
      REGEX "^version[ \t]*=")
 if(TAISHEN_VER_LINE MATCHES "\"([0-9]+)\\.([0-9]+)\\.([0-9]+)\"")
