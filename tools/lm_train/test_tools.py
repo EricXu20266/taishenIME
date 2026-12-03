@@ -1562,5 +1562,165 @@ class TestPhase2DiscAndKD(unittest.TestCase):
             self.assertTrue(ver["ok"])
 
 
+class TestP1BNgramAndTechClean(unittest.TestCase):
+    def test_stratified_pruning_target_share_weak4_and_cache_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "dict.db"
+            con = sqlite3.connect(str(db_path))
+            con.execute("CREATE TABLE system_dict (word TEXT, frequency INT)")
+            words = [
+                ("的", 5000), ("今天", 3500), ("天气", 2800), ("今天天气", 401),
+                ("不错", 2000), ("线程", 1900), ("安全", 2500), ("数据库", 2200),
+                ("索引", 2000), ("内存", 2200), ("映射", 2000),
+            ]
+            hub_children = [chr(0x5300 + i) for i in range(60)]
+            for w in hub_children:
+                words.append((w, 50))
+            con.executemany("INSERT INTO system_dict VALUES (?, ?)", words)
+            con.commit()
+            con.close()
+
+            chat = root / "lccc.txt"
+            tech = root / "tech_industry.txt"
+            chat_lines = ["今天天气不错。\n" * 20]
+            for w in hub_children:
+                chat_lines.append(f"的{w}\n" * 10)
+            chat.write_text("".join(chat_lines), encoding="utf-8")
+            tech.write_text("线程安全。数据库索引。内存映射。\n" * 5, encoding="utf-8")
+
+            cache_dir = root / "cache"
+            out_a = root / "out_a"
+            out_b = root / "out_b"
+
+            # max_edges=25 forces truncation; stratified_keep=2 must protect 线程->安全 / 数据库->索引 / 今天->天气
+            t_a = build_ngram.build_ngram_artifacts(
+                dict_db=db_path,
+                corpus_inputs=[chat, tech],
+                out_dir=out_a,
+                min_bigram=2,
+                max_edges=25,
+                stratified_keep=2,
+                max_bos_edges=5,
+                split_weak_compositional=True,
+                target_shares={"tech_industry.txt": 0.20},
+                use_decontam=False,
+                cache_dir=cache_dir,
+            )
+            # Second run hits cache and must match byte-for-byte
+            t_b = build_ngram.build_ngram_artifacts(
+                dict_db=db_path,
+                corpus_inputs=[chat, tech],
+                out_dir=out_b,
+                min_bigram=2,
+                max_edges=25,
+                stratified_keep=2,
+                max_bos_edges=5,
+                split_weak_compositional=True,
+                target_shares={"tech_industry.txt": 0.20},
+                use_decontam=False,
+                cache_dir=cache_dir,
+            )
+            self.assertEqual((out_a / "seg_a.bin").read_bytes(), (out_b / "seg_a.bin").read_bytes())
+            self.assertEqual((out_a / "seg_b.bin").read_bytes(), (out_b / "seg_b.bin").read_bytes())
+            self.assertEqual(t_a["edge_count"], 25)
+
+            # Verify target share ~20% for tech_industry.txt
+            shares = {fm["name"]: fm["effective_share"] for fm in t_a["corpus_files"]}
+            self.assertAlmostEqual(shares["tech_industry.txt"], 0.20, places=3)
+
+            # Verify report probes confirm 今天->天气 & 线程->安全 & 数据库->索引 survived
+            rep = (out_a / "report.md").read_text(encoding="utf-8")
+            self.assertIn("| 今天 | 天气 | FOUND", rep)
+            self.assertIn("| 线程 | 安全 | FOUND", rep)
+            self.assertIn("| 数据库 | 索引 | FOUND", rep)
+
+    def test_clean_industry_tech_and_c4_office(self) -> None:
+        import gzip
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tech_gz = root / "industry_prog.jsonl.gz"
+            c4_gz = root / "c4-zh.tfrecord-00034-of-01024.json.gz"
+            eval_tsv = root / "eval.tsv"
+            eval_tsv.write_text("E1\ttech_dev\tp\t请先在本地环境复现这个问题\n", encoding="utf-8")
+
+            with gzip.open(tech_gz, "wt", encoding="utf-8") as f:
+                # Good tech doc (with one contaminated sentence that must be dropped)
+                f.write(json.dumps({
+                    "lang": "zh", "lang_score": 0.98, "alnum_ratio": 0.85, "perplexity": 800.0,
+                    "text": "请先在本地环境复现这个问题。\n数据库索引可以显著降低高并发写入时的查询延迟，建议在压测前补充完整的单测与日志监控，保证异常堆栈能够完整落盘便于排查。",
+                }, ensure_ascii=False) + "\n")
+                # Bad code-dump doc (low Hanzi ratio / code syntax)
+                f.write(json.dumps({
+                    "lang": "zh", "lang_score": 0.99, "alnum_ratio": 0.85, "perplexity": 900.0,
+                    "text": "int main() { return 0; } public class Foo { void bar() {} }",
+                }, ensure_ascii=False) + "\n")
+
+            with gzip.open(c4_gz, "wt", encoding="utf-8") as f:
+                # Good office doc (>=64 chars, >=8% FREQ20)
+                f.write(json.dumps({
+                    "url": "https://example.org/post/1",
+                    "text": "标题行\n本周例会同步了项目排期与需求评审结论，同事们反馈的竞品分析报告已经发到邮箱，我们大家在会上和主管一起确认了审批流程与预算安排，确保下个月的交付工作顺利上线并按时完成。",
+                }, ensure_ascii=False) + "\n")
+                # Politics-excluded doc
+                f.write(json.dumps({
+                    "url": "https://example.org/post/2",
+                    "text": "标题行\n市委书记在会议室强调项目与团队管理要求，确保各项方案顺利落实完成。",
+                }, ensure_ascii=False) + "\n")
+
+            out_dir = root / "clean"
+            man = clean_corpus.run_clean(
+                out_dir=out_dir,
+                industry_tech_inputs=[tech_gz],
+                c4_office_inputs=[c4_gz],
+                blacklist_sources=[eval_tsv],
+                use_decontam=True,
+                bloom_bytes=8192,
+            )
+            tech_txt = (out_dir / "tech_industry.txt").read_text(encoding="utf-8")
+            office_txt = (out_dir / "office_c4.txt").read_text(encoding="utf-8")
+            self.assertIn("数据库索引", tech_txt)
+            self.assertNotIn("复现这个问题", tech_txt)
+            self.assertNotIn("int main", tech_txt)
+            self.assertIn("竞品分析报告", office_txt)
+            self.assertNotIn("市委书记", office_txt)
+            lics = {d["domain"]: (d["license"], d["share_alike"]) for d in man["domains"]}
+            self.assertEqual(lics["tech_industry"], ("Apache-2.0", False))
+            self.assertEqual(lics["office_c4"], ("ODC-BY", False))
+
+    def test_p3_debiased_quotas_tech_classification_and_bias_flips(self) -> None:
+        shares = build_disc_dataset.SUBBUCKET_SHARES["homophone_pronoun"]
+        self.assertGreaterEqual(shares["pron_ta_m"], 0.35)
+        self.assertLessEqual(shares["pron_ta_f"], 0.25)
+        self.assertGreater(shares["pron_ta_m"], shares["pron_ta_f"])
+
+        self.assertEqual(
+            build_disc_dataset.classify_sentence_bucket("服务超时以后自动触发重试", "tech_industry"),
+            "tech_dev:tech_homophone",
+        )
+        self.assertEqual(
+            build_disc_dataset.classify_sentence_bucket("工作交接清单写得越细越好", "office_c4"),
+            "homophone_de:de_comp",
+        )
+        self.assertEqual(
+            build_disc_dataset.classify_sentence_bucket("这份竞品分析报告已经发到邮箱", "office_c4"),
+            "work_office:office",
+        )
+
+        # Verify bias_flips tracks pure single-char 他->她 and 的->得 flips
+        cases = [
+            {"case_id": "B1", "category": "daily_chat", "pinyin": "p1", "expected": "他明天去上班", "cands": [{"text": "他明天去上班"}, {"text": "她明天去上班"}]},
+            {"case_id": "B2", "category": "homophone_de", "pinyin": "p2", "expected": "今天的好消息", "cands": [{"text": "今天的好消息"}, {"text": "今天的得消息"}]},
+        ]
+        summary = rerank_eval._summarize_picks(
+            cases=cases,
+            base_texts=["他明天去上班", "今天的好消息"],
+            picked_texts=["她明天去上班", "今天得好消息"],
+        )
+        self.assertEqual(summary["bias_flips"]["he_to_she"], 1)
+        self.assertEqual(summary["bias_flips"]["de_to_dei"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,7 @@ SCRIPT_FILES = (
     "run_eval.py",
     "run_g2r_gpu.sh",
     "run_p2_gpu.sh",
+    "run_p3_gpu.sh",
     "score_t0.py",
     "score_teacher_local.py",
     "test_tools.py",

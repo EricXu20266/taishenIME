@@ -39,34 +39,56 @@ import pinyin_align
 from vocab import CharVocab
 
 
-# 二期默认桶配比（总和 1.0，针对 dev-2000 池内误差解剖优化）
+# P3 去偏与领域增强默认桶配比（总和 1.0，修复 P2 她>他 过采样偏差并补齐 tech_dev/work_office）
 DEFAULT_BUCKET_WEIGHTS: dict[str, float] = {
-    "general_chat": 0.28,
-    "general_web": 0.24,
-    "homophone_de": 0.14,
-    "homophone_pronoun": 0.10,
-    "homophone_zai": 0.08,
-    "homophone_misc": 0.08,
-    "abbrev_mixed": 0.08,
+    "general_chat": 0.22,
+    "general_web": 0.16,
+    "tech_dev": 0.16,
+    "work_office": 0.08,
+    "homophone_de": 0.12,
+    "homophone_pronoun": 0.08,
+    "homophone_zai": 0.06,
+    "homophone_misc": 0.06,
+    "abbrev_mixed": 0.06,
 }
 
-# 细分子桶配额（解决高频字压制低频同音字问题，如 的>>得/地、他>>她/它、在>>再）
+# 细分子桶配额：
+# - homophone_pronoun 去偏：他 0.38 / 她 0.22 / 它 0.20（修复 P2 她=0.35 vs 他=0.15 导致的 他→她 过纠）
+# - homophone_de 平衡：提高 de_plain 占比至 0.36 防止常规 的→得 过纠，同时保留补语/状语强化
+# - tech_dev 聚焦技术高频同音易混词对（超时/重试/用例/瓶颈/线程/索引/编译/运维等）
 SUBBUCKET_SHARES: dict[str, dict[str, float]] = {
-    "homophone_de": {"de_plain": 0.30, "de_comp": 0.35, "de_adv": 0.35},
+    "homophone_de": {"de_plain": 0.36, "de_comp": 0.32, "de_adv": 0.32},
     "homophone_pronoun": {
-        "pron_ta_f": 0.35,   # 她
-        "pron_ta_it": 0.25,  # 它
-        "pron_ta_m": 0.15,   # 他
-        "pron_na_q": 0.15,   # 哪
+        "pron_ta_m": 0.38,   # 他（防中性语境被误翻为 她）
+        "pron_ta_f": 0.22,   # 她
+        "pron_ta_it": 0.20,  # 它
+        "pron_na_q": 0.10,   # 哪
         "pron_na_d": 0.10,   # 那
     },
-    "homophone_zai": {"zai_again": 0.60, "zai_at": 0.40},
+    "homophone_zai": {"zai_again": 0.55, "zai_at": 0.45},
+    "tech_dev": {"tech_homophone": 0.55, "tech_general": 0.45},
 }
 
-# 额外高质量单字/词同音混淆正则（对齐 dev-2000 Top 混淆对）
+# 额外高质量单字/词同音混淆正则（对齐 dev-2000 与 P1-B 技术/办公 Top 混淆对）
+EXTRA_DE_COMP_RE = re.compile(
+    r"(?:写|跑|修|美|下|做|说|唱|画|飞|长|学|干|拍|打|玩|吃|睡|听|看|管|控|算|测|编|装|切|走|跳|笑|哭)得"
+    r"(?:很|真|太|越|既|又|像|快|慢|好|坏|高|低|远|近|清|稳|细|准|多|少|连|更|非常|特别|十分|相当|气喘)"
+)
+TECH_HOMOPHONE_RE = re.compile(
+    r"超时|重试|用例|瓶颈|接口|编译|线程|并发|索引|复用|复现|只读|剪枝|校验|带宽|调试|运维|集成|"
+    r"单测|压测|长尾|句柄|转储|堆栈|回退|回滚|幂等|熔断|限流|鉴权|解耦|空指针|向量数据库|"
+    r"内存映射|堆分配|热更新|热重载|微服务|容器化|分布式|中间件|序列化|反序列化|闭包|协程|泛型|轮询|落盘"
+)
+OFFICE_HOMOPHONE_RE = re.compile(
+    r"竞品|餐补|房补|交期|排期|工单|复盘|周报|月报|报销|审批|预算|绩效|考勤|加班|截稿|校对|"
+    r"交接|评审|交付|合同|发票|报价|痛点|赋能|车企|房企|飞书|钉钉|企微"
+)
 PRONOUN_TA_F_RE = re.compile(r"她(?:的|们|说|在|也|就|很|还|要|会|去|来|看|想|给|把|被|都|没|不|真|太|好|像|是|有|能|正|刚|已经|自己|其实|今天|昨天|明天)")
 PRONOUN_TA_IT_RE = re.compile(r"它(?:的|们|在|也|就|很|还|要|会|能|是|有|被|把|让|对|与|和|比|像|可以|已经|主要|其实|自身|本身)")
-PRONOUN_TA_M_RE = re.compile(r"他(?:的|们|说|在|也|就|很|还|要|会|去|来|看|想|给|把|被|都|没|不|真|太|好|像|是|有|能|正|刚|已经|自己)")
+PRONOUN_TA_M_RE = re.compile(
+    r"他(?:的|们|说|在|也|就|很|还|要|会|去|来|看|想|给|把|被|都|没|不|真|太|好|像|是|有|能|正|刚|已经|自己|其实|现在|今天|明天|昨天|后来|之前)|"
+    r"(?:给|向|对|让|替|帮|问|等|找|回|跟|和|同)他(?:说|发|讲|聊|谈|打|看|买|带|送|留|加|回)?"
+)
 PRONOUN_NA_Q_RE = re.compile(r"哪(?:里|儿|个|些|怕|种|天|年|位|边|一|家|款|次|样|能|有|会|来)")
 PRONOUN_NA_D_RE = re.compile(r"那(?:么|样|里|儿|个|些|种|天|年|位|边|时|时候|就|我|你|他|她|我们)")
 
@@ -159,12 +181,14 @@ def extract_clean_sentences(line: str, valid_chars: frozenset[str]) -> list[str]
 
 
 def classify_sentence_bucket(sent: str, source: str) -> str:
-    """将单句归类到最高优先级的二期目标桶（返回 `bucket:subbucket`）。"""
+    """将单句归类到最高优先级的 P3 目标桶（返回 `bucket:subbucket`）。"""
     # 1. 的/得/地 专项（优先稀有补语「得」与状语「地」）
     if "地" in sent and not build_eval_sets.HOMOPHONE_DE_DI_EXCLUDE_RE.search(sent):
         if build_eval_sets.HOMOPHONE_DE_ADVERBIAL_RE.search(sent):
             return "homophone_de:de_adv"
-    if "得" in sent and build_eval_sets.HOMOPHONE_DE_COMPLEMENT_RE.search(sent):
+    if "得" in sent and (
+        build_eval_sets.HOMOPHONE_DE_COMPLEMENT_RE.search(sent) or EXTRA_DE_COMP_RE.search(sent)
+    ):
         return "homophone_de:de_comp"
 
     # 2. 在/再 专项（优先稀有「再」）
@@ -173,7 +197,7 @@ def classify_sentence_bucket(sent: str, source: str) -> str:
     if "在" in sent and build_eval_sets.HOMOPHONE_ZAI_AT_RE.search(sent):
         return "homophone_zai:zai_at"
 
-    # 3. 代词/指代高频混淆（她/它/他/哪/那）
+    # 3. 代词/指代高频混淆（他/她/它/哪/那；去偏配额由 SUBBUCKET_SHARES 严格控制）
     if "她" in sent and PRONOUN_TA_F_RE.search(sent):
         return "homophone_pronoun:pron_ta_f"
     if "它" in sent and PRONOUN_TA_IT_RE.search(sent):
@@ -185,15 +209,30 @@ def classify_sentence_bucket(sent: str, source: str) -> str:
     if "他" in sent and PRONOUN_TA_M_RE.search(sent):
         return "homophone_pronoun:pron_ta_m"
 
-    # 4. 其他高频同音词对
+    # 4. 技术/研发与高频办公同音词对专项（优先于泛化 homophone_misc，避免被「已经/时间」分流）
+    if TECH_HOMOPHONE_RE.search(sent):
+        return "tech_dev:tech_homophone"
+    if source == "tech_industry" or build_eval_sets.TECH_DEV_RE.search(sent):
+        return "tech_dev:tech_general"
+    if OFFICE_HOMOPHONE_RE.search(sent) and not build_eval_sets.WORK_OFFICE_EXCLUDE_RE.search(sent):
+        return "work_office:office"
+
+    # 5. 其他高频同音词对
     if build_eval_sets.HOMOPHONE_MISC_RE.search(sent) or EXTRA_MISC_HOMOPHONE_RE.search(sent):
         return "homophone_misc:misc"
 
-    # 5. 普通「的」句归入 de_plain
+    # 6. 常规办公/职场专项
+    if (
+        (source == "office_c4" or build_eval_sets.WORK_OFFICE_RE.search(sent))
+        and not build_eval_sets.WORK_OFFICE_EXCLUDE_RE.search(sent)
+    ):
+        return "work_office:office"
+
+    # 7. 普通「的」句归入 de_plain
     if "的" in sent and build_eval_sets.HOMOPHONE_DE_PLAIN_RE.search(sent):
         return "homophone_de:de_plain"
 
-    # 6. 通用口语 / 通用网页
+    # 8. 通用口语 / 通用网页
     if source == "lccc":
         return "general_chat:lccc"
     return "general_web:c4"
@@ -224,6 +263,8 @@ def compute_subbucket_quotas(total_target: int, weights: dict[str, float] | None
             quotas["general_chat:lccc"] = b_target
         elif bucket == "general_web":
             quotas["general_web:c4"] = b_target
+        elif bucket == "work_office":
+            quotas["work_office:office"] = b_target
         elif bucket == "homophone_misc":
             quotas["homophone_misc:misc"] = b_target
         elif bucket == "abbrev_mixed":
@@ -303,12 +344,18 @@ def mine_corpus_candidates(
                     key = classify_sentence_bucket(s, src_name)
                     if key not in caps:
                         key = "general_chat:lccc" if src_name == "lccc" else "general_web:c4"
-                    # 将约 8% 长度 >= 5 的通用/全拼句独立分流到 abbrev_mixed 池，避免句文本重复
+                    # 将约 8% 长度 >= 5 的通用/技术/办公全拼句独立分流到 abbrev_mixed 池，避免句文本重复
                     if (
                         abbrev_cap > 0
                         and len(s) >= 5
-                        and key in ("general_chat:lccc", "general_web:c4", "homophone_de:de_plain")
-                        and rng.random() < 0.09
+                        and key in (
+                            "general_chat:lccc",
+                            "general_web:c4",
+                            "homophone_de:de_plain",
+                            "tech_dev:tech_general",
+                            "work_office:office",
+                        )
+                        and rng.random() < 0.08
                     ):
                         target_key = "abbrev_mixed:mixed"
                     else:
@@ -347,12 +394,14 @@ def build_dataset(
     exam_tsv: Path | None,
     out_tsv: Path,
     manifest_path: Path | None = None,
+    tech_path: Path | None = None,
+    office_path: Path | None = None,
     target: int = 360000,
     workers: int = 0,
     max_lines_per_source: int = 0,
     seed: int = 20261201,
 ) -> dict[str, Any]:
-    """端到端挖掘、四重去污染、并行注音并写出二期训练 TSV。"""
+    """端到端挖掘、四重去污染、并行注音并写出 P3 去偏判别训练 TSV。"""
     t0 = time.perf_counter()
 
     # Fail-closed 校验全部去污染评测集存在
@@ -366,9 +415,15 @@ def build_dataset(
     valid_chars = frozenset(ch for ch, idx in vocab.char_to_id.items() if idx >= 4)
     decontam = decontaminate.Decontaminator.from_eval_files(eval_tsvs=eval_tsvs, exam_tsv=exam_tsv)
 
+    sources: list[tuple[str, Path]] = [("lccc", lccc_path), ("c4", c4_path)]
+    if tech_path is not None:
+        sources.append(("tech_industry", tech_path))
+    if office_path is not None:
+        sources.append(("office_c4", office_path))
+
     sub_quotas = compute_subbucket_quotas(target)
     pools, mine_stats = mine_corpus_candidates(
-        sources=[("lccc", lccc_path), ("c4", c4_path)],
+        sources=sources,
         valid_chars=valid_chars,
         decontam=decontam,
         sub_quotas=sub_quotas,
@@ -435,7 +490,14 @@ def build_dataset(
     shortfall = target - len(selected)
     if shortfall > 0:
         overflow: list[tuple[str, str, str, str]] = []
-        for key in ("general_chat:lccc", "general_web:c4", "homophone_misc:misc", "homophone_de:de_plain"):
+        for key in (
+            "general_chat:lccc",
+            "general_web:c4",
+            "tech_dev:tech_general",
+            "work_office:office",
+            "homophone_misc:misc",
+            "homophone_de:de_plain",
+        ):
             sub_name = key.split(":", 1)[1]
             for bucket, py, sent in aligned_by_sub.get(key, []):
                 if (py, sent) not in seen_pairs:
@@ -499,6 +561,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="二期 §5.4/§5.5 判别式微调训练句挖掘与四重去污染脚本")
     parser.add_argument("--lccc", type=Path, default=root / "tmp/lm_corpus_clean/lccc.txt")
     parser.add_argument("--c4", type=Path, default=root / "tmp/lm_corpus_clean/c4.txt")
+    parser.add_argument("--tech-corpus", type=Path, default=None, help="可选 Apache-2.0 技术语料（如 tech_industry.txt）")
+    parser.add_argument("--office-corpus", type=Path, default=None, help="可选 ODC-BY 办公/技术散文语料（如 office_c4.txt）")
     parser.add_argument("--vocab", type=Path, default=root / "tmp/lm_runs/g2r/data/vocab.json")
     parser.add_argument("--dict-db", type=Path, default=root / "resources/system_dict.db")
     parser.add_argument(
@@ -529,6 +593,8 @@ def main() -> int:
     rep = build_dataset(
         lccc_path=args.lccc,
         c4_path=args.c4,
+        tech_path=args.tech_corpus,
+        office_path=args.office_corpus,
         vocab_path=args.vocab,
         dict_db_path=args.dict_db,
         eval_tsvs=eval_tsvs,

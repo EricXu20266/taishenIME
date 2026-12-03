@@ -65,7 +65,7 @@ pub struct Tuning {
     pub neural_rerank_top_n: usize,
     /// 开启字级神经 LM 重排时的内部束宽（v3，默认 12，范围 4..=64；`TS_BEAM_WIDTH` 环境变量仍优先）。
     pub neural_beam_width: usize,
-    /// 经神经 LM 重排后的整句严格模式每字分下限（v3，默认 -13.2，范围 -60.0..=0.0）。
+    /// 经神经 LM 重排后的整句严格模式每字分下限（v3，默认 -12.2，范围 -60.0..=0.0）。
     /// 未经神经 LM 打分的 2 音节整句与熔断回退整句仍使用 `sentence_lm_floor`（-6.5），避免两套量纲混用。
     pub neural_sentence_lm_floor: f64,
 }
@@ -99,7 +99,7 @@ impl Default for Tuning {
             neural_lm_weight: 1.2,
             neural_rerank_top_n: 16,
             neural_beam_width: 12,
-            neural_sentence_lm_floor: -13.2,
+            neural_sentence_lm_floor: -12.2,
         }
     }
 }
@@ -304,7 +304,7 @@ const FIELDS: &[FieldSpec] = &[
         min_schema: 3,
         min: -60.0,
         max: 0.0,
-        default: -13.2,
+        default: -12.2,
     },
 ];
 
@@ -582,7 +582,7 @@ mod tests {
         assert!((def.neural_lm_weight - 1.2).abs() < 1e-12);
         assert_eq!(def.neural_rerank_top_n, 16);
         assert_eq!(def.neural_beam_width, 12);
-        assert_eq!(def.neural_sentence_lm_floor, -13.2);
+        assert_eq!(def.neural_sentence_lm_floor, -12.2);
 
         // schema_version=3 正常解析（含 0.0 一键回退关闭）且无告警
         let (t3, w3) = Tuning::parse(

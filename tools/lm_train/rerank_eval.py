@@ -277,6 +277,14 @@ def _summarize_picks(
     )
     improved_examples: list[dict[str, Any]] = []
     regressed_examples: list[dict[str, Any]] = []
+    # 反过纠偏差探针（纯单字替换统计：他->她 / 她->他 / 的->得 / 得->的 / 地->的）
+    bias_flips: dict[str, int] = {
+        "he_to_she": 0,
+        "she_to_he": 0,
+        "de_to_dei": 0,
+        "dei_to_de": 0,
+        "di_to_de": 0,
+    }
 
     for idx in indices:
         case = cases[idx]
@@ -287,6 +295,20 @@ def _summarize_picks(
         in_pool = any(c["text"] == exp for c in case["cands"])
         b_ok = b_txt == exp
         p_ok = p_txt == exp
+        if not p_ok and len(exp) == len(p_txt):
+            diffs = [(a, b) for a, b in zip(exp, p_txt) if a != b]
+            if len(diffs) == 1:
+                pair = diffs[0]
+                if pair == ("他", "她"):
+                    bias_flips["he_to_she"] += 1
+                elif pair == ("她", "他"):
+                    bias_flips["she_to_he"] += 1
+                elif pair == ("的", "得"):
+                    bias_flips["de_to_dei"] += 1
+                elif pair == ("得", "的"):
+                    bias_flips["dei_to_de"] += 1
+                elif pair == ("地", "的"):
+                    bias_flips["di_to_de"] += 1
         e_b = char_edit_distance(b_txt, exp)
         e_p = char_edit_distance(p_txt, exp)
         rl = len(exp)
@@ -373,6 +395,7 @@ def _summarize_picks(
         "both_miss": both_miss,
         "net": improved - regressed,
         "mcnemar": eval_diff.mcnemar_test(improved, regressed),
+        "bias_flips": bias_flips,
         "groups": groups_out,
         "improved_examples": improved_examples,
         "regressed_examples": regressed_examples,
@@ -478,6 +501,7 @@ def evaluate_rerank(
                 "net": summary["net"],
                 "p_exact": summary["mcnemar"]["p_exact"],
                 "pool_recovery_pct": summary["pool_ceiling_recovery_pct"],
+                "bias_flips": summary["bias_flips"],
             }
         )
 

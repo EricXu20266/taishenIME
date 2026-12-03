@@ -382,6 +382,7 @@ def _find_fixed_w_result(eval_res: dict[str, Any], target_w: float) -> dict[str,
         "improved": int(row["improved"]),
         "regressed": int(row["regressed"]),
         "pool_recovery_pct": float(row.get("pool_recovery_pct", 0.0)),
+        "bias_flips": dict(row.get("bias_flips") or {}),
     }
 
 
@@ -600,12 +601,21 @@ def run_disc_training(args: argparse.Namespace) -> dict[str, Any]:
                 for ek, ev in eval_metrics.items():
                     if ek != primary_key:
                         efw = ev["fixed_w"]
-                        extra_eval_bits += f" | {ek}@w{efw['w']}={efw['nn_top1_pct']:.2f}%"
+                        ebf = efw.get("bias_flips") or {}
+                        extra_eval_bits += (
+                            f" | {ek}@w{efw['w']}={efw['nn_top1_pct']:.2f}%"
+                            f"(他→她={ebf.get('he_to_she', 0)})"
+                        )
+                pbf = fw.get("bias_flips") or {}
+                bias_str = (
+                    f" [他→她={pbf.get('he_to_she', 0)}/她→他={pbf.get('she_to_he', 0)}"
+                    f" 的→得={pbf.get('de_to_dei', 0)}/地→的={pbf.get('di_to_de', 0)}]"
+                )
                 print(
                     f"[EVAL {elapsed:6.1f}s] {tag:8s} step={step:5d} grp={groups_seen:7,d} | "
                     f"val_ppl={val_ppl:.2f} (x{ppl_ratio:.3f}){dom_str} | "
                     f"{primary_key}@w{fw['w']}={fw['nn_top1_pct']:.2f}% ({fw['nn_hits']}, Δinit={delta_init:+d}, "
-                    f"b={fw['improved']}/c={fw['regressed']}) | OOF={oof['nn_top1_pct']:.2f}% (best_w={pm['best_w']})"
+                    f"b={fw['improved']}/c={fw['regressed']}){bias_str} | OOF={oof['nn_top1_pct']:.2f}% (best_w={pm['best_w']})"
                     f"{extra_eval_bits}{t0_str}",
                     flush=True,
                 )

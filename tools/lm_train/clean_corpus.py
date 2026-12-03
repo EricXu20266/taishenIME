@@ -79,6 +79,25 @@ BOILERPLATE_LINE_RE = re.compile(
 )
 
 SENTENCE_END_RE = re.compile(r"[。！？]")
+TECH_OFFICE_CODE_NOISE_RE = re.compile(
+    r"#include\b|public\s+class\b|private\s+static\b|std::|console\.log|System\.out|SELECT\s+\*\s+FROM|"
+    r"CREATE\s+TABLE|function\s*\(|def\s+[a-zA-Z_]\w*\s*\(|import\s+[a-zA-Z_][\w.]+|</?(?:div|span|script|style|table|tr|td)\b",
+    re.I,
+)
+TECH_OFFICE_DOMAIN_RE = re.compile(
+    r"代码|接口|服务端|客户端|算法|模型|软件|硬件|程序|内存|缓存|磁盘|线程|进程|端口|协议|加密|部署|运维|"
+    r"调试|编译|框架|脚本|容器|集群|节点|延迟|吞吐|并发|异步|配置|日志|告警|监控|鉴权|终端|前端|后端|全栈|"
+    r"架构|模块|组件|驱动|内核|芯片|算力|显卡|浏览器|数据库|服务器|云计算|人工智能|开源|漏洞|补丁|兼容|插件|"
+    r"单测|压测|联调|幂等|熔断|限流|降级|回滚|解耦|复现|复用|转储|堆栈|指针|句柄|索引|校验|剪枝|序列化|闭包|"
+    r"微服务|中间件|分布式|负载均衡|消息队列|向量数据库|单元测试|自动化测试|版本控制|安装包|应用程序|"
+    r"会议室|开会|例会|同事|领导|老板|客户|项目|方案|合同|报销|发票|预算|绩效|考勤|加班|请假|出差|入职|离职|"
+    r"招聘|面试|培训|周报|月报|汇报|评审|排期|需求|交付|上线|售后|客服|采购|财务|法务|人事|行政|部门|团队|"
+    r"办公|工位|打印|邮件|邮箱|表格|审批|流程|进度|目标|业绩|调研|签约|沟通|对接|反馈|复盘|通知|确认|"
+    r"提交|审核|截止|职场|员工|经理|主管|总监|岗位|薪资|工资|奖金|年终奖|考核|述职|谈判|报价|订单|竞品|餐补|交期|工单"
+)
+OFFICE_POLITICS_EXCLUDE_RE = re.compile(
+    r"党委书记|自治区|省委|市委|县委|政协|人大|中央委员|纪检|公安局|检察院|法院"
+)
 WIKI_JUNK_KEYWORDS = (
     "已删除",
     "侵犯版权",
@@ -599,11 +618,369 @@ def _clean_wiki(
     }
 
 
+def _iter_clean_prose_chunks(text: str, max_chunk_chars: int = 320) -> list[str]:
+    """将技术/办公长文拆分为适合语言模型统计的自然中文段落块。"""
+    chunks: list[str] = []
+    for raw_ln in text.splitlines():
+        ln = normalize_text(raw_ln)
+        if not ln:
+            continue
+        if len(ln) <= max_chunk_chars:
+            chunks.append(ln)
+            continue
+        # 按句末标点切分超长单行，保留句子完整性
+        buf = ""
+        for part in re.split(r"(?<=[。！？；])", ln):
+            p = part.strip()
+            if not p:
+                continue
+            if len(buf) + len(p) <= max_chunk_chars:
+                buf += p
+            else:
+                if buf:
+                    chunks.append(buf)
+                buf = p
+        if buf:
+            chunks.append(buf)
+    return chunks
+
+
+def _clean_industry_tech(
+    tech_inputs: list[Path],
+    out_path: Path,
+    dec: decontaminate.Decontaminator | None,
+    dedup: BloomDedup,
+    t0: float,
+    max_chars: int = 0,
+) -> dict[str, Any]:
+    """清洗 Apache-2.0 技术/编程行业语料（如 BAAI/IndustryCorpus_programming & computer .jsonl.gz）。"""
+    files: list[Path] = []
+    for p in tech_inputs:
+        if p.is_dir():
+            files.extend(sorted(x for x in p.iterdir() if x.is_file() and x.name.endswith((".jsonl.gz", ".jsonl"))))
+        elif p.is_file():
+            files.append(p)
+        else:
+            raise FileNotFoundError(f"技术语料路径不存在: {p}")
+    if not files:
+        raise ValueError("未找到任何技术语料 .jsonl(.gz) 文件")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    source_records: list[dict[str, Any]] = []
+    stats: dict[str, int] = {
+        "docs_scanned": 0,
+        "docs_json_err": 0,
+        "docs_skipped_meta": 0,
+        "docs_skipped_trad_or_spam": 0,
+        "docs_skipped_not_prose": 0,
+        "docs_skipped_too_short_after_clean": 0,
+        "lines_removed_6gram": 0,
+        "lines_removed_exact": 0,
+        "lines_deduped": 0,
+        "lines_kept": 0,
+        "chars_kept": 0,
+    }
+
+    stop_early = False
+    with out_path.open("w", encoding="utf-8", newline="\n") as fout:
+        for fi, fp in enumerate(files, start=1):
+            if stop_early:
+                break
+            f_sha = decontaminate.sha256_file(fp)
+            f_bytes = fp.stat().st_size
+            source_records.append({"name": fp.name, "bytes": f_bytes, "sha256": f_sha})
+
+            opener = gzip.open if fp.name.endswith(".gz") else open
+            with opener(fp, "rt", encoding="utf-8", errors="replace") as fin:
+                for raw_rec in fin:
+                    if max_chars > 0 and stats["chars_kept"] >= max_chars:
+                        stop_early = True
+                        break
+                    stats["docs_scanned"] += 1
+                    try:
+                        obj = json.loads(raw_rec)
+                    except json.JSONDecodeError:
+                        stats["docs_json_err"] += 1
+                        continue
+                    if not isinstance(obj, dict):
+                        stats["docs_json_err"] += 1
+                        continue
+                    # 利用 IndustryCorpus 内置质量标签过滤低质/代码堆砌/非中文页
+                    lang = obj.get("lang")
+                    if lang is not None and str(lang).lower() != "zh":
+                        stats["docs_skipped_meta"] += 1
+                        continue
+                    if float(obj.get("lang_score", 1.0) or 1.0) < 0.75:
+                        stats["docs_skipped_meta"] += 1
+                        continue
+                    if float(obj.get("flagged_words_ratio", 0.0) or 0.0) > 0.01:
+                        stats["docs_skipped_meta"] += 1
+                        continue
+                    if float(obj.get("char_rep_ratio", 0.0) or 0.0) > 0.35:
+                        stats["docs_skipped_meta"] += 1
+                        continue
+                    if float(obj.get("word_rep_ratio", 0.0) or 0.0) > 0.35:
+                        stats["docs_skipped_meta"] += 1
+                        continue
+                    # 注意：Python/IndustryCorpus 的 alnum_ratio 将汉字计入 isalnum()，过低(<0.50)才是符号/乱码堆砌
+                    if obj.get("alnum_ratio") is not None and float(obj.get("alnum_ratio")) < 0.50:
+                        stats["docs_skipped_meta"] += 1
+                        continue
+                    if obj.get("perplexity") is not None and float(obj.get("perplexity")) > 2500.0:
+                        stats["docs_skipped_meta"] += 1
+                        continue
+
+                    text = str(obj.get("text") or obj.get("content") or "")
+                    if not text or "\ufffd" in text:
+                        stats["docs_skipped_trad_or_spam"] += 1
+                        continue
+                    sample = text[:4000]
+                    if trad_share(sample) > 0.03 or SPAM_KW_RE.search(sample) or any(kw in sample for kw in WIKI_JUNK_KEYWORDS):
+                        stats["docs_skipped_trad_or_spam"] += 1
+                        continue
+                    if freq20_share(sample) < 0.055:
+                        stats["docs_skipped_not_prose"] += 1
+                        continue
+                    if not any(len(m.group()) >= 8 for m in HANZI_RUN_RE.finditer(sample)):
+                        stats["docs_skipped_not_prose"] += 1
+                        continue
+
+                    clean_lines: list[str] = []
+                    doc_clean_chars = 0
+                    for ln in _iter_clean_prose_chunks(text):
+                        if len(ln) < 12:
+                            continue
+                        if BOILERPLATE_LINE_RE.search(ln) or TECH_OFFICE_CODE_NOISE_RE.search(ln):
+                            continue
+                        if any(kw in ln for kw in WIKI_JUNK_KEYWORDS):
+                            continue
+                        if ln.count("{") + ln.count("}") + ln.count(";") >= 4 or ln.count("|") >= 3:
+                            continue
+                        if has_pii(ln) or SPAM_KW_RE.search(ln):
+                            continue
+                        ln_dense = [c for c in ln if not c.isspace()]
+                        if not ln_dense:
+                            continue
+                        ln_ch = sum(1 for c in ln_dense if "\u4e00" <= c <= "\u9fff")
+                        if ln_ch < 10 or ln_ch < 0.50 * len(ln_dense):
+                            continue
+                        if trad_share(ln) > 0.02:
+                            continue
+                        if ln_ch >= 40 and freq20_share(ln) < 0.055:
+                            continue
+                        if dec is not None:
+                            hit = dec.is_contaminated(ln)
+                            if hit == "6gram":
+                                stats["lines_removed_6gram"] += 1
+                                continue
+                            if hit == "exact":
+                                stats["lines_removed_exact"] += 1
+                                continue
+                        if dedup.check_and_add(ln):
+                            stats["lines_deduped"] += 1
+                            continue
+                        clean_lines.append(ln)
+                        doc_clean_chars += ln_ch
+
+                    if doc_clean_chars < 30 or not clean_lines:
+                        stats["docs_skipped_too_short_after_clean"] += 1
+                        continue
+
+                    for ln in clean_lines:
+                        fout.write(ln + "\n")
+                        stats["lines_kept"] += 1
+                    stats["chars_kept"] += doc_clean_chars
+
+                    if stats["docs_scanned"] % 50_000 == 0:
+                        print(
+                            f"[{time.time() - t0:6.1f}s] [tech_industry] [{fi}/{len(files)}] "
+                            f"扫描 {stats['docs_scanned']:,} 文档 → 保留 {stats['lines_kept']:,} 行 ({stats['chars_kept']:,} 汉字)",
+                            flush=True,
+                        )
+
+            print(
+                f"[{time.time() - t0:6.1f}s] [tech_industry] 完成文件 [{fi}/{len(files)}] {fp.name}: "
+                f"累计 {stats['lines_kept']:,} 行 ({stats['chars_kept']:,} 汉字)",
+                flush=True,
+            )
+
+    out_sha = decontaminate.sha256_file(out_path)
+    out_bytes = out_path.stat().st_size
+    return {
+        "domain": "tech_industry",
+        "license": "Apache-2.0",
+        "share_alike": False,
+        "output_file": out_path.name,
+        "output_bytes": out_bytes,
+        "output_sha256": out_sha,
+        "sources": source_records,
+        "stats": stats,
+    }
+
+
+def _clean_c4_office(
+    c4_inputs: list[Path],
+    out_path: Path,
+    dec: decontaminate.Decontaminator | None,
+    dedup: BloomDedup,
+    t0: float,
+    min_domain_hits: int = 2,
+) -> dict[str, Any]:
+    """从未训练 C4-zh 分片中定向提取干净的技术/办公散文（ODC-BY）。"""
+    shards = collect_c4_shards(c4_inputs)
+    if not shards:
+        raise ValueError("未找到任何 C4-office 分片文件")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    source_records: list[dict[str, Any]] = []
+    stats: dict[str, int] = {
+        "docs_scanned": 0,
+        "docs_json_err": 0,
+        "docs_skipped_not_domain": 0,
+        "docs_skipped_bad_char_or_url": 0,
+        "docs_skipped_not_prose": 0,
+        "docs_skipped_trad": 0,
+        "docs_skipped_low_freq20": 0,
+        "docs_skipped_spam_or_title": 0,
+        "docs_skipped_punct_sparse": 0,
+        "docs_skipped_too_short_after_clean": 0,
+        "lines_removed_6gram": 0,
+        "lines_removed_exact": 0,
+        "lines_deduped": 0,
+        "lines_kept": 0,
+        "chars_kept": 0,
+    }
+
+    with out_path.open("w", encoding="utf-8", newline="\n") as fout:
+        for si, fp in enumerate(shards, start=1):
+            f_sha = decontaminate.sha256_file(fp)
+            f_bytes = fp.stat().st_size
+            source_records.append({"name": fp.name, "bytes": f_bytes, "sha256": f_sha})
+
+            with gzip.open(fp, "rt", encoding="utf-8", errors="replace") as fin:
+                for raw_rec in fin:
+                    stats["docs_scanned"] += 1
+                    try:
+                        obj = json.loads(raw_rec)
+                    except json.JSONDecodeError:
+                        stats["docs_json_err"] += 1
+                        continue
+                    if not isinstance(obj, dict):
+                        stats["docs_json_err"] += 1
+                        continue
+                    text = obj.get("text", "")
+                    url = obj.get("url", "")
+                    if not text or "\ufffd" in text or URL_HOST_BAD_RE.search(url):
+                        stats["docs_skipped_bad_char_or_url"] += 1
+                        continue
+                    if OFFICE_POLITICS_EXCLUDE_RE.search(text[:2000]):
+                        stats["docs_skipped_not_domain"] += 1
+                        continue
+                    domain_hits = len(set(TECH_OFFICE_DOMAIN_RE.findall(text[:4000])))
+                    if domain_hits < min_domain_hits:
+                        stats["docs_skipped_not_domain"] += 1
+                        continue
+                    if not _is_c4_prose_doc(text):
+                        stats["docs_skipped_not_prose"] += 1
+                        continue
+                    sample = text[:4000]
+                    if trad_share(sample) > 0.03:
+                        stats["docs_skipped_trad"] += 1
+                        continue
+                    if freq20_share(sample) < 0.08:
+                        stats["docs_skipped_low_freq20"] += 1
+                        continue
+                    if SPAM_KW_RE.search(text) or _is_c4_title_spam(text):
+                        stats["docs_skipped_spam_or_title"] += 1
+                        continue
+                    doc_hanzi = count_hanzi(text)
+                    punct_cnt = len(SENTENCE_END_RE.findall(text))
+                    if punct_cnt < 1 or punct_cnt * 400 < doc_hanzi:
+                        stats["docs_skipped_punct_sparse"] += 1
+                        continue
+
+                    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                    if len(raw_lines) > 1:
+                        first_ln = raw_lines[0]
+                        raw_lines = raw_lines[1:]
+                        if raw_lines and raw_lines[0] == first_ln:
+                            raw_lines = raw_lines[1:]
+
+                    clean_lines: list[str] = []
+                    doc_clean_chars = 0
+                    for raw_ln in raw_lines:
+                        ln = normalize_text(raw_ln)
+                        if len(ln) < 15 or "_" in ln:
+                            continue
+                        if not SENTENCE_END_RE.search(ln):
+                            continue
+                        if BOILERPLATE_LINE_RE.search(ln) or TECH_OFFICE_CODE_NOISE_RE.search(ln):
+                            continue
+                        if ln.count("|") >= 3 or ln.count(">") >= 3:
+                            continue
+                        if has_pii(ln) or SPAM_KW_RE.search(ln):
+                            continue
+                        ln_dense = [c for c in ln if not c.isspace()]
+                        if not ln_dense:
+                            continue
+                        ln_ch = sum(1 for c in ln_dense if "\u4e00" <= c <= "\u9fff")
+                        if ln_ch < 10 or ln_ch < 0.55 * len(ln_dense):
+                            continue
+                        if trad_share(ln) > 0.02:
+                            continue
+                        if ln_ch >= 40 and freq20_share(ln) < 0.06:
+                            continue
+                        if dec is not None:
+                            hit = dec.is_contaminated(ln)
+                            if hit == "6gram":
+                                stats["lines_removed_6gram"] += 1
+                                continue
+                            if hit == "exact":
+                                stats["lines_removed_exact"] += 1
+                                continue
+                        if dedup.check_and_add(ln):
+                            stats["lines_deduped"] += 1
+                            continue
+                        clean_lines.append(ln)
+                        doc_clean_chars += ln_ch
+
+                    if doc_clean_chars < 40 or not clean_lines:
+                        stats["docs_skipped_too_short_after_clean"] += 1
+                        continue
+
+                    for ln in clean_lines:
+                        fout.write(ln + "\n")
+                        stats["lines_kept"] += 1
+                    stats["chars_kept"] += doc_clean_chars
+
+            print(
+                f"[{time.time() - t0:6.1f}s] [office_c4] [{si}/{len(shards)}] {fp.name}: "
+                f"保留 {stats['lines_kept']:,} 行 ({stats['chars_kept']:,} 汉字)",
+                flush=True,
+            )
+
+    out_sha = decontaminate.sha256_file(out_path)
+    out_bytes = out_path.stat().st_size
+    return {
+        "domain": "office_c4",
+        "license": "ODC-BY",
+        "share_alike": False,
+        "output_file": out_path.name,
+        "output_bytes": out_bytes,
+        "output_sha256": out_sha,
+        "sources": source_records,
+        "stats": stats,
+    }
+
+
 def run_clean(
     out_dir: Path,
     lccc_path: Path | None = None,
     c4_inputs: list[Path] | None = None,
     wiki_inputs: list[Path] | None = None,
+    industry_tech_inputs: list[Path] | None = None,
+    c4_office_inputs: list[Path] | None = None,
+    industry_max_chars: int = 0,
     blacklist_sources: list[Path] | None = None,
     use_decontam: bool = True,
     bloom_bytes: int = 64 * 1024 * 1024,
@@ -638,9 +1015,22 @@ def run_clean(
         domains.append(_clean_c4(c4_inputs, out_dir / "c4.txt", dec, dedup, t0))
     if wiki_inputs:
         domains.append(_clean_wiki(wiki_inputs, out_dir / "wiki.txt", dec, dedup, t0))
+    if industry_tech_inputs:
+        domains.append(
+            _clean_industry_tech(
+                industry_tech_inputs,
+                out_dir / "tech_industry.txt",
+                dec,
+                dedup,
+                t0,
+                max_chars=industry_max_chars,
+            )
+        )
+    if c4_office_inputs:
+        domains.append(_clean_c4_office(c4_office_inputs, out_dir / "office_c4.txt", dec, dedup, t0))
 
     if not domains:
-        raise ValueError("必须至少指定一个语料源（--lccc / --c4 / --wiki）")
+        raise ValueError("必须至少指定一个语料源（--lccc / --c4 / --wiki / --industry-tech / --c4-office）")
 
     manifest_path = out_dir / "clean_manifest.json"
     merged_domains = domains
@@ -677,6 +1067,26 @@ def main() -> int:
     parser.add_argument("--lccc", type=Path, default=None, help="lccc_large.jsonl.gz 路径")
     parser.add_argument("--c4", nargs="*", type=Path, default=None, help="C4 分片目录或 .json.gz 文件列表")
     parser.add_argument("--wiki", nargs="*", type=Path, default=None, help="Wiki 文本目录或文件列表（物理隔离输出）")
+    parser.add_argument(
+        "--industry-tech",
+        nargs="*",
+        type=Path,
+        default=None,
+        help="Apache-2.0 技术/编程行业 .jsonl(.gz) 文件或目录列表",
+    )
+    parser.add_argument(
+        "--c4-office",
+        nargs="*",
+        type=Path,
+        default=None,
+        help="未训练 C4-zh 分片列表（定向提取技术/办公散文，ODC-BY）",
+    )
+    parser.add_argument(
+        "--industry-max-chars",
+        type=int,
+        default=0,
+        help="tech_industry 最大保留汉字数上限（0=不限）",
+    )
     parser.add_argument("--blacklist-sources", nargs="*", type=Path, default=None, help="自定义去污染黑名单 TSV")
     parser.add_argument("--no-decontam", action="store_true", help="禁用去污染（仅测试用途）")
     parser.add_argument("--bloom-mb", type=int, default=64, help="布隆去重内存 MB（默认 64）")
@@ -688,6 +1098,9 @@ def main() -> int:
         lccc_path=args.lccc,
         c4_inputs=args.c4,
         wiki_inputs=args.wiki,
+        industry_tech_inputs=args.industry_tech,
+        c4_office_inputs=args.c4_office,
+        industry_max_chars=args.industry_max_chars,
         blacklist_sources=args.blacklist_sources,
         use_decontam=not args.no_decontam,
         bloom_bytes=max(1, args.bloom_mb) * 1024 * 1024,
