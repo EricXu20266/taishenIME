@@ -1,0 +1,96 @@
+﻿泰深输入法 第三方组件与数据来源声明
+Taishen IME — Third-Party Notices
+================================
+
+本文件随安装包分发，列出泰深输入法发行版中包含的第三方代码、数据与模型来源及其许可条款。
+本程序自身代码以 MIT License 发布（见项目仓库 LICENSE）。
+
+
+一、随安装包分发的数据与模型
+--------------------------------
+
+1. 系统词库 system_dict.db / 领域词库 domains.db / 常用词库 common.db /
+   搭配表 bigram.db / 多音字误读表 polyphone_misread.txt
+   由独立词库工程 taishen-dict 构建，数据来源如下：
+
+   - jieba 中文分词词典
+     许可：MIT
+     项目：https://github.com/fxsjy/jieba
+     用途：基础词条与词频
+
+   - pypinyin 汉字拼音库
+     许可：MIT
+     项目：https://github.com/mozillazg/python-pinyin
+     用途：词条注音
+
+   - THUOCL 清华开放中文词库
+     许可：MIT
+     项目：https://github.com/thunlp/THUOCL
+     用途：11 个领域专业词条
+
+   - 中文维基百科（Chinese Wikipedia）
+     许可：CC BY-SA 4.0
+     来源：https://zh.wikipedia.org
+     许可全文：https://creativecommons.org/licenses/by-sa/4.0/
+     用途：领域分类词条与基础共现统计
+     修改说明：经筛选、繁简归一、去噪与音节重注后并入词库
+     署名与相同方式共享：词库中源自中文维基百科的派生部分按 CC BY-SA 4.0 分发，
+     再分发时须保留本条署名与许可说明，并以相同许可共享该部分。
+
+2. 语言模型 lm_ours.bin（多域 n-gram）与 neural_lm.bin（字级神经语言模型）
+   训练语料仅取以下两个可商用开放数据集：
+
+   - LCCC large（清华开源大型中文对话语料）
+     许可：MIT
+     项目：https://huggingface.co/datasets/thu-coai/lccc
+
+   - C4 中文子集
+     许可：ODC-BY（Open Data Commons Attribution License）
+     原始数据集：https://huggingface.co/datasets/allenai/c4
+     原始来源：Common Crawl 抓取网页，由 Allen Institute for AI 整理发布
+     许可全文：https://opendatacommons.org/licenses/by/1-0/
+     修改说明：经字符归一、繁简过滤、PII 脱敏、去重与反 SEO 清洗后用于训练
+
+   中文维基百科语料与社区论坛语料仅用于离线对照实验与内部评测，
+   未进入任何随安装包分发的模型权重。
+
+3. 英文高频词表 english_words.txt
+   基础来源：google-10000-english（公共领域 / Public Domain）
+   项目：https://github.com/first20hours/google-10000-english
+   修改说明：项目在此基础上补充少量现代技术术语（如 Anthropic、LangChain 等）。
+
+
+二、代码签名
+--------------------------------
+
+免费代码签名由 SignPath.io 提供，证书由 SignPath Foundation 签发。
+https://about.signpath.io
+https://signpath.org
+
+
+三、设计参考（未复用其代码或数据，仅参考设计思路）
+--------------------------------
+
+- RIME / librime（BSD-3-Clause）  https://github.com/rime/librime
+  参考：双拼键位对照、拼写派生思路
+- rime-ice 雾凇拼音（GPL-3.0）  https://github.com/iDvel/rime-ice
+  参考：拼写纠错规则与符号分类
+- Weasel 小狼毫（GPL-3.0）  https://github.com/rime/weasel
+  参考：应用级配置、行内预编辑与 IMM32 兼容方式
+
+
+四、开发期使用、不随安装包分发
+--------------------------------
+
+- rime-radical-pinyin（GPL-3.0）  https://github.com/mirtlecn/rime-radical-pinyin
+  拆字反查词库 resources/rime_ice/radical_pinyin.dict.yaml 由该项目发布。
+  该文件仅存在于开发环境，未纳入版本库，也未打包进任何安装包或发行产物。
+
+
+五、联系
+--------------------------------
+
+项目主页：https://github.com/EricXu20266/taishenIME
+词库工程：https://github.com/EricXu20266/taishen-dict
+
+感谢所有上游作者与数据贡献者。

@@ -76,6 +76,8 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !define SRC_COMMON   "..\resources\common.db"
 !define SRC_BIGRAM   "..\resources\bigram.db"
 !define SRC_POLYPHONE "..\resources\polyphone_misread.txt"
+; 第三方组件与数据来源声明：随包分发，安装向导展示并要求确认
+!define SRC_NOTICES  "..\resources\THIRD-PARTY-NOTICES.txt"
 
 ; ---- 界面 ----
 !define MUI_ABORTWARNING
@@ -88,6 +90,8 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !define MUI_FINISHPAGE_REBOOT
 !define MUI_FINISHPAGE_REBOOTLATERON
 !insertmacro MUI_PAGE_WELCOME
+; 第三方组件与数据来源声明（CC BY-SA 4.0 署名、ODC-BY 归属等）
+!insertmacro MUI_PAGE_LICENSE "${SRC_NOTICES}"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 ; 证书导入页（可选）：文件复制完成后、完成页前
@@ -263,6 +267,9 @@ Section "Install"
 
     ; 多音字误读表（P2-1）：引擎同目录精确键查询，缺失时纠错通道整体关闭
     File /nonfatal "${SRC_POLYPHONE}"
+
+    ; 第三方组件与数据来源声明（CC BY-SA 4.0 署名、ODC-BY 归属、公共领域词表）
+    File "${SRC_NOTICES}"
 
     ; bigram 搭配表（拆组内相邻词打分，可选）：DLL 同目录，缺失时引擎按无表降级
     ; 旧 .bin 缓存先删：缓存有效性按 mtime 判断，覆盖 db 不一定更新 mtime

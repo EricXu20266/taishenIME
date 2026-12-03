@@ -193,6 +193,8 @@ foreach ($f in @("lm_cache.bin", "lm_data.bin", "lm_words.json", "lm_ours.bin", 
 Write-Host "[OK] LM container + source"
 Copy-From-Src "common.db" "Common dict"
 Copy-From-Src "polyphone_misread.txt" "Polyphone misread table"
+# 第三方组件与数据来源声明（含 CC BY-SA 4.0 署名义务）
+Copy-From-Src "THIRD-PARTY-NOTICES.txt" "Third-party notices"
 
 # 4. Migrate / initialize user config (%APPDATA%\taishen-ime\config.ini) + readonly template
 $userCfgDir = Join-Path $env:APPDATA "taishen-ime"

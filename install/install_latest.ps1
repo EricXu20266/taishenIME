@@ -147,6 +147,12 @@ foreach ($f in @("lm_ours.bin", "neural_lm.bin")) {
 Copy-Dict "common.db" "Common dict"
 Copy-Dict "polyphone_misread.txt" "Polyphone misread table"
 Copy-Dict "bigram.db" "Bigram table"
+# 第三方组件与数据来源声明（含 CC BY-SA 4.0 署名义务）
+$noticesSrc = Join-Path $repoRoot "resources\THIRD-PARTY-NOTICES.txt"
+if (Test-Path $noticesSrc) {
+    Copy-Item $noticesSrc (Join-Path $dest "THIRD-PARTY-NOTICES.txt") -Force
+    Write-Host "[OK] Third-party notices"
+}
 # 旧 .bin 缓存必须失效：覆盖 db 不一定更新 mtime
 $bigramBinDest = Join-Path $dest "bigram.db.bin"
 if (Test-Path $bigramBinDest) { Remove-Item $bigramBinDest -Force -ErrorAction SilentlyContinue }

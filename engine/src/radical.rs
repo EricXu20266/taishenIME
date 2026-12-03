@@ -1,6 +1,7 @@
 /// 拆字反查模块（V0.2.25）— u + 部件拼音 → 汉字
 ///
-/// 词库：rime-ice radical_pinyin.dict.yaml（13.2 万条）
+/// 词库：rime-radical-pinyin（https://github.com/mirtlecn/rime-radical-pinyin，GPL-3.0，13.2 万条）
+/// 本地路径 resources/rime_ice/radical_pinyin.dict.yaml 为开发期数据：未入库、不随安装包分发
 /// 格式：字\t部件拼音(可含'分隔)\t频率
 /// 反查：输入 u + 部件拼音串（去 ' 分隔符）→ 精确匹配词库 key
 use std::collections::HashMap;
