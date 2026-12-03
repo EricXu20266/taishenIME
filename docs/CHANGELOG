@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [0.2.1] — 2026-12-03
+
+### Changed
+- **安装器不再写入受信任根证书**：移除证书导入页与 `certutil -addstore Root`（含静态字符串），完成页改为指引；证书文件仍随包分发，供设置页或 `tools\enable-uiaccess.ps1` 按需导入。卸载段同步移除 `certutil -delstore Root`——不再静默增删本机根证书库。
+- **`taishen_server` 移除全局钩子**：删除候选右键菜单期间的 `WH_MOUSE_LL` 鼠标钩子与工具栏 `SetWinEventHook` 前台监听，改为无钩子轻量轮询（菜单期间 25ms 键状态轮询、前台切换 150ms 句柄比对）。行为差异：菜单打开时滚轮不再收起菜单（原钩子会捕获 `WM_MOUSEWHEEL`）。
+- **设置页证书引导重做**：新增「开发版签名证书」卡片，显示 `LocalMachine\Root` 实际状态与脚本路径，提供「一键导入证书」（`ShellExecuteEx` + `runas` 运行脚本，可见终端）与「打开 tools 文件夹」。
+
+### Fixed
+- **`enable-uiaccess.ps1` 零 SDK 导入**：标准安装用户走证书文件 + 指纹校验 + `Import-Certificate` 路径，不再依赖 Windows SDK；开发树重签路径保留为兜底。
+- **链接 Rust staticlib 的目标缺 `synchronization.lib`**：新版 Rust std futex 静态导入 `WaitOnAddress/WakeByAddress*`，统一以 `${TAISHEN_RUST_WIN_LIBS}` 补齐。
+
 ## [0.2.0] — 2026-12-03
 
 ### Added
