@@ -139,10 +139,12 @@ private:
     std::vector<AppRowData> m_appData;
     UILayout* m_appList = nullptr;     // 应用级行容器
 
-    // ── 证书页控件（开发自签证书）──
+    // ── 证书页控件（开发自签证书脚本引导）──
     UILabel* m_lblCertStatus = nullptr;    // 状态：已导入 / 未导入
-    UIButton* m_btnImportCert = nullptr;   // 导入按钮
-    void OnImportDevCert();                // 提权 import certutil -addstore
+    UIButton* m_btnImportCert = nullptr;   // 一键运行导入脚本按钮
+    void RefreshCertStatus();              // 刷新 LocalMachine\Root 状态显示
+    void OnRunCertScript();                // 可见管理员终端运行 tools\enable-uiaccess.ps1
+    void OnOpenToolsFolder();              // 打开 tools 文件夹供自行查看与手动运行
 
     // ── 语音页控件（V0.5.9）──
     UICheckBox* m_chkVoiceEnabled = nullptr;

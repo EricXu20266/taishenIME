@@ -221,6 +221,13 @@ if (Test-Path $certSrc) {
 } else {
     Write-Host "[WARN] 未找到 certs\TaishenIME-Dev-Root.cer，设置页导入证书将不可用" -ForegroundColor Yellow
 }
+$uiAccessScriptSrc = Join-Path $repoRoot "tools\enable-uiaccess.ps1"
+if (Test-Path $uiAccessScriptSrc) {
+    $destToolsDir = Join-Path $dest "tools"
+    New-Item -ItemType Directory -Force -Path $destToolsDir | Out-Null
+    Copy-Item $uiAccessScriptSrc (Join-Path $destToolsDir "enable-uiaccess.ps1") -Force
+    Write-Host "[OK] tools\enable-uiaccess.ps1 已释放（供设置页一键导入与手动运行）"
+}
 if (-not $DisableAppContainerAcl) {
     Write-Host "[..] Granting AppContainer/LPAC minimal read/execute access..."
     $rxTargets = @('taishen_ime.dll', 'taishen_ime_x86.dll')
