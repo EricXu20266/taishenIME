@@ -21,6 +21,13 @@ import sqlite3
 import sys
 from pathlib import Path
 
+# CI 的 Windows runner 控制台默认 cp1252，中文输出会抛 UnicodeEncodeError。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # 非常规流（已重定向且不支持 reconfigure）时忽略
+        pass
+
 REPO = Path(__file__).resolve().parents[1]
 
 CREATE_SQL = """CREATE TABLE common_words (
