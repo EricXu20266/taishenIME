@@ -88,11 +88,9 @@ constexpr DWORD kMidFrameTimeoutMs = 1000;
 constexpr DWORD kServerWriteTimeoutMs = 200;
 constexpr ULONGLONG kRateLimitLogMs = 5000;
 
-/// UIA 探针：记录当前桌面焦点元素的边界矩形与控件类型。
-/// 目的：验证「切页面后焦点元素是否变化」——TSF 的 caret 矩形在切页面时可能仍是
-/// 旧页面的值，而 UIA 的焦点元素能反映真正的输入框身份。仅在首帧按住时记录一次，
-/// 验证可行后再决定是否作为正式判据（届时需移到异步线程并加超时保护）。
-void LogFocusedElementRect(const char* tag)
+/// UIA 客户端实例（进程内复用）。焦点元素反映当前真正的输入框，
+/// 与 TSF 在切页面瞬间可能返回的旧页面矩形互补。
+IUIAutomation* GetUiAutomationInstance()
 {
     static IUIAutomation* s_uia = nullptr;
     static bool s_initTried = false;
@@ -104,6 +102,43 @@ void LogFocusedElementRect(const char* tag)
                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&s_uia));
         }
     }
+    return s_uia;
+}
+
+/// 判断 TSF 的 caret 落点是否落在 UIA 焦点元素内：
+///   1 = 在内（该落点属于当前真正的输入框，坐标可信）
+///   0 = 在外（多半是宿主切页面后返回的旧页面矩形）
+///  -1 = UIA 不可用（调用方按保守策略处理）
+int CaretInsideFocusedElement(const RECT& caret, RECT* outRect)
+{
+    IUIAutomation* uia = GetUiAutomationInstance();
+    if (uia == nullptr) {
+        return -1;
+    }
+    IUIAutomationElement* el = nullptr;
+    if (FAILED(uia->GetFocusedElement(&el)) || el == nullptr) {
+        return -1;
+    }
+    RECT rc{};
+    const HRESULT hr = el->get_CurrentBoundingRectangle(&rc);
+    el->Release();
+    if (FAILED(hr) || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return -1;
+    }
+    if (outRect != nullptr) {
+        *outRect = rc;
+    }
+    constexpr LONG kTolerance = 8;
+    const bool inside = caret.left >= rc.left - kTolerance &&
+                        caret.left <= rc.right + kTolerance &&
+                        caret.top >= rc.top - kTolerance &&
+                        caret.top <= rc.bottom + kTolerance;
+    return inside ? 1 : 0;
+}
+
+void LogFocusedElementRect(const char* tag)
+{
+    IUIAutomation* s_uia = GetUiAutomationInstance();
     if (s_uia == nullptr) {
         taishen::ForceLog(std::string("uia ") + tag + " unavailable");
         return;
@@ -1524,11 +1559,39 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                     std::to_string(cmd->caret.left) + "," +
                     std::to_string(cmd->caret.top) + ")");
             } else if (cmd->holdFirstFrame && !wasVisible) {
-                g_state->holdShowActive = true;
-                g_state->holdShowCaret = cmd->caret;
-                g_state->holdHostPid = cmd->hostPid;
-                g_state->holdSessionId = cmd->sessionId;
-                holdNow = true;
+                // UIA 焦点元素能反映真正的输入框：caret 落点若落在其矩形内，说明这帧
+                // 坐标属于当前输入框，直接显示（避免把正常输入也按住）；不在内则判为
+                // 旧页面矩形，先按住等新坐标。UIA 不可用时按保守策略按住。
+                RECT uiaRect{};
+                const ULONGLONG uiaTick = GetTickCount64();
+                const int insideUia = CaretInsideFocusedElement(cmd->caret, &uiaRect);
+                const ULONGLONG uiaMs = GetTickCount64() - uiaTick;
+                if (insideUia == 1) {
+                    taishen::ForceLog(
+                        "taishen_server: hold skip (caret inside uia rect=(" +
+                        std::to_string(uiaRect.left) + "," +
+                        std::to_string(uiaRect.top) + "," +
+                        std::to_string(uiaRect.right) + "," +
+                        std::to_string(uiaRect.bottom) + ") uia_ms=" +
+                        std::to_string(uiaMs) + ")");
+                    g_state->holdShowActive = false;
+                } else {
+                    taishen::ForceLog(
+                        "taishen_server: hold because caret outside uia verdict=" +
+                        std::to_string(insideUia) + " uia_ms=" +
+                        std::to_string(uiaMs) + " rect=(" +
+                        std::to_string(uiaRect.left) + "," +
+                        std::to_string(uiaRect.top) + "," +
+                        std::to_string(uiaRect.right) + "," +
+                        std::to_string(uiaRect.bottom) + ") caret=(" +
+                        std::to_string(cmd->caret.left) + "," +
+                        std::to_string(cmd->caret.top) + ")");
+                    g_state->holdShowActive = true;
+                    g_state->holdShowCaret = cmd->caret;
+                    g_state->holdHostPid = cmd->hostPid;
+                    g_state->holdSessionId = cmd->sessionId;
+                    holdNow = true;
+                }
             } else if (sameAsHeld) {
                 holdNow = true;      // 仍是过期坐标，继续按住
                 holdContinue = true; // 但不重置计时器
