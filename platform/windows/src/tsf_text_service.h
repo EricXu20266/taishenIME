@@ -107,7 +107,10 @@ private:
     void SyncComposition(ITfContext* pic, const std::string& pending,
                          bool forceStart = false);
     void UpdateCandidateWindow(ITfContext* caretContext = nullptr);
-    HRESULT GetCaretRectFromContext(ITfContext* pic, RECT* pRect);
+    /// forceAsync=true 时强制走 TF_ES_ASYNC：宿主刚切换输入目标、selection
+    /// 尚未就绪时同步读取会拿到空矩形，异步排队到宿主处理好之后再回调。
+    HRESULT GetCaretRectFromContext(ITfContext* pic, RECT* pRect,
+                                    bool forceAsync = false);
     void OnCaretRectResolved(uint64_t seq, const RECT& rect);
     void OnCaretRectFailed(uint64_t seq);
     // 关闭全部候选 UI：结束宿主托管的 ITfUIElement 并隐藏进程外候选窗

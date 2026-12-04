@@ -594,7 +594,8 @@ void CTextService::OnCaretRectFailed(uint64_t seq)
     m_renderClient.SendShow(m_pendingShowCmd);
 }
 
-HRESULT CTextService::GetCaretRectFromContext(ITfContext* pic, RECT* pRect)
+HRESULT CTextService::GetCaretRectFromContext(ITfContext* pic, RECT* pRect,
+                                              bool forceAsync)
 {
     if (pic == nullptr || pRect == nullptr) {
         return E_POINTER;
@@ -607,9 +608,10 @@ HRESULT CTextService::GetCaretRectFromContext(ITfContext* pic, RECT* pRect)
         return E_OUTOFMEMORY;
     }
 
-    const DWORD flags = taishen::IsAppContainerProcess()
-                            ? (TF_ES_ASYNC | TF_ES_READ)
-                            : (TF_ES_ASYNCDONTCARE | TF_ES_READ);
+    const DWORD flags =
+        (taishen::IsAppContainerProcess() || forceAsync)
+            ? (TF_ES_ASYNC | TF_ES_READ)
+            : (TF_ES_ASYNCDONTCARE | TF_ES_READ);
     HRESULT hrSession = E_FAIL;
     const HRESULT hr = pic->RequestEditSession(m_tid, pSession, flags, &hrSession);
     pSession->Release();
@@ -709,12 +711,14 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
     RECT caretRect = {0, 0, 0, 0};
     bool gotCaret = false;
     HRESULT hrCaret = E_FAIL;
+    const char* caretSrc = "mouse";  // [CARET-PROBE] 坐标来源
     ITfContext* caretCtx =
         (caretContext != nullptr) ? caretContext : m_pFocusContext;
     if (caretCtx != nullptr) {
         hrCaret = GetCaretRectFromContext(caretCtx, &caretRect);
         if (hrCaret == S_OK) {
             gotCaret = true;
+            caretSrc = "tsf";
             m_lastCaretIsFallback = false;
             m_hasPendingShow = false;
             m_lastCaretHostHwnd = GetContextViewWnd(caretCtx);
@@ -739,13 +743,36 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
         m_pendingShowCmd = std::move(cmd);
         m_pendingShowCaretSeq = m_caretSeq;
         m_hasPendingShow = true;
-        taishen::DebugLog("UpdateCandidateWindow: deferring first-frame Show until async caret resolves");
+        taishen::ForceLog(
+            "[CARET] defer hr=" + std::to_string(static_cast<long>(hrCaret)) +
+            " py=" + std::to_string(m_remoteState.rawPinyin.size()) +
+            " cands=" + std::to_string(m_candidates.size()));
         return;
+    }
+    // 首帧同步取坐标失败（宿主刚切换输入目标时 selection 尚未就绪，GetTextExt
+    // 返回空矩形 → E_FAIL）。此时若直接走下面的兜底，就会先按鼠标坐标画一帧，
+    // 等下一键才跳回真实位置——也就是切页面后首字候选窗"闪在旧位置"。
+    // 改为强制异步重排一次，等宿主回调给出真实坐标后再显示。
+    if (!gotCaret && hrCaret != TF_S_ASYNC && caretCtx != nullptr &&
+        !m_hasLastCaretRect && m_remoteState.rawPinyin.size() <= 1) {
+        const HRESULT hrAsync =
+            GetCaretRectFromContext(caretCtx, &caretRect, /*forceAsync=*/true);
+        if (hrAsync == TF_S_ASYNC) {
+            m_pendingShowCmd = std::move(cmd);
+            m_pendingShowCaretSeq = m_caretSeq;
+            m_hasPendingShow = true;
+            taishen::ForceLog(
+                "[CARET] defer(sync-fail) hr=" +
+                std::to_string(static_cast<long>(hrCaret)) +
+                " py=" + std::to_string(m_remoteState.rawPinyin.size()));
+            return;
+        }
     }
     m_hasPendingShow = false;
     if (!gotCaret && m_hasLastCaretRect && !m_lastCaretIsFallback) {
         caretRect = m_lastCaretRect;
         gotCaret = true;
+        caretSrc = "cache";
     }
     if (!gotCaret && GetCaretRectFromGuiThread(caretCtx, &caretRect)) {
         m_lastCaretRect = caretRect;
@@ -753,10 +780,12 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
         m_lastCaretIsFallback = false;
         m_lastCaretHostHwnd = GetContextViewWnd(caretCtx);
         gotCaret = true;
+        caretSrc = "guithread";
     }
     if (!gotCaret && m_hasLastCaretRect) {
         caretRect = m_lastCaretRect;
         gotCaret = true;
+        caretSrc = "cache-fb";
     }
     if (!gotCaret) {
         POINT pt = {};
@@ -767,6 +796,20 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
         caretRect.right = pt.x;
         // 鼠标位置仅作临时兜底，后续任一有效 Move/Resolve 无条件覆盖。
         m_lastCaretIsFallback = true;
+    }
+    // 探针（低成本保留）：只在首帧或坐标来源非 TSF 时记录，便于复测确认来源。
+    if (std::string(caretSrc) != "tsf" || m_remoteState.rawPinyin.size() <= 1) {
+        taishen::ForceLog(
+            "[CARET] show src=" + std::string(caretSrc) +
+            " hr=" + std::to_string(static_cast<long>(hrCaret)) +
+            " cache=" + std::to_string(m_hasLastCaretRect ? 1 : 0) +
+            " py=" + std::to_string(m_remoteState.rawPinyin.size()) +
+            " compose=" + std::to_string(m_remoteState.inCompose ? 1 : 0) +
+            " cands=" + std::to_string(m_candidates.size()) +
+            " caret=(" + std::to_string(caretRect.left) + "," +
+            std::to_string(caretRect.top) + "," +
+            std::to_string(caretRect.right) + "," +
+            std::to_string(caretRect.bottom) + ")");
     }
     taishen::DebugLog("UpdateCandidateWindow: gotCaret=" +
                       std::string(gotCaret ? "T" : "F") + " remote=1 caret=(" +
