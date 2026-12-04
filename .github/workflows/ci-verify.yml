@@ -30,6 +30,32 @@ jobs:
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
 
+      # 词库产物由 taishen-dict release 提供（.gitignore 忽略，不在仓库内）。
+      # 必须排在测试之前：引擎找不到词库会降级内置 34 条，排序/组词/整句类
+      # 断言会成批失败（2026-12-05 实测 16 项，状态码 3 = 文件未找到）。
+      - name: Restore dictionaries
+        shell: pwsh
+        run: |
+          if (-not $env:DICT_ASSET_URL) {
+            throw "DICT_ASSET_URL 未配置。请在仓库 Settings → Variables 填入词库 zip 的下载地址。"
+          }
+          Write-Host "Downloading dictionaries from $env:DICT_ASSET_URL"
+          curl.exe -L --fail -o dict.zip "$env:DICT_ASSET_URL"
+          New-Item -ItemType Directory -Path resources -Force | Out-Null
+          Expand-Archive dict.zip -DestinationPath resources -Force
+          $required = @(
+            "resources/system_dict.db",
+            "resources/system_dict.db.bin",
+            "resources/domains/domains.db",
+            "resources/common.db",
+            "resources/bigram.db"
+          )
+          $missing = $required | Where-Object { -not (Test-Path $_) }
+          if ($missing) {
+            throw ("词库解压后缺少: " + ($missing -join ", "))
+          }
+          Write-Host "[OK] 词库就位: $($required.Count) 个文件"
+
       - name: Rust format check
         shell: pwsh
         run: cargo fmt --manifest-path engine/Cargo.toml -- --check
@@ -50,18 +76,10 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File tools/check-structure.ps1
 
-      - name: Restore dictionaries and run exam/baseline gate
+      - name: Exam baseline gate
         if: vars.DICT_ASSET_URL != ''
         shell: pwsh
         run: |
-          Write-Host "Downloading dictionaries from $env:DICT_ASSET_URL"
-          curl.exe -L --fail -o dict.zip "$env:DICT_ASSET_URL"
-          New-Item -ItemType Directory -Path resources -Force | Out-Null
-          Expand-Archive dict.zip -DestinationPath resources -Force
-          if (-not (Test-Path resources/system_dict.db)) {
-            throw "词库解压后未找到 resources/system_dict.db"
-          }
-          pwsh -NoProfile -File tools/check-structure.ps1
           python -m pip install --quiet psutil
           cargo build --release --examples --manifest-path engine/Cargo.toml
           python tools/baseline/collect_baseline.py --out docs/baseline/ci-latest
