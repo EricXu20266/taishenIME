@@ -76,6 +76,9 @@ constexpr UINT_PTR kTimerContextMenuDismissId = 2;
 constexpr UINT kTimerContextMenuDismissMs = 25;
 constexpr UINT_PTR kTimerToolbarFgId = 3;
 constexpr UINT kTimerToolbarFgMs = 150;
+/// 首帧按住定时器：坐标可能来自宿主旧页面，先不显示，期间新坐标到达即取消。
+constexpr UINT_PTR kTimerHoldShowId = 4;
+constexpr UINT kTimerHoldShowMs = 400;
 constexpr wchar_t kServerMsgClass[] = L"TaishenImeServerMsgWindow";
 
 constexpr int kMaxPipeConnections = 64;
@@ -1432,6 +1435,8 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             g_state->toolbar.OnHostKeyActivity(cmd->hostPid, false);
             const bool wasVisible = g_state->candidateWindow.IsVisible();
             const uint64_t prevSid = g_state->activeSessionId;
+            const bool hadPrevCaret = g_state->hasLastShow;
+            const RECT prevCaret = g_state->lastShow.caret;
             g_state->activeSessionId = cmd->sessionId;
             g_state->activeOwnerPid = cmd->hostPid;
             g_state->lastShow = *cmd;
@@ -1440,13 +1445,32 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             g_state->candidateWindow.SetSelectedIndex(cmd->selectedIndex);
             g_state->candidateWindow.SetCursorPos(cmd->cursorPos);
             g_state->candidateWindow.SetMultiRow(cmd->multiRow);
-            g_state->candidateWindow.UpdateState(
-                cmd->pinyin, cmd->candidates, cmd->caret, cmd->page, cmd->totalPages);
+            // 首帧（本轮第一次显示）坐标可能是宿主旧页面的选择矩形：先按住不显示，
+            // 期间同轮第二键带来的新坐标 Show 会取消 hold 并直接按新坐标显示。
+            // 正常输入第二键只需一两百毫秒，用户无感；切页面时也不会闪在旧位置。
+            const bool holdFirstShow = cmd->holdFirstFrame && !wasVisible;
+            if (holdFirstShow) {
+                SetTimer(g_state->msgHwnd, kTimerHoldShowId, kTimerHoldShowMs, nullptr);
+                taishen::ForceLog(
+                    "taishen_server: hold first-frame show caret=(" +
+                    std::to_string(cmd->caret.left) + "," +
+                    std::to_string(cmd->caret.top) + ")");
+            } else {
+                KillTimer(g_state->msgHwnd, kTimerHoldShowId);
+                g_state->candidateWindow.UpdateState(
+                    cmd->pinyin, cmd->candidates, cmd->caret, cmd->page,
+                    cmd->totalPages);
+            }
             const DWORD band = g_state->candidateWindow.WindowBand();
             if (band != 0) {
                 g_state->windowBand.store(static_cast<uint32_t>(band));
             }
-            if (!wasVisible || prevSid != cmd->sessionId) {
+            const int dy = hadPrevCaret
+                               ? (cmd->caret.top > prevCaret.top
+                                      ? cmd->caret.top - prevCaret.top
+                                      : prevCaret.top - cmd->caret.top)
+                               : 0;
+            if (!wasVisible || prevSid != cmd->sessionId || dy > 4) {
                 const HWND hw = g_state->candidateWindow.Hwnd();
                 RECT wr{};
                 if (hw != nullptr) {
@@ -1456,6 +1480,8 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                     "taishen_server: Show sid=" + std::to_string(cmd->sessionId) +
                     " hostPid=" + std::to_string(cmd->hostPid) +
                     " cands=" + std::to_string(cmd->candidates.size()) +
+                    " prev=(" + std::to_string(prevCaret.left) + "," +
+                    std::to_string(prevCaret.top) + ")" +
                     " caret=(" + std::to_string(cmd->caret.left) + "," +
                     std::to_string(cmd->caret.top) + "," +
                     std::to_string(cmd->caret.right) + "," +
@@ -1497,6 +1523,7 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 }
                 g_state->hasLastShow = false;
                 g_state->activeOwnerPid = 0;
+                KillTimer(g_state->msgHwnd, kTimerHoldShowId);
                 g_state->candidateWindow.Hide();
             }
             break;
@@ -1555,6 +1582,20 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             engine_flush_user_writes(0);
             return 0;
         }
+        if (wParam == kTimerHoldShowId) {
+            KillTimer(hwnd, kTimerHoldShowId);
+            if (g_state->hasLastShow && !g_state->lastShow.candidates.empty()) {
+                taishen::ForceLog(
+                    "taishen_server: hold timeout, show caret=(" +
+                    std::to_string(g_state->lastShow.caret.left) + "," +
+                    std::to_string(g_state->lastShow.caret.top) + ")");
+                g_state->candidateWindow.UpdateState(
+                    g_state->lastShow.pinyin, g_state->lastShow.candidates,
+                    g_state->lastShow.caret, g_state->lastShow.page,
+                    g_state->lastShow.totalPages);
+            }
+            return 0;
+        }
     }
     if (msg == WM_SETTINGCHANGE && g_state != nullptr) {
         g_state->candidateWindow.OnSystemThemeChanged();
@@ -1574,6 +1615,7 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         KillTimer(hwnd, kTimerContextMenuDismissId);
         KillTimer(hwnd, kTimerToolbarFgId);
         KillTimer(hwnd, kTimerMaintenanceId);
+        KillTimer(hwnd, kTimerHoldShowId);
         PostQuitMessage(0);
         return 0;
     }

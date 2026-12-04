@@ -99,6 +99,9 @@ struct RenderCommand {
     int tabIndex = 0;
     bool inlinePreedit = true;
     bool multiRow = false;
+    /// 本轮首帧：坐标可能来自宿主旧页面（TSF 切页面后仍返回旧 selection 矩形）。
+    /// 服务端收到后先按住短暂不显示，期间同轮第二键的 Show 会按新坐标直接显示。
+    bool holdFirstFrame = false;
 };
 
 /// 统一将导航虚拟键映射到 `engine_move_cursor(delta)` 参数（±1 音节 / ±2 字符 / ∓3 首尾）
@@ -295,6 +298,9 @@ inline std::string EncodeShowCommand(const RenderCommand& cmd)
     j += (cmd.inlinePreedit ? "1" : "0");
     j += ",\"multi\":";
     j += (cmd.multiRow ? "1" : "0");
+    if (cmd.holdFirstFrame) {
+        j += ",\"hold\":1";
+    }
     j += "}";
     return j;
 }
@@ -1016,6 +1022,9 @@ inline bool DecodeCommand(const std::string& json, RenderCommand& out)
         }
         if (key == "multi") {
             return detail::ParseBoolOrInt(json, p, out.multiRow);
+        }
+        if (key == "hold") {
+            return detail::ParseBoolOrInt(json, p, out.holdFirstFrame);
         }
         return detail::SkipValue(json, p);
     });

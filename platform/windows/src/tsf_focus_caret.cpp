@@ -520,6 +520,10 @@ void CTextService::HideRemoteCandidateWindow()
 {
     m_hasPendingShow = false;
     m_pendingFirstFrame = false;
+    if (m_hasLastCaretRect && !m_lastCaretIsFallback) {
+        m_lastHiddenCaretRect = m_lastCaretRect;
+        m_hasLastHiddenCaret = true;
+    }
     // 候选窗隐藏后，缓存坐标的归属（哪一个输入框）已无法保证：同进程内切换
     // 输入目标不换 ITfContext / 宿主 HWND，缓存会残留到下一轮输入的首帧。
     // 隐藏即作废，下次显示必须重新取实时坐标。
@@ -551,6 +555,12 @@ void CTextService::OnCaretRectResolved(uint64_t seq, const RECT& rect)
         m_pendingFirstFrame = false;
         if (!m_candidates.empty() && !m_lastDisplayPinyin.empty()) {
             m_pendingShowCmd.caret = rect;
+            taishen::ForceLog(
+                "[SHOW] origin=resolved caret=(" + std::to_string(rect.left) +
+                "," + std::to_string(rect.top) + "," +
+                std::to_string(rect.right) + "," +
+                std::to_string(rect.bottom) + ") cands=" +
+                std::to_string(m_candidates.size()));
             const bool sent = m_renderClient.SendShow(m_pendingShowCmd);
             if (!sent) {
                 static std::atomic<ULONGLONG> s_lastDeferredShowLogTick{0};
@@ -605,6 +615,11 @@ void CTextService::OnCaretRectFailed(uint64_t seq)
         m_lastCaretIsFallback = true;
     }
     m_pendingShowCmd.caret = caretRect;
+    taishen::ForceLog(
+        "[SHOW] origin=failed caret=(" + std::to_string(caretRect.left) + "," +
+        std::to_string(caretRect.top) + "," + std::to_string(caretRect.right) +
+        "," + std::to_string(caretRect.bottom) + ") cands=" +
+        std::to_string(m_candidates.size()));
     m_renderClient.SendShow(m_pendingShowCmd);
 }
 
@@ -738,6 +753,14 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
             m_lastCaretHostHwnd = GetContextViewWnd(caretCtx);
         }
     }
+    // 首帧坐标可能过期：宿主在同一 WebContents 内切页面（Electron 路由切换）既不换
+    // ITfContext 也不换宿主 HWND，TSF 的 GetTextExt 仍会返回旧页面的 selection 矩形
+    // ——查得到、但不反映新输入框。交服务端按住 400ms：期间同轮第二键带来的新坐标
+    // 直接生效，既不闪在旧位置，也不会因为跳过本帧而丢掉首字母候选窗。
+    if (gotCaret && !m_remoteState.inCompose &&
+        m_remoteState.rawPinyin.size() <= 1) {
+        cmd.holdFirstFrame = true;
+    }
     // P1-3 第三分支：缓存坐标必须属于当前上下文窗口。
     // OnSetFocus 可能晚于首个按键到达，此时 m_hasLastCaretRect 仍是上一个窗口的坐标；
     // 直接采用会让首帧 SendShow 落在旧位置（A 点闪一帧），随后 SendMove 才修正到正确位置。
@@ -814,20 +837,18 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
         // 鼠标位置仅作临时兜底，后续任一有效 Move/Resolve 无条件覆盖。
         m_lastCaretIsFallback = true;
     }
-    // 探针（低成本保留）：只在首帧或坐标来源非 TSF 时记录，便于复测确认来源。
-    if (std::string(caretSrc) != "tsf" || m_remoteState.rawPinyin.size() <= 1) {
-        taishen::ForceLog(
-            "[CARET] show src=" + std::string(caretSrc) +
-            " hr=" + std::to_string(static_cast<long>(hrCaret)) +
-            " cache=" + std::to_string(m_hasLastCaretRect ? 1 : 0) +
-            " py=" + std::to_string(m_remoteState.rawPinyin.size()) +
-            " compose=" + std::to_string(m_remoteState.inCompose ? 1 : 0) +
-            " cands=" + std::to_string(m_candidates.size()) +
-            " caret=(" + std::to_string(caretRect.left) + "," +
-            std::to_string(caretRect.top) + "," +
-            std::to_string(caretRect.right) + "," +
-            std::to_string(caretRect.bottom) + ")");
-    }
+    // 探针：每条 SendShow 都记录来源，复测时与服务端 Show 逐条对齐。
+    taishen::ForceLog(
+        "[SHOW] origin=update src=" + std::string(caretSrc) +
+        " hr=" + std::to_string(static_cast<long>(hrCaret)) +
+        " cache=" + std::to_string(m_hasLastCaretRect ? 1 : 0) +
+        " py=" + std::to_string(m_remoteState.rawPinyin.size()) +
+        " compose=" + std::to_string(m_remoteState.inCompose ? 1 : 0) +
+        " cands=" + std::to_string(m_candidates.size()) +
+        " caret=(" + std::to_string(caretRect.left) + "," +
+        std::to_string(caretRect.top) + "," +
+        std::to_string(caretRect.right) + "," +
+        std::to_string(caretRect.bottom) + ")");
     taishen::DebugLog("UpdateCandidateWindow: gotCaret=" +
                       std::string(gotCaret ? "T" : "F") + " remote=1 caret=(" +
                       std::to_string(caretRect.left) + "," +
