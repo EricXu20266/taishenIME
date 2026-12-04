@@ -766,9 +766,18 @@ mod tests {
         }
     }
 
-    /// 任意两键组合最多解出一个合法音节（解码无歧义）
+    /// 任意两键组合最多解出一个合法音节（解码无歧义）。
+    ///
+    /// 例外必须显式登记：韵母键本身合并（微软双拼 o 键兼 o/uo）时，
+    /// 新增的边缘音节会与旧音节同码。登记表是「新歧义必须被审查」的闸门，
+    /// 不允许为了让测试通过而删断言。
     #[test]
     fn test_key_pair_unambiguous() {
+        const KNOWN_AMBIGUOUS: &[(&str, &[&str])] = &[
+            // 2026-12-05：音节表补 lo（咯）。各家双拼的 o 键兼 o/uo
+            // （微软/搜狗/小鹤/自然码皆然），lo 因此同解 lo/luo。
+            ("lo", &["lo", "luo"]),
+        ];
         let keys: Vec<char> = "abcdefghijklmnopqrstuvwxyz;".chars().collect();
         for id in ["mspy", "sogou", "flypy", "zrm"] {
             let s = find_scheme(id).unwrap();
@@ -780,7 +789,16 @@ mod tests {
                         .into_iter()
                         .filter(|x| crate::pinyin::is_valid_syllable(x))
                         .collect();
-                    assert!(valid.len() <= 1, "{id}: {code} 解出多个合法音节 {valid:?}");
+                    if valid.len() <= 1 {
+                        continue;
+                    }
+                    let registered = KNOWN_AMBIGUOUS.iter().any(|(scode, set)| {
+                        *scode == code && valid.iter().all(|v| set.contains(&v.as_str()))
+                    });
+                    assert!(
+                        registered,
+                        "{id}: {code} 解出多个合法音节 {valid:?}（新歧义需在 KNOWN_AMBIGUOUS 登记并审查）"
+                    );
                 }
             }
         }

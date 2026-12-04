@@ -3,40 +3,41 @@
 //! 第一期 MVP：仅支持全拼小写字母输入。
 //! 第二期将加入双拼方案和拼音切分算法。
 
-/// 拼音音节表（简化版，第一期 MVP 基础覆盖）
+/// 拼音音节表（含词库实际使用的边缘音节，详见下方注释）
 const VALID_SYLLABLES: &[&str] = &[
     "a", "ai", "an", "ang", "ao", "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi",
     "bian", "biao", "bie", "bin", "bing", "bo", "bu", "ca", "cai", "can", "cang", "cao", "ce",
     "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong",
     "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou",
     "cu", "cuan", "cui", "cun", "cuo", "da", "dai", "dan", "dang", "dao", "de", "dei", "den",
-    "deng", "di", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun",
-    "duo", "e", "ei", "en", "eng", "er", "fa", "fan", "fang", "fei", "fen", "feng", "fo", "fou",
-    "fu", "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu",
-    "gua", "guai", "guan", "guang", "gui", "gun", "guo", "ha", "hai", "han", "hang", "hao", "he",
-    "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
-    "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan",
-    "jue", "jun", "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou",
-    "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo", "la", "lai", "lan", "lang", "lao",
-    "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "long",
-    "lou", "lu", "luan", "lun", "luo", "lv", "lve", "ma", "mai", "man", "mang", "mao", "me", "mei",
-    "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu", "na",
-    "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie",
-    "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nuo", "nv", "nve", "o", "ou", "pa", "pai",
-    "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po",
-    "pou", "pu", "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu",
-    "quan", "que", "qun", "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru",
-    "rua", "ruan", "rui", "run", "ruo", "sa", "sai", "san", "sang", "sao", "se", "sen", "seng",
-    "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu",
-    "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan",
-    "sui", "sun", "suo", "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian",
-    "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo", "wa", "wai", "wan",
-    "wang", "wei", "wen", "weng", "wo", "wu", "xi", "xia", "xian", "xiang", "xiao", "xie", "xin",
-    "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun", "ya", "yan", "yang", "yao", "ye", "yi",
-    "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun", "za", "zai", "zan", "zang",
-    "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei",
-    "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui",
-    "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
+    "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui",
+    "dun", "duo", "e", "ei", "en", "eng", "er", "fa", "fan", "fang", "fei", "fen", "feng", "fiao",
+    "fo", "fou", "fu", "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong",
+    "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo", "ha", "hai", "han", "hang",
+    "hao", "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui",
+    "hun", "huo", "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju",
+    "juan", "jue", "jun", "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong",
+    "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo", "la", "lai", "lan", "lang",
+    "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu",
+    "lo", "long", "lou", "lu", "luan", "lun", "luo", "lv", "lve", "ma", "mai", "man", "mang",
+    "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo",
+    "mou", "mu", "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian",
+    "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nuo", "nv", "nve",
+    "o", "ou", "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao",
+    "pie", "pin", "ping", "po", "pou", "pu", "qi", "qia", "qian", "qiang", "qiao", "qie", "qin",
+    "qing", "qiong", "qiu", "qu", "quan", "que", "qun", "ran", "rang", "rao", "re", "ren", "reng",
+    "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo", "sa", "sai", "san", "sang",
+    "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen",
+    "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo",
+    "si", "song", "sou", "su", "suan", "sui", "sun", "suo", "ta", "tai", "tan", "tang", "tao",
+    "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui",
+    "tun", "tuo", "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu", "xi", "xia",
+    "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
+    "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan",
+    "yue", "yun", "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai",
+    "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua",
+    "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui",
+    "zun", "zuo",
 ];
 
 /// 全部合法拼音音节表（诊断/首字检查工具用）
@@ -45,7 +46,7 @@ pub fn all_syllables() -> &'static [&'static str] {
 }
 
 /// 26 路平坦 ASCII 音节前缀树（V0.6 性能）：
-/// 仅 411 条全小写拼音音节，构建后约 500 节点（~28 KB），常驻 L1 缓存；
+/// 仅 412 条全小写拼音音节，构建后约 500 节点（~28 KB），常驻 L1 缓存；
 /// 彻底消除 `HashSet` SipHash 与每步切片回查，供 `split_first_syllable` 与
 /// 零分配整串切分共享。
 #[derive(Clone, Copy)]
@@ -537,16 +538,32 @@ pub fn is_keyboard_run(input: &str) -> bool {
 /// j q x y 后的 v 视为 ü → 归一为 u（qv→qu、jv→ju、xv→xu、yv→yu）。
 /// 词库按标准 u 注音，输入 v 也能命中（如 qv → qu 去）。
 /// n/l 后的 v 保持（nü/lü 词库若用 v 注音则不转换——双向兼容由词库决定）。
+///
+/// 2026-12-05（Eric 反馈）：lue/nue 归一为 lve/nve。
+/// 键盘上没有 ü，用户习惯用 u 代写（lue→略、nue→虐），而词库注音是 lve/nve，
+/// 不转换则这两个音整类打不出来。lue/nue 在拼音里没有对应的普通 u 音节，
+/// 映射唯一，不会误伤 lu/nu（路/努）。
 pub fn normalize_v(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
-    let mut prev = ' ';
-    for c in input.chars() {
-        if c == 'v' && "jqxy".contains(prev) {
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == 'v' && i > 0 && "jqxy".contains(chars[i - 1]) {
             out.push('u');
+        } else if (c == 'l' || c == 'n')
+            && i + 2 < chars.len()
+            && chars[i + 1] == 'u'
+            && chars[i + 2] == 'e'
+        {
+            out.push(c);
+            out.push('v');
+            i += 2;
+            continue;
         } else {
             out.push(c);
         }
-        prev = c;
+        i += 1;
     }
     out
 }
@@ -677,6 +694,34 @@ mod tests {
         assert!(is_valid_syllable("ni"));
         assert!(is_valid_syllable("hao"));
         assert!(!is_valid_syllable("zho"));
+        // 词库实际使用、旧表遗漏的边缘音节（2026-12-05 修复）
+        for syl in ["lo", "dia", "fiao"] {
+            assert!(is_valid_syllable(syl), "词库音节 {syl} 必须合法");
+        }
+        // 靠 di+a / ce+i 兜底切分的旧行为不再成立：dia 必须整体单音节
+        assert_eq!(split_first_syllable("dia"), Some(("dia", "")));
+        assert_eq!(split_first_syllable("lo"), Some(("lo", "")));
+    }
+
+    #[test]
+    fn test_normalize_v_ue_to_ve() {
+        // 用户习惯 u 代 ü：lue→lve（略）、nue→nve（虐）
+        assert_eq!(normalize_v("lue"), "lve");
+        assert_eq!(normalize_v("nue"), "nve");
+        assert_eq!(normalize_v("lueshuo"), "lveshuo");
+        assert_eq!(normalize_v("zhanlue"), "zhanlve");
+        assert_eq!(normalize_v("nuedai"), "nvedai");
+        // 既有规则不受影响
+        assert_eq!(normalize_v("qv"), "qu");
+        assert_eq!(normalize_v("jv"), "ju");
+        assert_eq!(normalize_v("xvqu"), "xuqu");
+        assert_eq!(normalize_v("nv"), "nv");
+        assert_eq!(normalize_v("lv"), "lv");
+        assert_eq!(normalize_v("vip"), "vip");
+        // lu/nu 不误伤
+        assert_eq!(normalize_v("lu"), "lu");
+        assert_eq!(normalize_v("nu"), "nu");
+        assert_eq!(normalize_v("luo"), "luo");
     }
 
     #[test]
