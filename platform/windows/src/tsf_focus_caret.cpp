@@ -519,6 +519,12 @@ STDMETHODIMP CTextService::OnPopContext(ITfContext* /*pic*/)
 void CTextService::HideRemoteCandidateWindow()
 {
     m_hasPendingShow = false;
+    // 候选窗隐藏后，缓存坐标的归属（哪一个输入框）已无法保证：同进程内切换
+    // 输入目标不换 ITfContext / 宿主 HWND，缓存会残留到下一轮输入的首帧。
+    // 隐藏即作废，下次显示必须重新取实时坐标。
+    m_hasLastCaretRect = false;
+    m_lastCaretIsFallback = false;
+    ++m_caretSeq;
     m_renderClient.SendHide(m_renderSessionId);
 }
 

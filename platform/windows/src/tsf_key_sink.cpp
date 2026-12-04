@@ -257,6 +257,23 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         taishen::DebugLog("OnKeyDown(remote): focus context synced from key event");
     }
 
+    // 同进程内切换输入目标（Electron 页面路由、浏览器标签内切换表单）既不换
+    // ITfContext 也不换宿主 HWND，OnSetFocus 不会触发，m_lastCaretRect 仍指向上
+    // 一轮输入的输入框。新一轮输入的第一键必须作废该缓存，否则首帧 SendShow
+    // 会先闪在旧位置，再由 SendMove 修正。判据用「上一轮已收尾」而非窗口变化：
+    // 连续输入时 rawPinyin 非空，缓存保留（异步返回前仍可沿用上一帧坐标）。
+    if (m_hasLastCaretRect && m_remoteState.rawPinyin.empty() &&
+        !m_remoteState.inCompose) {
+        m_hasLastCaretRect = false;
+        m_lastCaretIsFallback = false;
+        m_hasPendingShow = false;
+        ++m_caretSeq;
+        static std::atomic<ULONGLONG> s_lastStaleCaretLogTick{0};
+        if (TaishenShouldEmitRateLimitedLog(s_lastStaleCaretLogTick, 5000)) {
+            taishen::ForceLog("OnKeyDown: drop caret cache at new input start");
+        }
+    }
+
     if (IsSecureMode() || IsContextKeyboardDisabled(pic)) {
         HideCandidateUi();
         return finish(false);
