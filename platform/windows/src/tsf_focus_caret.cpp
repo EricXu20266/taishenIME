@@ -519,6 +519,7 @@ STDMETHODIMP CTextService::OnPopContext(ITfContext* /*pic*/)
 void CTextService::HideRemoteCandidateWindow()
 {
     m_hasPendingShow = false;
+    m_pendingFirstFrame = false;
     // 候选窗隐藏后，缓存坐标的归属（哪一个输入框）已无法保证：同进程内切换
     // 输入目标不换 ITfContext / 宿主 HWND，缓存会残留到下一轮输入的首帧。
     // 隐藏即作废，下次显示必须重新取实时坐标。
@@ -547,6 +548,7 @@ void CTextService::OnCaretRectResolved(uint64_t seq, const RECT& rect)
 
     if (m_hasPendingShow && m_pendingShowCaretSeq == seq) {
         m_hasPendingShow = false;
+        m_pendingFirstFrame = false;
         if (!m_candidates.empty() && !m_lastDisplayPinyin.empty()) {
             m_pendingShowCmd.caret = rect;
             const bool sent = m_renderClient.SendShow(m_pendingShowCmd);
@@ -570,11 +572,23 @@ void CTextService::OnCaretRectFailed(uint64_t seq)
     if (seq != m_caretSeq || !m_hasPendingShow || m_pendingShowCaretSeq != seq) {
         return;
     }
+    const bool firstFrame = m_pendingFirstFrame;
     m_hasPendingShow = false;
+    m_pendingFirstFrame = false;
     if (m_candidates.empty() || m_lastDisplayPinyin.empty()) {
         return;
     }
     RECT caretRect = {0, 0, 0, 0};
+    const bool hasTrustedCache = m_hasLastCaretRect && !m_lastCaretIsFallback;
+    if (firstFrame && !hasTrustedCache) {
+        // 首帧（新一次输入第一键）宿主尚未就绪：getTextExt 拿不到矩形，GUI caret
+        // 也读不到（Chromium 不设置系统 caret）。此时用鼠标坐标兜底会让候选窗先
+        // 闪在鼠标所在输入框，下一键才跳回真实光标。宁可这一帧不画，等下一次
+        // UpdateCandidateWindow 重新取坐标后显示。
+        taishen::ForceLog(
+            "[CARET] first-frame caret unavailable, skip frame (no mouse fallback)");
+        return;
+    }
     if (GetCaretRectFromGuiThread(m_pFocusContext, &caretRect)) {
         m_lastCaretRect = caretRect;
         m_hasLastCaretRect = true;
@@ -743,6 +757,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
         m_pendingShowCmd = std::move(cmd);
         m_pendingShowCaretSeq = m_caretSeq;
         m_hasPendingShow = true;
+        m_pendingFirstFrame = true;
         taishen::ForceLog(
             "[CARET] defer hr=" + std::to_string(static_cast<long>(hrCaret)) +
             " py=" + std::to_string(m_remoteState.rawPinyin.size()) +
@@ -761,6 +776,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
             m_pendingShowCmd = std::move(cmd);
             m_pendingShowCaretSeq = m_caretSeq;
             m_hasPendingShow = true;
+            m_pendingFirstFrame = true;
             taishen::ForceLog(
                 "[CARET] defer(sync-fail) hr=" +
                 std::to_string(static_cast<long>(hrCaret)) +
@@ -769,6 +785,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
         }
     }
     m_hasPendingShow = false;
+    m_pendingFirstFrame = false;
     if (!gotCaret && m_hasLastCaretRect && !m_lastCaretIsFallback) {
         caretRect = m_lastCaretRect;
         gotCaret = true;

@@ -280,6 +280,9 @@ private:
     /// 缓存坐标所属的宿主窗口（用于切窗后作废旧窗口坐标，防止首帧闪在旧位置）
     HWND m_lastCaretHostHwnd = nullptr;
     bool m_hasPendingShow = false;
+    /// 本次待显示帧属于「新一次输入的首帧」：坐标解析失败时禁止用鼠标坐标兜底，
+    /// 否则候选窗会先闪在鼠标所在输入框。等下一次 UpdateCandidateWindow 重取坐标。
+    bool m_pendingFirstFrame = false;
     uint64_t m_pendingShowCaretSeq = 0;
     taishen::ipc::RenderCommand m_pendingShowCmd;
     std::string m_lastDisplayPinyin;
