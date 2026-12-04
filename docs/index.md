@@ -68,6 +68,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [bugs/BUG_2026-12-04_candidate_window_stale_caret_on_page_switch.md](bugs/BUG_2026-12-04_candidate_window_stale_caret_on_page_switch.md) | 2026-12-04 切页面首键候选窗闪在旧输入框位置：TSF 切页面返回旧 selection 矩形（成功但过期），最终用 UIA 焦点元素矩形判定输入框身份 + 服务端短暂按住解决（`f91ab2f`…`2863503`） |
 | [bugs/BUG_2026-12-01_sentence_abbrev_correction_and_ime_state.md](bugs/BUG_2026-12-01_sentence_abbrev_correction_and_ime_state.md) | 2026-12-01 整句混拼伪段跨字数（`zhishaowozhjuhuaquanbushi` 次选「安全不是」）、跨 IME compartment 回写、补全候选占位、小数后标点规则、多音字纠错机制（有界生成 + LM 裁决 + 保护层） |
 | [bugs/BUG_2026-11-27_candidate_ranking_learning_and_digit_punct.md](bugs/BUG_2026-11-27_candidate_ranking_learning_and_digit_punct.md) | 2026-11-27 候选细节六项优化：2 字母英文（`ok`/`on`/`of`）、2 音节 OOV 净屏（`niye`）、简拼词序校准（`zhx`/`zhs`）、英文长前缀补全（`relea`/`succe`）、全简混学习（`ds`/`shh`/`shurf`）及数字半角标点 `1.23.6. 6.2` 原子提交（`688a4b4`） |
 | [bugs/BUG_2026-11-27_compose_sentence_crowding.md](bugs/BUG_2026-11-27_compose_sentence_crowding.md) | 2026-11-27 自动组词/整句拼凑挤占候选窗：6 探针实测 + M1–M4 调优（精确词首屏整句 86.8%→4.2%、STITCHED 清零、500 句提速 31.8%） |
