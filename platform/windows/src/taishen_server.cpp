@@ -1607,16 +1607,14 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         }
         if (wParam == kTimerHoldShowId) {
             KillTimer(hwnd, kTimerHoldShowId);
-            g_state->holdShowActive = false;
-            if (g_state->hasLastShow && !g_state->lastShow.candidates.empty()) {
+            if (g_state->holdShowActive) {
+                // 超时仍未见新坐标：按住那一帧多半是宿主旧页面的选择矩形。
+                // 宁可本次不显示（下一次按键会重新取坐标），也不把候选窗画到旧位置。
+                g_state->holdShowActive = false;
                 taishen::ForceLog(
-                    "taishen_server: hold timeout, show caret=(" +
-                    std::to_string(g_state->lastShow.caret.left) + "," +
-                    std::to_string(g_state->lastShow.caret.top) + ")");
-                g_state->candidateWindow.UpdateState(
-                    g_state->lastShow.pinyin, g_state->lastShow.candidates,
-                    g_state->lastShow.caret, g_state->lastShow.page,
-                    g_state->lastShow.totalPages);
+                    "taishen_server: hold timeout, drop stale frame caret=(" +
+                    std::to_string(g_state->holdShowCaret.left) + "," +
+                    std::to_string(g_state->holdShowCaret.top) + ")");
             }
             return 0;
         }

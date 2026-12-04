@@ -283,10 +283,6 @@ private:
     /// 本次待显示帧属于「新一次输入的首帧」：坐标解析失败时禁止用鼠标坐标兜底，
     /// 否则候选窗会先闪在鼠标所在输入框。等下一次 UpdateCandidateWindow 重取坐标。
     bool m_pendingFirstFrame = false;
-    /// 上一次候选窗隐藏时的落点。首帧取到的坐标若与它完全相同，多半是宿主切页面
-    /// 后 TSF selection 尚未更新返回的过期矩形（成功但不反映新输入框），本帧跳过。
-    RECT m_lastHiddenCaretRect = {0, 0, 0, 0};
-    bool m_hasLastHiddenCaret = false;
     uint64_t m_pendingShowCaretSeq = 0;
     taishen::ipc::RenderCommand m_pendingShowCmd;
     std::string m_lastDisplayPinyin;
