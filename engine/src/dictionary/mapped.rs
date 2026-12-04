@@ -895,8 +895,8 @@ impl<'a> EntriesView<'a> {
     pub fn find_word_freq(&self, target: &str) -> Option<u32> {
         let tb = target.as_bytes();
         let tlen = tb.len();
-        for b in self.entry_bytes.chunks_exact(8) {
-            let raw = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        for b in self.entry_bytes.as_chunks::<8>().0 {
+            let raw = u64::from_le_bytes(*b);
             let word_id = (raw & 0x00FF_FFFF) as usize;
             let s = read_u32_at(self.wp_offsets, word_id * 4) as usize;
             let e = read_u32_at(self.wp_offsets, (word_id + 1) * 4) as usize;
