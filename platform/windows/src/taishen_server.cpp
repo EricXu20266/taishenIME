@@ -140,13 +140,13 @@ void LogFocusedElementRect(const char* tag)
 {
     IUIAutomation* s_uia = GetUiAutomationInstance();
     if (s_uia == nullptr) {
-        taishen::ForceLog(std::string("uia ") + tag + " unavailable");
+        taishen::DebugLog(std::string("uia ") + tag + " unavailable");
         return;
     }
     IUIAutomationElement* el = nullptr;
     const HRESULT hr = s_uia->GetFocusedElement(&el);
     if (FAILED(hr) || el == nullptr) {
-        taishen::ForceLog(std::string("uia ") + tag + " no-focus hr=" +
+        taishen::DebugLog(std::string("uia ") + tag + " no-focus hr=" +
                           std::to_string(static_cast<long>(hr)));
         return;
     }
@@ -164,7 +164,7 @@ void LogFocusedElementRect(const char* tag)
         }
     }
     el->Release();
-    taishen::ForceLog(
+    taishen::DebugLog(
         std::string("uia ") + tag + " ctrl=" +
         std::to_string(static_cast<long>(ctrl)) + " rect=(" +
         std::to_string(rc.left) + "," + std::to_string(rc.top) + "," +
@@ -1567,7 +1567,7 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 const int insideUia = CaretInsideFocusedElement(cmd->caret, &uiaRect);
                 const ULONGLONG uiaMs = GetTickCount64() - uiaTick;
                 if (insideUia == 1) {
-                    taishen::ForceLog(
+                    taishen::DebugLog(
                         "taishen_server: hold skip (caret inside uia rect=(" +
                         std::to_string(uiaRect.left) + "," +
                         std::to_string(uiaRect.top) + "," +
