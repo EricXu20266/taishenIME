@@ -283,6 +283,9 @@ private:
     /// 本次待显示帧属于「新一次输入的首帧」：坐标解析失败时禁止用鼠标坐标兜底，
     /// 否则候选窗会先闪在鼠标所在输入框。等下一次 UpdateCandidateWindow 重取坐标。
     bool m_pendingFirstFrame = false;
+    /// 本轮输入是否已经显示过候选窗（新一轮由隐藏重置）。用于精确判定「首帧」，
+    /// 不再用拼音长度推断（单字母拼音的翻页/选词也会走到 py<=1）。
+    bool m_shownThisRound = false;
     uint64_t m_pendingShowCaretSeq = 0;
     taishen::ipc::RenderCommand m_pendingShowCmd;
     std::string m_lastDisplayPinyin;

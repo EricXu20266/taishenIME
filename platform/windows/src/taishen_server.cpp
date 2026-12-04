@@ -121,6 +121,9 @@ struct ServerState {
     /// 首帧按住中：坐标可能来自宿主旧页面，等新坐标（与 held 不同）或超时才显示。
     bool holdShowActive = false;
     RECT holdShowCaret = {0, 0, 0, 0};
+    /// 按住归属：服务端窗口被多个宿主进程共用，hold 不可跨宿主延续。
+    uint32_t holdHostPid = 0;
+    uint64_t holdSessionId = 0;
     bool rightClickMenuOpen = false;
     ActiveMenuKind activeMenuKind = ActiveMenuKind::None;
     PendingContextMenu pendingMenu;
@@ -1449,15 +1452,22 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             g_state->candidateWindow.SetCursorPos(cmd->cursorPos);
             g_state->candidateWindow.SetMultiRow(cmd->multiRow);
             // 首帧（本轮第一次显示）坐标可能是宿主旧页面的选择矩形：先按住不显示。
-            // 取消按住的唯一条件是「新坐标与按住的不同」——同轮第二键常常仍带回同一个
-            // 过期坐标，若见新 Show 就放行，旧位置照样会画出来。
+            // 放行条件：坐标与按住值不同，且属于同一宿主（服务端窗口被多进程共用，
+            // hold 不可跨宿主延续）。纯续按不重置计时器，避免一次慢速输入被无限顺延。
+            const bool sameHost =
+                cmd->hostPid == g_state->holdHostPid &&
+                cmd->sessionId == g_state->holdSessionId;
             const bool sameAsHeld =
-                g_state->holdShowActive &&
+                g_state->holdShowActive && sameHost &&
                 cmd->caret.left == g_state->holdShowCaret.left &&
                 cmd->caret.top == g_state->holdShowCaret.top;
+            const bool holdStale = g_state->holdShowActive && !sameHost;
             bool holdNow = false;
-            if (g_state->holdShowActive && !sameAsHeld) {
-                // 坐标已更新：放行，按新位置显示
+            bool holdContinue = false;
+            if (holdStale) {
+                // 换了宿主：上一宿主的 hold 作废，按当前宿主正常显示
+                g_state->holdShowActive = false;
+            } else if (g_state->holdShowActive && !sameAsHeld) {
                 g_state->holdShowActive = false;
                 taishen::ForceLog(
                     "taishen_server: hold release on new caret=(" +
@@ -1466,15 +1476,22 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             } else if (cmd->holdFirstFrame && !wasVisible) {
                 g_state->holdShowActive = true;
                 g_state->holdShowCaret = cmd->caret;
+                g_state->holdHostPid = cmd->hostPid;
+                g_state->holdSessionId = cmd->sessionId;
                 holdNow = true;
             } else if (sameAsHeld) {
-                holdNow = true;  // 仍是过期坐标，继续按住
+                holdNow = true;      // 仍是过期坐标，继续按住
+                holdContinue = true; // 但不重置计时器
             }
             if (holdNow) {
-                SetTimer(g_state->msgHwnd, kTimerHoldShowId, kTimerHoldShowMs, nullptr);
+                if (!holdContinue) {
+                    SetTimer(g_state->msgHwnd, kTimerHoldShowId, kTimerHoldShowMs,
+                             nullptr);
+                }
                 taishen::ForceLog(
-                    "taishen_server: hold first-frame show caret=(" +
-                    std::to_string(cmd->caret.left) + "," +
+                    "taishen_server: hold " +
+                    std::string(holdContinue ? "continue" : "first-frame") +
+                    " caret=(" + std::to_string(cmd->caret.left) + "," +
                     std::to_string(cmd->caret.top) + ")");
             } else {
                 g_state->holdShowActive = false;
@@ -1576,6 +1593,9 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     }
     if (msg == WM_APP_HOST_DISCONNECT && g_state != nullptr) {
         g_state->toolbar.OnHostThreadDisconnected(static_cast<uint32_t>(wParam));
+        // 宿主在按住期间断开：清掉按住状态，否则新宿主的首帧可能被判为续按而扣住
+        g_state->holdShowActive = false;
+        KillTimer(g_state->msgHwnd, kTimerHoldShowId);
         return 0;
     }
     if (msg == WM_APP_HOST_KEY_ACTIVITY && g_state != nullptr) {

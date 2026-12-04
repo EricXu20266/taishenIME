@@ -520,6 +520,7 @@ void CTextService::HideRemoteCandidateWindow()
 {
     m_hasPendingShow = false;
     m_pendingFirstFrame = false;
+    m_shownThisRound = false;
     // 候选窗隐藏后，缓存坐标的归属（哪一个输入框）已无法保证：同进程内切换
     // 输入目标不换 ITfContext / 宿主 HWND，缓存会残留到下一轮输入的首帧。
     // 隐藏即作废，下次显示必须重新取实时坐标。
@@ -725,7 +726,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
     RECT caretRect = {0, 0, 0, 0};
     bool gotCaret = false;
     HRESULT hrCaret = E_FAIL;
-    const char* caretSrc = "mouse";  // [CARET-PROBE] 坐标来源
+    const char* caretSrc = "mouse";
     ITfContext* caretCtx =
         (caretContext != nullptr) ? caretContext : m_pFocusContext;
     if (caretCtx != nullptr) {
@@ -740,10 +741,12 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
     }
     // 首帧坐标可能过期：宿主在同一 WebContents 内切页面（Electron 路由切换）既不换
     // ITfContext 也不换宿主 HWND，TSF 的 GetTextExt 仍会返回旧页面的 selection 矩形
-    // ——查得到、但不反映新输入框。交服务端按住 400ms：期间同轮第二键带来的新坐标
-    // 直接生效，既不闪在旧位置，也不会因为跳过本帧而丢掉首字母候选窗。
-    if (gotCaret && !m_remoteState.inCompose &&
-        m_remoteState.rawPinyin.size() <= 1) {
+    // ——查得到、但不反映新输入框。交服务端按住：期间同轮后续按键带来的新坐标直接
+    // 生效，既不闪在旧位置，也不会因为跳过本帧而丢掉首字母候选窗。
+    // 只在「本轮尚未显示过」且 inline preedit 开启时启用：inline 关闭时宿主自管组合，
+    // caret 矩形可能长期不变，坐标比较会一直判为过期，从而把候选窗长期按住。
+    if (gotCaret && !m_remoteState.inCompose && inlinePreedit &&
+        !m_shownThisRound) {
         cmd.holdFirstFrame = true;
     }
     // P1-3 第三分支：缓存坐标必须属于当前上下文窗口。
@@ -829,6 +832,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
                       std::to_string(caretRect.top) + ")");
 
     cmd.caret = caretRect;
+    m_shownThisRound = true;
     const bool sent = m_renderClient.SendShow(cmd);
     if (isContainer) {
         taishen::ForceLog(

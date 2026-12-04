@@ -267,6 +267,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         m_hasLastCaretRect = false;
         m_lastCaretIsFallback = false;
         m_hasPendingShow = false;
+        m_pendingFirstFrame = false;
         ++m_caretSeq;
         static std::atomic<ULONGLONG> s_lastStaleCaretLogTick{0};
         if (TaishenShouldEmitRateLimitedLog(s_lastStaleCaretLogTick, 5000)) {
