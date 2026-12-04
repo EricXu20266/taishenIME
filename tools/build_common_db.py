@@ -42,7 +42,10 @@ def read_entries(txt: Path) -> list[tuple[str, str]]:
     if raw.startswith(b"\xef\xbb\xbf"):
         raise SystemExit(f"[FAIL] {txt.name} 不应带 BOM")
     entries: list[tuple[str, str]] = []
-    for no, line in enumerate(raw.decode("utf-8").split("\n"), start=1):
+    # 行尾兼容 LF / CRLF：CI 的 Windows runner 在 checkout 时可能转成 CRLF，
+    # 按 "\n" 硬切会让每行尾部的 \r 进入 word 字段（候选显示成「嗯\r」）。
+    for no, line in enumerate(raw.decode("utf-8").splitlines(), start=1):
+        line = line.rstrip("\r")
         if not line.strip() or line.startswith("#"):
             continue
         parts = line.split("\t")
