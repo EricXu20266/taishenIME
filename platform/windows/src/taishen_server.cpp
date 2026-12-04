@@ -118,6 +118,9 @@ struct ServerState {
     uint32_t activeOwnerPid = 0;
     taishen::ipc::RenderCommand lastShow;
     bool hasLastShow = false;
+    /// 首帧按住中：坐标可能来自宿主旧页面，等新坐标（与 held 不同）或超时才显示。
+    bool holdShowActive = false;
+    RECT holdShowCaret = {0, 0, 0, 0};
     bool rightClickMenuOpen = false;
     ActiveMenuKind activeMenuKind = ActiveMenuKind::None;
     PendingContextMenu pendingMenu;
@@ -1445,17 +1448,36 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             g_state->candidateWindow.SetSelectedIndex(cmd->selectedIndex);
             g_state->candidateWindow.SetCursorPos(cmd->cursorPos);
             g_state->candidateWindow.SetMultiRow(cmd->multiRow);
-            // 首帧（本轮第一次显示）坐标可能是宿主旧页面的选择矩形：先按住不显示，
-            // 期间同轮第二键带来的新坐标 Show 会取消 hold 并直接按新坐标显示。
-            // 正常输入第二键只需一两百毫秒，用户无感；切页面时也不会闪在旧位置。
-            const bool holdFirstShow = cmd->holdFirstFrame && !wasVisible;
-            if (holdFirstShow) {
+            // 首帧（本轮第一次显示）坐标可能是宿主旧页面的选择矩形：先按住不显示。
+            // 取消按住的唯一条件是「新坐标与按住的不同」——同轮第二键常常仍带回同一个
+            // 过期坐标，若见新 Show 就放行，旧位置照样会画出来。
+            const bool sameAsHeld =
+                g_state->holdShowActive &&
+                cmd->caret.left == g_state->holdShowCaret.left &&
+                cmd->caret.top == g_state->holdShowCaret.top;
+            bool holdNow = false;
+            if (g_state->holdShowActive && !sameAsHeld) {
+                // 坐标已更新：放行，按新位置显示
+                g_state->holdShowActive = false;
+                taishen::ForceLog(
+                    "taishen_server: hold release on new caret=(" +
+                    std::to_string(cmd->caret.left) + "," +
+                    std::to_string(cmd->caret.top) + ")");
+            } else if (cmd->holdFirstFrame && !wasVisible) {
+                g_state->holdShowActive = true;
+                g_state->holdShowCaret = cmd->caret;
+                holdNow = true;
+            } else if (sameAsHeld) {
+                holdNow = true;  // 仍是过期坐标，继续按住
+            }
+            if (holdNow) {
                 SetTimer(g_state->msgHwnd, kTimerHoldShowId, kTimerHoldShowMs, nullptr);
                 taishen::ForceLog(
                     "taishen_server: hold first-frame show caret=(" +
                     std::to_string(cmd->caret.left) + "," +
                     std::to_string(cmd->caret.top) + ")");
             } else {
+                g_state->holdShowActive = false;
                 KillTimer(g_state->msgHwnd, kTimerHoldShowId);
                 g_state->candidateWindow.UpdateState(
                     cmd->pinyin, cmd->candidates, cmd->caret, cmd->page,
@@ -1523,6 +1545,7 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 }
                 g_state->hasLastShow = false;
                 g_state->activeOwnerPid = 0;
+                g_state->holdShowActive = false;
                 KillTimer(g_state->msgHwnd, kTimerHoldShowId);
                 g_state->candidateWindow.Hide();
             }
@@ -1584,6 +1607,7 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         }
         if (wParam == kTimerHoldShowId) {
             KillTimer(hwnd, kTimerHoldShowId);
+            g_state->holdShowActive = false;
             if (g_state->hasLastShow && !g_state->lastShow.candidates.empty()) {
                 taishen::ForceLog(
                     "taishen_server: hold timeout, show caret=(" +
