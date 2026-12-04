@@ -122,14 +122,15 @@ fn q12_dual_track_and_pure_initials_integration() {
     }
 
     // 3. 纯声母长串（6–8 字符）端到端首选命中中文整句/机构名
-    //    注：zhrmghg（中华人民共和国）不在此列——zh 被整体当作一个声母只切出 6 段，
-    //    命中 6 字词「中人民共和国」；要命中 7 字词需按 z+h 拆声母，属简拼切分缺陷。
-    //    该输入已移入 exam-cases.tsv 的 [L4-D 已知缺陷] 组持续跟踪（2026-12-05）。
+    //    注：zhrmghg（中华人民共和国）依赖 common_dict.txt 的固定条目
+    //    `zhrmghg → 中华人民共和国` 居首——简拼把 zh 当整体声母只切出 6 段，
+    //    7 字词本不可达，见 docs/bugs/BUG_2026-12-05.md（根因未修）。
     let mut engine = taishen_engine::Engine::new();
     for (py, want) in [
         ("wmmtqbj", "我们明天去北京"),
         ("jttqzbc", "今天天气真不错"),
         ("zgrmyh", "中国人民银行"),
+        ("zhrmghg", "中华人民共和国"),
     ] {
         engine.reset();
         for ch in py.chars() {

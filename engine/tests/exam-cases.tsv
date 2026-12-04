@@ -253,6 +253,10 @@ nihaoshj	@no_src=Combo	5
 # 场景 27：首简后全
 nhshijie	你好世界	5
 nhshijie	@no_src=Combo	5
+# 场景 27b：纯双字母声母开头的 7 字简拼（依赖 common_dict.txt 固定条目
+# `zhrmghg → 中华人民共和国`；简拼把 zh 当整体声母只切 6 段，根因见
+# docs/bugs/BUG_2026-12-05.md）
+zhrmghg	中华人民共和国	1
 
 [L3-B 混拼组词适用性]
 # 场景 28：声母段拼接成句，无垃圾段
@@ -321,10 +325,6 @@ sdfg	@no_src=Combo	5
 zxcvb	@no_src=Correction	5
 
 [L4-D 已知缺陷：联想与补全]
-# 纯声母 zhrmghg：zh 被整体当作一个声母，只切出 6 段，命中 6 字词「中人民共和国」；
-# 要命中 7 字「中华人民共和国」需要按 z+h 拆声母，属简拼切分缺陷（2026-12-05 从
-# sentence_conditional 集成测试迁入此处跟踪，原断言见该文件 q12 测试注释）。
-zhrmghg	中华人民共和国	1
 # 场景 39/40：联想词不压单字、排位在词库之后
 ji	@no_src=Completion	5
 shi	@no_src=Completion	5

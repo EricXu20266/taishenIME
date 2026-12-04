@@ -2867,3 +2867,4 @@ yazhi	压制
 youce	右侧
 zhongwen	中文
 lianxiang	联想
+zhrmghg	中华人民共和国

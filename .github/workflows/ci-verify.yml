@@ -55,6 +55,11 @@ jobs:
             throw ("词库解压后缺少: " + ($missing -join ", "))
           }
           Write-Host "[OK] 词库就位: $($required.Count) 个文件"
+          # zip 内的 common_dict.txt 是同步时刻快照，仓库版本才是当前真源
+          # （可能领先于上游同步）。解压会覆盖它，先还原再由 txt 重建 db——
+          # 引擎运行时优先读 common.db，改 txt 不重建 db 等于没改。
+          git checkout -- resources/common_dict.txt
+          python tools/build_common_db.py
 
       - name: Rust format check
         shell: pwsh

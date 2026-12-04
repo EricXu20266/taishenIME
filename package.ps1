@@ -68,6 +68,10 @@ foreach ($db in @($sysDb, $domDb, $comDb)) {
     }
 }
 Write-Host "[OK] 三个词库就位: system_dict.db / domains.db / common.db" -ForegroundColor Green
+# common_dict.txt 是唯一真源，但引擎运行时优先读 common.db：先由 txt 重建 db，
+# 再交给 verify_common_dict 对账，避免同步/解压带来的旧 db 与 txt 不一致。
+& $python.Source (Join-Path $repoRoot "tools\build_common_db.py")
+if ($LASTEXITCODE -ne 0) { throw "common.db 重建失败（common_dict.txt 格式有误？）" }
 if (Test-Path $verFile) {
     & $python.Source (Join-Path $repoRoot "tools\verify_resources.py") $verFile
     if ($LASTEXITCODE -ne 0) { throw "词库与 VERSION.json 对账失败" }

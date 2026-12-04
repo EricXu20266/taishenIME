@@ -51,6 +51,13 @@ def main() -> int:
         "bigram.db": ["context_prior"],
     }
     failed = False
+    # common.db 是 resources/common_dict.txt 的派生物（tools/build_common_db.py 重建）。
+    # ① SQLite 文件布局每次重建可能不同，哈希不稳定（项目口径：内容一致性用全表
+    #    逐行比对，不看哈希）；② 行数随 txt 增删变化，不能锁死在清单里。
+    # 它的内容正确性由 tools/verify_common_dict.py 负责逐行对账，这里只校验
+    # 文件存在与表结构，避免与「txt 是唯一真源」的构建链路冲突。
+    SKIP_HASH = {"common.db"}
+    SKIP_ROWS = {"common.db"}
     for relative, tables in checks.items():
         path = root / relative
         entry = manifest.get("dicts", {}).get(relative)
@@ -65,16 +72,20 @@ def main() -> int:
             print(f"[ERROR] missing file: {relative}")
             failed = True
             continue
-        actual_hash = sha256(path)
-        if actual_hash != entry.get("sha256"):
-            print(f"[ERROR] {relative}: sha256 manifest={entry.get('sha256')} actual={actual_hash}")
-            failed = True
+        if relative not in SKIP_HASH:
+            actual_hash = sha256(path)
+            if actual_hash != entry.get("sha256"):
+                print(f"[ERROR] {relative}: sha256 manifest={entry.get('sha256')} actual={actual_hash}")
+                failed = True
         for table in tables:
             try:
                 actual_rows = table_count(path, table)
             except sqlite3.Error as error:
                 print(f"[ERROR] {relative}:{table}: {error}")
                 failed = True
+                continue
+            if relative in SKIP_ROWS:
+                print(f"[OK] {relative}:{table} {actual_rows} 行（行数以 common_dict.txt 为准）")
                 continue
             expected_rows = int(entry.get("rows", {}).get(table, -1))
             if actual_rows != expected_rows:
