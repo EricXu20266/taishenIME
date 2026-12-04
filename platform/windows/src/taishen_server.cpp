@@ -13,6 +13,7 @@
 #include <dbghelp.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <uiautomationclient.h>
 
 #include <atomic>
 #include <cstdio>
@@ -86,6 +87,55 @@ constexpr DWORD kFirstFrameTimeoutMs = 5000;
 constexpr DWORD kMidFrameTimeoutMs = 1000;
 constexpr DWORD kServerWriteTimeoutMs = 200;
 constexpr ULONGLONG kRateLimitLogMs = 5000;
+
+/// UIA 探针：记录当前桌面焦点元素的边界矩形与控件类型。
+/// 目的：验证「切页面后焦点元素是否变化」——TSF 的 caret 矩形在切页面时可能仍是
+/// 旧页面的值，而 UIA 的焦点元素能反映真正的输入框身份。仅在首帧按住时记录一次，
+/// 验证可行后再决定是否作为正式判据（届时需移到异步线程并加超时保护）。
+void LogFocusedElementRect(const char* tag)
+{
+    static IUIAutomation* s_uia = nullptr;
+    static bool s_initTried = false;
+    if (!s_initTried) {
+        s_initTried = true;
+        const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (SUCCEEDED(hrCo) || hrCo == RPC_E_CHANGED_MODE) {
+            CoCreateInstance(__uuidof(CUIAutomation), nullptr,
+                             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&s_uia));
+        }
+    }
+    if (s_uia == nullptr) {
+        taishen::ForceLog(std::string("uia ") + tag + " unavailable");
+        return;
+    }
+    IUIAutomationElement* el = nullptr;
+    const HRESULT hr = s_uia->GetFocusedElement(&el);
+    if (FAILED(hr) || el == nullptr) {
+        taishen::ForceLog(std::string("uia ") + tag + " no-focus hr=" +
+                          std::to_string(static_cast<long>(hr)));
+        return;
+    }
+    RECT rc{};
+    CONTROLTYPEID ctrl = 0;
+    el->get_CurrentBoundingRectangle(&rc);
+    el->get_CurrentControlType(&ctrl);
+    std::string name;
+    BSTR bstr = nullptr;
+    if (SUCCEEDED(el->get_CurrentName(&bstr)) && bstr != nullptr) {
+        name = taishen::WideToUtf8(std::wstring(bstr, SysStringLen(bstr)));
+        SysFreeString(bstr);
+        if (name.size() > 32) {
+            name.resize(32);
+        }
+    }
+    el->Release();
+    taishen::ForceLog(
+        std::string("uia ") + tag + " ctrl=" +
+        std::to_string(static_cast<long>(ctrl)) + " rect=(" +
+        std::to_string(rc.left) + "," + std::to_string(rc.top) + "," +
+        std::to_string(rc.right) + "," + std::to_string(rc.bottom) + ") name=" +
+        name);
+}
 
 struct PendingContextMenu {
     uint64_t sessionId = 0;
@@ -1487,6 +1537,8 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 if (!holdContinue) {
                     SetTimer(g_state->msgHwnd, kTimerHoldShowId, kTimerHoldShowMs,
                              nullptr);
+                    // 探针：记录这一刻的 UIA 焦点元素，与 TSF caret 对照
+                    LogFocusedElementRect("first-frame");
                 }
                 taishen::ForceLog(
                     "taishen_server: hold " +

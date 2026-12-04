@@ -521,6 +521,7 @@ void CTextService::HideRemoteCandidateWindow()
     m_hasPendingShow = false;
     m_pendingFirstFrame = false;
     m_shownThisRound = false;
+    m_holdAttemptedThisRound = false;
     // 候选窗隐藏后，缓存坐标的归属（哪一个输入框）已无法保证：同进程内切换
     // 输入目标不换 ITfContext / 宿主 HWND，缓存会残留到下一轮输入的首帧。
     // 隐藏即作废，下次显示必须重新取实时坐标。
@@ -746,8 +747,9 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
     // 只在「本轮尚未显示过」且 inline preedit 开启时启用：inline 关闭时宿主自管组合，
     // caret 矩形可能长期不变，坐标比较会一直判为过期，从而把候选窗长期按住。
     if (gotCaret && !m_remoteState.inCompose && inlinePreedit &&
-        !m_shownThisRound) {
+        !m_shownThisRound && !m_holdAttemptedThisRound) {
         cmd.holdFirstFrame = true;
+        m_holdAttemptedThisRound = true;
     }
     // P1-3 第三分支：缓存坐标必须属于当前上下文窗口。
     // OnSetFocus 可能晚于首个按键到达，此时 m_hasLastCaretRect 仍是上一个窗口的坐标；

@@ -286,6 +286,9 @@ private:
     /// 本轮输入是否已经显示过候选窗（新一轮由隐藏重置）。用于精确判定「首帧」，
     /// 不再用拼音长度推断（单字母拼音的翻页/选词也会走到 py<=1）。
     bool m_shownThisRound = false;
+    /// 本轮是否已经尝试过首帧按住。每轮只尝试一次：按住超时丢弃后本轮不再按住，
+    /// 避免坐标恒定（inline 组合起点固定）时整轮候选窗被自己的逻辑扣住。
+    bool m_holdAttemptedThisRound = false;
     uint64_t m_pendingShowCaretSeq = 0;
     taishen::ipc::RenderCommand m_pendingShowCmd;
     std::string m_lastDisplayPinyin;
