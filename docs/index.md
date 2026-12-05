@@ -6,7 +6,10 @@
 |------|------|------|
 | [../taishenIME.md](../taishenIME.md) | 项目 L2 宪法：开发环境、工作流、工具链约定 | ✅ |
 | [ARCHITECT-V4.md](ARCHITECT-V4.md) | **架构 V4：进程边界重构**——薄 TSF DLL + 单一 server 进程；含结构判据、四步迁移、代码组织与模块边界规则 | 🔧 推进中（D1–D3 已落地至 0.1.90，V4 打薄四步已排入 DEV-TRACKER） |
+| [ARCHITECTURE-OMNIPLATFORM.md](ARCHITECTURE-OMNIPLATFORM.md) | **全平台工程管线架构 v1.0**：统一语义、放开渲染。六层结构（Kernel/Behavior/Contract/Adapter/Renderer/Product）+ 依赖硬约束 + 四条通道契约 + schema 单一来源 + 录放/跨平台/布局树一致性管线 + S0–S6 演进与 8 条结构不变量 | 📐 蓝图 · 待评审 |
 | [ARCHITECT.md](ARCHITECT.md) | 架构骨架 v3.1：双仓库分工 + 引擎 24 模块 + TSF/IMM32 双链路 + 整句/组词/渲染层（v2 见 archive/architecture-v2.md） | ✅ 现行结构 |
+| [modules/nsh-settings-pilot/DESIGN.md](modules/nsh-settings-pilot/DESIGN.md) | **NSH 跨平台 UI 试点设计稿**（issue #5 / PR #1）：Windows 与 macOS UI 现状盘点、NSH 平台能力与性能实证（含无激活浮层/UIA 源码证据）、三方案比较（只迁设置窗）、目标进程拓扑、复用矩阵与 Phase 0–3 门禁 | 📋 待评审 |
+| [modules/nsh-settings-pilot/PLAN.md](modules/nsh-settings-pilot/PLAN.md) | **NSH 设置窗迁移实施计划书**：Phase 0 实测快照（构建 226 s / 首帧 81–109 ms / 内存 36.7–42.5 MB / 产物 14.3 MB）、三个构建坑与处置、P1–P4 工作包、G1–G3 门禁、8 项风险登记与回退路径 | 📋 待执行 |
 | [business-flow.md](business-flow.md) | 核心数据流 v3：按键→候选装配（27 阶段）→排序→渲染→上屏；含整句与组词支线 | ✅ |
 | [DEV-TRACKER.md](DEV-TRACKER.md) | 需求看板，新需求先记账（当前主线：v0.1.90 后 V4 打薄与工程强化 Wave 0–5） | ✅ |
 | [IME-审计与解决方案-2026-11-20.md](IME-审计与解决方案-2026-11-20.md) | **设计稿审计 + 问题全景 + 解决方案（K1–K5）**：交付断层、来源统一裁决、文档漂移、验收口径、V4 四缺口；含 A–G 工作流与 5 项待拍板 | 📋 待执行（与 0.1.77 的 D1/D2 并行） |
