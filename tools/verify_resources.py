@@ -15,7 +15,17 @@ import argparse
 import hashlib
 import json
 import sqlite3
+import sys
 from pathlib import Path
+
+# CI 的 Windows runner 控制台默认 cp1252，打印中文会抛 UnicodeEncodeError，
+# 让本来通过的校验以非零码退出（表现为「VERSION 对账失败」）。与
+# tools/build_common_db.py 保持同一处理。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # 非常规流（已重定向且不支持 reconfigure）时忽略
+        pass
 
 # 可选资源：未在 VERSION.json 登记时跳过校验（旧版本兼容）
 OPTIONAL = {"bigram.db"}
