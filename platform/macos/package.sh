@@ -57,6 +57,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 /usr/bin/install -m 755 "$BIN" "$APP/Contents/MacOS/TaishenIME"
 /usr/bin/install -m 644 "$SCRIPT_DIR/Resources/Info.plist" "$APP/Contents/Info.plist"
+/usr/bin/install -m 644 "$REPO_ROOT/LICENSE" "$REPO_ROOT/resources/THIRD-PARTY-NOTICES.txt" \
+    "$SCRIPT_DIR/Resources/NSH-LICENSE-APACHE.txt" "$APP/Contents/Resources/"
 ICON_SOURCE="$SCRIPT_DIR/Resources/taishen.pdf"
 ICON_DIGEST="$(/usr/bin/shasum -a 256 "$ICON_SOURCE" | awk '{print substr($1, 1, 12)}')"
 ICON_NAME="taishen-$ICON_DIGEST.pdf"
