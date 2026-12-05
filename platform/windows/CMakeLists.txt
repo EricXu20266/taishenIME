@@ -276,6 +276,9 @@ set(SETTINGS_UI_SOURCES
     src/settings_fuzzy.cpp
     src/settings_usability.cpp
     src/settings_dict_tab.cpp
+    src/settings_pages_symbol.cpp
+    src/settings_config_io.cpp
+    src/settings_cert_page.cpp
     src/process_picker.cpp
 )
 
