@@ -27,18 +27,22 @@ $sysDb = Join-Path $repoRoot "resources\system_dict.db"
 if (-not (Test-Path $sysDb)) {
     Write-Host "[SKIP] resources/system_dict.db 不存在（未同步词库产物），跳过词库一致性校验" -ForegroundColor Yellow
 } elseif ($python) {
-    & $python.Source (Join-Path $repoRoot "tools\verify_resources.py") (Join-Path $repoRoot "resources\VERSION.json") | Out-Null
+    # 失败时必须把脚本明细（哪个 db、清单值 vs 实际值）透出到 CI 日志；
+    # 原来 | Out-Null 只留一行 [FAIL]，无法判断是资产不一致还是清单过期。
+    $verifyResources = & $python.Source (Join-Path $repoRoot "tools\verify_resources.py") (Join-Path $repoRoot "resources\VERSION.json") 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0) {
         Write-Host "[OK]   resources/VERSION.json 对账通过" -ForegroundColor Green
     } else {
         Write-Host "[FAIL] resources/VERSION.json 对账失败" -ForegroundColor Red
+        Write-Host $verifyResources.TrimEnd()
         $failed++
     }
-    & $python.Source (Join-Path $repoRoot "tools\verify_common_dict.py") | Out-Null
+    $verifyCommon = & $python.Source (Join-Path $repoRoot "tools\verify_common_dict.py") 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0) {
         Write-Host "[OK]   common_dict.txt 与 common.db 一致" -ForegroundColor Green
     } else {
         Write-Host "[FAIL] common_dict.txt 校验失败" -ForegroundColor Red
+        Write-Host $verifyCommon.TrimEnd()
         $failed++
     }
 }

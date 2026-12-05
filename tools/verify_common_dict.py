@@ -26,6 +26,13 @@ import sqlite3
 import sys
 from pathlib import Path
 
+# CI 的 Windows runner 控制台默认 cp1252，打印中文会抛 UnicodeEncodeError。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # 非常规流（已重定向且不支持 reconfigure）时忽略
+        pass
+
 REPO = Path(__file__).resolve().parents[1]
 MAX_SYLLABLE_LEN = 6
 # 非拼音条目的已知设计特例（单字母简写 / 中英混词）。新增条目落在这里面
