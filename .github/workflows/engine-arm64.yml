@@ -12,10 +12,22 @@ name: engine-arm64
     branches:
       - master
       - main
+    paths:
+      - 'engine/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.github/workflows/engine-arm64.yml'
   push:
     branches:
       - master
       - main
+    paths:
+      - 'engine/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.github/workflows/engine-arm64.yml'
   workflow_dispatch:
 
 permissions:

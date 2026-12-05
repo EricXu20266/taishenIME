@@ -5,10 +5,18 @@ name: ci-verify
     branches:
       - master
       - main
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'sessions/**'
   push:
     branches:
       - master
       - main
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'sessions/**'
   workflow_dispatch:
 
 permissions:
