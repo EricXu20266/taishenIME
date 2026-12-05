@@ -392,9 +392,11 @@ pub trait PlatformService {
 
 目标：证明 NSH Rust host 能在 Windows 上跑出一个像样的设置窗骨架。
 
+**执行状态**：2026-12-05 已完成，实测数据与结论见 §7.1。10 项通过、1 项待测（150%/200% DPI，本机无法切换）、1 项未通过（窗口尺寸控制）。
+
 | 检查项 | 通过判据 |
 |---|---|
-| 构建 | `nsh-platform-windows` 在本机 MSVC + LLVM 环境下编译通过 |
+| 构建 | `nsh-platform-windows` 在本机 MSVC 环境下编译通过（纯 Rust 模式无需 LLVM） |
 | 窗口 | 640×520 顶层窗口，自绘标题栏可拖动，最小化/关闭正常 |
 | 主题 | 跟随 Windows 深浅色切换，无需重启 |
 | 中文 | 微软雅黑渲染正常，无缺字、无基线偏移 |
@@ -474,23 +476,32 @@ cargo run --release --manifest-path tmp/nsh-poc/Cargo.toml
 
 首次会拉 NSH 源码并全量编译，预计 10–20 分钟。用 `yield_ms: 30000` 后台跑，不要同步等待。
 
-**七项检查记录表**（复制到交付说明）
+**七项检查记录表（2026-12-05 实测，i7 / 2560×1080 / 96 DPI / VS18 BuildTools）**
 
 | 检查项 | 实测 | 判据 | 结论 |
 |---|---|---|---|
-| 构建耗时 | — | < 25 min | — |
-| 首帧 | — | < 800 ms | — |
-| 空闲内存 | — | < 120 MB | — |
-| 中文字形 | — | 无缺字/偏移 | — |
-| 100% DPI | — | 布局完整 | — |
-| 150% DPI | — | 布局完整 | — |
-| 200% DPI | — | 布局完整 | — |
+| 依赖拉取 | 634 s（`cargo fetch`） | — | 通过（需代理配置，见下） |
+| 全量构建 | 226 s | < 25 min | 通过 |
+| 增量构建 | 2–3 s | — | 通过 |
+| 产物体积 | 14.3 MB（单 exe，含静态 CRT） | < 20 MB | 通过 |
+| 首帧（窗口句柄出现） | 81–109 ms | < 800 ms | 通过 |
+| 空闲内存（工作集） | 36.7–42.5 MB | < 120 MB | 通过 |
+| 中文字形 | 三行中文正常，无缺字/方框/偏移 | 无缺字 | 通过 |
+| 100% DPI 布局 | 内容铺满，无溢出 | 布局完整 | 通过 |
+| 150% / 200% DPI | 未测（本机系统 DPI 固定 96，需改缩放后复测） | 布局完整 | 待测 |
+| 窗口尺寸控制 | `default_size(640×520)` 未生效，实测窗口恒为 993×519 | 可指定尺寸 | **未通过** |
 
-**已知坑**
+**Phase 0 结论**：构建链路、中文渲染、性能三项全部通过，且余量很大（首帧 1/8 门槛、内存 1/3 门槛）。唯一未通过项是窗口尺寸控制——`.default_size()` 链式调用在窗口模型 v2 下不生效，需在 Phase 1 改用 `WindowAttributes` 或平台窗口 API。这不阻塞继续，但必须记入 Phase 1 任务。
 
-- `nsh-platform-windows` 编译期对 `windows` crate 的生成代码很重，`rustc` 可能爆栈；报错时设 `RUST_MIN_STACK=268435456`。
-- 不开 `js` feature 时不需要 LLVM；一旦启用 TSX，`bindgen` 需要 `LIBCLANG_PATH`。
-- 纯 Rust 模式的入口是 `run_app(AppSource::Rust(...))`，不是 `AppView`（`AppView` 是嵌入到宿主窗口时用的）。
+**已知坑（实测补充）**
+
+- **cargo 拉不到依赖**：cargo 默认用 libgit2，不读 git config 的 `http.proxy`。本机代理在 `127.0.0.1:7897`，直接 `cargo fetch` 会静默卡死（实测 600 s 无输出被终止）。解法：`$env:CARGO_NET_GIT_FETCH_WITH_CLI="true"`，让 cargo 走 git CLI 继承代理。首次 fetch 仍需 10 分钟。
+- **纯 Rust 模式不需要 LLVM**：本机未装 LLVM/libclang，`default-features = false` 构建完全通过。文档里说的 bindgen 依赖只在启用 `js` feature 时出现。
+- **退出码陷阱**：`cargo build 2>&1 | Tee-Object` 会让 PowerShell 的 `$LASTEXITCODE` 变成 Tee 的成功码，构建失败也显示 exit=0。必须显式打印 `$LASTEXITCODE`，否则会误判。
+- **管道缓冲**：`| Select-Object -Last N` 会缓冲到进程结束才输出，长命令接这个管道会被判"无输出"终止。改用 `Tee-Object` 逐行输出。
+- `RUST_MIN_STACK=268435456` 未触发爆栈，但保留设置更稳。
+- 纯 Rust 模式的入口是 `run_app(AppSource::Rust(...))`，不是 `AppView`（`AppView` 是嵌入宿主窗口时用）。
+
 
 
 
