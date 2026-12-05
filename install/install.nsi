@@ -10,6 +10,7 @@
 !include "LogicLib.nsh"
 !include "nsDialogs.nsh"
 !include "WinMessages.nsh"
+!include "x64.nsh"
 
 ; ---- 版本（命令行 /DVERSION=x.y.z 传入，默认 0.2.0） ----
 !ifndef VERSION
@@ -42,6 +43,8 @@
   !define OUT_FILE "TaishenIME-Setup-${VERSION}.exe"
 !endif
 !define SRC_CERT     "..\certs\TaishenIME-Dev-Root.cer"
+; 与 platform/windows/include/ime_ids.h 的 CLSID_TAISHEN_IME 保持一致
+!define TAISHEN_CLSID "{7D77E4AA-276E-4582-B952-94B6EFAADA28}"
 Name "泰深输入法 ${VERSION}"
 OutFile "${OUT_FILE}"
 InstallDir "$PROGRAMFILES64\TaishenIME"
@@ -79,24 +82,55 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 ; 第三方组件与数据来源声明：随包分发，安装向导展示并要求确认
 !define SRC_NOTICES  "..\resources\THIRD-PARTY-NOTICES.txt"
 
+; ---- 安装状态变量（ISSUE-1 注册校验 / ISSUE-4 自启与改动说明） ----
+Var OptAutoStart
+Var ChkAutoStart
+Var Reg64Ok
+Var Reg32Ok
+Var Reg64Exit
+Var Reg32Exit
+Var Reg64Actual
+Var Reg32Actual
+Var Reg64Reason
+Var Reg32Reason
+Var Reg64PreMatched
+Var Reg32PreMatched
+Var RegFailSummary
+Var RegFailCmds
+Var RegFailMsg
+Var EditRepairCmd
+Var BtnCopyCmd
+Var LblCopyStatus
+Var FinishTitle
+Var FinishText
+Var FinishTextReboot
+
 ; ---- 界面 ----
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_LINK "泰深输入法项目主页"
 !define MUI_FINISHPAGE_LINK_LOCATION "https://github.com/EricXu20266/taishenIME"
-; 覆盖安装时旧 DLL 可能仍被宿主进程（explorer/ctfmon/正在打字的程序）加载，
-; 新文件要等这些进程重启才生效——结束时明确提示。
-!define MUI_FINISHPAGE_TEXT "泰深输入法 ${VERSION} 已安装。$\r$\n$\r$\n如果安装前正在其他程序中用输入法，请重启那些程序（或重启系统）以加载新版本。$\r$\n$\r$\n需要在任务栏搜索框或管理员权限窗口里使用中文输入：以管理员身份运行安装目录 tools\enable-uiaccess.ps1，按提示导入开发者自签证书。常规应用无需此步骤。"
-; 让用户可以直接选“立即重启”：延迟删除的旧 DLL 只有真正重启才会被清理
-!define MUI_FINISHPAGE_REBOOT
-!define MUI_FINISHPAGE_REBOOTLATERON
+; 完成页标题与正文由 FinishPagePre 按注册校验结果与自启选项动态填入（区分已注册 / 未注册）
+!define MUI_FINISHPAGE_TITLE_3LINES
+!define MUI_FINISHPAGE_TEXT_LARGE
+!define MUI_FINISHPAGE_TITLE "$FinishTitle"
+!define MUI_FINISHPAGE_TEXT "$FinishText"
+!define MUI_FINISHPAGE_TEXT_REBOOT "$FinishTextReboot"
+; 覆盖安装时延迟删除的旧 DLL 需重启清理，默认选中“稍后手动重启”由用户决定
+!define MUI_FINISHPAGE_REBOOTLATER_DEFAULT
 !insertmacro MUI_PAGE_WELCOME
 ; 第三方组件与数据来源声明（CC BY-SA 4.0 署名、ODC-BY 归属等）
 !insertmacro MUI_PAGE_LICENSE "${SRC_NOTICES}"
 !insertmacro MUI_PAGE_DIRECTORY
+; 安装前说明页：列出三项系统改动与用途，并允许用户控制是否写入开机自启项
+Page custom SystemChangesPageCreate SystemChangesPageLeave
 !insertmacro MUI_PAGE_INSTFILES
+; 注册失败引导页：仅当 COM 注册校验未通过时显示，提供可复制的手动修复命令
+Page custom RegRepairPageCreate RegRepairPageLeave
 ; 自签证书导入已从安装流程移除（2026-12-03）：安装器写「受信任的根证书颁发机构」
 ; 会被安全软件判定为木马行为。任务栏搜索/提权窗口支持改为安装后按需手动启用：
 ; 运行安装目录 tools\enable-uiaccess.ps1（或设置 - 证书 页）。
+!define MUI_PAGE_CUSTOMFUNCTION_PRE FinishPagePre
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishPageShow
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -105,6 +139,26 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 
 Function .onInit
     SetRegView 64
+    StrCpy $OptAutoStart "1"
+    StrCpy $Reg64Ok "0"
+    StrCpy $Reg32Ok "1"
+    StrCpy $Reg64Exit "0"
+    StrCpy $Reg32Exit "0"
+    StrCpy $Reg64Actual ""
+    StrCpy $Reg32Actual ""
+    StrCpy $Reg64Reason ""
+    StrCpy $Reg32Reason ""
+    StrCpy $RegFailSummary ""
+    StrCpy $RegFailCmds ""
+    StrCpy $RegFailMsg ""
+
+    ; 静默/命令行参数：/NO_AUTOSTART 关闭开机登录自启动项写入
+    ${GetParameters} $R0
+    ClearErrors
+    ${GetOptions} $R0 "/NO_AUTOSTART" $R1
+    ${IfNot} ${Errors}
+        StrCpy $OptAutoStart "0"
+    ${EndIf}
 FunctionEnd
 
 Function un.onInit
@@ -435,23 +489,185 @@ Section "Install"
         DetailPrint "已跳过 AppContainer ACL（/NO_APPCONTAINER_ACL）"
     ${EndIf}
 
-    ; === 2e. 注册并启动 taishen_server.exe（V4 D2 登录自启 + 中等完整性启动）===
-    ; 必须登录自启，确保用户在登录后第一时间点击任务栏搜索时 server 已在线（容器 DLL 只连不拉）。
+    ; === 2e. 按用户选择写入开机自启，并启动 taishen_server.exe（ISSUE-4）===
+    ; 开启登录自启时，登录后任务栏搜索等受限窗口可直接连接已在线的渲染服务；
+    ; 关闭自启（取消勾选或传 /NO_AUTOSTART）时，常规桌面应用打字仍会自动拉起渲染服务，功能不受损。
     ; 通过 explorer.exe 拉起可确保在提权安装器下仍以普通用户 Medium Integrity 运行。
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaishenIMEServer" '"$INSTDIR\taishen_server.exe"'
-    Exec 'explorer.exe "$INSTDIR\taishen_server.exe"'
+    ${If} $OptAutoStart == "1"
+        DetailPrint "写入登录自启动项（TaishenIMEServer）..."
+        ClearErrors
+        WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaishenIMEServer" '"$INSTDIR\taishen_server.exe"'
+        ${If} ${Errors}
+            DetailPrint "警告：登录自启动项写入失败（可能被安全软件拦截），常规应用打字时仍会自动拉起渲染服务"
+            ClearErrors
+        ${EndIf}
+    ${Else}
+        ClearErrors
+        ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaishenIMEServer"
+        ${If} $R0 != ""
+            DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaishenIMEServer"
+        ${EndIf}
+        ClearErrors
+        DetailPrint "已跳过登录自启动项（用户取消或指定 /NO_AUTOSTART）"
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\taishen_server.exe"
+        Exec 'explorer.exe "$INSTDIR\taishen_server.exe"'
+    ${Else}
+        DetailPrint "警告：未找到 taishen_server.exe（可能已被安全软件隔离）"
+    ${EndIf}
 
-    ; === 3. 注册 TSF COM 组件 ===
-    DetailPrint "注册输入法组件..."
-    ExecWait 'regsvr32 /s "$INSTDIR\taishen_ime.dll"'
-    Sleep 500
+    ; === 3. 注册 64 位 TSF COM 组件并回读校验（ISSUE-1）===
+    SetRegView 64
+    StrCpy $Reg64Ok "0"
+    StrCpy $Reg64Exit "0"
+    StrCpy $Reg64Actual ""
+    StrCpy $Reg64Reason ""
+    StrCpy $Reg64PreMatched "0"
+    ${IfNot} ${FileExists} "$INSTDIR\taishen_ime.dll"
+        StrCpy $Reg64Reason "组件文件缺失（可能已被安全软件隔离）"
+        DetailPrint "错误：64 位输入法组件缺失：$INSTDIR\taishen_ime.dll"
+    ${Else}
+        ClearErrors
+        ReadRegStr $R2 HKLM "SOFTWARE\Classes\CLSID\${TAISHEN_CLSID}\InprocServer32" ""
+        ${If} $R2 == "$INSTDIR\taishen_ime.dll"
+            StrCpy $Reg64PreMatched "1"
+        ${EndIf}
+        ClearErrors
 
-    ; === 3a. 注册 32 位 TSF（WOW6432Node 视图）===
-    ; 必须用 SysWOW64 下的 regsvr32，否则写进 64 位视图，32 位宿主依然看不到。
-    ${If} ${FileExists} "$INSTDIR\taishen_ime_x86.dll"
-        DetailPrint "注册 32 位输入法组件..."
-        ExecWait '"$WINDIR\SysWOW64\regsvr32.exe" /s "$INSTDIR\taishen_ime_x86.dll"'
+        DetailPrint "注册 64 位输入法组件..."
+        ${If} ${FileExists} "$WINDIR\Sysnative\regsvr32.exe"
+            ExecWait '"$WINDIR\Sysnative\regsvr32.exe" /s "$INSTDIR\taishen_ime.dll"' $Reg64Exit
+        ${Else}
+            ExecWait '"$WINDIR\System32\regsvr32.exe" /s "$INSTDIR\taishen_ime.dll"' $Reg64Exit
+        ${EndIf}
         Sleep 500
+
+        ClearErrors
+        ReadRegStr $Reg64Actual HKLM "SOFTWARE\Classes\CLSID\${TAISHEN_CLSID}\InprocServer32" ""
+        ClearErrors
+        ReadRegStr $R3 HKLM "SOFTWARE\Classes\CLSID\${TAISHEN_CLSID}\InprocServer32" "ThreadingModel"
+        ClearErrors
+        ReadRegStr $R7 HKLM "SOFTWARE\Microsoft\CTF\TIP\${TAISHEN_CLSID}" "Description"
+        ClearErrors
+
+        ${If} $Reg64Exit != 0
+            StrCpy $Reg64Reason "regsvr32 返回非零退出码（$Reg64Exit）"
+        ${ElseIf} $Reg64Actual != "$INSTDIR\taishen_ime.dll"
+            ${If} $Reg64Actual == ""
+                StrCpy $Reg64Reason "注册表键未写入（可能被安全软件拦截或缺少写权限）"
+            ${Else}
+                StrCpy $Reg64Reason "注册表回读路径不匹配（实际值：$Reg64Actual）"
+            ${EndIf}
+        ${ElseIf} $R3 != "Apartment"
+            StrCpy $Reg64Reason "注册表 ThreadingModel 缺失或异常（实际值：$R3）"
+        ${ElseIf} $R7 == ""
+            StrCpy $Reg64Reason "TSF TIP 注册项缺失"
+        ${ElseIf} $Reg64PreMatched == "1"
+            ; 覆盖安装时键值已与期望一致，而 DllRegisterServer 会忽略写失败并返回 S_OK；
+            ; 检查 KEY_WRITE(0x20006)|KEY_WOW64_64KEY(0x0100) 确认目标键可写。
+            StrCpy $R5 "SOFTWARE\Classes\CLSID\${TAISHEN_CLSID}\InprocServer32"
+            System::Call 'advapi32::RegOpenKeyExW(p 0x80000002, w "$R5", i 0, i 0x20106, *p .R6) i .R4'
+            ${If} $R4 == 0
+                System::Call 'advapi32::RegCloseKey(p $R6)'
+                StrCpy $Reg64Ok "1"
+            ${Else}
+                StrCpy $Reg64Reason "目标注册表键无写入权限（错误码 $R4）"
+            ${EndIf}
+        ${Else}
+            StrCpy $Reg64Ok "1"
+        ${EndIf}
+
+        ${If} $Reg64Ok == "1"
+            DetailPrint "64 位输入法组件注册校验通过：$Reg64Actual"
+        ${Else}
+            DetailPrint "错误：64 位输入法组件注册校验失败 — $Reg64Reason"
+        ${EndIf}
+    ${EndIf}
+
+    ; === 3a. 注册 32 位 TSF（WOW6432Node 视图）并回读校验（ISSUE-1）===
+    ; 必须用 SysWOW64 下的 regsvr32，否则写进 64 位视图，32 位宿主依然看不到。
+    StrCpy $Reg32Ok "1"
+    StrCpy $Reg32Exit "0"
+    StrCpy $Reg32Actual ""
+    StrCpy $Reg32Reason ""
+    StrCpy $Reg32PreMatched "0"
+    ${If} ${RunningX64}
+        StrCpy $Reg32Ok "0"
+        ${IfNot} ${FileExists} "$INSTDIR\taishen_ime_x86.dll"
+            StrCpy $Reg32Reason "32 位组件文件缺失（可能已被安全软件隔离）"
+            DetailPrint "错误：32 位输入法组件缺失：$INSTDIR\taishen_ime_x86.dll"
+        ${Else}
+            ClearErrors
+            ReadRegStr $R2 HKLM "SOFTWARE\Classes\WOW6432Node\CLSID\${TAISHEN_CLSID}\InprocServer32" ""
+            ${If} $R2 == "$INSTDIR\taishen_ime_x86.dll"
+                StrCpy $Reg32PreMatched "1"
+            ${EndIf}
+            ClearErrors
+
+            DetailPrint "注册 32 位输入法组件..."
+            ExecWait '"$WINDIR\SysWOW64\regsvr32.exe" /s "$INSTDIR\taishen_ime_x86.dll"' $Reg32Exit
+            Sleep 500
+
+            ClearErrors
+            ReadRegStr $Reg32Actual HKLM "SOFTWARE\Classes\WOW6432Node\CLSID\${TAISHEN_CLSID}\InprocServer32" ""
+            ClearErrors
+            ReadRegStr $R3 HKLM "SOFTWARE\Classes\WOW6432Node\CLSID\${TAISHEN_CLSID}\InprocServer32" "ThreadingModel"
+            ClearErrors
+
+            ${If} $Reg32Exit != 0
+                StrCpy $Reg32Reason "regsvr32 返回非零退出码（$Reg32Exit）"
+            ${ElseIf} $Reg32Actual != "$INSTDIR\taishen_ime_x86.dll"
+                ${If} $Reg32Actual == ""
+                    StrCpy $Reg32Reason "注册表键未写入（可能被安全软件拦截或缺少写权限）"
+                ${Else}
+                    StrCpy $Reg32Reason "注册表回读路径不匹配（实际值：$Reg32Actual）"
+                ${EndIf}
+            ${ElseIf} $R3 != "Apartment"
+                StrCpy $Reg32Reason "注册表 ThreadingModel 缺失或异常（实际值：$R3）"
+            ${ElseIf} $Reg32PreMatched == "1"
+                StrCpy $R5 "SOFTWARE\Classes\WOW6432Node\CLSID\${TAISHEN_CLSID}\InprocServer32"
+                System::Call 'advapi32::RegOpenKeyExW(p 0x80000002, w "$R5", i 0, i 0x20106, *p .R6) i .R4'
+                ${If} $R4 == 0
+                    System::Call 'advapi32::RegCloseKey(p $R6)'
+                    StrCpy $Reg32Ok "1"
+                ${Else}
+                    StrCpy $Reg32Reason "目标注册表键无写入权限（错误码 $R4）"
+                ${EndIf}
+            ${Else}
+                StrCpy $Reg32Ok "1"
+            ${EndIf}
+
+            ${If} $Reg32Ok == "1"
+                DetailPrint "32 位输入法组件注册校验通过：$Reg32Actual"
+            ${Else}
+                DetailPrint "错误：32 位输入法组件注册校验失败 — $Reg32Reason"
+            ${EndIf}
+        ${EndIf}
+    ${EndIf}
+
+    ; === 3a-verify. 汇总 COM 注册校验结果；任一失败则弹窗告知并给出可执行的手动修复命令 ===
+    StrCpy $RegFailSummary ""
+    StrCpy $RegFailCmds ""
+    ${If} $Reg64Ok == "0"
+        StrCpy $RegFailSummary "• 64 位组件（CLSID）：$Reg64Reason$\r$\n"
+        StrCpy $RegFailCmds '"$WINDIR\System32\regsvr32.exe" /s "$INSTDIR\taishen_ime.dll"'
+    ${EndIf}
+    ${If} $Reg32Ok == "0"
+        StrCpy $RegFailSummary "$RegFailSummary• 32 位组件（WOW6432Node）：$Reg32Reason$\r$\n"
+        ${If} $RegFailCmds != ""
+            StrCpy $RegFailCmds "$RegFailCmds$\r$\n"
+        ${EndIf}
+        StrCpy $RegFailCmds '$RegFailCmds"$WINDIR\SysWOW64\regsvr32.exe" /s "$INSTDIR\taishen_ime_x86.dll"'
+    ${EndIf}
+    ${If} $Reg64Ok == "0"
+    ${OrIf} $Reg32Ok == "0"
+        DetailPrint "手动修复命令（请以管理员身份运行命令提示符执行）："
+        DetailPrint "$RegFailCmds"
+        StrCpy $RegFailMsg "以下输入法组件注册校验未通过：$\r$\n$RegFailSummary$\r$\n可能原因：安全软件的注册表防护拦截了写入，或当前账号对目标注册表键缺少写权限。$\r$\n$\r$\n请先在安全软件中恢复/放行后，以管理员身份打开命令提示符执行：$\r$\n$RegFailCmds$\r$\n$\r$\n点击「确定」后，下一页支持一键复制上述修复命令。"
+        ${IfNot} ${Silent}
+            MessageBox MB_ICONEXCLAMATION|MB_OK "$RegFailMsg" /SD IDOK
+        ${EndIf}
+        SetErrorLevel 2
     ${EndIf}
 
     ; === 3b. IMM32 兼容层（老游戏/老应用）：默认不注册 ===
@@ -627,6 +843,148 @@ Section "Uninstall"
 
     ; 注意：用户数据 (%APPDATA%\taishen-ime) 保留不删，包含 user_dict.db、config.ini 和日志
 SectionEnd
+; ============================================================
+;  安装前系统改动说明与自启选项页（ISSUE-4）
+;  位置：选择安装目录之后、执行文件复制与注册之前
+; ============================================================
+Function SystemChangesPageCreate
+    !insertmacro MUI_HEADER_TEXT "系统改动说明与安装选项" "以下系统配置将在安装过程中执行，请确认后继续"
+
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $0 == error
+        Abort
+    ${EndIf}
+
+    ${NSD_CreateLabel} 0 0 100% 10u "本次安装将在本机执行以下三项系统改动，请确认后点击「安装」："
+    Pop $0
+
+    nsDialogs::CreateControl EDIT ${DEFAULT_STYLES}|${WS_TABSTOP}|${ES_MULTILINE}|${ES_READONLY}|${WS_VSCROLL} ${WS_EX_WINDOWEDGE}|${WS_EX_CLIENTEDGE} 0 12u 100% 78u "1. 全局 COM / TSF 注册（64 位与 32 位）$\r$\n   位置：HKLM\SOFTWARE\Classes\CLSID\${TAISHEN_CLSID} 及 WOW6432Node$\r$\n   用途：向 Windows 注册泰深输入法，使 64 位与 32 位应用均可切换使用。$\r$\n2. 启动候选窗渲染服务（taishen_server.exe）$\r$\n   位置：$INSTDIR\taishen_server.exe（普通用户权限）$\r$\n   用途：负责候选窗与设置界面渲染；常规应用打字时也会按需自动拉起。$\r$\n3. 登录自启动项（下方可取消）$\r$\n   位置：HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TaishenIMEServer$\r$\n   用途：登录后预先启动渲染服务，使任务栏搜索框等受限窗口立即可用。"
+    Pop $0
+
+    ${NSD_CreateCheckbox} 0 93u 100% 13u "开机登录时自动启动候选窗渲染服务（推荐；静默参数 /NO_AUTOSTART 可关闭）"
+    Pop $ChkAutoStart
+    ${If} $OptAutoStart == "1"
+        ${NSD_Check} $ChkAutoStart
+    ${EndIf}
+    ${NSD_OnClick} $ChkAutoStart OnAutoStartToggle
+
+    ${NSD_CreateLabel} 0 108u 100% 29u "说明：取消自启后安装仍可正常完成，常规桌面应用打字时会自动拉起渲染服务，功能不受损。若安装期间安全软件弹出注册表防护或自启提示，建议选择「允许」；如被拦截，完成页将提供手动修复指引。"
+    Pop $0
+
+    nsDialogs::Show
+FunctionEnd
+
+Function OnAutoStartToggle
+    ${NSD_GetState} $ChkAutoStart $0
+    ${If} $0 == ${BST_CHECKED}
+        StrCpy $OptAutoStart "1"
+    ${Else}
+        StrCpy $OptAutoStart "0"
+    ${EndIf}
+FunctionEnd
+
+Function SystemChangesPageLeave
+    Call OnAutoStartToggle
+FunctionEnd
+
+; ============================================================
+;  COM 注册失败修复引导页（ISSUE-1）
+;  位置：InstFiles 之后、Finish 之前；仅在 64 位或 32 位校验失败时显示
+; ============================================================
+Function RegRepairPageCreate
+    ${If} $Reg64Ok == "1"
+    ${AndIf} $Reg32Ok == "1"
+        Abort
+    ${EndIf}
+
+    !insertmacro MUI_HEADER_TEXT "组件注册未完成" "部分输入法组件未能成功写入注册表，请复制下方命令手动修复"
+
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $0 == error
+        Abort
+    ${EndIf}
+
+    ${NSD_CreateLabel} 0 0 100% 32u "以下输入法组件注册校验未通过（可能被安全软件拦截或缺少写入权限）：$\r$\n$RegFailSummary"
+    Pop $0
+
+    ${NSD_CreateLabel} 0 34u 100% 10u "请以「管理员身份」打开命令提示符（cmd），粘贴并执行以下命令："
+    Pop $0
+
+    nsDialogs::CreateControl EDIT ${DEFAULT_STYLES}|${WS_TABSTOP}|${ES_MULTILINE}|${ES_READONLY}|${ES_AUTOHSCROLL}|${WS_HSCROLL}|${WS_VSCROLL} ${WS_EX_WINDOWEDGE}|${WS_EX_CLIENTEDGE} 0 46u 100% 30u "$RegFailCmds"
+    Pop $EditRepairCmd
+
+    ${NSD_CreateButton} 0 80u 96u 15u "复制修复命令"
+    Pop $BtnCopyCmd
+    ${NSD_OnClick} $BtnCopyCmd OnCopyRepairCmd
+
+    ${NSD_CreateLabel} 102u 83u 196u 12u ""
+    Pop $LblCopyStatus
+
+    ${NSD_CreateLabel} 0 99u 100% 39u "排查步骤：1) 检查安全软件恢复区，如隔离了 taishen_ime_x86.dll 或 taishen_server.exe 请先恢复并加入信任；2) 临时放行注册表防护后，以管理员身份运行上方命令；3) 完成后可用 reg query 核验对应 CLSID\InprocServer32 注册表项。"
+    Pop $0
+
+    ; 文件已复制完毕：禁用“上一步”和“取消”，避免误退回安装页
+    GetDlgItem $0 $HWNDPARENT 3
+    EnableWindow $0 0
+    GetDlgItem $0 $HWNDPARENT 2
+    EnableWindow $0 0
+
+    nsDialogs::Show
+FunctionEnd
+
+Function OnCopyRepairCmd
+    SendMessage $EditRepairCmd ${EM_SETSEL} 0 -1
+    SendMessage $EditRepairCmd ${WM_COPY} 0 0
+    ${NSD_SetText} $LblCopyStatus "已复制到剪贴板，请粘贴到管理员命令提示符执行。"
+FunctionEnd
+
+Function RegRepairPageLeave
+FunctionEnd
+
+; ============================================================
+;  完成页动态内容（ISSUE-1 状态区分 / ISSUE-4 拦截引导）
+; ============================================================
+Function FinishPagePre
+    ${If} $OptAutoStart == "1"
+        StrCpy $R1 "登录自启动：已开启。"
+    ${Else}
+        StrCpy $R1 "登录自启动：未开启（常规应用打字时仍会自动拉起渲染服务）。"
+    ${EndIf}
+
+    ${If} $Reg64Ok == "1"
+    ${AndIf} $Reg32Ok == "1"
+        StrCpy $FinishTitle "泰深输入法 ${VERSION} 安装完成"
+        StrCpy $FinishText "注册状态：已注册（64 位与 32 位输入法组件均校验通过）。$\r$\n$R1$\r$\n$\r$\n如安装前正在其他程序中使用输入法，请重启那些程序（或重启系统）以加载新版本。$\r$\n$\r$\n任务栏搜索框/提权窗口支持：按需以管理员身份运行 tools\enable-uiaccess.ps1。若安全软件后续误隔离文件，请在恢复区恢复并加入信任。"
+        StrCpy $FinishTextReboot "注册状态：已注册（64 位与 32 位组件均校验通过）。$R1$\r$\n$\r$\n检测到旧版本文件正被占用，建议重启计算机以完成清理并使新版本完全生效。"
+    ${Else}
+        ${If} $Reg64Ok == "0"
+        ${AndIf} $Reg32Ok == "0"
+            StrCpy $R0 "64 位与 32 位组件均未注册"
+        ${ElseIf} $Reg32Ok == "0"
+            StrCpy $R0 "32 位组件未注册；64 位应用可用，32 位应用不可见"
+        ${Else}
+            StrCpy $R0 "64 位组件未注册"
+        ${EndIf}
+
+        StrCpy $FinishTitle "安装完成 — 组件未注册（可能被安全软件拦截）"
+        StrCpy $FinishText "注册状态：未注册（$R0）。可能被安全软件注册表防护拦截或缺少写入权限。$\r$\n$\r$\n修复引导：$\r$\n1. 检查安全软件恢复区，如隔离了安装文件请恢复并加入信任。$\r$\n2. 临时放行注册表防护。$\r$\n3. 点击「上一步」一键复制修复命令，以管理员身份运行命令提示符执行。$\r$\n$R1"
+        StrCpy $FinishTextReboot "注册状态：未注册（$R0），可能被安全软件拦截。$\r$\n请点击「上一步」复制修复命令，放行防护后以管理员 cmd 执行；建议重启完成旧文件清理。"
+    ${EndIf}
+FunctionEnd
+
+Function FinishPageShow
+    ${If} $Reg64Ok == "1"
+    ${AndIf} $Reg32Ok == "1"
+        EnableWindow $mui.Button.Back 0
+    ${Else}
+        SetCtlColors $mui.FinishPage.Title "B00020" "${MUI_BGCOLOR}"
+        ShowWindow $mui.Button.Back ${SW_SHOW}
+        EnableWindow $mui.Button.Back 1
+    ${EndIf}
+FunctionEnd
+
 ; ============================================================
 ;  证书导入页已移除（2026-12-03）
 ;  原因：安装器写入「受信任的根证书颁发机构」是安全软件判定木马的行为特征。
