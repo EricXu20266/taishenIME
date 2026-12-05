@@ -1,0 +1,299 @@
+# 泰深输入法 — 全平台架构实施计划书
+
+> **依据**：[ARCHITECTURE-OMNIPLATFORM.md](ARCHITECTURE-OMNIPLATFORM.md) v1.4.1（基于 commit `bdf715d` 修订定稿）
+> **读者**：主导开发的 AI 代理、产品负责人
+> **计划单位**：工作包（WP）。按**依赖顺序**和**机器可执行的门禁**来定义，不按人日估算。
+> **状态**：规划定稿，可直接从 P0-2 启动实施
+> **日期**：2026-12-06
+
+---
+
+## 〇、计划原则
+
+1. **每个阶段结束时都能发布。** 用户机器上一直会有旧 DLL，所以每次发版都必须通过“旧 DLL + 新 server”的混跑矩阵（§7）。
+2. **先建立裁判，再动内核。** 语料反演、exam 进 CI、性能基线这三件必须在 S0 完成。S1 开始拆 `Engine` 时，每一步都要有机器裁判在场。
+3. **一段逻辑要么迁完，要么不动。** 迁完就删掉旧实现（架构 §4.2）。唯一例外是“临时差分预言机”：只存在于测试代码里，迁移完成的同一个 WP 内删除。
+4. **门禁全部由机器执行，规划阶段已给出全部默认决策。** v1.4.1 契约修订与标点统一方案已直接定稿；其余 4 个长期/产品节点（ISA v1 冻结、架构 §11 server 语言分岔、`objective.toml` 权重、V3 产品结论）均在本计划 §10 写明了默认推进方案与复核时机，不阻塞 AI 执行。
+5. **遵守 `AGENTS.md`**：公共头文件改动后必须 `--clean-first` 全量重编；运行 `install_latest.ps1` 后，检查当前是否处在隔离桌面，并做相应收尾；不手改 `resources/` 下的词库；只有在明确指示时才 `git push`。
+
+---
+
+## 一、v1.4 → v1.4.1 定稿修订（已完成）
+
+v1.4 的结构本身成立。把它和**现有代码逐行对照**后，以下问题已全部写入 [ARCHITECTURE-OMNIPLATFORM.md](ARCHITECTURE-OMNIPLATFORM.md) v1.4.1：
+
+| # | 问题 | 证据 | v1.4.1 定稿修正 |
+|---|---|---|---|
+| **K1** | **吞键判定依赖候选数量**：v1.4 说 `classify.bin` 不含词库，Kani 第②条证明“`step.verdict` 与词库无关”。但实际上空格、数字、翻页键是否被吞，取决于有没有候选；数字键 `n` 是否被吞，取决于候选数是否大于 `n-1` | `tsf_keyevent.cpp:316`、`:374-401`（`candidateCount > (vk - '1')`） | `EditState` 增加 `page_len: u8`，由 `step` 计算并随状态推送。α 抽象加入 `page_len`。N7 / Kani 第②条改为：“`step.verdict` 只取决于 α(state) 和按键”。词库只能通过 `step` 写入的状态字段间接影响吞键 |
+| **K2** | **特殊输入模式与安全位未建模**：计算器、数字大写、Unicode 三种模式，以及双拼分号键、组词态都会影响吞键；密码框需在适配器侧即可直通 | `tsf_keyevent.cpp:276-282`、`:292-312`、`:321`；`tsf_contracts.h:25` | `EditState` 增加 `special: SpecialMode { None, Calculator, NumberUpper, Unicode }`、`semicolon_active`、`in_compose`；`ModeBits` 增加 `secure`（适配器本地纵深直通） |
+| **K3** | **吞键规则内部直接读取修饰键状态**，相当于在判定规则里读平台全局状态 | `GetKeyState` 出现在 `:289`、`:328`、`:352`、`:371`、`:374`；小键盘区分在 `:287-288` | 修饰键和小键盘标志全部由事件参数传入。`keymaps/*.toml` 增加 `keypad` 维度 |
+| **K4** | **buffer 满了怎么办没有定义**：`heapless::Vec<char, 64>` 太紧 | `sentence-blind-500.tsv`：最长 54 个字符，48 字符以上的有 8 条；不分词连续打一整句时会超过 64 | 容量改为 128（512B，整体仍 ≤ 2KB）。**溢出时的语义**由 `core` 定义：自动上屏已经确定的最前一段（原子执行）。属性测试覆盖 |
+| **K5** | `interp` 与 `protocol` 依赖表漏项 | `interp` 需要解码 `EditState`/`SpecFrame`；`protocol` 使用 `heapless::Vec` 及 `String`/`Vec` | `interp` 允许依赖 `postcard`（`no_std` + `alloc`，`key` 零分配）；`protocol` 允许依赖 `serde` + `heapless`（`no_std` + `alloc`，C2 同步修正） |
+| **K6** | **语音走可配置的 HTTP 地址**，和纯本地前提冲突 | `voice.rs:9`、`:210`：POST 到 whisper-server，URL 可配置 | runtime 强制只允许回环地址（`127.0.0.1` / `::1` / 回环 `localhost`），新增 **N12**；语音属于 runtime 侧的格（lattice）生产者，不进入 `core` |
+| **K7** | **迁移表漏了最大的文件** | `dictionary/mod.rs` 有 12,134 行，比 `lib.rs` 还大 | 迁移表增加一行：只读部分迁入 `dict`；`write_back.rs`、`user_io.rs` 迁入 runtime 的 `UserMemory` |
+
+此外，`schema` 已补充 `classify.toml`，用来声明模式状态机和吞键规则（`classify.bin` 中 `ModeFSM` 的真源）。
+
+---
+
+## 二、起点基线（2026-12-06 实测）
+
+| 项 | 现状 |
+|---|---|
+| Rust 引擎 | 单个 crate `taishen_engine` 0.2.4（edition 2024，cdylib + staticlib + rlib），不是 workspace |
+| 最大的几个文件 | `dictionary/mod.rs` 12,134 · `lib.rs` 10,617 · `neural_lm.rs` 4,901 · `sentence.rs` 2,928 · `ffi.rs` 2,872 · `dictionary/mapped.rs` 2,620 · `ranking.rs` 2,350 |
+| 确定性隐患 | 291 处 `HashMap/HashSet`；10 处 `partial_cmp`；`neural_lm` 按架构分为 NEON FP16 和标量两套 kernel |
+| Windows | `platform/windows/src` 共 62 个文件；**DLL 已经不链接引擎**（`CMakeLists.txt:171`）；`taishen_server.cpp`（808 行）链接引擎 |
+| macOS | `platform/macos/nsh` 中约 20 个 Rust 文件，`engine_bridge.rs` 直接调用引擎 |
+| 测试资产 | `exam-cases.tsv`、`sentence-blind-500.tsv`、`article-real-2026-11-19.json`，以及 15 个集成测试 |
+| CI | `ci-verify`、`windows-build`、`engine-arm64`、`macos-dmg` |
+| 结构自检 | `tools/check-structure.ps1` 已经存在（对应 V4 §13.2），可以在此基础上扩展 |
+
+---
+
+## 三、总路线图
+
+```mermaid
+flowchart LR
+    P0["P0 开工准备<br/>v1.4.1 · workspace · 基线"] --> S0["S0 契约、生成与裁判"]
+    S0 --> S05["S0.5 解释器<br/>classify.bin v1"]
+    S05 --> S1["S1 内核分层<br/>数值确定性"]
+    S1 --> S2["S2 键位与标点 FST<br/>DLL 哈希不变"]
+    S1 --> S3["S3 管线图化<br/>EventLog 与门禁"]
+    S2 --> S4["S4 网格、渲染与投机"]
+    S3 --> S4
+    S4 --> S5["S5 Linux / Android / iOS"]
+
+    S05 -.-> V4["V4 Kani"]
+    S1 -.-> V1["V1 WFST"]
+    V1 -.决定 decode.bin.-> S3
+    S1 -.-> V2["V2a 投机（Windows）"]
+    V2 -.决定默认值.-> S4
+    S3 -.-> V5["V5 回放成本"]
+    S3 -.-> V3["V3 反射锁定"]
+```
+
+| 阶段 | 建议版本 | 关键交付 | 解锁什么 |
+|---|---|---|---|
+| P0 | — | v1.4.1、workspace 骨架、基线冻结 | 一切后续工作 |
+| S0 | 0.3.0 | `schema`、`protocol`、结构检查、裁判三件套 | 契约定型；之后的重构都有裁判 |
+| S0.5 | 0.4.0 | `interp` + `classify.bin` v1，DLL 中删除吞键逻辑 | 之后所有语义升级都不再受旧 DLL 约束 |
+| S1 | 0.5.0 | `dict` / `core` / `rescore` / `runtime` 落地，108 个 FFI 收敛为 4 个 | 确定性；跨平台共用内核 |
+| S2 | 0.6.0 | 标点 FST 编入 `classify.bin` | D2 的实证（DLL 不变） |
+| S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 |
+| S4 | 0.8.0 | 一维网格；Windows 投机帧 | 跨平台渲染一致；关键路径零 IPC |
+| S5 | 1.0.0 | Linux / Android / iOS | 五平台 |
+
+S2 和 S3 都只依赖 S1，**可以并行推进**。
+
+---
+
+## 四、工作包详述
+
+**规模**按影响面估计：S 表示单个模块、M 表示跨模块、L 表示跨语言或跨进程、XL 表示改动发布形态。
+
+### P0 · 开工准备
+
+| WP | 规模 | 任务 | 门禁 |
+|---|---|---|---|
+| **P0-1** v1.4.1 修订 `[已完成]` | S | K1–K7、`classify.toml`、N12、C2 `heapless` 与 `ModeBits.secure` 全部写入 `ARCHITECTURE-OMNIPLATFORM.md` v1.4.1 | 已合入定稿 |
+| **P0-2** workspace 骨架 | M | 仓库根目录新建 `Cargo.toml` workspace，成员为 `engine` + `crates/*`（先放空壳）；确认 `.cargo/config.toml` 的 crt-static 对所有成员生效；CI 改为构建整个 workspace。**版本号的唯一来源暂时仍是 `engine/Cargo.toml`**（`AGENTS.md`），到 S1 结束时再迁到 `workspace.package`，同时更新 `package.ps1:31`、`CMakeLists.txt:76-87` 和 `AGENTS.md` | `cargo build --workspace` 通过；现有 4 个 CI 全绿；产物哈希和迁移前一致 |
+| **P0-3** 基线冻结 | M | 在 `tools/baseline/2026-12/` 下记录：exam 各级通过数、`sentence-blind-500` 的 Top-1/Top-3、article 回放结果、单键 `process_key` 延迟的 P50/P99、server 内存峰值、同一输入在两个进程中各跑一次的输出差异（用来量化现有的非确定性） | 基线文件入库；后续所有“不退化”都以它为准 |
+
+### S0 · 契约、生成与裁判
+
+| WP | 规模 | 任务 | 门禁 |
+|---|---|---|---|
+| **S0-1** schema 与 codegen | M | `settings.toml` 录入现有 66 个键，并标注 `affects_classify`；`keymaps/win.toml`（含 `keypad` 维度）；`classify.toml`（把 `EvalPreEngineEat` 和 `EvalEngineKeyEat` 的规则声明化）；`punct_fst.toml` 骨架；`xtask codegen` 生成 Rust 和 C++ | CI 运行 `git diff --exit-code` 零差异 |
+| **S0-2** protocol crate | M | 按 v1.4.1 定义全部类型（包括 K1/K2/K4 字段与 `ModeBits.secure`）；`#![no_std] + alloc`，仅依赖 `serde` + `heapless`（C2）；N4 的三条断言；契约快照测试 | N2、C2 检查通过；`size_of` 和编码后长度断言通过；serde 往返相等 |
+| **S0-3** 结构检查 | M | 扩展 `tools/check-structure.ps1`：架构 §2.3 的完整依赖表（`cargo metadata`）、N2、C2（`serde` + `heapless`）、C4（`cargo public-api`）、N12 网络边界静态扫描（`core`/`dict`/`interp` 禁网络 crate）。新增 `clippy.toml`：用 `disallowed-types` 禁用 `std::collections::HashMap/HashSet` 的默认哈希器，用 `disallowed-methods` 禁用 `partial_cmp` 排序（先只作用于 `crates/core` 和 `crates/rescore`）。C1：维护一份禁止出现在 C++ 适配层的全局业务符号清单（`g_lastCommitEndsWithDigit` 等） | 脚本可运行；**允许已知的红项**，但必须逐条登记，后续阶段逐条清零 |
+| **S0-4** 裁判三件套 | L | ① exam 进 CI（只要有新失败的用例就判红）；② **语料反演** `tools/corpus_invert`：把文本反推成全拼、双拼和注入错误的按键序列，送进引擎解码，比对原文，输出 Top-1 字准确率、KSPC、首选位置分布。语料先用仓库里已有的 article 和 sentence 集，注音靠词库反查（多音字按词条确定读音）；③ **事件流录制**：开发构建在 server 端记录 `(按键, 输出)`，供 S1 做差分 | ① 和 ② 跑通现有引擎并得到基线；②的结果用 bootstrap 给出置信区间，用作后续“不退化”的噪声阈值 |
+
+**S0 完成判据**：codegen 零差异；`protocol` 通过 N2 和 N4；裁判三件套都在 CI 中留有基线；红项清单已登记。
+
+### S0.5 · 解释器与 classify.bin v1
+
+| WP | 规模 | 任务 | 门禁 |
+|---|---|---|---|
+| **S0.5-1** ISA v1 规格 | M | `docs/modules/interp/ISA-v1.md`。**设计方案**：图 = 状态变量表（位域和小计数器）+ 无回跳判定 DAG（结构上保证终止）+ Mealy 转移表；预留操作码空间和特性位；版本协商取 `max(共同 ISA)`；用 S2 的完整 `punct_fst` 草案试编一遍以验证表达力 | S2 `punct_fst` 草案试编通过；规格文档冻结（默认按 §10 方案推进，可由负责人复核） |
+| **S0.5-2** `crates/interp` | M | `no_std` + `alloc`（`key` 路径零分配）；为 `x86_64-pc-windows-msvc` 和 `i686-pc-windows-msvc` 构建 staticlib；实现架构 §4.1 的 3 个入口；对畸形图做 fuzz（`cargo fuzz`） | fuzz 跑满 1 小时零 panic；链接进 DLL 后体积增量 ≤ 100KB |
+| **S0.5-3** `classify_ref` 与 `compiler classify` | L | 用 Rust 在 `crates/core` 中写参考实现 `classify_ref`（对应原有 C++ 规则）；`compiler` 根据 `keymaps` + `classify.toml` + 设置生成 `classify.bin`；**翻译验证**：在 α 空间 × 全部按键上，穷举比对 `interp` 和 `classify_ref` | 穷举等价 100%；耗时 ≤ 10 秒 |
+| **S0.5-4** 临时差分预言机 | S | 测试代码中，把 `classify_ref` 和现有 C++ `EvalEngineKeyEat` 放在同一个 α 空间上比对，确认行为保持不变；凡是有意改变的行为，逐条记录在 WP 文档中 | 差异只出现在登记过的条目上；**本 WP 结束时删除该测试** |
+| **S0.5-5** DLL 与 server 接入 | L | server 在连接建立和设置变更时推送 `classify.bin` 和 `EditState`；TSF 和 IMM32 改为调用 `interp`；`RemoteEngineMirror` 缩减为只缓存 `EditState`；删除 `EvalEngineKeyEat` 和 `EvalPreEngineEat`；新增 IPC 帧 v4 子集，并保留 runtime 端对 v2/v3 的翻译。**修改公共头文件时，x64 和 x86 都必须 `--clean-first`** | C1 检查：DLL 中没有吞键规则；`taishen_ime.dll` 和 `_x86` 都能构建 |
+| **S0.5-6** 回退路径 | M | ISA 不受支持时走同步 IPC classify，预算 50ms，超时则 Pass；server 没有推送图时（例如旧 server），DLL 一律 Pass | 故障注入测试：杀掉 server、推送坏图、推送不支持的 ISA，三种情况下都不吞键、不卡住 |
+
+**S0.5 完成判据**：§7 的兼容矩阵全部通过；Kani 轨道（V4 第③项：解释器不 panic 且终止）启动。
+
+> **真机验证的约束**：AI 终端可能运行在隔离桌面里，看不到真实宿主中的候选窗（`AGENTS.md`）。凡是需要在 AppContainer 宿主（例如任务栏搜索）中实际操作的验证，要么交给用户在 `Default` 桌面执行，要么使用 `Default` 桌面上的自动化工具。验证脚本由 AI 写好，用户只需要运行。
+
+### S1 · 内核分层与数值确定性（最大的一步）
+
+S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**。否则拆分后出现的差异，无法区分是拆错了还是本来就不确定。
+
+| WP | 规模 | 任务 | 门禁 |
+|---|---|---|---|
+| **S1-1** 确定性清扫（在旧引擎里做） | M | 凡是会影响输出的 `HashMap/HashSet` 迭代，换成 `BTreeMap` 或固定种子的哈希；引入 `RankKey` 决胜键；`partial_cmp` 改为全序比较 | P0-3 的“双进程差异”降为 0；exam 和语料反演不退化 |
+| **S1-2** `rescore` 整数化 | L | 把 `neural_lm` 的 FP16 路径改为 INT8 × INT8 → i32 累加；整理出 NEON、AVX2、标量三套 kernel；新建 `crates/rescore` | **三套 kernel 输出逐位一致**（CI 中包含 ARM64 runner，即现有的 `engine-arm64`）；语料反演 Top-1 不低于基线减去噪声阈值，低于则需要负责人签字 |
+| **S1-3** `crates/dict` 抽取 | L | 定义 `LexiconSnapshot` trait；`mapped.rs` 和 `dictionary/mod.rs` 的只读部分迁入 `dict`（允许平台分支） | H2：`dict` 中没有 `EditState`；没有写方法 |
+| **S1-4** `UserMemory` | L | `write_back.rs` 和 `user_io.rs` 迁入 runtime；实现多版本叠加层 + `memory_epoch` + WAL + 哈希链 | N9 属性测试：注入随机线程调度，输出不变 |
+| **S1-5** `EditState` 与 `core::step` | XL | 从 `Engine` 中抽出 `EditState`（K1/K2/K4 字段）；`process_key` 一族改写为 `step`；buffer 溢出语义；`classify_ref` 和 `step.verdict` 同源 | N4；S0-4 录制的事件流差分（只允许登记过的有意差异）；exam 和语料反演不退化 |
+| **S1-6** runtime 与宿主接入 | L | `crates/runtime` 导出 `taishen_step`；`voice.rs` 迁入 runtime 并加唯一回环地址校验（N12，拒绝一切非回环 URL）；C++ `taishen_server` 改为链接 runtime 的 staticlib（对应架构 §11 选项 C）；macOS 的 `engine_bridge.rs` 改为在进程内调用 runtime；**删除 108 个旧 FFI 和 `Engine` 结构体** | C4：`core` 只公开 `classify_ref` 和 `step`；FFI 共 4 个入口；N12 单测通过（非回环地址一律拒绝）；单键延迟 P99 ≤ 基线 × 1.1 |
+| **S1-7** `core` 切换为 `no_std` | M | 移除 `core` 对 `std`、`serde_json`、`rusqlite` 的依赖，开启 `#![no_std]` | N3 编译期成立 |
+
+**S1 完成判据**：N3–N6、N9、N12 全部成立；N5 跨 kernel 门禁进入 CI；版本号的唯一来源迁到 workspace，并同步更新 `package.ps1`、`CMakeLists.txt` 与 `AGENTS.md`；按本计划 §10 复核架构 §11 server 语言分岔。
+
+### S2 · 键位与标点 FST
+
+| WP | 规模 | 任务 | 门禁 |
+|---|---|---|---|
+| **S2-1** 统一标点行为 | S | 按本规划定稿的并集方案实施：10 组全角配对符号，加上数字后小数点保持半角；把 Win/Mac 变更差异写入 WP 文档留档 | 差异留档完整，覆盖全部 10 组配对符与小数点场景 |
+| **S2-2** `punct_fst.toml` 与编译检查 | M | 写出完整的 Mealy 机；`compiler` 做全状态穷举、可达性和冲突检查 | 三项检查全部通过 |
+| **S2-3** 编入 `classify.bin` 并删除旧实现 | M | 删除 `tsf_keyevent.cpp` 中的标点、配对、小键盘和 Vim 逻辑，以及 `punctuation.rs`、`input_routing.rs` 中的对应部分；macOS keymap 正式落地 | **S1 和 S2 两个发布版本中 `taishen_ime.dll` 的二进制哈希完全相同**；Windows 和 macOS 的标点测试集 `Outcome` 一致 |
+
+### S3 · 管线图化与门禁
+
+| WP | 规模 | 任务 | 门禁 |
+|---|---|---|---|
+| **S3-1** 三段管线 | XL | 27 个阶段改写为“信道 FST + 召回 → 打分（`ScoreTrace`）→ 过滤”；5 个 side-table 合并为 `CandidateRecord`；双拼作为信道 `S` 的一种，删除 `query_all_shuangpin`；删除 `ranking_v2` 和 `shadow_snapshot` | 每个候选的分数都能归因；exam 和语料反演不退化 |
+| **S3-2** V1 实验与决策 | L | 见 §5 | V1 报告给出结论：通过就引入 `decode.bin`，否则执行降级方案 |
+| **S3-3** EventLog | M | 按 N11 实现 `secure` 拦截；静态加密（Windows DPAPI、macOS Keychain）；30 天滚动保留；一键清除 | N11 属性测试；加密后的日志文件中搜不到明文 |
+| **S3-4** 反事实门禁与慢脑 v0 | L | `GatedUpgrade` 类型；在本地日志加语料上，用坐标下降优化 `ranking_weights`；门禁通过后在会话间隙原子切换 | N8：在类型层面无法绕过门禁；N10：自动策略不能覆写用户的 pin/demote |
+| **S3-5** `objective.toml` | S | 落地优化目标函数配置，默认初始权重：`kspc = 0.50`、`regret = 0.30`、`stability = 0.20`（`exam-cases.tsv` 作为硬约束不可退化）；支持产品负责人随时微调重跑门禁 | schema 校验通过；用默认权重在语料反演与本地日志上跑通一轮优化与门禁 |
+
+### S4 · 网格、渲染与投机
+
+| WP | 规模 | 任务 | 门禁 |
+|---|---|---|---|
+| **S4-1** 一维网格 | M | 落地 `GridSpec`；删除 `candidate_layout.rs:338-342` 的按行编号；Windows D2D 渲染改为消费 `digit_slots` | 跨平台槽位序列 100% 一致 |
+| **S4-2** 投机帧 | L | runtime 生成 `SpecFrame`、处理 `Consumed`、做 rebase；DLL 调用 `spec_match`；默认值按 V2a 的结论设定 | 竞态测试：同时注入 Tick 和 Consumed，状态始终收敛 |
+| **S4-3** 渲染一致性断言 | S | 渲染端上报实际绘制的槽位 | 断言接入 CI |
+
+### S5 · 平台补齐
+
+| WP | 规模 | 任务 | 门禁 |
+|---|---|---|---|
+| **S5-1** Linux | L | `taishen-daemon`（Unix socket）+ IBus/Fcitx5 插件 + `keymaps/linux` | `Outcome` 和 Windows 一致 |
+| **S5-2** Android | XL | `InputMethodService` 在进程内调用 runtime；Compose 渲染；`layouts/android` 规范坐标；`Touch` 信道 | `Outcome` 一致；V2b 按需测量 |
+| **S5-3** iOS | XL | 键盘扩展 + 容器 App + App Group；裁剪后的 `dict`；SwiftUI 渲染 | 扩展常驻内存在 48MB 以内且有余量；V5 的 iOS 部分通过 |
+
+---
+
+## 五、验证轨道（V1–V5）
+
+| 验证 | 开始条件 | 门禁的是哪个阶段 | 产出 |
+|---|---|---|---|
+| **V4** Kani | S0.5-2 完成 | ③（解释器零 panic 与边界安全）卡 S0.5 收尾；①（α 抽象可靠）②（`step.verdict` 仅取决于 α(state) 与按键）卡 S1-5 | `VERIFY-V4-*.md` |
+| **V1** WFST | S1-3 完成（可以访问 `dict`） | S3-2 | `VERIFY-V1-*.md`，决定是否引入 `decode.bin` |
+| **V2a** 投机（Windows） | S1-6 完成（有了 `step` 和状态推送） | S4-2 的默认值 | `VERIFY-V2-*.md` |
+| **V5** 回放成本 | S3-3 完成 | S3-4 能否在移动端启用 | `VERIFY-V5-*.md` |
+| **V3** 反射锁定 | S3-3 完成，并且已积累至少 4 周本地日志 | D7 是否启用锁定 | `VERIFY-V3-*.md`，按判据执行或由负责人复核 |
+
+各项的方法和判据见架构 §10，这里不重复。**纯本地约束同样适用于这里**：所有数据只在本机产生和使用，需要汇总时由用户主动导出。
+
+---
+
+## 六、多代理协作（AI 主导开发）
+
+这个仓库已经出现过多个会话同时改公共头文件、导致类布局不一致的事故（`AGENTS.md`，2026-12-03）。所以并行开发必须划分**泳道**，并约定每个区域只有一个写入方。
+
+| 泳道 | 独占写入 | 只读消费 |
+|---|---|---|
+| contract | `crates/schema`、`crates/protocol` | 其他所有泳道 |
+| interp | `crates/interp`、`crates/compiler` | protocol |
+| core | `crates/core`、`crates/dict`、`crates/rescore` | protocol |
+| runtime | `crates/runtime`、`platform/windows/src/taishen_server.cpp` | protocol、core |
+| win | `platform/windows/src/*`（不含 `taishen_server.cpp`；**公共头文件只由这一条泳道修改**） | protocol、interp |
+| mac | `platform/macos/*` | protocol、runtime |
+| verify | `tools/*`、`engine/tests/*`、`.github/workflows/*` | 全部 |
+
+**规则**
+
+1. 修改 `protocol` 必须单独提交并升级契约版本。其他泳道只能基于已合入的快照工作。
+2. 修改 C++ 公共头文件后，合入前必须在 x64 和 x86 上都执行 `--clean-first` 全量重编，并通过 SHA256 核对产物。
+3. 每个 WP 合入的条件是：自己的门禁通过，并且 §8 中当前阶段的 CI 全绿。
+4. 临时差分预言机、诊断探针，必须在引入它的同一个 WP 内删除。
+
+---
+
+## 七、发布与兼容矩阵
+
+每次发版都必须通过下面的矩阵：
+
+| DLL | server | 宿主 | 期望结果 |
+|---|---|---|---|
+| 0.2.x（无 ISA，旧镜像） | 新版 | 普通 / AppContainer | runtime 翻译 v2/v3 协议，行为与 0.2.x 一致 |
+| ISA v1 | 新版 | 普通 / AppContainer | 正常加载 `classify.bin` |
+| ISA v1 | 新版，推送的是 ISA v2 的图 | 普通 | server 回推 N-1 版本的图；没有可用图时走同步 IPC，超时后 Pass |
+| 任意 | server 已被杀 / 卡死 | 任意 | 不吞键，不卡住（V4 熔断规则） |
+
+每一行都要覆盖 x64 和 x86、TSF 和 IMM32。安装和部署之后执行 `AGENTS.md` 规定的收尾：检查当前桌面，不能让隔离桌面里残留 `taishen_server.exe`。
+
+---
+
+## 八、CI 演进
+
+| 阶段 | 新增的 CI 任务 |
+|---|---|
+| P0 | 构建整个 workspace |
+| S0 | codegen 零差异 · protocol 快照 · `check-structure` · `clippy` 禁用规则 · exam · 语料反演 |
+| S0.5 | interp fuzz（夜间）· classify 翻译验证 · i686 staticlib 构建 · 兼容矩阵冒烟 |
+| S1 | rescore 跨 kernel 逐位一致（x64 + ARM64）· N4/N6/N9 属性测试 · N12 回环出站单测 · 延迟基线比对 · Kani（夜间） |
+| S2 | FST 穷举检查 · DLL 哈希不变断言 |
+| S3 | `ScoreTrace` 覆盖率 · N8/N10/N11 测试 · 门禁回放冒烟 |
+| S4 | 渲染槽位断言 · 投机竞态测试 |
+| S5 | Linux / Android / iOS 构建与 `Outcome` 一致性 |
+
+---
+
+## 九、风险登记
+
+| 风险 | 触发信号 | 应对 |
+|---|---|---|
+| ISA v1 设计不足，冻结后才发现缺指令 | S2 的标点 FST 用现有指令表达不了 | 预留操作码和特性位；S0.5-1 评审时用 S2 的完整 `punct_fst` 草案试编一遍 |
+| 整数重排导致质量下降 | 语料反演 Top-1 跌破噪声阈值 | 按组调整量化粒度；仍不达标则由负责人签字接受，或回到 S1-2 重新设计 |
+| 拆分 `Engine` 时行为悄悄改变 | 事件流差分出现未登记的差异 | S1-1 先修确定性，S0-4 先录事件流；每个未登记的差异都必须先查明原因再推进 |
+| 推送 `classify.bin` 在 AppContainer 中失败 | 沙盒宿主中拿不到图 | 图通过管道传输（只连接、不新建进程）；失败时走 Pass 回退 |
+| buffer 溢出语义不符合用户预期 | 长句输入时被自动上屏 | 128 的容量覆盖绝大多数长句；溢出规则在 S1-5 用语料反演里的长句专项验证 |
+| 并发会话改坏公共头文件 | 字段读出垃圾值，崩溃位置漂移 | §6 的泳道规则 + clean-first |
+| WFST 不可行 | V1 不通过 | 架构 §10 已有降级路径（只对 `S` 做 FST） |
+
+---
+
+## 十、架构决策台账（已定稿项与 4 个复核节点）
+
+### 10.1 已在规划期拍板定稿
+
+| 事项 | 结论 | 落点 |
+|---|---|---|
+| v1.4.1 契约修订（K1–K7 + `classify.toml` + C2 + `ModeBits.secure`） | **已批准并合入**，包含 buffer 容量 128 溢出自动上屏最前已确定段、N12 语音仅允许本机回环地址 | `ARCHITECTURE-OMNIPLATFORM.md` v1.4.1 |
+| S2-1 标点行为统一 | **已定稿取 Win/Mac 并集**：10 组全角配对符号 + 数字后小数点保半角，五平台共用同一 Mealy 机 | S2-1 / `punct_fst.toml` |
+
+### 10.2 实施期 4 个长期/产品复核节点（均附默认推进方案）
+
+以下 4 项与 §〇 原则第 4 条一致。AI 默认按表中方案不阻塞推进，产品负责人可在对应节点随时介入覆盖：
+
+| 事项 | 复核节点 | 默认推进方案 | 说明 |
+|---|---|---|---|
+| **ISA v1 冻结** | S0.5-1 | 采用“状态变量表 + 无回跳判定 DAG + Mealy 转移表”，预留操作码与特性位，通过 S2 `punct_fst` 草案试编即冻结 | 决定之后十年的宿主侧 ABI |
+| **架构 §11 server 语言分岔** | S1 结束 | **先按选项 C 推迟至 S1 结束**；S1 完成后依据届时 TSF/COM 搬迁量评估，在 A（C++ 嵌 Rust）与 B（全 Rust server + 统一 NSH 桌面渲染）之间二选一 | S0–S1 成果对 A/B 均不浪费 |
+| **`objective.toml` 权重** | S3-5 | 初始默认 `kspc = 0.50`、`regret = 0.30`、`stability = 0.20`，`exam-cases.tsv` 作为硬约束 | 定义慢脑优化器的“什么叫更好” |
+| **V3 反射锁定产品结论** | V3 结束 | 严格按架构 §10 判据执行：锁定日 KSPC 下降 ≥ 5% 则开启，否则降级为“只记录耗时、不锁定位置”；N10 硬保用户显式操作永远优先 | 涉及主观打字手感 |
+
+---
+
+## 十一、立即可以执行的前 10 个任务
+
+| # | 任务 | 状态 | 验收命令 / 产物 |
+|---|---|---|---|
+| 1 | 把 K1–K7 等修订写进架构文档 v1.4.1 | **已完成** | `ARCHITECTURE-OMNIPLATFORM.md` v1.4.1 |
+| 2 | 新建根 workspace，`engine` 作为成员 | 待执行（下一棒） | `cargo build --workspace --release`；产物 SHA256 与迁移前一致 |
+| 3 | 冻结基线（exam / blind-500 / article / 延迟 / 双进程差异） | 待执行 | `tools/baseline/2026-12/*.json` |
+| 4 | `crates/protocol` 空壳 + N4 断言（`serde` + `heapless`） | 待执行 | `cargo test -p protocol` |
+| 5 | `clippy.toml` 禁用规则（先只作用于新 crate） | 待执行 | `cargo clippy -p protocol -- -D warnings` |
+| 6 | `check-structure.ps1` 增加依赖表与 N12 静态检查 | 待执行 | `pwsh -File tools/check-structure.ps1` |
+| 7 | 把 exam 接入 CI，任何新增失败都判红 | 待执行 | 在 CI 中看到结果 |
+| 8 | `tools/corpus_invert` 跑通现有引擎 | 待执行 | 报告 Top-1 / KSPC 和置信区间 |
+| 9 | 从 `EvalEngineKeyEat` 中提取规则，写出 `classify.toml` 草案 | 待执行 | 草案覆盖 `:285-402` 的每一条分支 |
+| 10 | ISA v1 规格草案（含 S2 `punct_fst` 草案试编验证） | 待执行 | `docs/modules/interp/ISA-v1.md` |
+
+任务 1 已完成；2–3 决定后续所有工作的起点与基准，建议按顺序执行；4–10 可以按 §6 的泳道并行推进。

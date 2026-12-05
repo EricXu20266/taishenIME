@@ -1,14 +1,30 @@
-﻿# 泰深输入法 — 全平台工程管线架构（v1.4）
+﻿# 泰深输入法 — 全平台工程管线架构（v1.4.1）
 
 > **定位**：远景架构蓝图，不描述当前实现。当前实现见 [ARCHITECT-V4.md](ARCHITECT-V4.md)。
 > **前提**：开发由 AI 主导，写代码不再是瓶颈。瓶颈变成两件事：**结构是否允许生长**，以及**结论能否由机器验证**。
 > **核心命题**：统一语义，放开渲染。
 > **独立评审**：[评审一](reviews/ARCHITECTURE-OMNIPLATFORM-REVIEW-2026-12-05.md) · [评审二](reviews/architecture_omniplatform_review2_2026_12_05.md) · [评审三](reviews/architecture_omniplatform_review3_2026_12_06.md) · [v1.3 复核](reviews/architecture_omniplatform_v1.3_check_2026_12_06.md)
-> **状态**：v1.4 · 2026-12-06
+> **实施计划**：[IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)
+> **状态**：v1.4.1 · 2026-12-06
 
 ---
 
 ## 〇、修订记录
+
+### v1.4 → v1.4.1（终版复核 · 与现有代码逐行对照）
+
+v1.4 的结构成立。把它和现有代码逐行对照后，发现 7 处契约和现实不符。这些必须在 S0 定契约之前修好。
+
+| # | v1.4 的问题 | 证据 | v1.4.1 的修正 | 位置 |
+|---|---|---|---|---|
+| R33 | **K1 吞键判定依赖候选数量**：v1.4 说 `classify.bin` 不含词库，并要证明“`step.verdict` 与词库无关”，但空格、数字、翻页键是否被吞，取决于有没有候选 | `tsf_keyevent.cpp:316`、`:374-401`（`candidateCount > (vk - '1')`） | `EditState` 增加 `page_len`，由 `step` 写入并随状态推送；N7 改为“verdict 只取决于 α(state) 和按键”，词库只能通过 `step` 写入的状态字段间接影响吞键 | §3.4、§3.10、§9 |
+| R34 | **K2 特殊输入模式没有建模** | `tsf_keyevent.cpp:276-282`、`:292-312`、`:321` | 增加 `special: SpecialMode`、`semicolon_active`、`in_compose` | §3.10 |
+| R35 | **K3 吞键规则内部直接读取修饰键状态** | `GetKeyState` 出现在 `:289`、`:328`、`:352`、`:371`、`:374`；小键盘区分在 `:287-288` | 修饰键和小键盘标志一律由事件参数传入；keymap 增加 `keypad` 维度 | §3.3 |
+| R36 | **K4 buffer 太紧，溢出语义也没定义** | `sentence-blind-500.tsv` 最长 54 个字符，48 字符以上的有 8 条 | 容量改为 128；溢出时自动上屏已经确定的最前一段 | §3.10 |
+| R37 | **K5 `interp` 与 `protocol` 依赖漏项** | `interp` 需要解码 `EditState`/`SpecFrame`；`protocol` 的 `EditState` 使用 `heapless::Vec` 且契约含 `String`/`Vec` | `interp` 允许依赖 `postcard`（`no_std` + `alloc`）；`protocol` 允许依赖 `serde` + `heapless`（`no_std` + `alloc`） | §2.3、§9 C2 |
+| R38 | **K6 语音走可配置的 HTTP 地址** | `voice.rs:9`、`:210` | runtime 只允许回环地址；新增 N12 | §3.11、§9 |
+| R39 | **K7 迁移表漏了最大的文件** | `dictionary/mod.rs` 有 12,134 行 | 只读部分迁入 `dict`；`write_back.rs`、`user_io.rs` 迁入 runtime | §4 |
+| R40 | `ModeFSM` 没有数据来源 | — | schema 增加 `classify.toml`（模式状态机和吞键规则） | §2.2、§5.1 |
 
 ### v1.3 → v1.4（v1.3 复核）
 
@@ -106,7 +122,7 @@ R1 诊断错位（真正重复的是适配层的内容决策）· R2 布局进�
 │                   fsm（classify_ref / step）· codec · pipeline      │
 │                   + rescore（整数神经重排，允许架构分支，须逐位一致）│
 ├────────────────────────────────────────────────────────────────────┤
-│ L2  Protocol      纯数据契约（no_std，仅 serde，零逻辑）            │
+│ L2  Protocol      纯数据契约（no_std + alloc，仅 serde + heapless）  │
 ├────────────────────────────────────────────────────────────────────┤
 │ L1  Knowledge     dict：只读 LexiconSnapshot（mmap / 裁剪包）       │
 ├────────────────────────────────────────────────────────────────────┤
@@ -119,9 +135,9 @@ R1 诊断错位（真正重复的是适配层的内容决策）· R2 布局进�
 ```
 crates/
   schema/     声明式资产，无运行时代码
-              settings · protocol · keymaps/* · layouts/* · punct_fst
+              settings · protocol · keymaps/* · layouts/* · classify · punct_fst
               channels/*（信道模型）· ranking_weights · objective
-  protocol/   零逻辑纯数据契约，#![no_std]，仅 serde
+  protocol/   零逻辑纯数据契约，#![no_std] + alloc，仅 serde + heapless
   dict/       只读知识层 LexiconSnapshot；允许平台分支（mmap/日志）
   core/       #![no_std] + alloc 唯一确定性内核
               公开：classify_ref（参考实现）· step
@@ -144,11 +160,11 @@ crates/
 | crate | 允许依赖 | 禁止依赖 |
 |---|---|---|
 | `schema` | 无 | 运行时代码 |
-| `protocol` | `serde`（`no_std`） | 其他一切 |
+| `protocol` | `serde`、`heapless`（`no_std` + `alloc`，v1.4.1） | 其他一切 |
 | `dict` | `protocol`、存储/映射库 | `core`、`runtime`、平台层 |
 | `rescore` | `protocol` | `std`、`dict` 以外的知识源、`core` |
 | `core` | `protocol`、`dict`、`rescore`、`alloc` | `std` 的 fs/time/net/thread、`RandomState`、平台层、渲染层 |
-| `interp` | `protocol` | `core`、`dict`、`rescore`、`std`、分配器以外的一切 |
+| `interp` | `protocol`、`postcard`（`no_std` + `alloc`，`key` 路径零分配，v1.4.1） | `core`、`dict`、`rescore`、`std`，以及除分配器外的其他一切 |
 | `compiler` | 一切（离线） | 被任何运行时 crate 依赖 |
 | `runtime` | `protocol`、`core`、`dict`、`interp`（生成 SpecFrame 校验）、平台 SDK | 渲染层 |
 | `platform-*` | `protocol`、`interp`、`runtime` 客户端、平台 SDK | `core`、`dict`、`rescore`、渲染层 |
@@ -174,10 +190,11 @@ crates/
 
 | 图 | 内容 | 规模 | 位置 | 生命周期 |
 |---|---|---|---|---|
-| **`classify.bin`** | `K ∘ P ∘ ModeFSM`：键位 → 意图、标点/配对 Mealy 机、模式位与吞键规则，**加上编译进去的相关配置位**。不含词库 | KB 级 | server 通过管道推给每个宿主 DLL；连接建立、设置变更或升级时重新推送 | 按内容哈希命名，宿主内只读 |
+| **`classify.bin`** | `K ∘ P ∘ ModeFSM`：键位 → 意图（`keymaps`）、标点/配对 Mealy 机（`punct_fst`）、模式状态机与吞键规则（`classify.toml`），**加上编译进去的相关配置位**。不含词库：凡是依赖候选的规则，都只读 `EditState.page_len` 这类由 `step` 写好的状态字段 | KB 级 | server 通过管道推给每个宿主 DLL；连接建立、设置变更或升级时重新推送 | 按内容哈希命名，宿主内只读 |
 | **`decode.bin`** | `S ∘ L ∘ G`：音节信道、词典、n-gram（D1） | 由 V1 测量 | **只在 server 端** mmap，不进入宿主进程 | 按内容哈希命名，经门禁切换 |
 
-- **`classify.bin` 不依赖 D1**。它只描述“这个键在当前模式下吞不吞、产出什么意图”，状态空间有限，可以穷举验证（§6.2）。
+- **`classify.bin` 不依赖 D1**。它只描述“这个键在当前模式下吞不吞、产出什么意图”。输入是 α(state) × 按键，空间有限，可以穷举验证（§6.2）。
+- **α 抽象（v1.4.1）**：`mode` · `special` · `semicolon_active` · `in_compose` · buffer 是否为空 · `cursor` 是否在末尾 · `page_len`（0..=10）· `punct` 子状态。现有 C++ 规则读取的 7 个字段（`tsf_keyevent.cpp:276-282`）全部被覆盖。
 - **V1 通过之前不存在 `decode.bin`**：`core` 的解码路径就是把现有管线迁成三段（§8 S3），信道 `S` 先做成 FST。
 - **配置编译进 `classify.bin`**，所以 classify 的签名里不再需要 `&Config`；`Provenance.config` 也由图哈希间接覆盖。设置变更时 `compiler` 重新生成并推送，耗时为毫秒级。
 - **宿主进程的内存预算**：每个加载了输入法的进程只多出 `interp`（几十 KB）、`classify.bin`（KB 级）和投机帧缓存（≤ 64KB）。
@@ -224,16 +241,20 @@ pub struct PresentationFact {
 ### 3.3 KeyIntent
 
 ```rust
+#[non_exhaustive]
 pub enum KeyIntent {
     Char(char),                 // 已含全角化、配对符号的最终字符
-    Backspace, Delete, MoveLeft, MoveRight,
-    PagePrev, PageNext, SelectDigit(u8),
+    Backspace, Delete, MoveLeft, MoveRight, MoveHome, MoveEnd,
+    PagePrev, PageNext, CandidatePrev, CandidateNext,
+    SelectDigit(u8), Confirm,
     ToggleAscii, ToggleTraditional, ToggleFullWidth, TogglePunct,
     CommitRaw, Cancel, VimEscape,
 }
 ```
 
-平台键码（`VK_*`、macOS `0x31`、`KEYCODE_*`）只存在于 `schema/keymaps/*.toml`，编译后进入 `classify.bin` 的 K 层。适配器把原始的 `(code, mods, caps)` 交给 `interp`，拿回 `KeyIntent`。
+以上为核心意图示例，完整集合由 `schema/keymaps/*.toml` 与 `classify.toml` 生成。平台键码（`VK_*`、macOS `0x31`、`KEYCODE_*`）只存在于 `schema/keymaps/*.toml`，编译后进入 `classify.bin` 的 K 层。适配器把原始的 `(code, mods, caps)` 交给 `interp`，拿回 `KeyIntent`。
+
+**修饰键与小键盘（v1.4.1）**：`mods` 必须包含 Ctrl / Alt / Shift / Win 的完整状态，以及**小键盘标志**（区分主键盘 `+` 和小键盘 `+`，见 `tsf_keyevent.cpp:287-288`、`:183-189`）。吞键规则**禁止在内部读取平台全局按键状态**。今天 `EvalEngineKeyEat` 中 5 处 `GetKeyState`（`:289`、`:328`、`:352`、`:371`、`:374`）就是反例。keymap 的键因此是 `(code, keypad, mods)` 三元组。
 
 ### 3.4 classify：运行期同源（A4）
 
@@ -260,6 +281,7 @@ pub fn classify_ref(cfg: &Config, state: &EditState, event: &InputEvent) -> KeyV
 1. **语义升级替换的是图，不是代码。** 图按内容哈希命名，旧 DLL 也能加载新版图（前提是指令集兼容，见 §7）。
 2. **DLL 不自己维护状态。** 状态只能来自 server 推送的 `next_state` 或命中的 `SpecFrame.next_state`，DLL 自己从不推演。今天 `tsf_keyevent.cpp:285` 的 `EvalEngineKeyEat` 和 `:427` 的 `RemoteEngineMirror` 一起删除。
 3. **三方一致（N7）**：`interp(classify.bin) ≡ classify_ref ≡ step.verdict`。
+4. **verdict 只取决于 α(state) 和按键（v1.4.1）**。词库确实会影响吞键（没有候选时，空格和数字键会被放行），但只能通过 `step` 事先写入 `EditState` 的字段（`page_len`、`in_compose`）起作用。所以判定本身不需要查词库。
 
 **TSF 时序**
 
@@ -446,18 +468,28 @@ pub struct Capabilities {
 ```rust
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct EditState {
-    pub buffer: heapless::Vec<char, 64>,
+    pub buffer: heapless::Vec<char, 128>,      // v1.4.1 K4：64 → 128；溢出语义见下
     pub cursor: u8,
     pub compose_stack: heapless::Vec<u8, 16>,
-    pub mode: ModeBits,                        // ascii · full_width · traditional · punct_cn · vim_app
+    pub mode: ModeBits,                        // ascii · ascii_punct · full_width · traditional · vim_app · secure
+    pub special: SpecialMode,                  // v1.4.1 K2：None | Calculator | NumberUpper | Unicode
+    pub semicolon_active: bool,                // v1.4.1 K2：双拼分号编码键当前有效
+    pub in_compose: bool,                      // v1.4.1 K2：组词态（部分上屏后继续编辑）
+    pub page_len: u8,                          // v1.4.1 K1：当前页候选数 0..=10，由 step 写入
     pub punct: PunctState,                     // 引号奇偶 + 尾随数字子状态
     pub rolling_cjk: heapless::Vec<char, 32>,  // 32 字滚动上文
     pub page_cursor: u16,
     pub memory_epoch: u64,                     // 本次组合钉住的 memory 版本
     pub view_rev: u64,                         // 当前展示的 PresentationModel.revision
-    pub last_ts_ms: u64,                       // 仅由 Tick 写入
+    pub last_ts_ms: u64,                       // 只由 Tick 写入
 }
 ```
+
+**容量与溢出（v1.4.1 K4）**
+
+- `sentence-blind-500.tsv` 中最长的拼音串为 54 个字符，48 字符以上的有 8 条；不分词连续打一整句，很容易超过 64。容量改为 128（512B）。改后 `EditState` 的总大小约 0.8KB，仍远低于 2KB。
+- **溢出语义由 `core` 定义，并且是确定性的**：buffer 已满时如果还有新的字母键，先把**已经确定的最前一段**（组词栈里已选定的部分；没有已选定部分时，取首选候选覆盖的最长前缀）自动上屏，腾出空间后再接受这个键。这条规则作为 `HostTransaction` 的一部分原子执行。
+- 属性测试覆盖：任意长度的输入都不会丢键，也不会 panic；溢出时上屏的文本，和用户在溢出点手动选定同一段前缀得到的结果逐字相同。
 
 **epoch 规则（修正“显示的候选 ≠ 选中的候选”）**
 
@@ -493,7 +525,7 @@ pub struct ContextSignal {
 
 | 路径 | 行为 |
 |---|---|
-| 吞键 | 按 ASCII 直通（沿用 `tsf_contracts.h:25` `IsAsciiRequiredInputScope` 的判据） |
+| 吞键 | 按 ASCII 直通（沿用 `tsf_contracts.h:25` `IsAsciiRequiredInputScope` 的判据）；同步写入 `EditState.mode.secure`，且适配器本地检测到安全框时直接 Pass（纵深防御，不等 server 往返） |
 | EventLog | 不记录 |
 | 学习 | 丢弃所有 `MemoryDelta` |
 | 投机 | 不生成 SpecFrame |
@@ -506,6 +538,14 @@ pub struct ContextSignal {
 - 默认滚动保留 30 天；设置里提供一键清除；**从不离开设备**。只有用户主动操作时，才导出为文件。
 - iOS 的日志放在 App Group 共享容器里，供容器 App 回放（V5）。
 
+**网络边界（v1.4.1 K6，N12）**
+
+现有的语音转写（`voice.rs:9`、`:210`）会 POST 到一个**可以配置的** whisper-server 地址。这意味着只要换一个地址，用户的语音就会离开本机，违反纯本地前提。
+
+- runtime 在发起连接前**校验目标地址**：只允许回环地址（`127.0.0.1`、`::1`、解析结果为回环的 `localhost`），其他地址一律拒绝，并在设置页明确提示原因。
+- 语音在 runtime 一侧作为 `InputLattice` 的生产者存在，**不进入 `core`**。长期目标是把 ASR 放进进程内（量化后的 Whisper / SenseVoice），彻底去掉 socket。
+- `core`、`dict`、`interp` 在编译期就没有网络能力（N3）；runtime 是全系统**唯一**允许打开 socket 的地方，而且只能连接回环地址和自己的 IPC。
+
 ---
 
 ## 四、迁移映射
@@ -514,11 +554,13 @@ pub struct ContextSignal {
 |---|---|---|
 | `engine/src/ffi.rs`（2,872 行 / 108 个 `pub extern`） | `interp`（宿主侧）+ `runtime`（server 侧） | 收敛为 3 + 1 个入口，见 §4.1 |
 | `engine/src/lib.rs` 的 `Engine`（10,617 行） | `dict` + `core` + `runtime` | 按 §3.10 拆成三类生命周期 |
+| `dictionary/mod.rs`（12,134 行，全仓库最大）、`dictionary/mapped.rs`（2,620 行） | 只读查询 → `dict`；`write_back.rs`、`user_io.rs` → runtime 的 `UserMemory` | v1.4.1 K7：按“只读 / 可写”拆开，`dict` 中不得留下任何写方法（H2） |
+| `voice.rs`（可配置 HTTP） | runtime 的语音格生产者 | 只允许回环地址（N12） |
 | `query_all`（`:3716`）和 `query_all_shuangpin`（`:6092`） | `core::codec` + `core::pipeline` | 双拼降为信道 `S` 的一种，下游共享 |
 | `lib.rs:646-655` 的 5 个 side-table | `core::pipeline` | 合并为单一 `CandidateRecord`（含 `ScoreTrace`） |
 | `neural_lm.rs`（NEON FP16 / 标量 kernel） | `rescore` | 改为纯整数推理；跨 kernel 逐位一致 |
 | engine 中的 291 处 `HashMap/HashSet` | `core` 中改为确定性容器 | 禁用 `RandomState`；迭代顺序不得影响输出 |
-| `tsf_keyevent.cpp:285` `EvalEngineKeyEat`、`:427` `RemoteEngineMirror` | `interp` + `classify.bin` | 删除 |
+| `tsf_keyevent.cpp:285` `EvalEngineKeyEat`、`:427` `RemoteEngineMirror` | `schema/classify.toml` → `classify.bin`；参考实现 `core::classify_ref` | 删除；原有 7 个快照字段（`:276-282`）由 α(state) 覆盖，内部的 `GetKeyState` 改为事件参数 |
 | `tsf_keyevent.cpp`（1,023 行）中的标点/配对/小键盘/小数点/Vim 逻辑 | `schema/punct_fst.toml` → `classify.bin` | 下沉 |
 | `punctuation.rs`、`input_routing.rs` | 同上 | 与 Windows 合并（10 对 vs 6 对的漂移随之消失） |
 | `tsf_keyevent.cpp:22,88,93,98` 的全局静态变量 | `EditState.mode` + 编译进图的配置位 | 适配层零业务状态 |
@@ -578,15 +620,16 @@ pub extern "C" fn taishen_step(
 crates/schema/
   settings.toml          设置项：key / type / range / default / page / control / i18n
   protocol.toml          契约版本、字段表、兼容区间
-  keymaps/*.toml         平台键码 → KeyIntent
+  keymaps/*.toml         平台键码 → KeyIntent（键为 code × keypad × mods）
   layouts/*.toml         移动端规范布局几何（归一化坐标）
+  classify.toml          模式状态机与吞键规则（ModeFSM，只读 α(state)）（v1.4.1）
   punct_fst.toml         标点/配对/小数点/Vim 的 Mealy 机
   channels/*.toml        信道模型：全拼/双拼方案/T9/模糊音/纠错/触控偏移
   ranking_weights.toml   排序权重（外置，可差分回放）
   objective.toml         价值权衡：KSPC · 遗憾率 · 位置稳定性的权重（产品负责人拍板）
 ```
 
-`xtask codegen` 生成 Rust 强类型、C++ 常量、文档表和 JSON Schema，CI 运行 `git diff --exit-code`。`compiler` 读取 `keymaps + punct_fst + settings` 生成 `classify.bin`。
+`xtask codegen` 生成 Rust 强类型、C++ 常量、文档表和 JSON Schema，CI 运行 `git diff --exit-code`。`compiler` 读取 `keymaps + classify + punct_fst + settings` 生成 `classify.bin`。
 
 ### 5.2 标点是 Mealy 状态机，不是查找表
 
@@ -642,7 +685,7 @@ pub struct Outcome {
 | **纯净度** | `core` / `interp` 使用 `#![no_std]` | IO 和时钟在编译期就不存在 | 编译器 |
 | **图正确性** | **翻译验证**：在抽象状态空间 α(state) × 全部按键上，穷举比对 `interp(classify.bin)` 与 `classify_ref` | N7 前半段；每次构建都跑，秒级 | CI |
 | **数值一致性** | `rescore` 各 kernel 逐位比对；五平台 `Outcome` 比对 | N5、§6.3 | CI |
-| **有界证明** | Kani：① α 抽象可靠（α 相同 ⇒ verdict 相同）；② `step.verdict` 与词库无关（非确定性词库桩）；③ 解释器执行任意合法图都不会 panic，并且一定终止 | N7 后半段 | CI（夜间） |
+| **有界证明** | Kani：① α 抽象可靠（α 相同 ⇒ verdict 相同）；② `step.verdict` 仅取决于 α(state) 与按键（非确定性词库桩证明词库不直接改变当前步 verdict）；③ 解释器执行任意合法图都不会 panic，并且一定终止（ISA v1 无回跳 DAG 从结构上保证终止，Kani 证明零 panic 与边界安全） | N7 后半段 | CI（夜间） |
 | **确定性** | 属性测试：随机事件序列 × 全部 keymap；`Provenance` 回放逐位复现 | N6、N9 | CI |
 | **质量基线** | `exam-cases.tsv` 意图基线（硬约束）+ **语料反演**（D6：文本 → 按键序列 → 解码 → 比对原文） | Top-1/Top-3、KSPC、字准确率 | CI |
 | **升级门禁** | **反事实回放**（D5）：在用户本机上用最近 30 天历史回放，判断新版本是否退化 | N8 | 用户设备 |
@@ -698,7 +741,7 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 
 热升级时，旧 DLL 发来的 `v2/v3` 帧由 runtime 的接入层翻译，**旧协议的词汇绝不进入 `protocol` 或 `core`**。
 
-**打包校验链**：schema 零 diff → 契约快照 → `no_std` 纯净度 → **classify 图翻译验证** → **rescore 逐位一致** → 属性测试与 Provenance 回放 → exam 基线 + **语料反演** → Kani（夜间结果 ≤ 24h）→ 平台构建 → 产物哈希。
+**打包校验链**：schema 零 diff → 契约快照 → `no_std` 纯净度 → `clippy` 禁用规则（`RandomState` / `partial_cmp`）→ **classify 图翻译验证** → **rescore 逐位一致** → 属性测试与 Provenance 回放（含 N11/N12）→ exam 基线 + **语料反演** → Kani（夜间结果 ≤ 24h）→ 平台构建 → 产物哈希。
 
 ---
 
@@ -708,11 +751,11 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 
 | 阶段 | 目标 | 门禁 |
 |---|---|---|
-| **S0 契约与生成** | `schema` + `protocol` 落地（含 `rev`、`epoch`、`SpecFrame`、`ContextSignal.secure`）；codegen 零 diff；不变量进 CI | 依赖图零违规；契约快照稳定；`RandomState` lint 生效 |
-| **S0.5 解释器与 classify.bin v1** | 冻结 `interp` ISA v1；`compiler` 产出第一版 `classify.bin`（模式位 + buffer 是否为空 + 现有吞键规则）；DLL 改为“解释器 + 图”；删除 `EvalEngineKeyEat` / `RemoteEngineMirror` | ISA 文档冻结；翻译验证穷举通过；旧 ISA 回退路径实测通过 |
-| **S1 内核分层与数值确定性** | `Engine` 拆三件；`EditState` 定容；memory epoch；`rescore` 整数化；决胜键；`core` 开 `no_std` | N4/N5/N6/N9；跨 kernel 逐位一致；exam 不退化 |
+| **S0 契约、生成与裁判** | `schema`（含 `classify.toml`）+ `protocol` 落地（含 `rev`、`epoch`、`SpecFrame`、`ContextSignal.secure`、`page_len`、`special`、`buffer: 128`）；codegen 零 diff；不变量与裁判三件套（exam / 语料反演 / 事件流录制）进 CI | 依赖图零违规；契约快照稳定；`RandomState` lint 生效；基线留痕 |
+| **S0.5 解释器与 classify.bin v1** | 冻结 `interp` ISA v1；`compiler` 产出第一版 `classify.bin`（α(state) + `classify.toml` 现有吞键规则）；DLL 改为“解释器 + 图”；删除 `EvalEngineKeyEat` / `RemoteEngineMirror` | ISA 文档冻结（通过 S2 `punct_fst` 草案试编）；翻译验证穷举通过；旧 ISA 回退路径实测通过 |
+| **S1 内核分层与数值确定性** | `Engine` 与 `dictionary/mod.rs` 拆三件；`EditState` 定容与溢出语义；memory epoch；`rescore` 整数化；决胜键；`voice.rs` 迁入 runtime 并加回环校验；`core` 开 `no_std` | N4/N5/N6/N9/N12；跨 kernel 逐位一致；exam 与语料反演不退化 |
 | **S2 键位与标点 FST** | 五平台 keymap + `punct_fst` **编入 `classify.bin`**；两份旧实现删除 | **DLL 二进制哈希在 S1 和 S2 两个版本之间不变**（D2 的实证）；全状态穷举无冲突 |
-| **S3 管线图化与门禁** | 27 阶段 → 信道 FST + 召回 → 打分（`ScoreTrace`）→ 过滤；按 V1 结果决定是否引入 `decode.bin`；EventLog + 反事实门禁 + 语料反演上线 | 每个候选分数都可归因；exam + 语料反演不退化；V1、V5 结论落档 |
+| **S3 管线图化与门禁** | 27 阶段 → 信道 FST + 召回 → 打分（`ScoreTrace`）→ 过滤；按 V1 结果决定是否引入 `decode.bin`；EventLog + 反事实门禁 + 慢脑 v0 + `objective.toml` 上线 | 每个候选分数都可归因；exam + 语料反演不退化；N8/N10/N11 通过；V1、V5 结论落档 |
 | **S4 网格、渲染与投机** | `GridSpec` 一维页；渲染消费 `digit_slots`；Windows 投机帧按 V2 结论启用 | 跨平台槽位序列 100% 一致；V2 结论落档 |
 | **S5 平台补齐** | Linux / Android / iOS | 各自 keymap、layout、能力位；`Outcome` 一致 |
 
@@ -729,21 +772,22 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 | **N1** | `core` 没有度量输入 | 依赖图中没有字体/图形 crate |
 | **N2** | `protocol` 没有平台词汇 | 禁用标识符（`vk`/`scan`/`keycode`/`win`/`cmd`）检查 |
 | **N3** | `core` 和 `interp` 没有 IO | `#![no_std]`：`fs`/`time`/`net`/`thread` 在编译期不存在 |
-| **N4** | `EditState` 可往返，且 ≤ 2KB | `heapless` 定容 + `const_assert!(size_of ≤ 2048)` + 编码后长度 ≤ 2048 + serde 往返相等 |
+| **N4** | `EditState` 可往返，且 ≤ 2KB，buffer 溢出不丢键 | `heapless` 定容（`buffer: 128`）+ `const_assert!(size_of ≤ 2048)` + 编码后长度 ≤ 2048 + serde 往返相等 + 溢出属性测试 |
 | **N5** | 排序空间只有整数，`rescore` 跨 kernel 逐位一致，平分时有确定的决胜顺序 | `core` 禁止 `f32/f64` 和 `RandomState`；kernel 逐位比对门禁；排序只用 `RankKey` |
 | **N6** | 每个 `Outcome` 都可由 `Provenance` + 事件切片逐位复现 | CI 回放 + 哈希比对 |
-| **N7** | `interp(classify.bin) ≡ classify_ref ≡ step.verdict` | 翻译验证（穷举）+ Kani（抽象可靠、与词库无关） |
+| **N7** | `interp(classify.bin) ≡ classify_ref ≡ step.verdict` | 翻译验证（穷举 α(state) × 按键）+ Kani（α 抽象可靠、verdict 仅由 α(state) 与按键决定、解释器零 panic） |
 | **N8** | 慢脑权重补丁、词库、`decode`、模型的升级都必须经过反事实门禁 | `GatedUpgrade` 只能由门禁构造函数产出；**用户操作和在线学词不受此约束** |
 | **N9** | Key 事件的 `step` 结果与时间和线程调度无关 | 时间只能通过 `Tick` 进入；memory 视图由 `memory_epoch` 钉住；属性测试注入随机调度 |
 | **N10** | 用户的显式操作（pin / demote / delete）永远优先于任何自动策略（D7 反射锁定、慢脑补丁） | 类型约束：自动策略的输出不得覆写用户标记 |
-| **N11** | `secure` 字段不记录日志、不学习、不投机、不采集 trace | runtime 的单一入口检查 + 属性测试 |
+| **N11** | `secure` 字段不记录日志、不学习、不投机、不采集 trace | runtime 的单一入口检查 + 适配器本地纵深直通 + 属性测试 |
+| **N12** | 除本机回环和自身 IPC 外无任何网络出站（含语音转写等本地服务，v1.4.1） | runtime 唯一连接入口校验（只允许 `127.0.0.1` / `::1` / 回环 `localhost`）+ `core`/`dict`/`interp` 编译期 `no_std` 物理禁用网络 |
 
 **工程约束**
 
 | # | 约束 | 校验 |
 |---|---|---|
 | C1 | 平台适配层没有业务状态，没有标点/排序分支 | AST / 符号检查 |
-| C2 | `protocol` 只依赖 `serde` | `cargo tree` |
+| C2 | `protocol` 只依赖 `serde` 和 `heapless`（`no_std` + `alloc`，v1.4.1） | `cargo tree` |
 | C3 | 平台之间不通过文件或注册表共享状态 | 禁止适配层直接读写配置 |
 | C4 | `core` 只公开 `classify_ref` 和 `step`；`interp` 只公开 `load` / `key` / `spec_match` | `cargo public-api` diff |
 
@@ -803,8 +847,8 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 
 **方法**
 1. α 抽象可靠性：buffer ≤ 4，覆盖全部 KeyIntent。
-2. `step.verdict` 与词库无关：使用非确定性词库桩，buffer ≤ 4。
-3. 解释器执行任意合法图都不 panic 并且一定终止：图规模 ≤ 64 个状态。
+2. `step.verdict` 仅取决于 α(state) 与按键：使用非确定性词库桩，证明词库不能在同一步内直接改变 verdict（只能通过 `step` 写入的 `EditState` 字段间接影响下一次吞键），buffer ≤ 4。
+3. 解释器执行任意合法图都不会 panic 且无越界（ISA v1 无回跳 DAG 从结构上保证终止）：图规模 ≤ 64 个状态。
 
 （classify 图的等价性由每次构建的翻译验证负责，不依赖 Kani。）
 
@@ -856,12 +900,14 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 | 直接调用系统时钟 | 回放无法复现，投机帧会过期 | `InputEvent::Tick` |
 | 宿主操作拆成多条命令 | 异步编辑会话中会交错 | `HostTransaction` |
 | **把语义静态链接进 DLL** | 热升级混跑时语义分裂成两套 | `interp` + `classify.bin` |
+| **吞键规则内部调用 `GetKeyState` 读全局状态** | 依赖平台隐藏状态，无法在无窗口环境复现，跨平台分叉 | 修饰键和小键盘标志一律作为事件参数传入 |
 | **DLL 自己维护状态镜像** | `RemoteEngineMirror` 的翻版 | 只缓存 server 推送的状态 |
 | **投机帧被本地消费后不回报** | server 和 DLL 状态分叉 | `Consumed` + rebase |
 | **异步应用记忆后重算选词** | 屏幕上的第 3 个和按 3 选中的不一致 | 钉住 `memory_epoch`，事件带 `rev` |
 | **浮点进入排序，或指望量化消除分歧** | 恰好落在量化边界上的值仍会翻转 | 整数推理 + 逐位一致 |
 | **用哈希表迭代顺序决定输出** | 每个进程的随机种子不同 | 确定性容器 + `RankKey` |
 | **`secure` 字段进入日志或学习** | 隐私事故 | N11 统一拦截 |
+| **允许语音或扩展配置任意远程 HTTP 地址** | 改一个配置就击穿纯本地边界 | runtime 强制仅允许本机回环地址（N12） |
 | **用多用户对照实验验证纯本地功能** | 需要回传数据，违反前提 | 单机交替对照 |
 | 用截图或布局树验证一致性 | 字体差异会让比对永远失败 | 槽位断言 |
 | 为灰度保留双轨开关 | 每多存在一天，状态空间就多一倍 | 单轨，靠门禁守住质量 |
@@ -870,27 +916,33 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 
 ## 十三、第一块砖
 
+详细工作包、并行泳道与机器门禁见 [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)。
+
+**P0 · 开工准备**
+- 仓库根目录新建 workspace，`engine` 作为成员，产物哈希与迁移前一致
+- 冻结基线（`tools/baseline/2026-12/`）：exam、`sentence-blind-500`、article、单键延迟、内存峰值、双进程差异
+
 **S0-1 · schema 与 codegen**
 - `settings.toml` 录入现有的 66 个键，并标注哪些键影响吞键（决定是否编译进 `classify.bin`）
-- `protocol.toml`、`keymaps/*`、`punct_fst.toml`、`layouts/*`（先只放占位）
+- `protocol.toml`、`keymaps/*`（含 `keypad` 维度）、`classify.toml`（现有吞键规则声明化）、`punct_fst.toml`（骨架）、`layouts/*`（先只放占位）
 - `xtask codegen` 生成 Rust 强类型和 C++ 常量；CI 检查零 diff
 
 **S0-2 · protocol crate**
-- `#![no_std]`，只依赖 serde
-- 定义 `InputEvent`（含 `rev`）、`EditState`（`heapless`、`mode`、`memory_epoch`、`view_rev`）、`PresentationModel`、`GridSpec`、`HostTransaction`（字素簇）、`MemoryDelta`、`StepOutput`、`SpecFrame`、`Provenance`、`ContextSignal`（`secure`）、`Capabilities`、`KeyIntent`、`LogProb`、`RankKey`
+- `#![no_std]` + `alloc`，仅依赖 `serde` 和 `heapless`（C2）
+- 定义 `InputEvent`（含 `rev`）、`EditState`（`heapless`、`buffer: 128`、`mode` 含 `secure`、`special`、`semicolon_active`、`in_compose`、`page_len`、`memory_epoch`、`view_rev`）、`PresentationModel`、`GridSpec`、`HostTransaction`（字素簇）、`MemoryDelta`、`StepOutput`、`SpecFrame`、`Provenance`、`ContextSignal`（`secure`）、`Capabilities`、`KeyIntent`、`LogProb`、`RankKey`
 - 契约快照；N4 的三条断言
 
-**S0-3 · 不变量与基线**
-- `tools/check-structure.ps1`：依赖图（§2.3 全表）、N2 禁用标识符、C1 AST、C2 依赖集、C4 公开 API、`RandomState` / `partial_cmp` lint
-- `exam-cases.tsv` 接入 CI（当前基线：非缺陷组 279/292，L1 92/96 / L2 59/63 / L3 13/13 / L4 66/75 / L5 58/60）
-- 先全红，再看它一条条转绿
+**S0-3 · 不变量与裁判三件套**
+- `tools/check-structure.ps1`：依赖图（§2.3 全表）、N2 禁用标识符、C1 禁止业务符号清单、C2 依赖集、C4 公开 API；`clippy.toml` 禁用 `RandomState` / `partial_cmp`
+- 裁判三件套进 CI：`exam-cases.tsv`（当前基线：非缺陷组 279/292，L1 92/96 / L2 59/63 / L3 13/13 / L4 66/75 / L5 58/60）、`tools/corpus_invert` 语料反演基线、开发期事件流录制
+- 先把已知红项逐条登记，再看它一条条清零
 
 **S0.5-1 · 解释器**
-- 写出 `interp` ISA v1 的规格文档（指令、编码、校验、版本协商），评审后冻结
+- 写出 `docs/modules/interp/ISA-v1.md`（无回跳 DAG + Mealy 转移表，并用 S2 的 `punct_fst` 草案试编确认表达力），评审后冻结
 - `compiler classify` 产出 v1 图，翻译验证器接入 CI
 - 实测旧 ISA 回退路径：同步 IPC，50ms 超时后 Pass
 
-**S0 完成判据**：codegen 零 diff；`protocol` 通过 N2、N4；exam 基线在 CI 留痕；依赖图零违规。
+**S0 完成判据**：codegen 零 diff；`protocol` 通过 N2、N4、C2；裁判三件套在 CI 留痕；红项清单已登记。
 
 ---
 
@@ -898,6 +950,7 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 
 | 文档 | 关系 |
 |---|---|
+| [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md) | 全平台架构实施计划书（工作包、泳道、门禁与验证排期） |
 | [ARCHITECT.md](ARCHITECT.md) | 当前架构骨架 |
 | [ARCHITECT-V4.md](ARCHITECT-V4.md) | 进程边界与熔断规则（§7 回退、§11 语言归属） |
 | [reviews/ARCHITECTURE-OMNIPLATFORM-REVIEW-2026-12-05.md](reviews/ARCHITECTURE-OMNIPLATFORM-REVIEW-2026-12-05.md) | 评审一 → v1.1 |
@@ -906,6 +959,18 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 | [reviews/architecture_omniplatform_v1.3_check_2026_12_06.md](reviews/architecture_omniplatform_v1.3_check_2026_12_06.md) | v1.3 复核 → v1.4 |
 | [modules/nsh-settings-pilot/DESIGN.md](modules/nsh-settings-pilot/DESIGN.md) | 设置窗试点 |
 | [business-flow.md](business-flow.md) | 现有数据流（S3 之后由 `core::pipeline` 接管） |
+
+### v1.4 → v1.4.1 差异速查
+
+| 维度 | v1.4 | v1.4.1 |
+|---|---|---|
+| 吞键与词库关系（K1） | 宣称 `step.verdict` 与词库无关 | `EditState` 增 `page_len`；verdict 仅由 α(state) 与按键决定，词库只能通过 `step` 写入的状态字段间接影响 |
+| 特殊模式与安全位（K2） | 未建模计算器/大写/Unicode/分号键/组词态；`ModeBits` 无 `secure` | 补齐 `special`、`semicolon_active`、`in_compose` 与 `mode.secure`（适配层纵深直通） |
+| 修饰键与小键盘（K3） | 未显式禁止规则内读 `GetKeyState` | 修饰键和小键盘标志全由事件参数传入；keymap 改为 `(code, keypad, mods)` |
+| buffer 容量与溢出（K4） | 容量 64，未定义溢出行为 | 容量改为 128；确定性溢出语义：自动上屏最前已确定段 |
+| `interp` / `protocol` 依赖（K5） | `interp` 缺 `postcard`；`protocol` 声称仅依赖 `serde` | `interp` 允许 `postcard`（`no_std` + `alloc`，`key` 零分配）；`protocol` 允许 `serde` + `heapless`（C2 同步修正） |
+| 语音网络边界（K6） | 未覆盖 `voice.rs` 可配置 HTTP | 新增 N12：runtime 唯一出站校验，只允许回环地址 |
+| 词库迁移与 `ModeFSM` 源（K7） | 迁移表漏 `dictionary/mod.rs`；`ModeFSM` 无 schema 文件 | 补齐 `dictionary/mod.rs` 拆分项，schema 新增 `classify.toml` |
 
 ### v1.3 → v1.4 差异速查
 
