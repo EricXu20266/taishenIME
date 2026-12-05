@@ -27,16 +27,36 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
-      - name: Download dictionaries
+      - name: Resolve dictionary URL
+        id: dict
         env:
-          DICT_ASSET_URL: ${{ vars.DICT_ASSET_URL }}
+          DICT_ASSET_URL_OVERRIDE: ${{ vars.DICT_ASSET_URL }}
         run: |
           set -euo pipefail
-          if [ -z "${DICT_ASSET_URL:-}" ]; then
-            echo "::error::DICT_ASSET_URL is not configured in repository variables."
-            exit 1
+          url="${DICT_ASSET_URL_OVERRIDE:-}"
+          if [ -z "$url" ]; then
+            version=$(python3 -c "import json;print(json.load(open('resources/VERSION.json'))['version'])")
+            url="https://github.com/EricXu20266/taishen-dict/releases/download/dict-${version}/taishen-dict-asset.zip"
+            echo "Resolved from resources/VERSION.json: $version"
+          else
+            echo "Using repository variable DICT_ASSET_URL"
           fi
-          curl -L --fail --retry 3 -o /tmp/dict.zip "$DICT_ASSET_URL"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Cache dictionaries
+        uses: actions/cache@v4
+        with:
+          path: /tmp/dict.zip
+          key: dict-${{ runner.os }}-${{ hashFiles('resources/VERSION.json') }}
+
+      - name: Download dictionaries
+        run: |
+          set -euo pipefail
+          if [ ! -f /tmp/dict.zip ]; then
+            curl -L --fail --retry 3 -o /tmp/dict.zip "${{ steps.dict.outputs.url }}"
+          else
+            echo "Using cached dict.zip"
+          fi
           mkdir -p /tmp/dict
           ditto -x -k /tmp/dict.zip /tmp/dict
           test -f /tmp/dict/system_dict.db

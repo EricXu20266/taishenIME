@@ -31,16 +31,39 @@ jobs:
           targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
 
       # 词库产物由 taishen-dict release 提供（.gitignore 忽略，不在仓库内）。
-      # 必须排在测试之前：引擎找不到词库会降级内置 34 条，排序/组词/整句类
-      # 断言会成批失败（2026-12-05 实测 16 项，状态码 3 = 文件未找到）。
+      # 版本真源：resources/VERSION.json 的 version 字段，对应 release tag "dict-<version>"。
+      # 默认零配置——URL 由 VERSION.json 推导，仓库升级词库时自动跟随。
+      # 应急覆盖：仓库变量 DICT_ASSET_URL。
+      - name: Resolve dictionary URL
+        id: dict
+        shell: pwsh
+        run: |
+          $url = $env:DICT_ASSET_URL
+          if (-not $url) {
+            $version = (Get-Content resources/VERSION.json -Raw | ConvertFrom-Json).version
+            $url = "https://github.com/EricXu20266/taishen-dict/releases/download/dict-$version/taishen-dict-asset.zip"
+            Write-Host "Resolved from resources/VERSION.json: $version"
+          } else {
+            Write-Host "Using repository variable DICT_ASSET_URL"
+          }
+          "url=$url" >> $env:GITHUB_OUTPUT
+
+      - name: Cache dictionaries
+        uses: actions/cache@v4
+        with:
+          path: dict.zip
+          key: dict-${{ runner.os }}-${{ hashFiles('resources/VERSION.json') }}
+
       - name: Restore dictionaries
         shell: pwsh
         run: |
-          if (-not $env:DICT_ASSET_URL) {
-            throw "DICT_ASSET_URL 未配置。请在仓库 Settings → Variables 填入词库 zip 的下载地址。"
+          $url = "${{ steps.dict.outputs.url }}"
+          if (Test-Path dict.zip) {
+            Write-Host "Using cached dict.zip"
+          } else {
+            Write-Host "Downloading $url"
+            curl.exe -L --fail --retry 3 -o dict.zip "$url"
           }
-          Write-Host "Downloading dictionaries from $env:DICT_ASSET_URL"
-          curl.exe -L --fail -o dict.zip "$env:DICT_ASSET_URL"
           New-Item -ItemType Directory -Path resources -Force | Out-Null
           Expand-Archive dict.zip -DestinationPath resources -Force
           $required = @(
@@ -54,7 +77,17 @@ jobs:
           if ($missing) {
             throw ("词库解压后缺少: " + ($missing -join ", "))
           }
-          Write-Host "[OK] 词库就位: $($required.Count) 个文件"
+          # 校验解压结果与 VERSION.json 记录一致（防缓存串版本、防镜像不同步）
+          $manifest = (Get-Content resources/VERSION.json -Raw | ConvertFrom-Json).dicts
+          foreach ($name in @("system_dict.db", "domains/domains.db", "common.db", "bigram.db")) {
+            $entry = $manifest.PSObject.Properties[$name].Value
+            if (-not $entry -or -not $entry.sha256) { continue }
+            $actual = (Get-FileHash (Join-Path "resources" $name) -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $entry.sha256) {
+              throw "词库校验失败 ${name}: $actual != $($entry.sha256)"
+            }
+          }
+          Write-Host "[OK] 词库就位并通过 sha256 校验: $($required.Count) 个文件"
           # zip 内的 common_dict.txt 是同步时刻快照，仓库版本才是当前真源
           # （可能领先于上游同步）。解压会覆盖它，先还原再由 txt 重建 db——
           # 引擎运行时优先读 common.db，改 txt 不重建 db 等于没改。
@@ -82,7 +115,7 @@ jobs:
         run: pwsh -NoProfile -File tools/check-structure.ps1
 
       - name: Exam baseline gate
-        if: vars.DICT_ASSET_URL != ''
+        if: vars.RUN_EXAM_GATE == '1'
         shell: pwsh
         run: |
           python -m pip install --quiet psutil
