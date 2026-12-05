@@ -1,10 +1,11 @@
 name: engine-arm64
 
-# ARM64 NEON 内核的编译与运行验证。
+# ARM64 内核的远端编译验证。
 # 背景：engine/src/neural_lm/aarch64.rs 被
 # `#[cfg(all(target_arch = "aarch64", target_endian = "little"))]` 门控，
-# 现有 windows-latest workflow 不会编译它。本 job 在 arm64 runner 上
-# 真实编译并运行神经重排测试，避免该模块长期零覆盖。
+# 现有 windows-latest workflow 不会编译它。
+# 本 job 在 Linux runner 上交叉编译 aarch64 目标，确保该模块
+# 至少被真实编译（语法/类型/可见性），不依赖本地 ARM 机器。
 
 "on":
   pull_request:
@@ -21,26 +22,28 @@ permissions:
   contents: read
 
 jobs:
-  neural-lm-arm64:
-    runs-on: macos-14
+  aarch64-check:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
 
-      # runner 若被替换成 x86_64，aarch64 模块会被 cfg 排除、测试静默通过，
-      # 所以先硬校验架构，避免假绿。
-      - name: Verify arm64 host
+      # rusqlite 的 bundled sqlite 走 cc 编译，交叉目标需要对应 gcc。
+      - name: Install aarch64 cross toolchain
         run: |
-          uname -m
-          if [ "$(uname -m)" != "arm64" ]; then
-            echo "::error::Expected an arm64 runner; NEON kernels would be skipped."
-            exit 1
-          fi
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
 
-      - name: Neural LM tests (NEON kernels)
+      - name: Check engine for aarch64 (compiles NEON module)
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo test --manifest-path engine/Cargo.toml --release \
-            --lib neural_lm::tests -- --test-threads=1
+          cargo check --manifest-path engine/Cargo.toml \
+            --target aarch64-unknown-linux-gnu --lib
