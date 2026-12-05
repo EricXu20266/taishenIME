@@ -1,0 +1,4 @@
+module TaishenHostC {
+    header "taishen_host.h"
+    export *
+}

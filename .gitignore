@@ -109,6 +109,7 @@ taishenIME.md
 
 # CI 用词库打包产物（本地生成后上传 Release，不入库）
 dist/
+/platform/macos/.build/
 
 # 私密计划与个人笔记（本地保留，永不入库）
 .private/
