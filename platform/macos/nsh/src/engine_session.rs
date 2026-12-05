@@ -205,19 +205,17 @@ impl Session {
             return false;
         }
         if let Some(root) = &root {
-            for (name, attach) in [
-                (
-                    "bigram.db",
-                    engine_set_bigram_path as extern "C" fn(*const c_char) -> i32,
-                ),
-                ("common.db", engine_set_domain_dict_path),
-            ] {
-                let file = root.join(name);
-                if file.exists()
-                    && let Ok(path) = string(&file)
-                {
-                    attach(path.as_ptr());
-                }
+            let bigram = root.join("bigram.db");
+            if bigram.is_file()
+                && let Ok(path) = string(&bigram)
+            {
+                engine_set_bigram_path(path.as_ptr());
+            }
+            let domains = root.join("domains");
+            if domains.join("domains.db").is_file()
+                && let Ok(path) = string(&domains)
+            {
+                engine_set_domain_dict_path(path.as_ptr());
             }
         }
         self.root = root;
