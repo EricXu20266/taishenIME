@@ -1,14 +1,29 @@
-﻿﻿# 泰深输入法 — 全平台工程管线架构（v1.2）
+﻿﻿# 泰深输入法 — 全平台工程管线架构（v1.3）
 
 > **定位**：远景架构蓝图，不是当前实现说明。当前实现见 [ARCHITECT-V4.md](ARCHITECT-V4.md)。
 > **前提**：AI 辅助开发让"写代码"不再是瓶颈，瓶颈变成**结构是否允许生长**。
 > **核心命题**：统一语义，放开渲染。
-> **独立评审**：[评审一](reviews/ARCHITECTURE-OMNIPLATFORM-REVIEW-2026-12-05.md) · [评审二](reviews/architecture_omniplatform_review2_2026_12_05.md)
-> **状态**：v1.2 · 2026-12-06
+> **独立评审**：[评审一](reviews/ARCHITECTURE-OMNIPLATFORM-REVIEW-2026-12-05.md) · [评审二](reviews/architecture_omniplatform_review2_2026_12_05.md) · [评审三](reviews/architecture_omniplatform_review3_2026_12_06.md)
+> **状态**：v1.3 · 2026-12-06
 
 ---
 
 ## 〇、修订记录
+
+### v1.2 → v1.3（评审三）
+
+评审三换了一个问法：不问"结构是否干净"，问"输入法在数学上是什么"。答案是**噪声信道解码器**。v1.3 吸收它指出的六个确定性缺陷，并把三个待验证设计写成可执行的验证清单（§10）。
+
+| # | v1.2 的问题 | v1.3 的修正 |
+|---|---|---|
+| R12 | **F1 `classify` 只在编译期同源** | v1.2 让 classify 静态链接进 DLL，同时承认热升级无法卸载 DLL——混跑窗口里吞键用旧版、状态转移用新版，双脑分裂原样保留。改为：DLL 只放冻结解释器，语义作为数据（图）下发 |
+| R13 | **F2 classify 需要 `EditState`，状态来源未定义** | `EditState` 在 runtime 的 SessionMap，runtime 在另一进程。DLL 要么自维护镜像（= 今天的 `RemoteEngineMirror`），要么每次 IPC。改为：`StepOutput` 带 `next_state` + `state_hash` 单向推送，DLL 只缓存 |
+| R14 | **F3 `size_of ≤ 2048` 量不到堆溢出** | `SmallVec` 超内联容量后数据在堆上，断言永远通过。改为 `heapless::Vec` 定容 + 编码后长度断言 |
+| R15 | **F4 `HostTransaction` 单位未定义** | `delete_before_caret: u16` 在 TSF 是 UTF-16 code unit、iOS 是字素簇，emoji 上行为不同。改为协议层统一字素簇，适配器换算 |
+| R16 | **F5 浮点导致跨平台排序不一致** | `neural_lm.rs` 10 处 / `dictionary/mod.rs` 9 处 / `sentence.rs` 4 处 `ln/exp/powf`，不同平台末几位不同 → 接近的候选会翻转排序。改为定点对数概率 `LogProb = i32`（1/1024 nat） |
+| R17 | **F6 `InputEvent` 方言与冗余** | 删 `Phase`（Test 阶段本就是 classify）；删 `VoiceStream`（统一走 `LatticeInput`）；`TouchCluster`（预量化成 4 字母，丢掉触点位置）→ `Touch { x, y, layout }` |
+| R18 | **D4/D5/D6/D8 未纳入** | 内容寻址确定性（`Provenance`）、反事实回放门禁、语料反演生成考题、Kani 有界证明，写入 §10 与路线图 |
+| R19 | **D1/D3/D7 无验证计划** | WFST 图规模、投机执行耗电、反射锁定的产品风险，写成可执行的验证清单（§10），不空转 |
 
 ### v1.0 → v1.1（评审一）
 
@@ -158,26 +173,29 @@ crates/
 #[non_exhaustive]
 pub enum InputEvent {
     // ── 桌面 ──
-    Key { intent: KeyIntent, phase: Phase },   // intent 已由 keymap 翻译，无平台键码
-    // ── 移动端（v1.2 新增，评审二指出 v1.1 的桌面键盘中心主义）──
-    TouchCluster { keys: SmallVec<[char; 4]>, weights: SmallVec<[u8; 4]> }, // 九宫格 T9 / 触控容错
-    PreeditTap { char_index: usize },          // 点击组合串定位光标
+    Key { intent: KeyIntent },                 // v1.3：删 Phase，Test 阶段即 classify
+    // ── 移动端 ──
+    Touch { x: u16, y: u16, layout: LayoutId },// v1.3：规范布局坐标，不再预量化成字母
+    PreeditTap { grapheme_index: u16 },        // 点击组合串定位光标（字素簇下标）
     CandidateOp { index: usize, op: CandidateOpKind }, // Click | Pin | Demote | Delete
     // ── 共用 ──
-    VoiceStream { text: String, is_final: bool },
-    SurroundingSync { before: String, after: String }, // 宿主上下文反向同步
-    ContextUpdate(ContextSignal),              // 前台应用类型 / 数字语境 / 代码区
-    LatticeInput(InputLattice),                // 统一承载全拼/双拼/T9/语音音素格
+    LatticeInput(InputLattice),                // 全拼/双拼/T9/语音统一走格，v1.3 删 VoiceStream
+    SurroundingSync { before: String, after: String },
+    ContextUpdate(ContextSignal),
     Focus { gained: bool, process: ProcessId },
     Tick { at_ms: u64 },                       // 注入时钟，禁止 Instant::now
 }
-
-pub enum Phase { Test, Commit }               // 对应 TSF TestKeyDown / KeyDown 两阶段
 ```
 
 `InputEvent` 不含"拼音""候选"这类概念，也不含平台键码——`KeyIntent` 已经在 `keymap` 里翻译完成。
 
-**为什么现在就把移动端事件写进来**：契约是版本化的，后加字段要升版本；提前留字段成本几乎为零，而做到第 4 个平台时返工整个契约层的成本极高。字段标 `#[non_exhaustive]`，适配器按 `Capabilities` 决定是否产生。
+**v1.3 的三处删除理由（F6）**
+
+- 删 `Phase`：TSF 的 `TestKeyDown` 本就该调 `classify`，`Commit` 阶段直接调 `step`。把协议方言写进契约，等于让所有平台背负 Windows 的两阶段模型。
+- 删 `VoiceStream { text }`：把语音压成纯文本会丢掉置信度与备选音节。统一走 `LatticeInput`，语音只是一个带概率的格。
+- `TouchCluster` → `Touch { x, y, layout }`：在适配器里预先把触点量化成 4 个字母，丢掉的是触点位置这个最关键的信息。按键似然应该交给信道模型算，坐标用**规范布局坐标系**（`schema/layouts/*.toml` 定义的归一化单位正方形），语义层不依赖设备度量。
+
+**为什么现在就把移动端事件写进来**：契约版本化，后加字段要升版本；提前留字段成本近零，而做到第 4 个平台时返工整个契约层的成本极高。字段标 `#[non_exhaustive]`，适配器按 `Capabilities` 决定是否产生。
 
 ### 3.2 PresentationFact（只影响摆放）
 
@@ -210,20 +228,29 @@ pub enum KeyIntent {
 
 **平台键码只活在生成表里。** Windows `VK_*`、macOS `0x31`、Android `KEYCODE_*` 都是 keymap 的输入，不进 `protocol`。
 
-### 3.4 classify：吞键判定的唯一实现（v1.2 修正 R7）
+### 3.4 classify 与运行期同源（v1.3 修正 F1/F2）
 
-v1.1 把 `Verdict::eat` 放进 `contract`，是自相矛盾——契约层零逻辑，且有状态逻辑无法用纯函数表达（引号奇偶、尾随数字）。v1.2 移入 `core`：
+v1.2 说"`classify` 静态链接进 DLL"，这是错的。Windows 热升级无法卸载已加载的 DLL（`ARCHITECT-V4.md:122-125`），覆盖安装后"旧 DLL + 新 server"混跑是常态。静态链接只做到编译期同源，运行期仍会分裂成两套：吞键判定来自旧版、状态转移来自新版。
+
+**"同源"必须在运行期成立。** v1.3 的解法：DLL 里不放语义，放一个**冻结的极小解释器**（几十 KB），执行 server 下发编译好的图与预计算帧。
 
 ```rust
-// core::fsm —— 与 step 共用同一份状态机，只是不查词库、不产生 Effect
-pub fn classify(config: &Config, state: &EditState, event: &InputEvent) -> KeyVerdict;
+// interp：指令集冻结，语义全在数据里
+pub fn classify(
+    interp: &Interpreter, graph: &[u8],
+    state: &EditState, event: &InputEvent,
+) -> KeyVerdict;
 
 pub enum KeyVerdict { Eat, Pass, EatAndStep }
 ```
 
-`classify` 是 `step` 的无副作用试算，微秒级、零分配、不查询词库。TSF `OnTestKeyDown` 与 IMM32 `ImeProcessKey` 本地直调它（DLL 内静态链接，体积 < 100KB），彻底替代今天的三份实现：`tsf_keyevent.cpp:285` 的 `EvalEngineKeyEat`、`imm32_ime.cpp` 的 `ImeProcessKey`、`input_routing.rs:100` 的 `taishen_composition_key`。
+三个约束：
 
-**为什么不能分成两个函数**：一旦 `eat` 与 `step` 各自维护条件树，两者必然漂移——今天的双脑分裂就是这么来的。
+1. **语义升级换的是图，不是代码。** 图按内容哈希命名，旧 DLL 也能加载新版图。
+2. **DLL 不自维护状态。** 每次 `step` 返回的 `StepOutput` 带 `next_state` 与 `state_hash`，server 单向推送，DLL 只缓存、只执行。这根治了 `tsf_keyevent.cpp:427` 的 `RemoteEngineMirror`——它是今天双脑分裂的根源。
+3. **真正需要兼容十年的 ABI 是指令集，不是 108 个 FFI 函数。**
+
+**边界**：指令集版本化，不承诺"参数十年不变"。旧解释器执行旧图，新解释器执行新旧图，兼容方向单向。
 
 ### 3.5 Effect（语义 → 世界）
 
@@ -236,12 +263,14 @@ pub enum Effect {
 }
 
 pub struct HostTransaction {
-    pub delete_before_caret: u16,
+    pub delete_before_caret: u16,   // 单位：字素簇（v1.3 F4）
     pub commit_text: Option<String>,
     pub preedit: Option<Preedit>,
-    pub caret_delta: i16,
+    pub caret_delta: i16,           // 单位：字素簇
 }
 ```
+
+**为什么单位是字素簇（F4）**：Windows TSF 的 ACP 位置是 UTF-16 code unit，Android `deleteSurroundingText` 也是 UTF-16，iOS `deleteBackward` 一次删一个用户可见字符（≈ 字素簇）。遇到 emoji、组合字符、扩展区汉字（代理对）时，同一个 `delete_before_caret: 1` 在三个平台删掉的内容不同，直接违反 A1。协议层统一字素簇，适配器负责换算成宿主单位。
 
 **为什么必须是原子事务（R10）**：`ARCHITECT-V4.md:131-141` 已实测证明 Windows 沉浸式宿主禁止 `TF_ES_SYNC`。若"成对标点上屏 + 清组合串 + 光标左移"发三条独立命令，在异步 `RequestEditSession` 排队期间撞上用户下一次按键，两条事件的宿主操作会交错，字插到错位光标里。一个事务 = 一次编辑会话回调内执行完毕。
 
@@ -299,6 +328,36 @@ pub struct GridSpec {
 
 v1.1 的 `slots_per_row` / `max_rows` / `slots` / `Slot.truncated` 全部删除。
 
+### 3.6.1 排序空间与 StepOutput（v1.3 修正 F5/D3/D4）
+
+**定点对数概率（F5）**
+
+```rust
+/// 1/1024 nat 单位的定点对数概率，排序空间唯一数值类型
+pub type LogProb = i32;
+```
+
+`neural_lm.rs` 10 处、`dictionary/mod.rs` 9 处、`sentence.rs` 4 处 `ln/exp/powf`。各平台的 libm 实现末几位可能不同，两个分数接近的候选会在一个平台排第 2、另一个平台排第 3——跨平台一致性断言就会时好时坏。
+
+解法：`core` 的排序空间只有 `LogProb`，浮点只允许出现在 `rescore` 模块内部，出口处量化。对数域里乘法变加法，数学等价，工程上消除浮点分歧。
+
+**StepOutput（F2/D3/D4）**
+
+```rust
+pub struct StepOutput {
+    pub host_tx: Option<HostTransaction>,
+    pub view: PresentationModel,
+    pub memory: Vec<MemoryDelta>,
+    pub next_state: EditState,                      // F2：推给 DLL，取代本地推演
+    pub provenance: Provenance,                     // D4：四个内容哈希
+    pub speculative: Vec<(KeyIntent, StepOutput)>,  // D3：投机帧，按能力位开启
+}
+
+pub struct Provenance {
+    pub lexicon: u64, pub memory: u64, pub config: u64, pub graph: u64,
+}
+```
+
 ### 3.7 Capabilities
 
 ```rust
@@ -332,15 +391,17 @@ v1.1 说"State 可序列化、N4 要求 serde 往返"，却没定义 State 的�
 ```rust
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct EditState {
-    pub buffer: SmallVec<[char; 32]>,   // 拼音/音节编辑缓冲
+    pub buffer: heapless::Vec<char, 64>,       // v1.3 F3：定容，size_of 即真实上限
     pub cursor: u8,
-    pub compose_stack: SmallVec<[u8; 8]>,
-    pub punct: PunctState,              // 引号奇偶 + 尾随数字子状态
-    pub rolling_cjk: SmallVec<[char; 16]>, // 16 字滚动上文
+    pub compose_stack: heapless::Vec<u8, 16>,
+    pub punct: PunctState,                     // 引号奇偶 + 尾随数字子状态
+    pub rolling_cjk: heapless::Vec<char, 32>,  // 16 字滚动上文
     pub page_cursor: u16,
     pub last_ts_ms: u64,
 }
 ```
+
+**为什么不能用 `SmallVec`（F3）**：超过内联容量后数据在堆上，`size_of` 只统计栈上的部分，`≤ 2048` 的断言永远会通过。`heapless::Vec` 的容量是类型的一部分——超容量在编译期或测试中直接暴露，`size_of` 就是真实上限。另加一条编码后长度断言：`postcard::to_slice(&state).len() <= 2048`。
 
 `UserMemory` 只暴露只读视图，更新走 `MemoryDelta`：
 
@@ -542,6 +603,7 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 | 阶段 | 目标 | 门禁 |
 |---|---|---|
 | **S0 契约与生成** | `schema` + `protocol` 落地；codegen 零 diff；不变量进 CI | 依赖图零违规；契约快照稳定 |
+| **S0.5 冻结解释器**（三审建议） | `interp` crate 与指令集 v1；`compiler` 产出第一版图；DLL 改为"解释器 + 图" | 指令集文档冻结；旧解释器能加载新旧图；图哈希可复现 |
 | **S1 内核分层** | `Engine` 拆三件；`EditState` ≤ 2KB；`core` 开 `no_std` | 大小断言；按键路径编译期零 IO；exam 基线不退化 |
 | **S2 键位与标点 FST** | 五平台 keymap + `punct_fst`；两份实现删除 | 全状态穷举无冲突；配对符一致；exam 基线不退化 |
 | **S3 管线三段化** | 27 阶段 → 召回 → 打分（`ScoreTrace`）→ 过滤 | 每个候选分数可归因；exam 基线不退化 |
@@ -561,7 +623,11 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 | **N1** | `core` 无度量输入 | 依赖图无字体/图形 crate；无宽度类型 `f32` 字段 |
 | **N2** | `protocol` 无平台词汇 | 源码无 `vk`/`scan`/`keycode`/`win`/`cmd`（禁用标识符 + grep） |
 | **N3** | `core` 无 IO | **`#![no_std] + alloc`**：`fs`/`time`/`net`/`thread` 编译期不存在 |
-| **N4** | `EditState` 可往返且 ≤ 2KB | serde 往返相等 + `const_assert!(size_of ≤ 2048)` |
+| **N4** | `EditState` 可往返且 ≤ 2KB | serde 往返相等 + `const_assert!(size_of ≤ 2048)` + 编码后长度 ≤ 2048（F3） |
+| **N5** | 排序空间不出现浮点 | `core` 中 `f32/f64` 只允许出现在 `rescore` 模块，出口处量化成 `LogProb`（F5） |
+| **N6** | 每个 `Outcome` 可由 `Provenance` + 事件切片逐位复现 | CI 回放 + 四个哈希比对（D4） |
+| **N7** | `classify(s, e) == step(s, e).verdict` | Kani 有界证明（D8），范围见 §10 V4 |
+| **N8** | 任何权重或图的升级都经过反事实回放门禁 | `GatedGraph` 只能由门禁构造函数产出（D5） |
 
 工程约束：
 
@@ -576,7 +642,111 @@ v1.1 的 C1（单平台 ≤ 3000 行）删除。行数不代表洁净度——30
 
 ---
 
-## 十、一个待定的分岔：server 要不要改成 Rust
+## 十、三审待验证清单
+
+评审三的八个设计里，五个已采纳（D2 解释器数据下发、D4 内容寻址、D5 反事实门禁、D6 语料反演、D8 Kani）。三个需要数据才能决定：D1（WFST 整图化）、D3（投机执行）、D7（反射锁定）。
+
+这一节把它们写成可执行任务——**"待验证"不允许变成"永不验证"**。每个都有方法、判据、不通过时的降级方案。
+
+### V1 · WFST 图规模（对应 D1）
+
+**问题**：`K∘P∘S∘L∘G` 组合成静态图后，37 万词 + 27 阶段特征的图有多大？可能达数百 MB。
+
+**方法**
+
+1. 取现有 `system_dict.db` 的 37 万词，构造 `L`（音节→词）与 `G`（bigram 语言模型）
+2. 用 `rustfst` 离线组合，记录组合前/后的状态数、弧数、文件大小
+3. 确定化 + 最小化后再测一次
+4. 同机测"单次解码耗时 vs 现有 27 阶段"
+
+**判据**
+
+- 图文件 ≤ 100MB（可分发）
+- 单次解码 P99 ≤ 现有管线的 1.2 倍
+- mmap 后常驻内存 ≤ 现有词库的 1.5 倍
+
+**不通过则**：D1 降级——只对 `S`（音节信道）做 FST，`L∘G` 保持现有结构。
+
+### V2 · 投机执行耗电（对应 D3）
+
+**问题**：桌面接电 k=8 没事，移动端电池供电时是否值得开？
+
+**方法**
+
+1. Android/iOS 真机，`TAISHEN_SPECULATIVE=k` 对照（0 / 2 / 8）
+2. 记录命中率、平均 IPC 次数、每小时耗电增量、按键延迟 P99
+
+**判据**
+
+- 命中率 ≥ 60%（否则预计算是浪费）
+- 延迟 P99 改善 ≥ 30%
+- 耗电增量 ≤ 3%/小时
+
+**不通过则**：移动端默认关闭，桌面默认开启。
+
+### V3 · 反射锁定的产品风险（对应 D7）
+
+**问题**：锁定"已形成反射的（编码→位置）绑定"，可能让用户觉得"怎么改都改不过来"。这是产品决策，不是技术决策。
+
+**方法**
+
+1. 小范围实验：记录选择耗时，对 < 300ms 且方差小的位置实施锁定
+2. 收集两周内"手动调整失败"反馈（用户 pin/demote 后仍被移回）
+3. 对比锁定组与对照组的 KSPC、遗憾率
+
+**判据**
+
+- 锁定组 KSPC 下降 ≥ 5%（说明手感真变好）
+- 手动调整失败率 ≤ 1%（否则锁定变成禁锢）
+
+**不通过则**：D7 只做"记录选择耗时"，不做"锁定位置"。
+
+### V4 · Kani 证明的可行性（对应 D8）
+
+**问题**：`core` 的状态空间（buffer ≤ 8、全部 `KeyIntent`）是否在 Kani 的有界范围内可证明？
+
+**方法**
+
+1. 先证最小属性：`punct` 转换器全函数 + 确定
+2. 再证 `classify ≡ step.verdict`（buffer ≤ 4）
+3. 记录证明耗时与内存
+
+**判据**
+
+- 单条属性 ≤ 30 分钟
+- 失败必须是真实反例，不是超界导致的 inconclusive
+
+**不通过则**：Kani 只用于 `punct` 与 `interp` 这类小状态空间，`classify ≡ step` 退回属性测试。
+
+### V5 · 反事实回放成本（对应 D5）
+
+**问题**：用最近 30 天历史做反事实回放，桌面几秒到几十秒，移动端是否可行？
+
+**方法**
+
+1. 真实 30 天日志（约 20–50 万次 `step`）在 iPhone 上回放
+2. 记录耗时、内存峰值、耗电
+
+**判据**
+
+- 后台回放 ≤ 5 分钟（用户无感）
+- 内存峰值 ≤ 30MB
+
+**不通过则**：移动端降级为抽样 7 天，或只在充电 + 空闲时回放。
+
+### 验证结果的归宿
+
+每项验证完成后写一份 `docs/reviews/VERIFY-V{n}-{日期}.md`，结论只有三种：
+
+- **通过** → 对应设计进入下一阶段
+- **降级** → 按上面的"不通过则"分支执行，同时更新本节
+- **否决** → 从路线图移除，并记录原因
+
+不允许"结果不理想但先上"。
+
+---
+
+## 十一、一个待定的分岔：server 要不要改成 Rust
 
 `runtime` 这个 crate 天然就是一个 Rust daemon。这带出一个必须由产品负责人拍的问题：
 
@@ -592,7 +762,7 @@ v1.1 说"候选窗必须留 C++ 因为 NSH host 只能是 Rust"——这个结�
 
 ---
 
-## 十一、反模式清单
+## 十二、反模式清单
 
 | 反模式 | 为什么错 | 正确做法 |
 |---|---|---|
@@ -610,7 +780,7 @@ v1.1 说"候选窗必须留 C++ 因为 NSH host 只能是 Rust"——这个结�
 
 ---
 
-## 十二、第一块砖
+## 十三、第一块砖
 
 **S0-1 · schema 与 codegen**
 
@@ -661,6 +831,21 @@ v1.1 说"候选窗必须留 C++ 因为 NSH host 只能是 Rust"——这个结�
 | 平台依赖 | 4 个业务 crate | 单一 `runtime` Facade |
 | 迁移门禁 | 与现状逐条对拍 | exam 意图基线不退化 |
 | server 语言 | 隐含 C++ | 显式待定分岔（推荐 C） |
+
+### v1.2 → v1.3 差异速查
+
+| 维度 | v1.2 | v1.3 |
+|---|---|---|
+| 同源保证 | 编译期静态链接 | 运行期：解释器 + 数据图（F1/F2） |
+| DLL 状态 | 未定义 | `next_state` 单向推送（F2） |
+| 状态容器 | `SmallVec`（堆溢出） | `heapless::Vec` 定容（F3） |
+| 删除单位 | 未定义 | 字素簇（F4） |
+| 排序数值 | 浮点 | `LogProb = i32` 定点（F5） |
+| 输入事件 | `Phase` / `VoiceStream` / `TouchCluster` | 删除或换形（F6） |
+| 确定性定义 | 同一初始状态 | 以 `Provenance` 四哈希为条件（D4） |
+| 升级门禁 | exam 基线 | 反事实回放（D5）+ exam 作为意图声明 |
+| 验证 | 属性测试 | + Kani（D8）、语料反演（D6） |
+| 未定项 | 无 | D1/D3/D7 五个验证任务（§十） |
 
 
 
