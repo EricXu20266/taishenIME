@@ -8,9 +8,9 @@
 
 #include <string>
 
-struct ImeConfig;
-
 namespace taishen {
+
+struct ImeConfig;
 
 /// AppStateApply 的结果
 struct AppStateResult {
@@ -23,6 +23,12 @@ struct AppStateResult {
     /// ascii 状态本次是否发生变化（true = 引擎 set_ascii_mode 被调用）
     bool ascii_changed = false;
 };
+
+/// 计算指定进程首次进入时的初始 ascii 状态（纯函数，不读写状态表）。
+/// 优先级：用户显式 app_ascii > 用户显式 app_cn > 出厂内置默认英文表 > fallbackAscii。
+bool AppStateInitialAsciiForProcess(const ImeConfig& cfg,
+                                    const std::wstring& proc,
+                                    bool fallbackAscii);
 
 /// 应用前台进程的初始/记忆状态到引擎。
 /// 首次进入进程时按配置定初始状态（app_ascii → 英文；app_cn → 中文；

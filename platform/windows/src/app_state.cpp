@@ -196,6 +196,27 @@ bool AppStateShouldSelfDrawWhenSuppressed(const ImeConfig& cfg, bool hostReadDat
     return !hostReadData;
 }
 
+bool AppStateInitialAsciiForProcess(const ImeConfig& cfg,
+                                    const std::wstring& proc,
+                                    bool fallbackAscii)
+{
+    if (!proc.empty()) {
+        // 用户显式规则优先于出厂默认表：app_ascii > app_cn > 内置默认英文 > 继承当前状态
+        if (std::find(cfg.app_ascii_list.begin(), cfg.app_ascii_list.end(),
+                      proc) != cfg.app_ascii_list.end()) {
+            return true;
+        }
+        if (std::find(cfg.app_cn_list.begin(), cfg.app_cn_list.end(), proc) !=
+            cfg.app_cn_list.end()) {
+            return false;
+        }
+        if (InBuiltinAppAscii(proc)) {
+            return true;
+        }
+    }
+    return fallbackAscii;
+}
+
 AppStateResult ApplyAppStateCore(const ImeConfig& cfg, bool& ioAscii, bool syncLocalEngine)
 {
     AppStateResult result;
@@ -239,20 +260,7 @@ AppStateResult ApplyAppStateCore(const ImeConfig& cfg, bool& ioAscii, bool syncL
         if (it != g_appStates.end() && it->second.init) {
             ascii = it->second.ascii;
         } else {
-            const bool inAscii =
-                std::find(cfg.app_ascii_list.begin(), cfg.app_ascii_list.end(),
-                          proc) != cfg.app_ascii_list.end() ||
-                InBuiltinAppAscii(proc);
-            const bool inCn =
-                std::find(cfg.app_cn_list.begin(), cfg.app_cn_list.end(), proc) !=
-                cfg.app_cn_list.end();
-            if (inAscii) {
-                ascii = true;
-            } else if (inCn) {
-                ascii = false;
-            } else {
-                ascii = currentAscii;
-            }
+            ascii = AppStateInitialAsciiForProcess(cfg, proc, currentAscii);
             g_appStates[proc] = {ascii, true};
         }
     }

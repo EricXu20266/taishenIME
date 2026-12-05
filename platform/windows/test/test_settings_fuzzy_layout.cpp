@@ -100,5 +100,64 @@ int wmain()
            rects[0].bottom - rects[0].top,
            totalSpan,
            cardH);
+
+    // 5. 高级页布局回归：说明与操作按钮拆行无遮挡、空态提示不裁切、双行规则卡各下拉框留足宽度
+    taishen::CSettingsWindow::AdvancedLayoutMetricsForTest adv{};
+    wnd.MeasureAdvancedPageLayoutForTest(kCardW, adv);
+    const auto rectW = [](const RECT& r) { return r.right - r.left; };
+    const auto rectH = [](const RECT& r) { return r.bottom - r.top; };
+
+    if (rectW(adv.descRect) < kCardW - 2 * kCardPad || rectH(adv.descRect) < 40) {
+        printf("FAIL: advanced desc squeezed rect=[%ld,%ld,%ld,%ld]\n",
+               adv.descRect.left, adv.descRect.top, adv.descRect.right, adv.descRect.bottom);
+        return 10;
+    }
+    if (adv.pickBtnRect.top < adv.descRect.bottom ||
+        adv.addBtnRect.left <= adv.pickBtnRect.right ||
+        adv.addBtnRect.right > kCardW - kCardPad) {
+        printf("FAIL: advanced action buttons overlap/out-of-bounds pick=[%ld,%ld,%ld,%ld] add=[%ld,%ld,%ld,%ld]\n",
+               adv.pickBtnRect.left, adv.pickBtnRect.top, adv.pickBtnRect.right, adv.pickBtnRect.bottom,
+               adv.addBtnRect.left, adv.addBtnRect.top, adv.addBtnRect.right, adv.addBtnRect.bottom);
+        return 11;
+    }
+    if (rectW(adv.emptyHintRect) < kCardW - 2 * kCardPad || rectH(adv.emptyHintRect) < 40 ||
+        adv.emptyHintRect.bottom > adv.cardHeightEmpty - kCardPad) {
+        printf("FAIL: advanced empty hint clipped rect=[%ld,%ld,%ld,%ld] cardH=%d\n",
+               adv.emptyHintRect.left, adv.emptyHintRect.top, adv.emptyHintRect.right, adv.emptyHintRect.bottom,
+               adv.cardHeightEmpty);
+        return 12;
+    }
+
+    const RECT& editRc = adv.rowChildRects[0];
+    const RECT& modeRc = adv.rowChildRects[1];
+    const RECT& inlineRc = adv.rowChildRects[2];
+    const RECT& selfDrawRc = adv.rowChildRects[3];
+    const RECT& vimRc = adv.rowChildRects[4];
+    const RECT& delRc = adv.rowChildRects[5];
+
+    if (rectW(editRc) < 350 || rectW(delRc) < 28 || editRc.right >= delRc.left ||
+        delRc.right > adv.rowRect.right) {
+        printf("FAIL: advanced row1 layout bad edit=[%ld,%ld,%ld,%ld] del=[%ld,%ld,%ld,%ld]\n",
+               editRc.left, editRc.top, editRc.right, editRc.bottom,
+               delRc.left, delRc.top, delRc.right, delRc.bottom);
+        return 13;
+    }
+    // 三个下拉框（含左右内边距与箭头 30px）宽度需 >= 100px 才能完整显示「跟随全局」「行内:默认」「自绘:默认」
+    if (modeRc.top <= editRc.bottom ||
+        rectW(modeRc) < 100 || rectW(inlineRc) < 100 || rectW(selfDrawRc) < 100 ||
+        rectW(vimRc) < 60 ||
+        modeRc.right >= inlineRc.left ||
+        inlineRc.right >= selfDrawRc.left ||
+        selfDrawRc.right >= vimRc.left ||
+        vimRc.right > adv.rowRect.right ||
+        adv.rowRect.bottom > adv.cardHeightWithRow - kCardPad) {
+        printf("FAIL: advanced row2 layout bad mode=%ld inline=%ld selfDraw=%ld vim=%ld cardH=%d\n",
+               rectW(modeRc), rectW(inlineRc), rectW(selfDrawRc), rectW(vimRc),
+               adv.cardHeightWithRow);
+        return 14;
+    }
+    printf("PASS: advanced layout OK (desc=%ldx%ld edit=%ld mode=%ld inline=%ld selfDraw=%ld vim=%ld)\n",
+           rectW(adv.descRect), rectH(adv.descRect),
+           rectW(editRc), rectW(modeRc), rectW(inlineRc), rectW(selfDrawRc), rectW(vimRc));
     return 0;
 }

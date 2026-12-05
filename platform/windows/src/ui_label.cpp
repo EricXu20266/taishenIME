@@ -11,7 +11,7 @@ UILabel::UILabel(std::wstring text)
 
 void UILabel::Draw(UIRenderer& r, const UITheme& t)
 {
-    if (m_text.empty()) {
+    if (m_text.empty() || Width() <= 0 || Height() <= 0) {
         return;
     }
     DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING;
@@ -20,17 +20,15 @@ void UILabel::Draw(UIRenderer& r, const UITheme& t)
     case Align::Right:  align = DWRITE_TEXT_ALIGNMENT_TRAILING; break;
     default: break;
     }
-    // 换行模式：限制宽度让 DWrite 自动换行（默认 4096 无限宽）
-    const float maxW = m_wrap ? static_cast<float>(Width()) : 4096.0f;
     const D2D1_COLOR_F color = m_hasCustomColor ? m_customColor
                                                 : (m_dim ? t.textDim : t.text);
-    // 裁剪到自身矩形：单行模式 maxW=4096，超宽文本否则会画到卡片/窗口外
+    // 始终裁剪到控件自身矩形；单行模式走 noWrap 避免竖向折行或越界绘制到邻近控件上
     const D2D1_RECT_F rc = D2D1::RectF(static_cast<float>(X()), static_cast<float>(Y()),
-                                       static_cast<float>(X()) + maxW,
+                                       static_cast<float>(X() + Width()),
                                        static_cast<float>(Y() + Height()));
     r.PushClip(rc);
     r.DrawText(m_text, rc, t.fontSize, color, m_bold, align,
-               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, !m_wrap);
     r.PopClip();
 }
 

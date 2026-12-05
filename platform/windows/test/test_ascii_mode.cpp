@@ -13,6 +13,8 @@
 
 #include "tsf_keyevent.h"
 #include "engine_bridge.h"
+#include "config_reader.h"
+#include "app_state.h"
 
 static void SetCtrlState(bool down)
 {
@@ -825,6 +827,37 @@ int wmain(int argc, wchar_t** argv)
             return 1;
         }
         printf("STEP16 OK P1-2 digit-followed '.' only (comma/colon/!/? CN, main/numpad consistent)\n");
+    }
+
+    // STEP17：per-app 初始中英优先级（app_ascii > app_cn > 内置默认英文 > fallback）
+    {
+        taishen::ImeConfig cfg;
+        // 1) 无配置时内置终端默认英文，普通应用继承 fallback
+        if (!taishen::AppStateInitialAsciiForProcess(cfg, L"cmd.exe", false) ||
+            !taishen::AppStateInitialAsciiForProcess(cfg, L"windowsterminal.exe", false) ||
+            taishen::AppStateInitialAsciiForProcess(cfg, L"notepad.exe", false) ||
+            !taishen::AppStateInitialAsciiForProcess(cfg, L"notepad.exe", true)) {
+            printf("STEP17 FAIL: default builtin/fallback precedence wrong\n");
+            engine_destroy();
+            return 1;
+        }
+        // 2) 用户显式 app_cn 可覆盖内置默认英文（如把 cmd.exe 设为默认中文）
+        cfg.app_cn_list.push_back(L"cmd.exe");
+        if (taishen::AppStateInitialAsciiForProcess(cfg, L"cmd.exe", true)) {
+            printf("STEP17 FAIL: explicit app_cn should override builtin cmd.exe ascii\n");
+            engine_destroy();
+            return 1;
+        }
+        // 3) app_ascii 与 app_cn 同配时 app_ascii 优先；普通应用配 app_ascii 默认英文
+        cfg.app_ascii_list.push_back(L"cmd.exe");
+        cfg.app_ascii_list.push_back(L"notepad.exe");
+        if (!taishen::AppStateInitialAsciiForProcess(cfg, L"cmd.exe", false) ||
+            !taishen::AppStateInitialAsciiForProcess(cfg, L"notepad.exe", false)) {
+            printf("STEP17 FAIL: explicit app_ascii precedence wrong\n");
+            engine_destroy();
+            return 1;
+        }
+        printf("STEP17 OK per-app initial ascii precedence (app_ascii > app_cn > builtin > fallback)\n");
     }
 
     if (TestRemoteKeyPolicy() != 0) {

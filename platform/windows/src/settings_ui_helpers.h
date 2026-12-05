@@ -15,6 +15,9 @@
 namespace taishen {
 namespace settings_ui {
 
+/// 应用级配置：延迟删除行（避免在按钮 OnClick 栈内同步删除行导致悬垂访问）
+constexpr UINT kMsgRemoveAppRow = WM_APP + 1;
+
 /// 表单行：Label 固定宽 + 控件弹性撑满
 class FormRowLayout : public UILayout
 {

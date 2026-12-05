@@ -37,6 +37,20 @@ public:
                                         int* outCardHeight = nullptr,
                                         int outHitIndices[9] = nullptr);
 
+    /// 无头布局回归测试用：高级页说明、操作按钮、空态提示与双行规则卡各子控件矩形
+    struct AdvancedLayoutMetricsForTest {
+        RECT descRect{};
+        RECT pickBtnRect{};
+        RECT addBtnRect{};
+        RECT emptyHintRect{};
+        RECT rowRect{};
+        RECT rowChildRects[6] = {}; // 0=edit 1=mode 2=inline 3=selfDraw 4=vim 5=del
+        int cardHeightEmpty = 0;
+        int cardHeightWithRow = 0;
+    };
+    void MeasureAdvancedPageLayoutForTest(int cardWidth,
+                                          AdvancedLayoutMetricsForTest& out);
+
 protected:
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp) override;
     /// 自绘标题栏 + 内容区
