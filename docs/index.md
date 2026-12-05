@@ -1,4 +1,4 @@
-# 泰深输入法 — 文档索引
+﻿# 泰深输入法 — 文档索引
 
 ## 核心文档
 
@@ -53,6 +53,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [changelogs/CHANGELOG_2026-12-05.md](changelogs/CHANGELOG_2026-12-05.md) | 2026-12-05 C++ 单文件行数棘轮清账：taishen_server 2523→813、settings_window 1820→782、imm32_ime 1461→957，棘轮表移除 |
 | [changelogs/CHANGELOG_2026-11-27.md](changelogs/CHANGELOG_2026-11-27.md) | 2026-11-27 v0.1.96 自动组词退场 + 整句分差剪枝（M1–M4）及后续候选六项整改（2 字母纯英文、2 音节 OOV 净屏、简拼词序校准、英文长前缀补全、全简混热词统一学习、`1.23.6. 6.2` 数字标点稳定性，提交 `688a4b4`） |
 | [changelogs/CHANGELOG_2026-11-16.md](changelogs/CHANGELOG_2026-11-16.md) | 2026-11-16 长句整句解码（词图 Viterbi + 束搜索）+ 同日审计修复 |
 | [changelogs/CHANGELOG_2026-11-15.md](changelogs/CHANGELOG_2026-11-15.md) | 2026-11-15 纠错漏打字母 + 组词候选重写 + 组合串收敛 + bigram 加载优化 |
@@ -68,6 +69,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [bugs/BUG_2026-12-05.md](bugs/BUG_2026-12-05.md) | 2026-12-05 两项：纯声母 `zhrmghg` 7 字词不可达（词库固定条目规避，根因未修）+ C++ 行数棘轮滞后致架构边界检查失败（三文件拆分达标，棘轮表移除） |
 | [bugs/BUG_2026-12-04_candidate_window_stale_caret_on_page_switch.md](bugs/BUG_2026-12-04_candidate_window_stale_caret_on_page_switch.md) | 2026-12-04 切页面首键候选窗闪在旧输入框位置：TSF 切页面返回旧 selection 矩形（成功但过期），最终用 UIA 焦点元素矩形判定输入框身份 + 服务端短暂按住解决（`f91ab2f`…`2863503`） |
 | [bugs/BUG_2026-12-01_sentence_abbrev_correction_and_ime_state.md](bugs/BUG_2026-12-01_sentence_abbrev_correction_and_ime_state.md) | 2026-12-01 整句混拼伪段跨字数（`zhishaowozhjuhuaquanbushi` 次选「安全不是」）、跨 IME compartment 回写、补全候选占位、小数后标点规则、多音字纠错机制（有界生成 + LM 裁决 + 保护层） |
 | [bugs/BUG_2026-11-27_candidate_ranking_learning_and_digit_punct.md](bugs/BUG_2026-11-27_candidate_ranking_learning_and_digit_punct.md) | 2026-11-27 候选细节六项优化：2 字母英文（`ok`/`on`/`of`）、2 音节 OOV 净屏（`niye`）、简拼词序校准（`zhx`/`zhs`）、英文长前缀补全（`relea`/`succe`）、全简混学习（`ds`/`shh`/`shurf`）及数字半角标点 `1.23.6. 6.2` 原子提交（`688a4b4`） |

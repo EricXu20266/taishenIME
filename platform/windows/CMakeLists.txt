@@ -192,6 +192,7 @@ set_target_properties(taishen_ime PROPERTIES
 
 set(IMM32_SOURCES
     src/imm32/imm32_ime.cpp
+    src/imm32/imm32_ipc.cpp
     src/config_reader.cpp
     src/app_state.cpp
     src/tsf_keyevent.cpp
@@ -350,6 +351,10 @@ target_link_libraries(test_ui_controls PRIVATE
 # 内嵌 Rust 引擎静态库（启动加载词库、处理 KeyInput/Commit）+ 候选窗渲染，供所有 32/64 位及 AppContainer 宿主共用。
     add_executable(taishen_server WIN32
         src/taishen_server.cpp
+        src/server_menu.cpp
+        src/server_runtime.cpp
+        src/server_keyinput.cpp
+        src/server_pipe.cpp
         src/candidate_context_menu.cpp
         src/candidate_window.cpp
         src/candidate_uia.cpp

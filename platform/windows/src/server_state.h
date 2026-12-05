@@ -1,0 +1,175 @@
+/// 泰深输入法进程外引擎与渲染服务 — 跨编译单元共享的运行态（V4 D2+D3）
+///
+/// 本头文件由以下编译单元共同包含：
+///   - taishen_server.cpp   UI 线程消息循环、配置应用、引擎初始化、wWinMain
+///   - server_menu.cpp      候选右键菜单（置顶/降权/删除）
+///   - server_runtime.cpp   进程环境、SID/SDDL、崩溃取证、限频日志
+///   - server_keyinput.cpp  按键语义与候选响应组装
+///   - server_pipe.cpp      命名管道收发与连接生命周期
+///
+/// 只承载服务端内部契约（常量、运行态、跨单元函数声明），不对外导出。
+
+#pragma once
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "candidate_context_menu.h"
+#include "candidate_window.h"
+#include "config_reader.h"
+#include "render_ipc.h"
+#include "server_toolbar_menu.h"
+
+namespace taishen {
+namespace server {
+
+// UI 线程消息（DLL 侧通过 PostMessage 投递到服务端隐藏消息窗）
+constexpr UINT WM_APP_RENDER_CMD = WM_APP + 101;
+constexpr UINT WM_APP_FOCUS_STATE = WM_APP + 103;
+constexpr UINT WM_APP_SHOW_LANGBAR_MENU = WM_APP + 104;
+constexpr UINT WM_APP_HOST_DISCONNECT = WM_APP + 105;
+constexpr UINT WM_APP_HOST_KEY_ACTIVITY = WM_APP + 106;
+
+// 周期定时器
+constexpr UINT_PTR kTimerMaintenanceId = 1;
+constexpr UINT kTimerMaintenanceMs = 2000;
+constexpr UINT_PTR kTimerContextMenuDismissId = 2;
+constexpr UINT kTimerContextMenuDismissMs = 25;
+constexpr UINT_PTR kTimerToolbarFgId = 3;
+constexpr UINT kTimerToolbarFgMs = 150;
+/// 首帧按住定时器：坐标可能来自宿主旧页面，先不显示，期间新坐标到达即取消。
+constexpr UINT_PTR kTimerHoldShowId = 4;
+constexpr UINT kTimerHoldShowMs = 400;
+
+constexpr wchar_t kServerMsgClass[] = L"TaishenImeServerMsgWindow";
+
+constexpr int kMaxPipeConnections = 64;
+constexpr DWORD kFirstFrameTimeoutMs = 5000;
+constexpr DWORD kMidFrameTimeoutMs = 1000;
+constexpr DWORD kServerWriteTimeoutMs = 200;
+constexpr ULONGLONG kRateLimitLogMs = 5000;
+
+/// 候选右键菜单待执行项：菜单弹出时快照候选与提降权状态，命令回调时据此执行。
+struct PendingContextMenu {
+    uint64_t sessionId = 0;
+    int index = -1;
+    std::string rawWord;
+    std::string word;
+    bool pinned = false;
+    bool demoted = false;
+};
+
+constexpr uint32_t kMenuCmdPin = 1001;
+constexpr uint32_t kMenuCmdDemote = 1002;
+constexpr uint32_t kMenuCmdDelete = 1003;
+
+struct ServerState {
+    enum class ActiveMenuKind { None, Candidate, LangBar };
+
+    taishen::CCandidateWindow candidateWindow;
+    taishen::CCandidateContextMenu contextMenu;
+    taishen::ServerToolbarController toolbar;
+    std::wstring exeDir;
+    std::wstring dictDir;
+    std::wstring configDir;
+    std::wstring configPath;
+    FILETIME configMtime = {};
+    taishen::ImeConfig cfg;
+
+    // 渲染活跃会话（UI 线程独占）
+    uint64_t activeSessionId = 0;
+    uint32_t activeOwnerPid = 0;
+    taishen::ipc::RenderCommand lastShow;
+    bool hasLastShow = false;
+    /// 首帧按住中：坐标可能来自宿主旧页面，等新坐标（与 held 不同）或超时才显示。
+    bool holdShowActive = false;
+    RECT holdShowCaret = {0, 0, 0, 0};
+    /// 按住归属：服务端窗口被多个宿主进程共用，hold 不可跨宿主延续。
+    uint32_t holdHostPid = 0;
+    uint64_t holdSessionId = 0;
+    bool rightClickMenuOpen = false;
+    ActiveMenuKind activeMenuKind = ActiveMenuKind::None;
+    PendingContextMenu pendingMenu;
+    ULONGLONG suppressCandidateClickUntilTick = 0;
+    bool menuPrevLDown = false;
+    bool menuPrevRDown = false;
+    bool menuPrevMDown = false;
+    bool menuPrevEscDown = false;
+    HWND menuOpenFgHwnd = nullptr;
+    ULONGLONG menuOpenedTick = 0;
+    HWND lastObservedFgHwnd = nullptr;
+
+    // 引擎互斥锁与活跃输入会话（管道工作线程 + 维护定时器共用）
+    std::mutex engineMutex;
+    uint64_t activeInputSessionId = 0;
+    std::atomic<bool> engineReady{false};
+    std::atomic<bool> shuttingDown{false};
+    std::atomic<uint32_t> windowBand{0};
+    std::atomic<bool> curTraditional{false};
+    std::atomic<bool> curShuangpin{false};
+    std::atomic<bool> curAsciiPunct{false};
+    std::atomic<bool> curToolbarEnabled{true};
+    std::atomic<int> activeConnections{0};
+    std::atomic<ULONGLONG> lastDictNotReadyLogTick{0};
+    std::atomic<ULONGLONG> lastConnLimitLogTick{0};
+    std::atomic<ULONGLONG> lastCompatClientLogTick{0};
+    HWND msgHwnd = nullptr;
+};
+
+// ---- server_menu.cpp：候选右键菜单 ----
+void SyncContextMenuStyle(ServerState& st);
+void HideContextMenu(ServerState& st);
+void StartContextMenuDismissWatch(ServerState& st);
+void PollContextMenuDismiss(ServerState& st);
+void HandleCandidateRightClick(ServerState& st, int index);
+
+// ---- server_runtime.cpp：进程环境 / 安全描述符 / 崩溃取证 ----
+bool FileExistsW(const std::wstring& path);
+bool IsCurrentProcessUiAccess();
+std::wstring GetCurrentExePath();
+std::wstring BuildUserRestrictedSddl(bool forPipe);
+std::string GetTokenIntegrityLabel();
+void LogRateLimited(std::atomic<ULONGLONG>& lastTick, const std::string& msg);
+bool TryDeferToProgramFilesServer();
+std::wstring GetExeDirectory();
+std::wstring ResolveServerDictDir(const std::wstring& exeDir);
+std::wstring ResolveServerConfigDir(const std::wstring& exeDir, const std::wstring& dictDir);
+/// 合成单个虚拟键按下与抬起（中完整性 server 投递给前台宿主，包括 AppContainer/UWP）
+void SendVirtualKey(WORD vk);
+/// 末级异常处理：server 崩溃时必须留下可见证据与 Minidump。
+LONG WINAPI ServerCrashFilter(EXCEPTION_POINTERS* info);
+
+// ---- server_keyinput.cpp：按键语义与候选响应 ----
+void PopulateCandidateResponse(taishen::ipc::CandidateListResponse& resp);
+/// 处理来自 DLL 的单次按键请求（须在持有 `st->engineMutex` 下调用）
+void ProcessServerKeyInputLocked(ServerState& st,
+                                 const taishen::ipc::KeyInputRequest& req,
+                                 taishen::ipc::CandidateListResponse& resp);
+void HandleServerCommit(ServerState& st, const taishen::ipc::CommitRequest& req);
+
+// ---- server_pipe.cpp：命名管道与连接生命周期 ----
+void PostHideForSession(ServerState* st, uint64_t sid, uint32_t ownerPid);
+bool IsHostPidForegroundEligible(uint32_t hostPid, DWORD* outFgPid = nullptr);
+bool ReadServerPipeFrame(HANDLE hPipe,
+                         std::string& outPayload,
+                         bool isFirstFrame,
+                         const std::atomic<bool>& shuttingDown);
+void HandleClientConnection(HANDLE hPipe, ServerState* st);
+HANDLE CreateAppContainerPipeInstance(const std::wstring& sddl);
+void PipeAcceptorLoop(ServerState* st);
+
+// ---- taishen_server.cpp：配置应用与引擎初始化（供 UI 线程与管道线程共用）----
+void ApplyServerUiConfig(ServerState& st, const taishen::ImeConfig& cfg);
+void ApplyServerEngineConfig(ServerState& st, const taishen::ImeConfig& cfg);
+void ApplyServerConfigAll(ServerState& st);
+void InitConfigWatch(ServerState& st);
+void ReloadServerConfigIfChanged(ServerState& st);
+void InitServerEngineWorker(ServerState* st);
+
+} // namespace server
+} // namespace taishen
