@@ -1,0 +1,94 @@
+name: macos-dmg
+
+# 在 GitHub 的 macOS arm64 runner 上构建实验性 macOS 输入法并打成 dmg。
+# 无 Apple 证书，使用 ad-hoc 签名；产物未公证，安装后需手动放行。
+# 首次使用：先在 Actions 里手动运行，确认 dmg 产出；带 release_tag 运行时会创建 prerelease。
+
+"on":
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to create (empty = build artifact only)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Download dictionaries
+        env:
+          DICT_ASSET_URL: ${{ vars.DICT_ASSET_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DICT_ASSET_URL:-}" ]; then
+            echo "::error::DICT_ASSET_URL is not configured in repository variables."
+            exit 1
+          fi
+          curl -L --fail --retry 3 -o /tmp/dict.zip "$DICT_ASSET_URL"
+          mkdir -p /tmp/dict
+          ditto -x -k /tmp/dict.zip /tmp/dict
+          test -f /tmp/dict/system_dict.db
+
+      - name: Build app (ad-hoc signed)
+        env:
+          TAISHEN_SIGN_ID: "-"
+          TAISHEN_RESOURCE_DIR: /tmp/dict
+        run: platform/macos/package.sh
+
+      - name: Make dmg
+        run: |
+          set -euo pipefail
+          APP="platform/macos/dist/TaishenIME.app"
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' engine/Cargo.toml | head -1)"
+          STAGE="platform/macos/dist/dmg"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp -R "$APP" "$STAGE/"
+          {
+            echo "TaishenIME for macOS (experimental build ${VERSION})"
+            echo
+            echo "This build is ad-hoc signed and NOT notarized."
+            echo
+            echo "Install:"
+            echo "  1. Copy TaishenIME.app into /Library/Input Methods/ (requires admin)"
+            echo "  2. Or run: sudo cp -R TaishenIME.app \"/Library/Input Methods/\""
+            echo "  3. \"TaishenIME.app/Contents/MacOS/TaishenIME\" --install"
+            echo "  4. System Settings -> Keyboard -> Input Sources -> add Taishen IME"
+            echo
+            echo "If macOS blocks the app:"
+            echo "  sudo xattr -dr com.apple.quarantine \"/Library/Input Methods/TaishenIME.app\""
+          } > "$STAGE/README.txt"
+          hdiutil create -volname "TaishenIME" -srcfolder "$STAGE" \
+            -ov -format UDZO "platform/macos/dist/TaishenIME-${VERSION}-macos-arm64.dmg"
+          shasum -a 256 platform/macos/dist/*.dmg
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TaishenIME-macos-arm64
+          path: platform/macos/dist/*.dmg
+          if-no-files-found: error
+
+      - name: Create prerelease
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ inputs.release_tag }}" \
+            platform/macos/dist/*.dmg \
+            --title "TaishenIME macOS ${{ inputs.release_tag }}" \
+            --notes "Experimental macOS arm64 build. Ad-hoc signed, not notarized; installation notes are inside the dmg." \
+            --prerelease

@@ -23,8 +23,10 @@ if [[ -z "$SIGN_ID" ]]; then
     SIGN_ID="$(security find-identity -v -p codesigning \
         | awk '/"Apple Development: / && !found { print $2; found = 1 }')"
 fi
-if [[ -z "$SIGN_ID" || "$SIGN_ID" == "-" ]]; then
-    echo "Set TAISHEN_SIGN_ID to a certificate or install an Apple Development identity." >&2
+# "-" = ad-hoc 签名：给没有证书的 CI/测试构建用。产物未公证，
+# 首次运行需要在系统设置里允许，或 xattr -dr com.apple.quarantine。
+if [[ -z "$SIGN_ID" ]]; then
+    echo "Set TAISHEN_SIGN_ID to a certificate, or TAISHEN_SIGN_ID=- for an ad-hoc build." >&2
     exit 1
 fi
 
