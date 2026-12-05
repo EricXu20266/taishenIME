@@ -929,7 +929,9 @@ pub const PINYIN_SYMBOL_HINTS: &[(&str, &[&str])] = &[
     // 数学
     ("genhao", &["√"]),
     ("chenghao", &["×"]),
+    ("cheng", &["×"]),
     ("chuhao", &["÷"]),
+    ("chu", &["÷"]),
     ("zhengfu", &["±"]),
     ("zhengfuhao", &["±"]),
     ("budeng", &["≠"]),
@@ -1132,6 +1134,8 @@ mod tests {
         assert_eq!(hints_for_pinyin("genhao"), &["√"]);
         assert_eq!(hints_for_pinyin("chenghao"), &["×"]);
         assert_eq!(hints_for_pinyin("chuhao"), &["÷"]);
+        assert_eq!(hints_for_pinyin("cheng"), &["×"]);
+        assert_eq!(hints_for_pinyin("chu"), &["÷"]);
         assert!(hints_for_pinyin("dui").contains(&"✓"));
         assert!(hints_for_pinyin("cuo").contains(&"✗"));
     }

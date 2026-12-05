@@ -65,6 +65,19 @@ fn math_symbols_are_direct_candidates() {
     );
     let chuhao = top("chuhao", 7);
     assert!(chuhao.iter().any(|s| s == "÷"), "chuhao 应出 ÷：{chuhao:?}");
+    // 与微软拼音一致的单音节捷径
+    let cheng = top("cheng", 7);
+    assert_eq!(
+        cheng.get(4).map(String::as_str),
+        Some("×"),
+        "cheng 第 5 位应为 ×：{cheng:?}"
+    );
+    let chu = top("chu", 7);
+    assert_eq!(
+        chu.get(4).map(String::as_str),
+        Some("÷"),
+        "chu 第 5 位应为 ÷：{chu:?}"
+    );
 }
 
 #[test]
