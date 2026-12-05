@@ -1,14 +1,14 @@
 //! 纯 Rust 零拷贝字级神经语言模型推理引擎（`TSNL0001` v1）。
 //!
 //! 设计要点（对齐 `docs/engine/LM-HANDBOOK-2026-11-29.md` §6 / §8）：
-//! - **零外部推理依赖**：仅复用 `crate::dictionary::mapped::{Backing, ContainerView}`，原生支持 `x86_64` 与 `i686`；
+//! - **No external inference dependencies**: uses `crate::dictionary::mapped::{Backing, ContainerView}`.
 //! - **强校验防呆（Fail-Closed）**：加载期严格校验魔数、版本、64B 对齐、张量维度与字节数、`vocab_sha256`，
 //!   绝不 `unwrap` / `panic`；
 //! - **四格式混合量化零拷贝**：`F32`、`F16`（`emb.weight`）、`I8PerRowSym`、`I8G32Sym`（32 维分组对称 INT8）；
 //! - **前缀 Trie 批量重排 + 跨按键 LRU 缓存**：共享前缀与 KV / `h_norm` / `log_Z` 状态跨按键复用，
 //!   新增目标字仅需 O(d) 补算内积；
-//! - **动态 SIMD 分发**：`x86_64` 下运行期探测 `AVX2 + FMA + F16C` 走寄存器分块微核与向量化 `logsumexp`/`GELU`，
-//!   并保留 100% 等价纯标量回退（兼供 `i686` 编译与跨端一致性自检）。
+//! - **Runtime SIMD dispatch**: x86-64 uses AVX2, FMA and F16C for its vector kernels.
+//!   ARM64 uses NEON for FP16 and grouped INT8 projections. Scalar kernels cover other targets and parity tests.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -268,11 +268,17 @@ pub enum SimdBackend {
     Scalar,
     /// `x86_64` AVX2 + FMA + F16C 向量化实现。
     Avx2FmaF16c,
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Neon,
 }
 
 impl SimdBackend {
     /// 探测当前 CPU 可用的最优后端。
     pub fn detect() -> Self {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if Self::is_neon_available() {
+            return Self::Neon;
+        }
         #[cfg(target_arch = "x86_64")]
         {
             if Self::is_avx2_fma_f16c_available() {
@@ -280,6 +286,11 @@ impl SimdBackend {
             }
         }
         Self::Scalar
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    fn is_neon_available() -> bool {
+        std::arch::is_aarch64_feature_detected!("neon")
     }
 
     /// 当前运行环境是否支持 `AVX2 + FMA + F16C`。
@@ -708,6 +719,8 @@ impl NeuralLm {
             SimdBackend::Avx2FmaF16c if SimdBackend::is_avx2_fma_f16c_available() => {
                 SimdBackend::Avx2FmaF16c
             }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            SimdBackend::Neon if SimdBackend::is_neon_available() => SimdBackend::Neon,
             _ => SimdBackend::Scalar,
         };
         let m = &self.inner.meta;
@@ -2560,6 +2573,20 @@ fn linear_batch(
     bsz: usize,
     backend: SimdBackend,
 ) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if backend == SimdBackend::Neon {
+        match mat.dtype {
+            TensorDtype::F16 if mat.cols.is_multiple_of(8) => {
+                unsafe { aarch64::linear_batch::<false>(backing, mat, bias, x, y, bsz) };
+                return;
+            }
+            TensorDtype::I8G32Sym => {
+                unsafe { aarch64::linear_batch::<true>(backing, mat, bias, x, y, bsz) };
+                return;
+            }
+            _ => {}
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     if backend == SimdBackend::Avx2FmaF16c {
         // SAFETY: 已在创建会话时验证 CPU 支持 AVX2 + FMA + F16C。
@@ -2655,6 +2682,9 @@ fn linear_batch_scalar(
         }
     }
 }
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod aarch64;
 
 // ============================================================================
 // x86_64 AVX2 + FMA + F16C 高性能寄存器分块微核
@@ -4460,13 +4490,25 @@ mod tests {
         assert_eq!(lm.meta().vocab_sha256_hex(), golden.vocab_sha256);
 
         let mut sess_scalar = lm.new_session_with_config(64, SimdBackend::Scalar);
-        let has_avx2 = SimdBackend::is_avx2_fma_f16c_available();
-        let mut sess_avx2 = lm.new_session_with_config(64, SimdBackend::Avx2FmaF16c);
+        let backend = lm.backend();
+        let has_simd = backend != SimdBackend::Scalar;
+        let mut sess_simd = lm.new_session_with_config(64, backend);
+
+        // 显式回退契约：请求当前 CPU 不具备的后端时必须落回 Scalar，
+        // 不能执行不支持的指令。x86 无 AVX2 与 ARM 上请求 AVX2 都走这条路径。
+        if !SimdBackend::is_avx2_fma_f16c_available() {
+            let fallback = lm.new_session_with_config(64, SimdBackend::Avx2FmaF16c);
+            assert_eq!(
+                fallback.backend(),
+                SimdBackend::Scalar,
+                "{label}: requesting AVX2 without support must resolve to Scalar"
+            );
+        }
 
         // 1. 20 组单序列逐字 logprob 与 logZ 精确对齐
         let mut max_err_vs_py_scalar = 0.0f32;
-        let mut max_err_vs_py_avx2 = 0.0f32;
-        let mut max_err_avx2_vs_scalar = 0.0f32;
+        let mut max_err_vs_py_simd = 0.0f32;
+        let mut max_err_simd_vs_scalar = 0.0f32;
 
         for seq in &golden.sequences {
             let ev_s = sess_scalar.eval_sequence(&lm, &seq.context, &seq.text);
@@ -4517,8 +4559,8 @@ mod tests {
                 seq.total_logprob
             );
 
-            if has_avx2 {
-                let ev_a = sess_avx2.eval_sequence(&lm, &seq.context, &seq.text);
+            if has_simd {
+                let ev_a = sess_simd.eval_sequence(&lm, &seq.context, &seq.text);
                 for (i, (&ga, &gs)) in ev_a
                     .step_logprobs
                     .iter()
@@ -4526,26 +4568,30 @@ mod tests {
                     .enumerate()
                 {
                     let d = (ga - gs).abs();
-                    if d > max_err_avx2_vs_scalar {
-                        max_err_avx2_vs_scalar = d;
+                    if d > max_err_simd_vs_scalar {
+                        max_err_simd_vs_scalar = d;
                     }
                     assert!(
                         d < 1e-5,
-                        "{label}/{} step {i} AVX2 vs Scalar 偏差超限: avx2={ga}, scalar={gs}, diff={d}",
+                        "{label}/{} step {i} {backend:?} vs scalar: simd={ga}, scalar={gs}, diff={d}",
                         seq.id
                     );
                 }
                 for (&ga, &exp) in ev_a.step_logprobs.iter().zip(&seq.step_logprobs) {
                     let err = (ga - exp).abs();
-                    if err > max_err_vs_py_avx2 {
-                        max_err_vs_py_avx2 = err;
+                    if err > max_err_vs_py_simd {
+                        max_err_vs_py_simd = err;
                     }
-                    assert!(err < 1e-4, "{label}/{} AVX2 vs PyTorch 超限: {err}", seq.id);
+                    assert!(
+                        err < 1e-4,
+                        "{label}/{} {backend:?} vs PyTorch: {err}",
+                        seq.id
+                    );
                 }
             }
         }
 
-        // 2. 3 组前缀 Trie 批打分：冷缓存 + 热缓存复用 + AVX2 vs 标量全对齐
+        // Compare cold and warm prefix trie batches across the active SIMD and scalar backends.
         for batch in &golden.trie_batches {
             let cand_refs: Vec<&str> = batch.candidates.iter().map(|s| s.as_str()).collect();
 
@@ -4581,9 +4627,9 @@ mod tests {
                 );
             }
 
-            if has_avx2 {
-                let rep_a1 = sess_avx2.score_candidates(&lm, &batch.context, &cand_refs);
-                let rep_a2 = sess_avx2.score_candidates(&lm, &batch.context, &cand_refs);
+            if has_simd {
+                let rep_a1 = sess_simd.score_candidates(&lm, &batch.context, &cand_refs);
+                let rep_a2 = sess_simd.score_candidates(&lm, &batch.context, &cand_refs);
                 assert_eq!(rep_a2.cache_hits, batch.trie_nodes);
                 for (i, ((&sa1, &sa2), &ss1)) in rep_a1
                     .scores
@@ -4594,12 +4640,12 @@ mod tests {
                 {
                     assert!(
                         (sa1 - ss1).abs() < 2e-5,
-                        "{label}/{} cand {i} Trie AVX2 vs Scalar 超限: avx2={sa1}, scalar={ss1}",
+                        "{label}/{} cand {i} trie {backend:?} vs scalar: simd={sa1}, scalar={ss1}",
                         batch.batch_id
                     );
                     assert!(
                         (sa1 - sa2).abs() < 1e-5,
-                        "{label}/{} cand {i} AVX2 冷热缓存漂移: cold={sa1}, hot={sa2}",
+                        "{label}/{} cand {i} {backend:?} cache drift: cold={sa1}, hot={sa2}",
                         batch.batch_id
                     );
                 }
@@ -4607,7 +4653,7 @@ mod tests {
         }
 
         eprintln!(
-            "[golden:{label}] PASS | max_err(scalar vs py)={max_err_vs_py_scalar:.2e} | max_err(avx2 vs py)={max_err_vs_py_avx2:.2e} | max_err(avx2 vs scalar)={max_err_avx2_vs_scalar:.2e}"
+            "[golden:{label}] PASS | max_err(scalar vs PyTorch)={max_err_vs_py_scalar:.2e} | max_err({backend:?} vs PyTorch)={max_err_vs_py_simd:.2e} | max_err({backend:?} vs scalar)={max_err_simd_vs_scalar:.2e}"
         );
     }
 

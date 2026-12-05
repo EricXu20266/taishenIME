@@ -1,0 +1,49 @@
+name: engine-arm64
+
+# ARM64 内核的远端编译验证。
+# 背景：engine/src/neural_lm/aarch64.rs 被
+# `#[cfg(all(target_arch = "aarch64", target_endian = "little"))]` 门控，
+# 现有 windows-latest workflow 不会编译它。
+# 本 job 在 Linux runner 上交叉编译 aarch64 目标，确保该模块
+# 至少被真实编译（语法/类型/可见性），不依赖本地 ARM 机器。
+
+"on":
+  pull_request:
+    branches:
+      - master
+      - main
+  push:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  aarch64-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      # rusqlite 的 bundled sqlite 走 cc 编译，交叉目标需要对应 gcc。
+      - name: Install aarch64 cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Check engine for aarch64 (compiles NEON module)
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo check --manifest-path engine/Cargo.toml \
+            --target aarch64-unknown-linux-gnu --lib
