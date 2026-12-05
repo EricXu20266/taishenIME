@@ -211,12 +211,6 @@ impl Session {
             {
                 engine_set_bigram_path(path.as_ptr());
             }
-            let domains = root.join("domains");
-            if domains.join("domains.db").is_file()
-                && let Ok(path) = string(&domains)
-            {
-                engine_set_domain_dict_path(path.as_ptr());
-            }
         }
         self.root = root;
         self.initialized = true;
