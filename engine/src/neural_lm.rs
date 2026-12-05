@@ -4494,6 +4494,17 @@ mod tests {
         let has_simd = backend != SimdBackend::Scalar;
         let mut sess_simd = lm.new_session_with_config(64, backend);
 
+        // 显式回退契约：请求当前 CPU 不具备的后端时必须落回 Scalar，
+        // 不能执行不支持的指令。x86 无 AVX2 与 ARM 上请求 AVX2 都走这条路径。
+        if !SimdBackend::is_avx2_fma_f16c_available() {
+            let fallback = lm.new_session_with_config(64, SimdBackend::Avx2FmaF16c);
+            assert_eq!(
+                fallback.backend(),
+                SimdBackend::Scalar,
+                "{label}: requesting AVX2 without support must resolve to Scalar"
+            );
+        }
+
         // 1. 20 组单序列逐字 logprob 与 logZ 精确对齐
         let mut max_err_vs_py_scalar = 0.0f32;
         let mut max_err_vs_py_simd = 0.0f32;

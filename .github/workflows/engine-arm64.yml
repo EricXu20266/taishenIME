@@ -1,0 +1,46 @@
+name: engine-arm64
+
+# ARM64 NEON 内核的编译与运行验证。
+# 背景：engine/src/neural_lm/aarch64.rs 被
+# `#[cfg(all(target_arch = "aarch64", target_endian = "little"))]` 门控，
+# 现有 windows-latest workflow 不会编译它。本 job 在 arm64 runner 上
+# 真实编译并运行神经重排测试，避免该模块长期零覆盖。
+
+"on":
+  pull_request:
+    branches:
+      - master
+      - main
+  push:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  neural-lm-arm64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # runner 若被替换成 x86_64，aarch64 模块会被 cfg 排除、测试静默通过，
+      # 所以先硬校验架构，避免假绿。
+      - name: Verify arm64 host
+        run: |
+          uname -m
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::Expected an arm64 runner; NEON kernels would be skipped."
+            exit 1
+          fi
+
+      - name: Neural LM tests (NEON kernels)
+        run: |
+          cargo test --manifest-path engine/Cargo.toml --release \
+            --lib neural_lm::tests -- --test-threads=1
