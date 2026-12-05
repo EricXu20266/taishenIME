@@ -18,9 +18,9 @@ imm32_ime.cpp        1461   （棘轮 1438）
 
 | 文件 | 前 | 后 | 拆出单元 |
 |---|---|---|---|
-| `taishen_server.cpp` | 2523 | 813 | `server_state.h` · `server_menu.cpp` 315 · `server_runtime.cpp` 391 · `server_keyinput.cpp` 413 · `server_pipe.cpp` 626 |
+| `taishen_server.cpp` | 2523 | 808 | `server_state.h` · `server_menu.cpp` 315 · `server_runtime.cpp` 391 · `server_keyinput.cpp` 413 · `server_pipe.cpp` 626 |
 | `settings_window.cpp` | 1820 | 782 | `settings_usability.cpp` · `settings_pages_symbol.cpp` · `settings_config_io.cpp` · `settings_cert_page.cpp` |
-| `imm32_ime.cpp` | 1461 | 957 | `imm32_ipc.h` · `imm32_ipc.cpp` 522 |
+| `imm32_ime.cpp` | 1461 | 955 | `imm32_ipc.h` · `imm32_ipc.cpp` 527 |
 
 接口边界处理：
 
