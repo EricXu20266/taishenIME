@@ -1,0 +1,5 @@
+"CFBundleDisplayName" = "Taishen IME";
+"CFBundleName" = "Taishen IME";
+"com.taishen.inputmethod.TaishenIME" = "Taishen IME";
+"com.taishen.inputmethod.TaishenIME.Hans" = "Taishen IME";
+"NSMicrophoneUsageDescription" = "Taishen IME records audio for local voice input when you start dictation.";

@@ -1,0 +1,5 @@
+"CFBundleDisplayName" = "泰深輸入法";
+"CFBundleName" = "泰深輸入法";
+"com.taishen.inputmethod.TaishenIME" = "泰深輸入法";
+"com.taishen.inputmethod.TaishenIME.Hans" = "泰深輸入法";
+"NSMicrophoneUsageDescription" = "啟動語音輸入時，泰深輸入法使用麥克風在本機辨識語音。";

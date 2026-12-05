@@ -1,0 +1,22 @@
+[package]
+name = "taishen_macos_ui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[[bin]]
+name = "taishen-ime"
+path = "src/main.rs"
+
+[dependencies]
+taishen_engine = { path = "../../../engine" }
+nsh-base = { git = "https://github.com/longbridge/nsh", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
+nsh-core = { git = "https://github.com/longbridge/nsh", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
+nsh-platform-macos = { git = "https://github.com/longbridge/nsh", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
+dispatch2 = "0.3"
+libc = "0.2"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString", "CFURL"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSDictionary", "NSString", "NSUserDefaults"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
