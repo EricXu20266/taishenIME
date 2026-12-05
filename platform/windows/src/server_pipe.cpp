@@ -23,7 +23,6 @@
 #include "render_ipc.h"
 #include "server_reconvert.h"
 #include "settings_dialog.h"
-#include "tsf_keyevent.h"
 #include "voice_manager.h"
 
 namespace taishen {

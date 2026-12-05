@@ -145,6 +145,9 @@ bool CapsLockInState(CONST LPBYTE lpbKeyState)
     return (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
 }
 
+namespace {
+
+/// 仅本单元使用：把配置应用到本地镜像与全局按键绑定（调用方须持 g_ipcMutex）
 void ApplyConfigToLocalStateLocked(const taishen::ImeConfig& cfg)
 {
     g_appCfg = cfg;
@@ -183,6 +186,8 @@ ULONGLONG ReadConfigStamp(const std::wstring& dllDir)
     return (static_cast<ULONGLONG>(attrs.ftLastWriteTime.dwHighDateTime) << 32) |
            attrs.ftLastWriteTime.dwLowDateTime;
 }
+
+} // namespace
 
 bool EnsureClientReady()
 {

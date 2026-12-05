@@ -1,6 +1,6 @@
 /// 泰深输入法进程外引擎与渲染服务（V4 D2+D3：`taishen_server.exe`）
 ///
-/// 职责：
+/// 服务进程整体职责（各编译单元的具体分工见下）：
 ///   1. 以当前用户权限（优先 Program Files uiAccess 版）单实例常驻，绕开 AppContainer 限制；
 ///   2. 启动时一次性加载全量词库（system_dict.db / mmap 容器）与 %APPDATA% 用户词库；
 ///   3. 监听命名管道 `\\.\pipe\taishen-ime-render`（DACL 含当前用户 SID + AC + LPAC，SACL 含 LW）；
@@ -22,8 +22,6 @@
 #include <uiautomationclient.h>
 
 #include <atomic>
-#include <cstdio>
-#include <cwctype>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,11 +33,8 @@
 #include "config_apply.h"
 #include "config_reader.h"
 #include "debug_log.h"
-#include "dpi_util.h"
 #include "engine_bridge.h"
-#include "engine_text.h"
 #include "render_ipc.h"
-#include "server_reconvert.h"
 #include "server_state.h"
 #include "server_toolbar_menu.h"
 #include "settings_dialog.h"
@@ -583,10 +578,9 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 } // namespace server
 } // namespace taishen
 
-using namespace taishen::server;
-
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
 {
+    using namespace taishen::server; // 仅供本函数使用，避免污染全局命名空间
     g_hModule = hInstance;
     // Per-Monitor V2 DPI 感知，确保与宿主上报的物理像素光标坐标单位一致
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

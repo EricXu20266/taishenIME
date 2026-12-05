@@ -26,6 +26,11 @@
 #include "server_toolbar_menu.h"
 
 namespace taishen {
+
+/// 宽字符转 UTF-8。定义在 taishen_server.cpp，由 server_state.h 显式声明，
+/// 各拆分单元不再依赖 DLL 侧的 tsf_keyevent.h。
+std::string WideToUtf8(const std::wstring& wide);
+
 namespace server {
 
 // UI 线程消息（DLL 侧通过 PostMessage 投递到服务端隐藏消息窗）
