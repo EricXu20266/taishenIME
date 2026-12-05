@@ -911,6 +911,84 @@ pub fn hot_symbols() -> Vec<&'static str> {
     ]
 }
 
+/// 拼音直出符号表（普通拼音输入模式，非 v 模式）。
+///
+/// 对标微软拼音 / 搜狗拼音的「输入符号读音，候选栏直接选符号」：
+/// 微软拼音输入 `dian` 候选第 5 位是 `·`，输入 `genhao` 出 `√`。
+///
+/// 键是规范化后的完整拼音串（不含分隔符），只在输入串与键**完全相等**时命中。
+/// 收录原则：读音明确且不与高频中文词形冲突；`dui` / `cuo` 这类与高频字冲突的
+/// 单音节键也保留，但引擎把符号固定插在首屏第 5 位，不会顶掉前 4 位的中文候选。
+pub const PINYIN_SYMBOL_HINTS: &[(&str, &[&str])] = &[
+    // 点与标点
+    ("dian", &["·"]),
+    ("shengluehao", &["……"]),
+    ("slh", &["……"]),
+    ("pozhehao", &["——"]),
+    ("pzh", &["——"]),
+    // 数学
+    ("genhao", &["√"]),
+    ("chenghao", &["×"]),
+    ("chuhao", &["÷"]),
+    ("zhengfu", &["±"]),
+    ("zhengfuhao", &["±"]),
+    ("budeng", &["≠"]),
+    ("budengyu", &["≠"]),
+    ("yuedengyu", &["≈"]),
+    ("dayudengyu", &["≥"]),
+    ("xiaoyudengyu", &["≤"]),
+    ("wuqiong", &["∞"]),
+    ("xigema", &["∑"]),
+    ("leicheng", &["∏"]),
+    ("pai", &["π"]),
+    ("zhijing", &["⌀"]),
+    ("kongji", &["∅"]),
+    ("shuyu", &["∈"]),
+    ("jiaoji", &["∩"]),
+    ("bingji", &["∪"]),
+    ("yinwei", &["∵"]),
+    ("suoyi", &["∴"]),
+    // 单位
+    ("sheshidu", &["℃"]),
+    ("huashidu", &["℉"]),
+    // 对错标记
+    ("dui", &["✓", "✔"]),
+    ("cuo", &["✗", "✘"]),
+    // 常见图标
+    ("banquan", &["©"]),
+    ("zhuce", &["®"]),
+    ("shangbiao", &["™"]),
+    ("wujiaoxing", &["★"]),
+    ("aixin", &["♥"]),
+    // 希腊字母音译
+    ("aierfa", &["α"]),
+    ("beita", &["β"]),
+    ("gama", &["γ"]),
+    ("delta", &["δ"]),
+    ("xita", &["θ"]),
+    ("lamuda", &["λ"]),
+    ("miu", &["μ"]),
+    ("oumiga", &["ω"]),
+    ("fai", &["φ"]),
+];
+
+/// 查询拼音直出符号。
+///
+/// 只接受纯小写字母串并做 `v` 归一（`qv → qu`），含分隔符、大写、数字的输入
+/// 一律不命中——避免 `dian'`、`R123` 这类输入被误判成符号读音。
+pub fn hints_for_pinyin(input: &str) -> &'static [&'static str] {
+    const EMPTY: &[&str] = &[];
+    if input.is_empty() || !input.bytes().all(|b| b.is_ascii_lowercase()) {
+        return EMPTY;
+    }
+    let norm = crate::pinyin::normalize_v(input);
+    PINYIN_SYMBOL_HINTS
+        .iter()
+        .find(|(key, _)| *key == norm.as_str())
+        .map(|(_, symbols)| *symbols)
+        .unwrap_or(EMPTY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,5 +1124,33 @@ mod tests {
         assert!(s.contains(&"「"));
         assert!(s.contains(&"《"));
         assert!(s.len() >= 15, "热门符号应 >= 15, got {}", s.len());
+    }
+
+    #[test]
+    fn test_pinyin_hints_exact_match() {
+        assert_eq!(hints_for_pinyin("dian"), &["·"]);
+        assert_eq!(hints_for_pinyin("genhao"), &["√"]);
+        assert_eq!(hints_for_pinyin("chenghao"), &["×"]);
+        assert_eq!(hints_for_pinyin("chuhao"), &["÷"]);
+        assert!(hints_for_pinyin("dui").contains(&"✓"));
+        assert!(hints_for_pinyin("cuo").contains(&"✗"));
+    }
+
+    #[test]
+    fn test_pinyin_hints_no_partial_match() {
+        // 前缀 / 长串 / 带分隔符 / 大写都不命中，避免误伤正常拼音输入
+        assert!(hints_for_pinyin("dianj").is_empty());
+        assert!(hints_for_pinyin("dianji").is_empty());
+        assert!(hints_for_pinyin("dian'").is_empty());
+        assert!(hints_for_pinyin("Dian").is_empty());
+        assert!(hints_for_pinyin("").is_empty());
+        assert!(hints_for_pinyin("gen").is_empty());
+    }
+
+    #[test]
+    fn test_pinyin_hints_empty_lookup_is_stable() {
+        // 未收录的合法拼音返回空切片（不 panic、不误命中）
+        assert!(hints_for_pinyin("zhongguo").is_empty());
+        assert!(hints_for_pinyin("a").is_empty());
     }
 }

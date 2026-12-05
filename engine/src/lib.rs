@@ -58,6 +58,8 @@ pub enum Source {
     /// 与 `Dictionary` 的区别在「身份」：这些词来自词库前缀索引，拼音确实更长，
     /// 但它们是用户此刻最可能想打的词，不是被词长分区判为「超长」的噪声。
     Completion,
+    /// 拼音直出符号（`dian` → `·`，对标微软拼音；固定首屏第 5 位）
+    Symbol,
 }
 
 impl Source {
@@ -79,6 +81,7 @@ impl Source {
             Source::Voice => "Voice",
             Source::Sentence => "Sentence",
             Source::Completion => "Completion",
+            Source::Symbol => "Symbol",
         }
     }
 }
@@ -320,7 +323,9 @@ pub fn format_reasons(reasons: u32) -> String {
 #[inline]
 fn meta_tier_for_source(source: Source) -> u8 {
     match source {
-        Source::Datetime | Source::Phrase | Source::Mode | Source::Voice => tier::EXPLICIT,
+        Source::Datetime | Source::Phrase | Source::Mode | Source::Voice | Source::Symbol => {
+            tier::EXPLICIT
+        }
         Source::Dictionary => tier::EXACT,
         Source::Completion => tier::COMPLETION,
         Source::Correction | Source::Fuzzy => tier::INFERRED,
@@ -2157,7 +2162,9 @@ impl Engine {
             // 判断候选类型
             let is_english = self.is_english_candidate(index);
             let is_phrase = self.is_phrase_candidate(index);
-            let is_symbol = self.is_symbol_mode() || self.is_symbol_prefix();
+            let is_symbol = self.is_symbol_mode()
+                || self.is_symbol_prefix()
+                || self.src_at(index) == Some(Source::Symbol);
             let is_calc = self.is_calc_mode();
             let is_datetime = self.is_datetime_candidate(index);
             let is_radical = self.is_radical_mode();
@@ -4882,8 +4889,36 @@ impl Engine {
             if has_credible_chinese || reposition_english_after_cn {
                 Self::reposition_promoted_english(&mut candidates);
             }
+            // 拼音直出符号（对标微软拼音 `dian` → `·`）：放在排序与首屏保护之后插入，
+            // 符号位次稳定、不参与中文排序竞争，也不会挤掉前 4 位的中文候选。
+            self.insert_symbol_hints(&mut candidates, active_pinyin);
         }
         self.publish_candidates(candidates);
+    }
+
+    /// 拼音直出符号插入位置：首屏第 5 位（对标微软拼音 `dian` → `·`）。
+    const SYMBOL_HINT_SLOT: usize = 4;
+
+    /// 把拼音读音对应的符号插到首屏固定位（第 5 位起）。
+    ///
+    /// 只在输入串精确等于符号读音键时命中（见 `symbol::PINYIN_SYMBOL_HINTS`）：
+    /// - 前 4 位保持原中文候选，符号不参与排序竞争；
+    /// - 候选不足 5 条时插到末尾，保证符号仍可见；
+    /// - 插入后清空影子快照，避免诊断侧拿插入前的排序结果做比对。
+    fn insert_symbol_hints(&mut self, candidates: &mut Vec<Candidate>, active_pinyin: &str) {
+        let hints = crate::symbol::hints_for_pinyin(active_pinyin);
+        if hints.is_empty() {
+            return;
+        }
+        // 只插首个符号：一键多形（✓/✔）全插会挤掉两条中文候选，首屏只剩 5 个中文位。
+        for sym in hints.iter().take(1) {
+            if candidates.iter().any(|c| c.text == *sym) {
+                continue;
+            }
+            let at = Self::SYMBOL_HINT_SLOT.min(candidates.len());
+            candidates.insert(at, Candidate::new((*sym).to_string(), Source::Symbol));
+        }
+        self.shadow_snapshot = None;
     }
 
     /// P1-1 + P2-1 统一首屏保护层（单遍扫描，零互相覆盖）：
