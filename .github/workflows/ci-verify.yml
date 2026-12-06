@@ -164,6 +164,12 @@ jobs:
           }
           if ($failed -gt 0) { exit 1 }
 
+      - name: Classify translation verification gate (S0.5-3)
+        shell: pwsh
+        run: |
+          cargo test --release -p compiler
+          cargo run --release -p compiler -- classify --platform all --max-seconds 10
+
       - name: Rust unit and integration tests
         shell: pwsh
         run: cargo test --release --lib --tests --manifest-path engine/Cargo.toml -- --test-threads=1

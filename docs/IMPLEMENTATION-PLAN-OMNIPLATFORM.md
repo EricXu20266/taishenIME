@@ -127,9 +127,9 @@ S2 和 S3 都只依赖 S1，**可以并行推进**。
 
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
-| **S0.5-1** ISA v1 规格 `[静态推演完成]` | M | `docs/modules/interp/ISA-v1.md`。**设计方案**：图 = 状态变量表（位域和小计数器）+ 无回跳判定 DAG（结构上保证终止）+ Mealy 转移表；预留操作码空间和特性位；版本协商取 `max(共同 ISA)`；用 S2 的完整 `punct_fst` 草案试编一遍以验证表达力 | S2 `punct_fst` 草案试编通过；规格文档冻结（默认按 §10 方案推进，可由负责人复核） |
-| **S0.5-2** `crates/interp` `[主体完成，待补夜间 1h fuzz]` | M | `no_std` + `alloc`（`key` 路径零分配）；为 `x86_64-pc-windows-msvc` 和 `i686-pc-windows-msvc` 构建 staticlib；实现架构 §4.1 的 3 个入口；对畸形图做 fuzz（`cargo fuzz`） | fuzz 跑满 1 小时零 panic（已完成 60s ASan 冒烟，1h 夜间任务待入 CI）；链接进 DLL 后体积增量 ≤ 100KB（纯 `no_std` 测试 DLL 实测 x64 +19.5KB / x86 +17.5KB，真实 DLL 接入待 S0.5-5 复核） |
-| **S0.5-3** `classify_ref` 与 `compiler classify` | L | 用 Rust 在 `crates/core` 中写参考实现 `classify_ref`（对应原有 C++ 规则）；`compiler` 根据 `keymaps` + `classify.toml` + 设置生成 `classify.bin`；**翻译验证**：在 α 空间 × 全部按键上，穷举比对 `interp` 和 `classify_ref` | 穷举等价 100%；耗时 ≤ 10 秒 |
+| **S0.5-1** ISA v1 规格 `[真实试编通过，待冻结复核]` | M | `docs/modules/interp/ISA-v1.md`。**设计方案**：图 = 状态变量表（位域和小计数器）+ 无回跳判定 DAG（结构上保证终止）+ Mealy 转移表；预留操作码空间和特性位；版本协商取 `max(共同 ISA)`；用 S2 的完整 `punct_fst` 草案试编一遍以验证表达力 | S2 `punct_fst` 草案试编通过（S0.5-3 实编 Win 5.1KB / Mac 5.5KB，31 条转移全过）；规格文档按 §10 方案待负责人复核冻结 |
+| **S0.5-2** `crates/interp` `[主体完成，待补夜间 1h fuzz]` | M | `no_std` + `alloc`（`key` 路径零分配）；为 `x86_64-pc-windows-msvc` 和 `i686-pc-windows-msvc` 构建 staticlib；实现架构 §4.1 的 3 个入口；对畸形图做 fuzz（`cargo fuzz`） | fuzz 跑满 1 小时零 panic（已完成 60s ASan 冒烟，1h 夜间任务待入 CI）；链接进 DLL 后体积增量 ≤ 100KB（纯 `no_std` 测试 DLL 实测 x64 +19.5KB / x86 +17.5KB，P1-2/P1-3 CI 纯净度门禁已落地，真实 DLL 接入待 S0.5-5 复核） |
+| **S0.5-3** `classify_ref` 与 `compiler classify` `[已完成]` | L | 用 Rust 在 `crates/core` 中写参考实现 `classify_ref`（对应原有 C++ 规则）；`compiler` 根据 `keymaps` + `classify.toml` + 设置生成 `classify.bin`；**翻译验证**：在 α 空间 × 全部按键上，穷举比对 `interp` 和 `classify_ref` | 穷举等价 100%（Win/Mac × 3 组配置共 102,523,392 比对点全过，含 `VK_ADD`/`VK_MULTIPLY` 与 `punct_fst` 全 31 条转移）；耗时 ~1.9s ≤ 10s；已接入 CI `Classify translation verification gate` |
 | **S0.5-4** 临时差分预言机 | S | 测试代码中，把 `classify_ref` 和现有 C++ `EvalEngineKeyEat` 放在同一个 α 空间上比对，确认行为保持不变；凡是有意改变的行为，逐条记录在 WP 文档中 | 差异只出现在登记过的条目上；**本 WP 结束时删除该测试** |
 | **S0.5-5** DLL 与 server 接入 | L | server 在连接建立和设置变更时推送 `classify.bin` 和 `EditState`；TSF 和 IMM32 改为调用 `interp`；`RemoteEngineMirror` 缩减为只缓存 `EditState`；删除 `EvalEngineKeyEat` 和 `EvalPreEngineEat`；新增 IPC 帧 v4 子集，并保留 runtime 端对 v2/v3 的翻译。**修改公共头文件时，x64 和 x86 都必须 `--clean-first`** | C1 检查：DLL 中没有吞键规则；`taishen_ime.dll` 和 `_x86` 都能构建 |
 | **S0.5-6** 回退路径 | M | ISA 不受支持时走同步 IPC classify，预算 50ms，超时则 Pass；server 没有推送图时（例如旧 server），DLL 一律 Pass | 故障注入测试：杀掉 server、推送坏图、推送不支持的 ISA，三种情况下都不吞键、不卡住 |
@@ -138,12 +138,15 @@ S2 和 S3 都只依赖 S1，**可以并行推进**。
 
 > **S0.5 实际交付状态（2026-12-06，分支 `feature/omniplatform-p0-s0-s05`）**：
 >
-> - **已落地（S0.5-1 静态推演 + S0.5-2 解释器主体）**：`crates/interp` 已完整落地 TSCG 容器加载校验（魔数、ISA 版本、保留位/特性位、纯 Rust `#![no_std]` SHA-256 截断 128 位 `content_hash`、各段边界/不重叠、有序 Keymap、4096 节点上限与严格前向无回跳 DAG、操作码/`var_id` 白名单、Mealy UTF-8 字符串池边界）、零堆分配 `key()` 求值与 Mealy 标点查找（`tests/zero_alloc.rs` 计数分配器实证 0 次堆分配）、`spec_match` 生产安全 `-1` 占位（`// UNIMPLEMENTED: S4-2`）、§4.1 三个 C FFI 入口（`taishen_interp_load` / `taishen_interp_key` / `taishen_interp_spec_match`）与 `x86_64`/`i686` 双目标 `staticlib` 构建，以及 `fuzz/fuzz_targets/load_and_key.rs` 60 秒 ASan+libFuzzer 冒烟（304,983 次执行零 crash）。
+> - **已落地（S0.5-1 真实试编通过 + S0.5-2 解释器主体 + S0.5-3 参考模型、编译器与穷举翻译验证）**：
+>   - `crates/interp`：TSCG 容器加载校验（SHA-256 截断 128 位 `content_hash`、段边界/不重叠、有序 Keymap、4096 上限无回跳 DAG、Mealy UTF-8 池边界）、零堆分配 `key()` + `taishen_interp_key()`（`tests/zero_alloc.rs` 实证 0 次分配）、`spec_match` 非 panic `-1` 占位、§4.1 三入口与 `x86_64`/`i686` 纯 `no_std` 构建及 P1-3 纯净度 CI 门禁、`fuzz/fuzz_targets/load_and_key.rs` 60s ASan 冒烟（304,983 次零 crash）。
+>   - `crates/core`：`classify_ref` 参考实现（`ClassifyConfig` + `LogicalKey` + `ClassifyKeyEvent`，`#![no_std]` + `#![forbid(unsafe_code)]`，保持 C4 仅公开 `classify_ref` / `step`），完整覆盖 `classify.toml` 26 条规则（逐条映射 `tsf_keyevent.cpp:241-402`）与 `punct_fst.toml` 标点 Mealy 机及 α 投影不变性。
+>   - `crates/compiler`：`compiler_ready() == true`，实际解析并静态校验 `classify.toml` / `punct_fst.toml`（10 组配对 + 31 条转移无冲突检查）/ `keymaps/{win,mac}.toml` / `settings.toml`；自底向上哈希共享 DAG 编译器产出 Win `5.0–5.2 KB`（336–366 节点）/ Mac `5.2–5.6 KB`（369–399 节点）`classify.bin`；`cargo run --release -p compiler -- classify --platform all` 对 Win/Mac × 3 组配置共 **102,523,392** 个比对点验证 **100% 等价**（含 `VK_ADD`/`VK_MULTIPLY` 小键盘 Shift 等价），并行耗时 **~1.9s ≤ 10s**，已接入 CI `Classify translation verification gate`。
 > - **尚未满足的门禁与待办**：
->   - **S0.5-2 夜间 1 小时 fuzz 任务（待办）**：当前仅跑通 60 秒冒烟，需在 CI 夜间流水线接入 `cargo +nightly fuzz run load_and_key -- -max_total_time=3600` 并沉淀持续语料库。
->   - **S0.5-2 静态库体积口径与 S0.5-5 链接方式**：Rust stable 构建的 `.lib` 归档默认原样携带 `libcompiler_builtins`/`libcore`/`liballoc` 未裁剪对象（纯 `no_std` 归档约 6.2–6.5 MB；空 3 行 `no_std` crate 亦约 3.0 MB），无法使裸 `.lib` 文件本身 ≤ 100KB；按本计划门禁“链接进 DLL 后体积增量 ≤ 100KB”，使用 `--features standalone-nostd` + `-C panic=abort`（零 `std`、零 `ws2_32`）在 MSVC `/OPT:REF /OPT:ICF` 测试 DLL 上实测增量为 **x64 +19.5 KB / x86 +17.5 KB**；S0.5-5 正式接入 `taishen_ime.dll` 时须以该纯 `no_std` 模式链接并复核真实 DLL 体积增量（或拆出独立 `interp-ffi` crate 彻底消除默认 workspace 桥接）。
->   - **契约/规格缺口（未擅自扩改 `protocol` / ISA）**：`protocol::KeyIntent` 仅有单字符 `Char(char)`，尚无法无损表达 `punct_fst.toml` 的双字符配对符（`caret_delta = -1`）及 `——`/`……`（当前 `EXEC_MEALY` 对多字符/非零偏移返回 `(EatAndStep, None)` 避免静默截断，待 S2 前由 contract 泳道扩展）；`classify.toml` 的 `Shift` 轻触、`Tab`、`Ctrl+Shift+1..9` 序号删词缺专用变体；§4.1 缺少 `taishen_interp_free` 句柄释放入口；`ISA-v1.md` 待在 S0.5-3 冻结前补写 `KeymapEntry` 12B 布局、`KeyIntent` u32 线编码与固定 SHA-256 截断 128 位哈希算法。
->   - **S0.5-3 未开始**：`crates/compiler` 当前 `compiler_ready()` 仍返回 `false`，真实 `classify_ref`、`compiler classify` 自动试编与 α 空间穷举翻译验证是下一步必做项。
+>   - **S0.5-2 夜间 1 小时 fuzz 任务（待办）**：当前仅跑通 60 秒冒烟，需在 CI 夜间流水线接入 `cargo +nightly fuzz run load_and_key -- -max_total_time=3600` 并沉淀种子语料与 `fuzz/README.md`（见 S0.5-2 审计 P2）。
+>   - **S0.5-2 P1-1（`taishen_interp_load` 无释放入口）与真实 DLL 体积复核**：§4.1 缺少 `taishen_interp_free` 须在 S0.5-5 前定案（增释放入口或由宿主持有唯一实例）；真实 `taishen_ime.dll` 链接 `--features standalone-nostd` + `-C panic=abort -C target-feature=+crt-static` 后的体积增量待 S0.5-5 实测复核（测试 DLL 实测 x64 +19.5 KB / x86 +17.5 KB）。
+>   - **契约/规格缺口（待 contract 泳道评审，本轮未擅自扩改 `protocol` / ISA）**：`protocol::KeyIntent` 仅有单字符 `Char(char)`（多字符配对符与 `——`/`……` 按约定返回 `(EatAndStep, None)`）；`classify.toml` 的 `Shift` 轻触、`Tab`、`Ctrl+Shift+1..9` 序号删词缺专用变体；`ISA-v1.md` 正式冻结前补齐 `KeymapEntry` 12B、`KeyIntent` u32 与 SHA-256 截断 128 位线格式表。
+>   - **下一步（S0.5-4 / S0.5-5 / S0.5-6）**：临时差分预言机（比对 `classify_ref` 与现行 C++ `EvalEngineKeyEat` 并逐条登记有意差异，例如 `VK_MULTIPLY` 历史归一为 `'8'` 的差异）、DLL 与 server 接入及回退路径故障注入测试。
 
 > **真机验证的约束**：AI 终端可能运行在隔离桌面里，看不到真实宿主中的候选窗（`AGENTS.md`）。凡是需要在 AppContainer 宿主（例如任务栏搜索）中实际操作的验证，要么交给用户在 `Default` 桌面执行，要么使用 `Default` 桌面上的自动化工具。验证脚本由 AI 写好，用户只需要运行。
 
@@ -315,6 +318,6 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | 7 | 把 exam 接入 CI，任何新增失败都判红 | **已完成** | `ci-verify.yml` + `collect_baseline.py` 逐用例新增失败门禁 |
 | 8 | `tools/corpus_invert` 跑通现有引擎 | **已完成** | 报告 Top-1 / KSPC 和 95% CI，并在 CI 中以 `--baseline` 门禁比对 |
 | 9 | 从 `EvalEngineKeyEat` 中提取规则，写出 `classify.toml` 草案 | **已完成** | 草案覆盖 `:241-402` 并接入 `xtask` schema 校验（S0.5-3 逐行翻译验证勾销） |
-| 10 | ISA v1 规格草案（含 S2 `punct_fst` 草案试编验证） | **静态推演完成（自动试编待 S0.5-2/3）** | `docs/modules/interp/ISA-v1.md` |
+| 10 | ISA v1 规格与真实 `compiler` 试编验证（含 S2 `punct_fst` 31 条转移） | **已完成（待冻结复核）** | `docs/modules/interp/ISA-v1.md` + `cargo run --release -p compiler -- classify`（102.5M 点 100% 等价） |
 
-任务 1–9 已在分支 `feature/omniplatform-p0-s0-s05` 落地；任务 10 完成静态推演，待 S0.5-2/S0.5-3 接入真实 `compiler` 试编后正式冻结。
+任务 1–10 均已在分支 `feature/omniplatform-p0-s0-s05` 落地；S0.5-1/2/3 主体就绪，下一步进入 S0.5-4（临时差分预言机）与 S0.5-5（DLL/server 接入）。

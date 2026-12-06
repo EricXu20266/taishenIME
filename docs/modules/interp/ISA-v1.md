@@ -2,7 +2,7 @@
 
 > **依据**：`docs/ARCHITECTURE-OMNIPLATFORM.md` v1.4.1（§2.4、§3.4、§4.1、§7）、`docs/IMPLEMENTATION-PLAN-OMNIPLATFORM.md`（S0.5-1）
 > **目标**：定义宿主侧冻结解释器 `crates/interp`（`#![no_std] + alloc`，`key` 路径零分配）的二进制图格式 `classify.bin` 与求值语义。ISA v1 是未来十年的宿主侧 ABI。
-> **状态**：v1.0 草案（静态推演通过，真实 `compiler` 自动试编验证待 S0.5-2/S0.5-3；验证通过前不视为最终冻结）
+> **状态**：v1.0 试编验证通过（S0.5-2 `crates/interp` 与 S0.5-3 `crates/compiler` 真实试编 + α 空间 102.5M 点穷举翻译验证 100% 等价；按计划 §10 待负责人复核后正式冻结）
 
 ## 一、设计约束
 
@@ -101,9 +101,9 @@ struct MealyEntry {
 }
 ```
 
-## 六、S2 `punct_fst.toml` 草案手工静态推演（自动试编待 S0.5-2/S0.5-3）
+## 六、S2 `punct_fst.toml` 试编与翻译验证结论（S0.5-3 已实跑）
 
-本节对 `crates/schema/punct_fst.toml` 全部规则做手工静态推演检验（真实 `compiler` 字节码试编与穷举翻译验证将在 S0.5-2/S0.5-3 落地并纳入 CI 门禁）：
+本节在 S0.5-1 完成静态推演后，已于 S0.5-3 通过真实 `crates/compiler` 自动编译 `classify.toml`（26 条规则）+ `punct_fst.toml`（10 组配对 / 31 条转移）+ `keymaps/{win,mac}.toml` 并经 `crates/interp` 加载与 α 空间穷举翻译验证（已接入 CI `Classify translation verification gate`）：
 
 1. **10 组全角配对符号**（`（）` `《》` `【】` `｛｝` `「」` `『』` `〖〗` `〈〉` `“”` `‘’`）：
    - 编译期 `pair_punct_enabled = true` 时，每组生成 1 条 `MealyEntry`：`str = "（）"`、`caret_delta = -1`、`state_clear = AFTER_DIGIT`。
@@ -112,4 +112,8 @@ struct MealyEntry {
    - `pair_punct_enabled = false` 时，双引号生成两条互斥 `MealyEntry`：`guard_mask = SHIFT | DOUBLE_QUOTE_OPEN`，`guard_val = SHIFT` 输出 `“` 且 `state_xor = DOUBLE_QUOTE_OPEN`；`guard_val = SHIFT | DOUBLE_QUOTE_OPEN` 输出 `”` 且 `state_xor = DOUBLE_QUOTE_OPEN`。单引号同理。
 3. **数字后小数点保半角**：
    - `Period` 无 Shift 生成两条互斥 `MealyEntry`：`guard_mask = SHIFT | AFTER_DIGIT`，`guard_val = AFTER_DIGIT` 输出 `.`；`guard_val = 0` 输出 `。`；两者均置 `state_clear = AFTER_DIGIT`。
-4. **阶段结论**：静态推演表明 ISA v1（`DagNode` + `MealyEntry` + 编译期配置特化）可表达 `classify.toml` 与 S2 完整 `punct_fst.toml`；总图体积预计 < 8KB，远低于宿主侧 64KB 预算。正式冻结需在 S0.5-2/S0.5-3 完成真实 `compiler` 试编与穷举验证后确认。
+4. **实测编译与验证结果（2026-12-06，`cargo run --release -p compiler -- classify`）**：
+   - Windows 默认配置：`5,145 B`（`353 / 4096` DAG 节点、`16` Keymap、`35` Mealy、`97 B` strpool）；`pair_punct = false` 全开配置：`5,345 B`（`366` DAG 节点、`37` Mealy）。
+   - macOS 默认配置：`5,517 B`（`386 / 4096` DAG 节点、`14` Keymap、`35` Mealy、`97 B` strpool）；`pair_punct = false` 全开配置：`5,693 B`（`399` DAG 节点、`37` Mealy）。
+   - 穷举翻译验证（Win/Mac × 3 组配置 × 全部 α 状态 × 全部物理键含 `VK_ADD`/`VK_MULTIPLY` × 全 16 组修饰键 × 全 `CapsMode`）：共 **102,523,392** 个比对点 **100% 等价**，总耗时 **~1.9s（≤ 10s）**。
+   - **遗留契约评审项（未扩 ISA）**：`protocol::KeyIntent` 当前仅有单字符 `Char(char)`，双字符配对符与 `——`/`……` 在 `key()` 返回 `(EatAndStep, None)` 以防静默截断，待 S2 前由 contract 泳道补齐 `KeyIntent` 变体并在正式冻结前于本文补齐 `KeymapEntry` 12B 线布局、`KeyIntent` u32 线编码与固定 SHA-256 截断 128 位说明。
