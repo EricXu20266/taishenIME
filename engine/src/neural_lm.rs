@@ -1,14 +1,16 @@
 //! 纯 Rust 零拷贝字级神经语言模型推理引擎（`TSNL0001` v1）。
 //!
-//! 设计要点（对齐 `docs/engine/LM-HANDBOOK-2026-11-29.md` §6 / §8）：
-//! - **No external inference dependencies**: uses `crate::dictionary::mapped::{Backing, ContainerView}`.
+//! 设计要点（对齐 `docs/ARCHITECTURE-OMNIPLATFORM.md` §3.7 / N5 与 `docs/modules/rescore/FIXED-POINT-SPEC.md`）：
+//! - **No external inference dependencies**: uses `crate::dictionary::mapped::{Backing, ContainerView}` and `rescore`；
 //! - **强校验防呆（Fail-Closed）**：加载期严格校验魔数、版本、64B 对齐、张量维度与字节数、`vocab_sha256`，
 //!   绝不 `unwrap` / `panic`；
-//! - **四格式混合量化零拷贝**：`F32`、`F16`（`emb.weight`）、`I8PerRowSym`、`I8G32Sym`（32 维分组对称 INT8）；
+//! - **全链路零浮点定点推理（默认路径，S1-2）**：全部矩阵乘与非线性算子委托 `#![no_std]` `rescore` 执行
+//!   （`W8G32 + A8G32`、`Q16.16` 激活流、`LogProb` 输出），跨 `x86_64 AVX2 / aarch64 NEON / Scalar` 逐位一致；
+//! - **旧容器向后兼容**：继续零崩溃加载 `FP32 / I8PerRow / Hybrid F16+I8G32 / I8G32 / W8A8` 全部 5 种容器，
+//!   旧格式在加载期一次性纯整数重定量为 W8G32，运行时仍走全定点路径；
 //! - **前缀 Trie 批量重排 + 跨按键 LRU 缓存**：共享前缀与 KV / `h_norm` / `log_Z` 状态跨按键复用，
-//!   新增目标字仅需 O(d) 补算内积；
-//! - **Runtime SIMD dispatch**: x86-64 uses AVX2, FMA and F16C for its vector kernels.
-//!   ARM64 uses NEON for FP16 and grouped INT8 projections. Scalar kernels cover other targets and parity tests.
+//!   新增目标字仅需 O(d) 补算内积且与批量投影逐位相等；
+//! - **过渡回滚门控**：旧版浮点推理路径保留在 `#[cfg(feature = "legacy_float_neural_lm")]` 后（默认关闭）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +37,8 @@ pub const QUANT_FP32: u32 = 0;
 pub const QUANT_INT8_PER_ROW_SYM: u32 = 1;
 pub const QUANT_HYBRID_FP16_I8G32: u32 = 2;
 pub const QUANT_INT8_G32_SYM: u32 = 3;
+/// 全链路零浮点定点 W8A8 分组 32 维对称量化（S1-2）。
+pub const QUANT_W8A8_G32_FIXED: u32 = 4;
 
 /// 张量存储类型枚举。
 pub const DTYPE_F32: u32 = 0;
@@ -225,6 +229,16 @@ pub fn available() -> bool {
         && matches!(NEURAL_LM.get(), Some(Some(_)))
 }
 
+/// 返回全局已加载神经 LM 容器的 128 位内容哈希（供 `Provenance.models` 使用）。
+/// 未启用或未加载时返回 `None`。
+pub fn global_model_hash128() -> Option<[u8; 16]> {
+    if !available() {
+        return None;
+    }
+    let lm = NEURAL_LM.get()?.as_ref()?;
+    Some(lm.content_hash128())
+}
+
 /// 使用全局神经 LM 与复用跨按键 LRU 会话执行带节点熔断的前缀 Trie 批量打分。
 ///
 /// 返回 `None` 表示未启用/未加载，或内部 Trie 节点超过 `max_trie_nodes` 触发熔断。
@@ -266,7 +280,7 @@ const NONE_U32: u32 = u32::MAX;
 pub enum SimdBackend {
     /// 纯标量实现（全平台可用，亦供 `i686` 与跨端一致性测试强制校验）。
     Scalar,
-    /// `x86_64` AVX2 + FMA + F16C 向量化实现。
+    /// `x86_64` AVX2 向量化实现（默认定点路径仅需 AVX2；`legacy_float_neural_lm` 需 AVX2+FMA+F16C）。
     Avx2FmaF16c,
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     Neon,
@@ -290,23 +304,51 @@ impl SimdBackend {
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     fn is_neon_available() -> bool {
-        std::arch::is_aarch64_feature_detected!("neon")
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        {
+            rescore::SimdKernel::is_neon_available()
+        }
+        #[cfg(feature = "legacy_float_neural_lm")]
+        {
+            std::arch::is_aarch64_feature_detected!("neon")
+        }
     }
 
-    /// 当前运行环境是否支持 `AVX2 + FMA + F16C`。
+    /// 当前运行环境是否支持 x86_64 向量化后端（默认定点路径仅需 AVX2；legacy 浮点路径需 AVX2+FMA+F16C）。
     pub fn is_avx2_fma_f16c_available() -> bool {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        {
+            rescore::SimdKernel::is_avx2_available()
+        }
+        #[cfg(all(feature = "legacy_float_neural_lm", target_arch = "x86_64"))]
         {
             std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
                 && std::arch::is_x86_feature_detected!("f16c")
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(feature = "legacy_float_neural_lm", not(target_arch = "x86_64")))]
         {
             false
         }
     }
+
+    /// 映射至 `rescore` 纯整数内核枚举（默认零浮点定点路径使用）。
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    #[inline]
+    pub fn to_rescore_kernel(self) -> rescore::SimdKernel {
+        match self {
+            Self::Scalar => rescore::SimdKernel::Scalar,
+            Self::Avx2FmaF16c => rescore::SimdKernel::Avx2,
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            Self::Neon => rescore::SimdKernel::Neon,
+        }
+    }
 }
+
+#[cfg(not(feature = "legacy_float_neural_lm"))]
+type Act = i32;
+#[cfg(feature = "legacy_float_neural_lm")]
+type Act = f32;
 
 /// `Sec 40 [META]` 解码后的模型元信息。
 #[derive(Clone, Debug)]
@@ -327,6 +369,8 @@ pub struct NeuralLmMeta {
     pub train_tokens: u64,
     pub train_step: u32,
     pub ln_eps: f32,
+    /// `ln_eps` 的纯整数无符号 `Q0.32` 编码（供 `rescore::layernorm_q16` 使用）。
+    pub ln_eps_q32: u32,
 }
 
 impl NeuralLmMeta {
@@ -351,12 +395,20 @@ pub struct SequenceEval {
     pub step_logprobs: Vec<f32>,
     pub step_log_z: Vec<f32>,
     pub total_logprob: f32,
+    /// S1-2 定点每步 `log_prob`（`Q16.16`，N5 逐位对拍真源）。
+    pub step_logprobs_q16: Vec<i32>,
+    /// S1-2 定点每步 `log_Z`（`Q16.16`，N5 逐位对拍真源）。
+    pub step_log_z_q16: Vec<i32>,
+    /// S1-2 整句定点对数概率（`protocol::LogProb = i32`，`1/1024 nat`）。
+    pub total_logprob_fixed: i32,
 }
 
 /// 前缀 Trie 批量候选打分结果。
 #[derive(Clone, Debug)]
 pub struct TrieScoreReport {
     pub scores: Vec<f32>,
+    /// S1-2 整句定点对数概率序列（`protocol::LogProb = i32`，`1/1024 nat`，N5 逐位一致真源）。
+    pub scores_fixed: Vec<i32>,
     pub trie_nodes: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
@@ -385,6 +437,7 @@ struct WeightMatrix2D {
     scale_len: usize,
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 impl WeightMatrix2D {
     /// 构造 `[row_start..row_start + row_count, cols]` 的零拷贝行切片视图。
     #[inline]
@@ -434,34 +487,214 @@ impl WeightMatrix2D {
     }
 }
 
+/// 默认零浮点定点路径的 2D 权重存储（`I8G32Sym` / `I8PerRowSym` 零拷贝 mmap，旧 `F32`/`F16` 加载期纯整数重定量）。
+#[cfg(not(feature = "legacy_float_neural_lm"))]
+#[derive(Debug)]
+enum FixedWeightStorage {
+    MappedG32 {
+        rows: usize,
+        cols: usize,
+        data_off: usize,
+        data_len: usize,
+        w_qms: Vec<rescore::QuantizedMultiplier>,
+    },
+    OwnedG32 {
+        rows: usize,
+        cols: usize,
+        q_w: Vec<i8>,
+        w_qms: Vec<rescore::QuantizedMultiplier>,
+    },
+}
+
+#[cfg(not(feature = "legacy_float_neural_lm"))]
+impl FixedWeightStorage {
+    fn from_matrix(backing: &[u8], mat: WeightMatrix2D, name: &str) -> Result<Self, String> {
+        let rows = mat.rows;
+        let cols = mat.cols;
+        if !cols.is_multiple_of(GROUP_SIZE_G32) {
+            return Err(format!(
+                "定点路径要求张量 {name} 列数 {cols} 为 {GROUP_SIZE_G32} 的整数倍"
+            ));
+        }
+        let ng = cols / GROUP_SIZE_G32;
+        let data = backing
+            .get(mat.data_off..mat.data_off + mat.data_len)
+            .ok_or_else(|| format!("张量 {name} 数据切片越界"))?;
+
+        match mat.dtype {
+            TensorDtype::I8G32Sym => {
+                let scales = backing
+                    .get(mat.scale_off..mat.scale_off + mat.scale_len)
+                    .ok_or_else(|| format!("张量 {name} scale 切片越界"))?;
+                let total_g = rows * ng;
+                let mut w_qms = Vec::with_capacity(total_g);
+                for i in 0..total_g {
+                    let bits = read_u32_le(scales, i * 4);
+                    w_qms.push(rescore::quantize_multiplier_div127_from_bits(bits));
+                }
+                Ok(Self::MappedG32 {
+                    rows,
+                    cols,
+                    data_off: mat.data_off,
+                    data_len: mat.data_len,
+                    w_qms,
+                })
+            }
+            TensorDtype::I8PerRowSym => {
+                let scales = backing
+                    .get(mat.scale_off..mat.scale_off + mat.scale_len)
+                    .ok_or_else(|| format!("张量 {name} scale 切片越界"))?;
+                let mut w_qms = Vec::with_capacity(rows * ng);
+                for r in 0..rows {
+                    let bits = read_u32_le(scales, r * 4);
+                    let qm = rescore::quantize_multiplier_div127_from_bits(bits);
+                    for _ in 0..ng {
+                        w_qms.push(qm);
+                    }
+                }
+                Ok(Self::MappedG32 {
+                    rows,
+                    cols,
+                    data_off: mat.data_off,
+                    data_len: mat.data_len,
+                    w_qms,
+                })
+            }
+            TensorDtype::F16 => {
+                let mut q_w = vec![0i8; rows * cols];
+                let mut w_qms = vec![rescore::QuantizedMultiplier::ZERO; rows * ng];
+                let mut row_q16 = vec![0i32; cols];
+                for r in 0..rows {
+                    let row_byte_off = r * cols * 2;
+                    for (c, slot) in row_q16.iter_mut().enumerate().take(cols) {
+                        let bits = read_u16_le(data, row_byte_off + c * 2);
+                        *slot = rescore::f16_bits_to_q16(bits);
+                    }
+                    rescore::quantize_q16_row_to_w8g32(
+                        &row_q16,
+                        &mut q_w[r * cols..(r + 1) * cols],
+                        &mut w_qms[r * ng..(r + 1) * ng],
+                    );
+                }
+                Ok(Self::OwnedG32 {
+                    rows,
+                    cols,
+                    q_w,
+                    w_qms,
+                })
+            }
+            TensorDtype::F32 => {
+                let mut q_w = vec![0i8; rows * cols];
+                let mut w_qms = vec![rescore::QuantizedMultiplier::ZERO; rows * ng];
+                let mut row_q16 = vec![0i32; cols];
+                for r in 0..rows {
+                    let row_byte_off = r * cols * 4;
+                    for (c, slot) in row_q16.iter_mut().enumerate().take(cols) {
+                        let bits = read_u32_le(data, row_byte_off + c * 4);
+                        if (bits & 0x7F80_0000) == 0x7F80_0000 {
+                            return Err(format!("张量 {name} 含非有限浮点数"));
+                        }
+                        *slot = rescore::f32_bits_to_q16(bits);
+                    }
+                    rescore::quantize_q16_row_to_w8g32(
+                        &row_q16,
+                        &mut q_w[r * cols..(r + 1) * cols],
+                        &mut w_qms[r * ng..(r + 1) * ng],
+                    );
+                }
+                Ok(Self::OwnedG32 {
+                    rows,
+                    cols,
+                    q_w,
+                    w_qms,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    fn as_view<'a>(&'a self, backing: &'a [u8]) -> rescore::FixedWeight2DView<'a> {
+        match self {
+            Self::MappedG32 {
+                rows,
+                cols,
+                data_off,
+                data_len,
+                w_qms,
+            } => {
+                let bytes = &backing[*data_off..*data_off + *data_len];
+                // SAFETY: `i8` 对齐要求为 1 且所有 256 个字节模式均为合法 `i8`，生命周期受 `backing` 约束。
+                let q_w =
+                    unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, bytes.len()) };
+                rescore::FixedWeight2DView {
+                    rows: *rows,
+                    cols: *cols,
+                    q_w,
+                    w_qms,
+                }
+            }
+            Self::OwnedG32 {
+                rows,
+                cols,
+                q_w,
+                w_qms,
+            } => rescore::FixedWeight2DView {
+                rows: *rows,
+                cols: *cols,
+                q_w,
+                w_qms,
+            },
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::MappedG32 { w_qms, .. } => {
+                w_qms.capacity() * std::mem::size_of::<rescore::QuantizedMultiplier>()
+            }
+            Self::OwnedG32 { q_w, w_qms, .. } => {
+                q_w.capacity()
+                    + w_qms.capacity() * std::mem::size_of::<rescore::QuantizedMultiplier>()
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "legacy_float_neural_lm"))]
+type Weight2D = FixedWeightStorage;
+#[cfg(feature = "legacy_float_neural_lm")]
+type Weight2D = WeightMatrix2D;
+
 #[derive(Debug)]
 struct BlockWeights {
-    ln1_w: Vec<f32>,
-    ln1_b: Vec<f32>,
-    qkv_w: WeightMatrix2D,
-    qkv_b: Vec<f32>,
-    proj_w: WeightMatrix2D,
-    proj_b: Vec<f32>,
-    ln2_w: Vec<f32>,
-    ln2_b: Vec<f32>,
-    fc_in_w: WeightMatrix2D,
-    fc_in_b: Vec<f32>,
-    fc_out_w: WeightMatrix2D,
-    fc_out_b: Vec<f32>,
+    ln1_w: Vec<Act>,
+    ln1_b: Vec<Act>,
+    qkv_w: Weight2D,
+    qkv_b: Vec<Act>,
+    proj_w: Weight2D,
+    proj_b: Vec<Act>,
+    ln2_w: Vec<Act>,
+    ln2_b: Vec<Act>,
+    fc_in_w: Weight2D,
+    fc_in_b: Vec<Act>,
+    fc_out_w: Weight2D,
+    fc_out_b: Vec<Act>,
 }
 
 #[derive(Debug)]
 struct NeuralLmInner {
     backing: Arc<Backing>,
     meta: NeuralLmMeta,
+    /// 惰性计算的容器完整字节流 128 位内容哈希（供 `Provenance.models` 溯源，零冷启动开销）。
+    content_hash: OnceLock<[u8; 16]>,
     cjk_lut: Vec<u16>,
     extra_char_to_id: HashMap<char, u16>,
-    emb_w: WeightMatrix2D,
-    pos_emb: Vec<f32>,
+    emb_w: Weight2D,
+    pos_emb: Vec<Act>,
     blocks: Vec<BlockWeights>,
-    ln_f_w: Vec<f32>,
-    ln_f_b: Vec<f32>,
-    out_bias: Vec<f32>,
+    ln_f_w: Vec<Act>,
+    ln_f_b: Vec<Act>,
+    out_bias: Vec<Act>,
 }
 
 /// 只读、线程安全的字级神经语言模型句柄（`Clone` 为 O(1) `Arc` 计数增加）。
@@ -524,76 +757,92 @@ impl NeuralLm {
         let v = meta.vocab_size;
         let max_len = meta.max_seq_len;
 
-        let emb_w = require_matrix(&tensor_map, "emb.weight", v, d)?;
-        let pos_emb = require_f32_vec(raw_bytes, &tensor_map, "pos_emb.weight", max_len, d)?;
-        let ln_f_w = require_f32_vec(raw_bytes, &tensor_map, "ln_f.weight", d, 1)?;
-        let ln_f_b = require_f32_vec(raw_bytes, &tensor_map, "ln_f.bias", d, 1)?;
-        let out_bias = require_f32_vec(raw_bytes, &tensor_map, "out_bias", v, 1)?;
+        let emb_w = require_weight_2d(raw_bytes, &tensor_map, "emb.weight", v, d)?;
+        let pos_emb = require_act_vec(raw_bytes, &tensor_map, "pos_emb.weight", max_len, d)?;
+        let ln_f_w = require_act_vec(raw_bytes, &tensor_map, "ln_f.weight", d, 1)?;
+        let ln_f_b = require_act_vec(raw_bytes, &tensor_map, "ln_f.bias", d, 1)?;
+        let out_bias = require_act_vec(raw_bytes, &tensor_map, "out_bias", v, 1)?;
 
         let mut blocks = Vec::with_capacity(meta.n_layers);
         for l in 0..meta.n_layers {
-            let ln1_w = require_f32_vec(
+            let ln1_w = require_act_vec(
                 raw_bytes,
                 &tensor_map,
                 &format!("blocks.{l}.ln1.weight"),
                 d,
                 1,
             )?;
-            let ln1_b = require_f32_vec(
+            let ln1_b = require_act_vec(
                 raw_bytes,
                 &tensor_map,
                 &format!("blocks.{l}.ln1.bias"),
                 d,
                 1,
             )?;
-            let qkv_w = require_matrix(
+            let qkv_w = require_weight_2d(
+                raw_bytes,
                 &tensor_map,
                 &format!("blocks.{l}.attn.qkv.weight"),
                 3 * d,
                 d,
             )?;
-            let qkv_b = require_f32_vec(
+            let qkv_b = require_act_vec(
                 raw_bytes,
                 &tensor_map,
                 &format!("blocks.{l}.attn.qkv.bias"),
                 3 * d,
                 1,
             )?;
-            let proj_w =
-                require_matrix(&tensor_map, &format!("blocks.{l}.attn.proj.weight"), d, d)?;
-            let proj_b = require_f32_vec(
+            let proj_w = require_weight_2d(
+                raw_bytes,
+                &tensor_map,
+                &format!("blocks.{l}.attn.proj.weight"),
+                d,
+                d,
+            )?;
+            let proj_b = require_act_vec(
                 raw_bytes,
                 &tensor_map,
                 &format!("blocks.{l}.attn.proj.bias"),
                 d,
                 1,
             )?;
-            let ln2_w = require_f32_vec(
+            let ln2_w = require_act_vec(
                 raw_bytes,
                 &tensor_map,
                 &format!("blocks.{l}.ln2.weight"),
                 d,
                 1,
             )?;
-            let ln2_b = require_f32_vec(
+            let ln2_b = require_act_vec(
                 raw_bytes,
                 &tensor_map,
                 &format!("blocks.{l}.ln2.bias"),
                 d,
                 1,
             )?;
-            let fc_in_w =
-                require_matrix(&tensor_map, &format!("blocks.{l}.fc_in.weight"), 4 * d, d)?;
-            let fc_in_b = require_f32_vec(
+            let fc_in_w = require_weight_2d(
+                raw_bytes,
+                &tensor_map,
+                &format!("blocks.{l}.fc_in.weight"),
+                4 * d,
+                d,
+            )?;
+            let fc_in_b = require_act_vec(
                 raw_bytes,
                 &tensor_map,
                 &format!("blocks.{l}.fc_in.bias"),
                 4 * d,
                 1,
             )?;
-            let fc_out_w =
-                require_matrix(&tensor_map, &format!("blocks.{l}.fc_out.weight"), d, 4 * d)?;
-            let fc_out_b = require_f32_vec(
+            let fc_out_w = require_weight_2d(
+                raw_bytes,
+                &tensor_map,
+                &format!("blocks.{l}.fc_out.weight"),
+                d,
+                4 * d,
+            )?;
+            let fc_out_b = require_act_vec(
                 raw_bytes,
                 &tensor_map,
                 &format!("blocks.{l}.fc_out.bias"),
@@ -619,6 +868,7 @@ impl NeuralLm {
         let inner = Arc::new(NeuralLmInner {
             backing,
             meta,
+            content_hash: OnceLock::new(),
             cjk_lut,
             extra_char_to_id,
             emb_w,
@@ -655,7 +905,15 @@ impl NeuralLm {
         self.inner.backing.is_mmap()
     }
 
-    /// 估算常驻堆内存（不含 mmap 只读页，仅含词表 LUT + 1D 参数拷贝）。
+    /// 返回当前已加载神经 LM 容器完整字节流的 128 位内容哈希（SHA-256 截断，惰性缓存，供 `Provenance.models` 溯源）。
+    pub fn content_hash128(&self) -> [u8; 16] {
+        *self
+            .inner
+            .content_hash
+            .get_or_init(|| sha256_trunc128(&self.inner.backing))
+    }
+
+    /// 估算常驻堆内存（不含 mmap 只读页，仅含词表 LUT + 1D 参数拷贝 + 定点乘子表）。
     pub fn resident_heap_bytes(&self) -> usize {
         let inn = &self.inner;
         let mut total = inn.cjk_lut.capacity() * std::mem::size_of::<u16>()
@@ -665,7 +923,11 @@ impl NeuralLm {
                 + inn.ln_f_w.capacity()
                 + inn.ln_f_b.capacity()
                 + inn.out_bias.capacity())
-                * std::mem::size_of::<f32>();
+                * std::mem::size_of::<Act>();
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        {
+            total += inn.emb_w.heap_bytes();
+        }
         for blk in &inn.blocks {
             total += (blk.ln1_w.capacity()
                 + blk.ln1_b.capacity()
@@ -675,7 +937,14 @@ impl NeuralLm {
                 + blk.ln2_b.capacity()
                 + blk.fc_in_b.capacity()
                 + blk.fc_out_b.capacity())
-                * std::mem::size_of::<f32>();
+                * std::mem::size_of::<Act>();
+            #[cfg(not(feature = "legacy_float_neural_lm"))]
+            {
+                total += blk.qkv_w.heap_bytes()
+                    + blk.proj_w.heap_bytes()
+                    + blk.fc_in_w.heap_bytes()
+                    + blk.fc_out_w.heap_bytes();
+            }
         }
         total
     }
@@ -755,6 +1024,7 @@ fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
     ])
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 #[inline]
 fn read_f32_le(bytes: &[u8], off: usize) -> f32 {
     f32::from_bits(read_u32_le(bytes, off))
@@ -782,7 +1052,8 @@ fn parse_meta_section(sec: &[u8]) -> Result<NeuralLmMeta, String> {
     let vocab_size = read_u32_le(sec, 20) as usize;
     let quant_scheme = read_u32_le(sec, 24);
     let tensor_count = read_u32_le(sec, 28) as usize;
-    let default_w_nn = f32::from_bits(read_u32_le(sec, 32));
+    let default_w_nn_bits = read_u32_le(sec, 32);
+    let default_w_nn = f32::from_bits(default_w_nn_bits);
     let flags = read_u32_le(sec, 36);
 
     let mut vocab_sha256 = [0u8; 32];
@@ -791,7 +1062,9 @@ fn parse_meta_section(sec: &[u8]) -> Result<NeuralLmMeta, String> {
     train_commit.copy_from_slice(&sec[72..92]);
     let train_tokens = read_u64_le(sec, 92);
     let train_step = read_u32_le(sec, 100);
-    let ln_eps = f32::from_bits(read_u32_le(sec, 104));
+    let ln_eps_bits = read_u32_le(sec, 104);
+    let ln_eps = f32::from_bits(ln_eps_bits);
+    let ln_eps_q32 = rescore::f32_bits_to_q32_u32(ln_eps_bits);
 
     if d_model == 0 || d_model > 2048 {
         return Err(format!("非法 d_model={d_model}"));
@@ -810,16 +1083,19 @@ fn parse_meta_section(sec: &[u8]) -> Result<NeuralLmMeta, String> {
     if vocab_size < 4 || vocab_size > u16::MAX as usize {
         return Err(format!("非法 vocab_size={vocab_size}"));
     }
-    if quant_scheme > QUANT_INT8_G32_SYM {
+    if quant_scheme > QUANT_W8A8_G32_FIXED {
         return Err(format!("未知 quant_scheme={quant_scheme}"));
     }
-    if !default_w_nn.is_finite() {
+    if (default_w_nn_bits & 0x7F80_0000) == 0x7F80_0000 {
         return Err("META default_w_nn 非有限数".to_string());
     }
     if (flags & !1) != 0 {
         return Err(format!("未知 META flags=0x{flags:08x}"));
     }
-    if !ln_eps.is_finite() || ln_eps <= 0.0 {
+    if (ln_eps_bits & 0x7F80_0000) == 0x7F80_0000
+        || (ln_eps_bits >> 31) != 0
+        || (ln_eps_bits & 0x7FFF_FFFF) == 0
+    {
         return Err(format!("非法 ln_eps={ln_eps}"));
     }
 
@@ -840,6 +1116,7 @@ fn parse_meta_section(sec: &[u8]) -> Result<NeuralLmMeta, String> {
         train_tokens,
         train_step,
         ln_eps,
+        ln_eps_q32,
     })
 }
 
@@ -1104,13 +1381,32 @@ fn require_matrix(
     Ok(mat)
 }
 
-fn require_f32_vec(
+fn require_weight_2d(
     backing: &[u8],
     map: &HashMap<String, WeightMatrix2D>,
     name: &str,
     exp_rows: usize,
     exp_cols: usize,
-) -> Result<Vec<f32>, String> {
+) -> Result<Weight2D, String> {
+    let mat = require_matrix(map, name, exp_rows, exp_cols)?;
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    {
+        FixedWeightStorage::from_matrix(backing, mat, name)
+    }
+    #[cfg(feature = "legacy_float_neural_lm")]
+    {
+        let _ = backing;
+        Ok(mat)
+    }
+}
+
+fn require_act_vec(
+    backing: &[u8],
+    map: &HashMap<String, WeightMatrix2D>,
+    name: &str,
+    exp_rows: usize,
+    exp_cols: usize,
+) -> Result<Vec<Act>, String> {
     let mat = require_matrix(map, name, exp_rows, exp_cols)?;
     if mat.dtype != TensorDtype::F32 {
         return Err(format!("张量 {name} 期望 F32，实得 {:?}", mat.dtype));
@@ -1121,11 +1417,14 @@ fn require_f32_vec(
     let n = exp_rows * exp_cols;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let v = read_f32_le(slice, i * 4);
-        if !v.is_finite() {
+        let bits = read_u32_le(slice, i * 4);
+        if (bits & 0x7F80_0000) == 0x7F80_0000 {
             return Err(format!("张量 {name} 含非有限浮点数"));
         }
-        out.push(v);
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        out.push(rescore::f32_bits_to_q16(bits));
+        #[cfg(feature = "legacy_float_neural_lm")]
+        out.push(f32::from_bits(bits));
     }
     Ok(out)
 }
@@ -1184,7 +1483,7 @@ impl PrefixKey {
 
 struct CacheSlotMeta {
     key: PrefixKey,
-    log_z: f32,
+    log_z: Act,
     has_log_z: bool,
     prev: u32,
     next: u32,
@@ -1197,8 +1496,8 @@ struct PrefixCache {
     kv_stride: usize,
     map: HashMap<PrefixKey, u32>,
     slots: Vec<CacheSlotMeta>,
-    kv_pool: Vec<f32>,
-    h_norm_pool: Vec<f32>,
+    kv_pool: Vec<Act>,
+    h_norm_pool: Vec<Act>,
     head: u32,
     tail: u32,
 }
@@ -1233,8 +1532,8 @@ impl PrefixCache {
     }
 
     fn approx_bytes(&self) -> usize {
-        self.kv_pool.capacity() * std::mem::size_of::<f32>()
-            + self.h_norm_pool.capacity() * std::mem::size_of::<f32>()
+        self.kv_pool.capacity() * std::mem::size_of::<Act>()
+            + self.h_norm_pool.capacity() * std::mem::size_of::<Act>()
             + self.slots.capacity() * std::mem::size_of::<CacheSlotMeta>()
             + self.map.capacity() * (std::mem::size_of::<PrefixKey>() + 12)
     }
@@ -1248,30 +1547,30 @@ impl PrefixCache {
     }
 
     #[inline]
-    fn slot_k(&self, slot: u32, layer: usize) -> &[f32] {
+    fn slot_k(&self, slot: u32, layer: usize) -> &[Act] {
         let base = (slot as usize) * self.kv_stride + layer * 2 * self.d_model;
         &self.kv_pool[base..base + self.d_model]
     }
 
     #[inline]
-    fn slot_v(&self, slot: u32, layer: usize) -> &[f32] {
+    fn slot_v(&self, slot: u32, layer: usize) -> &[Act] {
         let base = (slot as usize) * self.kv_stride + (layer * 2 + 1) * self.d_model;
         &self.kv_pool[base..base + self.d_model]
     }
 
     #[inline]
-    fn slot_h_norm(&self, slot: u32) -> &[f32] {
+    fn slot_h_norm(&self, slot: u32) -> &[Act] {
         let base = (slot as usize) * self.d_model;
         &self.h_norm_pool[base..base + self.d_model]
     }
 
     #[inline]
-    fn slot_log_z(&self, slot: u32) -> Option<f32> {
+    fn slot_log_z(&self, slot: u32) -> Option<Act> {
         let s = &self.slots[slot as usize];
         if s.has_log_z { Some(s.log_z) } else { None }
     }
 
-    fn set_slot_log_z(&mut self, slot: u32, log_z: f32) {
+    fn set_slot_log_z(&mut self, slot: u32, log_z: Act) {
         let s = &mut self.slots[slot as usize];
         s.log_z = log_z;
         s.has_log_z = true;
@@ -1288,9 +1587,9 @@ impl PrefixCache {
     fn insert(
         &mut self,
         key: PrefixKey,
-        kv_by_layer: &[(&[f32], &[f32])],
-        h_norm: &[f32],
-        log_z: Option<f32>,
+        kv_by_layer: &[(&[Act], &[Act])],
+        h_norm: &[Act],
+        log_z: Option<Act>,
     ) {
         if self.capacity == 0 {
             return;
@@ -1307,22 +1606,22 @@ impl PrefixCache {
             let idx = self.slots.len() as u32;
             self.slots.push(CacheSlotMeta {
                 key: key.clone(),
-                log_z: log_z.unwrap_or(0.0),
+                log_z: log_z.unwrap_or_default(),
                 has_log_z: log_z.is_some(),
                 prev: NONE_U32,
                 next: NONE_U32,
             });
             self.kv_pool
-                .resize((idx as usize + 1) * self.kv_stride, 0.0);
+                .resize((idx as usize + 1) * self.kv_stride, Act::default());
             self.h_norm_pool
-                .resize((idx as usize + 1) * self.d_model, 0.0);
+                .resize((idx as usize + 1) * self.d_model, Act::default());
             idx
         } else {
             let victim = self.tail;
             self.detach(victim);
             let old_key = std::mem::replace(&mut self.slots[victim as usize].key, key.clone());
             self.map.remove(&old_key);
-            self.slots[victim as usize].log_z = log_z.unwrap_or(0.0);
+            self.slots[victim as usize].log_z = log_z.unwrap_or_default();
             self.slots[victim as usize].has_log_z = log_z.is_some();
             victim
         };
@@ -1375,27 +1674,40 @@ impl PrefixCache {
 
 #[derive(Default)]
 struct ScratchBuffers {
-    x: Vec<f32>,
-    norm: Vec<f32>,
-    qkv: Vec<f32>,
-    attn_out: Vec<f32>,
-    proj_out: Vec<f32>,
-    mlp_mid: Vec<f32>,
-    mlp_out: Vec<f32>,
-    h_norm: Vec<f32>,
+    x: Vec<Act>,
+    norm: Vec<Act>,
+    qkv: Vec<Act>,
+    attn_out: Vec<Act>,
+    proj_out: Vec<Act>,
+    mlp_mid: Vec<Act>,
+    mlp_out: Vec<Act>,
+    h_norm: Vec<Act>,
     /// `[n_layers * miss_count * 2 * d_model]`
-    miss_kv: Vec<f32>,
-    /// 分块输出投影缓存 `[6 * V]`（约 177 KB，驻留 L2 缓存）
-    logits_tile: Vec<f32>,
+    miss_kv: Vec<Act>,
+    /// 分块输出投影缓存（默认定点路径 `[8 * 256]` 驻留 L1d；legacy 浮点 `[6 * V]`）
+    logits_tile: Vec<Act>,
     /// 单节点注意力分数缓存 `[max_seq_len]`
-    attn_scores: Vec<f32>,
+    attn_scores: Vec<Act>,
     /// 单节点祖先链索引 `[max_seq_len]`
     ancestors: Vec<usize>,
+    /// 定点注意力权重工作区（Q0.30）
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    attn_w_q30: Vec<i64>,
+    /// 定点注意力加权 V 累加工作区（Q16.46）
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    attn_acc_q46: Vec<i64>,
+    /// 动态分组 32 维 INT8 激活缓存
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    q_act: Vec<i8>,
+    /// 动态分组 32 维激活幅值缓存（`Q16.16` `max_abs`）
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    act_max: Vec<u32>,
 }
 
 impl ScratchBuffers {
     fn approx_bytes(&self) -> usize {
-        (self.x.capacity()
+        #[allow(unused_mut)]
+        let mut total = (self.x.capacity()
             + self.norm.capacity()
             + self.qkv.capacity()
             + self.attn_out.capacity()
@@ -1406,8 +1718,16 @@ impl ScratchBuffers {
             + self.miss_kv.capacity()
             + self.logits_tile.capacity()
             + self.attn_scores.capacity())
-            * std::mem::size_of::<f32>()
-            + self.ancestors.capacity() * std::mem::size_of::<usize>()
+            * std::mem::size_of::<Act>()
+            + self.ancestors.capacity() * std::mem::size_of::<usize>();
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        {
+            total += (self.attn_w_q30.capacity() + self.attn_acc_q46.capacity())
+                * std::mem::size_of::<i64>()
+                + self.q_act.capacity()
+                + self.act_max.capacity() * std::mem::size_of::<u32>();
+        }
+        total
     }
 }
 
@@ -1469,6 +1789,9 @@ impl NeuralLmSession {
                 step_logprobs: Vec::new(),
                 step_log_z: Vec::new(),
                 total_logprob: 0.0,
+                step_logprobs_q16: Vec::new(),
+                step_log_z_q16: Vec::new(),
+                total_logprob_fixed: 0,
             };
         }
 
@@ -1509,30 +1832,72 @@ impl NeuralLmSession {
                 None
             }
         });
-
         let _ = h_norm_all;
-        let mut step_logprobs = Vec::with_capacity(target_ids.len());
-        let mut step_log_z = Vec::with_capacity(target_ids.len());
-        let mut total = 0.0f32;
-        for t in 0..target_ids.len() {
-            let pos = offset + t as isize;
-            if pos >= 0 && (pos as usize) < seq_len {
-                let p = pos as usize;
-                let lz = log_z_all[p];
-                let lp = step_targets[p] - lz;
-                step_logprobs.push(lp);
-                step_log_z.push(lz);
-                total += lp;
+
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        {
+            let mut step_logprobs = Vec::with_capacity(target_ids.len());
+            let mut step_log_z = Vec::with_capacity(target_ids.len());
+            let mut step_logprobs_q16 = Vec::with_capacity(target_ids.len());
+            let mut step_log_z_q16 = Vec::with_capacity(target_ids.len());
+            let mut total_q16: i64 = 0;
+            for t in 0..target_ids.len() {
+                let pos = offset + t as isize;
+                if pos >= 0 && (pos as usize) < seq_len {
+                    let p = pos as usize;
+                    let lz = log_z_all[p];
+                    let lp = step_targets[p].saturating_sub(lz);
+                    step_logprobs_q16.push(lp);
+                    step_log_z_q16.push(lz);
+                    step_logprobs.push((lp as f32) * (1.0 / 65536.0));
+                    step_log_z.push((lz as f32) * (1.0 / 65536.0));
+                    total_q16 = total_q16.saturating_add(lp as i64);
+                }
+            }
+            let total_fixed = rescore::q16_sum_to_log_prob(total_q16);
+            SequenceEval {
+                input_ids,
+                target_ids,
+                offset,
+                step_logprobs,
+                step_log_z,
+                total_logprob: (total_fixed as f32) * (1.0 / 1024.0),
+                step_logprobs_q16,
+                step_log_z_q16,
+                total_logprob_fixed: total_fixed,
             }
         }
-
-        SequenceEval {
-            input_ids,
-            target_ids,
-            offset,
-            step_logprobs,
-            step_log_z,
-            total_logprob: total,
+        #[cfg(feature = "legacy_float_neural_lm")]
+        {
+            let mut step_logprobs = Vec::with_capacity(target_ids.len());
+            let mut step_log_z = Vec::with_capacity(target_ids.len());
+            let mut step_logprobs_q16 = Vec::with_capacity(target_ids.len());
+            let mut step_log_z_q16 = Vec::with_capacity(target_ids.len());
+            let mut total = 0.0f32;
+            for t in 0..target_ids.len() {
+                let pos = offset + t as isize;
+                if pos >= 0 && (pos as usize) < seq_len {
+                    let p = pos as usize;
+                    let lz = log_z_all[p];
+                    let lp = step_targets[p] - lz;
+                    step_logprobs.push(lp);
+                    step_log_z.push(lz);
+                    step_logprobs_q16.push((lp * 65536.0).round() as i32);
+                    step_log_z_q16.push((lz * 65536.0).round() as i32);
+                    total += lp;
+                }
+            }
+            SequenceEval {
+                input_ids,
+                target_ids,
+                offset,
+                step_logprobs,
+                step_log_z,
+                total_logprob: total,
+                step_logprobs_q16,
+                step_log_z_q16,
+                total_logprob_fixed: (total * 1024.0).round() as i32,
+            }
         }
     }
 
@@ -1546,6 +1911,7 @@ impl NeuralLmSession {
         self.score_candidates_inner(lm, context, candidates, usize::MAX)
             .unwrap_or_else(|| TrieScoreReport {
                 scores: vec![0.0; candidates.len()],
+                scores_fixed: vec![0; candidates.len()],
                 trie_nodes: 0,
                 cache_hits: 0,
                 cache_misses: 0,
@@ -1574,6 +1940,7 @@ impl NeuralLmSession {
         if candidates.is_empty() {
             return Some(TrieScoreReport {
                 scores: Vec::new(),
+                scores_fixed: Vec::new(),
                 trie_nodes: 0,
                 cache_hits: 0,
                 cache_misses: 0,
@@ -1585,6 +1952,7 @@ impl NeuralLmSession {
         if encoded.iter().all(|c| c.is_empty()) {
             return Some(TrieScoreReport {
                 scores: vec![0.0; candidates.len()],
+                scores_fixed: vec![0; candidates.len()],
                 trie_nodes: 0,
                 cache_hits: 0,
                 cache_misses: 0,
@@ -1647,13 +2015,17 @@ impl NeuralLmSession {
         let prefix_len = 1 + ctx_ids.len();
         let max_seq_needed = prefix_len + max_depth;
         if max_seq_needed > lm.inner.meta.max_seq_len {
-            // 超出模型最大上下文窗口：退回逐候选左截断精确计算，与 PyTorch 行为一致
+            // 超出模型最大上下文窗口：退回逐候选左截断精确计算，与黄金脚本行为一致
             let mut scores = Vec::with_capacity(candidates.len());
+            let mut scores_fixed = Vec::with_capacity(candidates.len());
             for &c in candidates {
-                scores.push(self.eval_sequence(lm, context, c).total_logprob);
+                let ev = self.eval_sequence(lm, context, c);
+                scores.push(ev.total_logprob);
+                scores_fixed.push(ev.total_logprob_fixed);
             }
             return Some(TrieScoreReport {
                 scores,
+                scores_fixed,
                 trie_nodes,
                 cache_hits: 0,
                 cache_misses: trie_nodes,
@@ -1756,7 +2128,7 @@ impl NeuralLmSession {
             }
         }
 
-        let mut node_log_z: Vec<f32> = vec![0.0; total_nodes];
+        let mut node_log_z: Vec<Act> = vec![Act::default(); total_nodes];
         for (dag_idx, &loc) in locations.iter().enumerate() {
             if let NodeLocation::Cached(slot) = loc
                 && let Some(lz) = self.cache.slot_log_z(slot)
@@ -1766,7 +2138,7 @@ impl NeuralLmSession {
         }
 
         // 存储 (trie_node_u, target_tok) -> logit（针对刚算完输出投影的节点直接复用；缓存命中节点用 O(d) 点积）
-        let mut computed_logits: Vec<Vec<(u16, f32)>> = vec![Vec::new(); trie_nodes];
+        let mut computed_logits: Vec<Vec<(u16, Act)>> = vec![Vec::new(); trie_nodes];
         if !need_log_z_dag.is_empty() {
             self.compute_tiled_log_z(
                 lm,
@@ -1781,26 +2153,84 @@ impl NeuralLmSession {
 
         // 对缓存已命中 log_Z 的节点：仅对实际分叉目标字做 O(d) 点积补算（手册 §8.3 #4）
         let backing: &[u8] = &inn.backing;
-        for u in 0..trie_nodes {
-            if !computed_logits[u].is_empty() || trie_targets[u].is_empty() {
-                continue;
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        {
+            let emb_view = inn.emb_w.as_view(backing);
+            let kernel = self.backend.to_rescore_kernel();
+            let ng = d / rescore::GROUP_SIZE;
+            self.scratch.q_act.resize(d, 0);
+            self.scratch.act_max.resize(ng, 0);
+            for u in 0..trie_nodes {
+                if !computed_logits[u].is_empty() || trie_targets[u].is_empty() {
+                    continue;
+                }
+                let dag_idx = root_dag_idx + u;
+                let h_vec = match locations[dag_idx] {
+                    NodeLocation::Cached(slot) => self.cache.slot_h_norm(slot),
+                    NodeLocation::Miss(m_idx) => &self.scratch.h_norm[m_idx * d..(m_idx + 1) * d],
+                };
+                rescore::quantize_act_g32_q16(
+                    h_vec,
+                    &mut self.scratch.q_act[..d],
+                    &mut self.scratch.act_max[..ng],
+                );
+                let list = &mut computed_logits[u];
+                list.reserve(trie_targets[u].len());
+                for &tok in &trie_targets[u] {
+                    let row = tok as usize;
+                    let logit = emb_view.matvec_row(
+                        row,
+                        &self.scratch.q_act[..d],
+                        &self.scratch.act_max[..ng],
+                        inn.out_bias[row],
+                        kernel,
+                    );
+                    list.push((tok, logit));
+                }
             }
-            let dag_idx = root_dag_idx + u;
-            let h_vec = match locations[dag_idx] {
-                NodeLocation::Cached(slot) => self.cache.slot_h_norm(slot),
-                NodeLocation::Miss(m_idx) => &self.scratch.h_norm[m_idx * d..(m_idx + 1) * d],
-            };
-            let list = &mut computed_logits[u];
-            list.reserve(trie_targets[u].len());
-            for &tok in &trie_targets[u] {
-                let row = tok as usize;
-                let dot = dot_weight_row(backing, &inn.emb_w, row, h_vec, self.backend);
-                list.push((tok, dot + inn.out_bias[row]));
+        }
+        #[cfg(feature = "legacy_float_neural_lm")]
+        {
+            for u in 0..trie_nodes {
+                if !computed_logits[u].is_empty() || trie_targets[u].is_empty() {
+                    continue;
+                }
+                let dag_idx = root_dag_idx + u;
+                let h_vec = match locations[dag_idx] {
+                    NodeLocation::Cached(slot) => self.cache.slot_h_norm(slot),
+                    NodeLocation::Miss(m_idx) => &self.scratch.h_norm[m_idx * d..(m_idx + 1) * d],
+                };
+                let list = &mut computed_logits[u];
+                list.reserve(trie_targets[u].len());
+                for &tok in &trie_targets[u] {
+                    let row = tok as usize;
+                    let dot = dot_weight_row(backing, &inn.emb_w, row, h_vec, self.backend);
+                    list.push((tok, dot + inn.out_bias[row]));
+                }
             }
         }
 
         // 6. 汇总每条候选句的对数似然总分
         let mut scores = Vec::with_capacity(cand_steps.len());
+        let mut scores_fixed = Vec::with_capacity(cand_steps.len());
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        for steps in &cand_steps {
+            let mut sum_q16: i64 = 0;
+            for &(u, tok) in steps {
+                let dag_idx = root_dag_idx + u;
+                let logit = computed_logits[u]
+                    .iter()
+                    .find(|&&(t, _)| t == tok)
+                    .map(|&(_, v)| v)
+                    .unwrap_or(0);
+                let step_lp = logit.saturating_sub(node_log_z[dag_idx]);
+                sum_q16 = sum_q16.saturating_add(step_lp as i64);
+            }
+            let lp = rescore::q16_sum_to_log_prob(sum_q16);
+            scores_fixed.push(lp);
+            scores.push((lp as f32) * (1.0 / 1024.0));
+        }
+        #[cfg(feature = "legacy_float_neural_lm")]
         for steps in &cand_steps {
             let mut sum = 0.0f32;
             for &(u, tok) in steps {
@@ -1813,6 +2243,7 @@ impl NeuralLmSession {
                 sum += logit - node_log_z[dag_idx];
             }
             scores.push(sum);
+            scores_fixed.push((sum * 1024.0).round() as i32);
         }
 
         // 7. 全部读取完成后，统一刷新 LRU 命中热度并写入新算节点
@@ -1828,7 +2259,7 @@ impl NeuralLmSession {
             }
             // 插入新算节点（保留所有层的 KV 与 h_norm，必要时附带 log_Z）
             let kv_layer_stride = miss_cnt * 2 * d;
-            let mut kv_refs: Vec<(&[f32], &[f32])> = Vec::with_capacity(l_cnt);
+            let mut kv_refs: Vec<(&[Act], &[Act])> = Vec::with_capacity(l_cnt);
             for (m_idx, &dag_idx) in miss_nodes.iter().enumerate() {
                 kv_refs.clear();
                 for l in 0..l_cnt {
@@ -1852,6 +2283,7 @@ impl NeuralLmSession {
 
         Some(TrieScoreReport {
             scores,
+            scores_fixed,
             trie_nodes,
             cache_hits,
             cache_misses,
@@ -1859,7 +2291,432 @@ impl NeuralLmSession {
         })
     }
 
-    /// `eval_sequence` 专用的无缓存全量前向，返回 `(h_norm, log_z, target_logits)`。
+    /// `eval_sequence` 专用的无缓存全量前向，返回 `(h_norm, log_z, target_logits)`（全定点版，与 `compute_tiled_log_z` 逐位一致）。
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    fn run_dag_uncached<F>(
+        &mut self,
+        lm: &NeuralLm,
+        nodes: &[DagNode],
+        target_for_pos: F,
+    ) -> (Vec<Act>, Vec<Act>, Vec<Act>)
+    where
+        F: Fn(usize) -> Option<u16>,
+    {
+        let n = nodes.len();
+        let locations: Vec<NodeLocation> = (0..n).map(NodeLocation::Miss).collect();
+        let miss_nodes: Vec<usize> = (0..n).collect();
+        self.run_backbone_batch(lm, nodes, &locations, &miss_nodes);
+
+        let inn = &lm.inner;
+        let d = inn.meta.d_model;
+        let v = inn.meta.vocab_size;
+        let ng = d / rescore::GROUP_SIZE;
+        let backing: &[u8] = &inn.backing;
+        let emb_view = inn.emb_w.as_view(backing);
+        let kernel = self.backend.to_rescore_kernel();
+
+        let mut need_indices: Vec<usize> = Vec::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if node.needs_output {
+                need_indices.push(i);
+            }
+        }
+
+        let mut log_z_all = vec![0i32; n];
+        let mut target_logits = vec![0i32; n];
+        let m_need = need_indices.len();
+        if m_need == 0 {
+            return (
+                self.scratch.h_norm[..n * d].to_vec(),
+                log_z_all,
+                target_logits,
+            );
+        }
+
+        // 预先对所有输出节点做一次动态分组 32 维激活量化，避免在 V_BLK 循环内重复量化
+        self.scratch.q_act.resize(m_need * d, 0);
+        self.scratch.act_max.resize(m_need * ng, 0);
+        for (idx, &dag_idx) in need_indices.iter().enumerate() {
+            rescore::quantize_act_g32_q16(
+                &self.scratch.h_norm[dag_idx * d..(dag_idx + 1) * d],
+                &mut self.scratch.q_act[idx * d..(idx + 1) * d],
+                &mut self.scratch.act_max[idx * ng..(idx + 1) * ng],
+            );
+        }
+
+        const V_BLK: usize = rescore::LOGZ_TILE_V_BLK;
+        const M_TILE: usize = 8;
+        self.scratch.logits_tile.resize(M_TILE * V_BLK, 0);
+        let mut acc_max = vec![i32::MIN; m_need];
+        let mut acc_sum = vec![0u64; m_need];
+
+        let mut row_start = 0usize;
+        while row_start < v {
+            let blk_len = (v - row_start).min(V_BLK);
+            let row_end = row_start + blk_len;
+            let emb_slice = emb_view.row_slice(row_start, blk_len);
+            let bias_slice = &inn.out_bias[row_start..row_end];
+
+            let mut m = 0usize;
+            while m < m_need {
+                let chunk = (m_need - m).min(M_TILE);
+                rescore::linear_w8a8_g32_batch(
+                    emb_slice.q_w,
+                    emb_slice.w_qms,
+                    blk_len,
+                    d,
+                    Some(bias_slice),
+                    &self.scratch.q_act[m * d..(m + chunk) * d],
+                    &self.scratch.act_max[m * ng..(m + chunk) * ng],
+                    &mut self.scratch.logits_tile[..chunk * blk_len],
+                    chunk,
+                    kernel,
+                );
+                for c in 0..chunk {
+                    let idx = m + c;
+                    let dag_idx = need_indices[idx];
+                    let row = &self.scratch.logits_tile[c * blk_len..(c + 1) * blk_len];
+                    let (bm, bs) = rescore::logsumexp_block_q16(row);
+                    let (nm, ns) = rescore::logsumexp_merge_q16(acc_max[idx], acc_sum[idx], bm, bs);
+                    acc_max[idx] = nm;
+                    acc_sum[idx] = ns;
+                    if let Some(tok) = target_for_pos(dag_idx) {
+                        let ti = tok as usize;
+                        if ti >= row_start && ti < row_end {
+                            target_logits[dag_idx] = row[ti - row_start];
+                        }
+                    }
+                }
+                m += chunk;
+            }
+            row_start = row_end;
+        }
+
+        for (idx, &dag_idx) in need_indices.iter().enumerate() {
+            log_z_all[dag_idx] = rescore::logsumexp_finalize_q16(acc_max[idx], acc_sum[idx]);
+        }
+
+        (
+            self.scratch.h_norm[..n * d].to_vec(),
+            log_z_all,
+            target_logits,
+        )
+    }
+
+    /// 对 `miss_nodes` 批量执行 Embedding + `L` 层 Pre-LN 因果 Transformer + `ln_f`（全链路零浮点定点路径）。
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    fn run_backbone_batch(
+        &mut self,
+        lm: &NeuralLm,
+        nodes: &[DagNode],
+        locations: &[NodeLocation],
+        miss_nodes: &[usize],
+    ) {
+        let inn = &lm.inner;
+        let backing: &[u8] = &inn.backing;
+        let d = inn.meta.d_model;
+        let l_cnt = inn.meta.n_layers;
+        let n_heads = inn.meta.n_heads;
+        let head_dim = inn.meta.head_dim;
+        let eps_q32 = inn.meta.ln_eps_q32;
+        let use_tanh_gelu = inn.meta.use_tanh_gelu();
+        let bsz = miss_nodes.len();
+        let kernel = self.backend.to_rescore_kernel();
+        let emb_view = inn.emb_w.as_view(backing);
+        let emb_ng = d / rescore::GROUP_SIZE;
+
+        // 调整复用工作区尺寸（稳态下容量满足时零分配）
+        self.scratch.x.resize(bsz * d, 0);
+        self.scratch.norm.resize(bsz * d, 0);
+        self.scratch.qkv.resize(bsz * 3 * d, 0);
+        self.scratch.attn_out.resize(bsz * d, 0);
+        self.scratch.proj_out.resize(bsz * d, 0);
+        self.scratch.mlp_mid.resize(bsz * 4 * d, 0);
+        self.scratch.mlp_out.resize(bsz * d, 0);
+        self.scratch.h_norm.resize(bsz * d, 0);
+        let kv_layer_stride = bsz * 2 * d;
+        self.scratch.miss_kv.resize(l_cnt * kv_layer_stride, 0);
+        if self.scratch.attn_scores.len() < inn.meta.max_seq_len {
+            self.scratch.attn_scores.resize(inn.meta.max_seq_len, 0);
+        }
+        if self.scratch.attn_w_q30.len() < inn.meta.max_seq_len {
+            self.scratch.attn_w_q30.resize(inn.meta.max_seq_len, 0);
+        }
+        if self.scratch.attn_acc_q46.len() < head_dim {
+            self.scratch.attn_acc_q46.resize(head_dim, 0);
+        }
+
+        // Step 0: emb[tok] + pos_emb[pos]（纯整数 Q16.16）
+        for (m_idx, &dag_idx) in miss_nodes.iter().enumerate() {
+            let node = &nodes[dag_idx];
+            let row = node.tok as usize;
+            rescore::emb_lookup_add_pos_q16(
+                &emb_view.q_w[row * d..(row + 1) * d],
+                &emb_view.w_qms[row * emb_ng..(row + 1) * emb_ng],
+                &inn.pos_emb[node.pos * d..(node.pos + 1) * d],
+                &mut self.scratch.x[m_idx * d..(m_idx + 1) * d],
+            );
+        }
+
+        let scale_qm = rescore::attn_scale_qm(head_dim);
+
+        // Step 1: 逐层 Pre-LN Transformer Block（全部算子委托 rescore）
+        for (l, blk) in inn.blocks.iter().enumerate() {
+            // 1a. LayerNorm1
+            rescore::layernorm_q16(
+                &self.scratch.x[..bsz * d],
+                &mut self.scratch.norm[..bsz * d],
+                &blk.ln1_w,
+                &blk.ln1_b,
+                bsz,
+                d,
+                eps_q32,
+            );
+
+            // 1b. 批量 QKV 投影 [bsz, d] -> [bsz, 3*d]
+            blk.qkv_w.as_view(backing).linear_batch_q16(
+                Some(&blk.qkv_b),
+                &self.scratch.norm[..bsz * d],
+                &mut self.scratch.qkv[..bsz * 3 * d],
+                bsz,
+                &mut self.scratch.q_act,
+                &mut self.scratch.act_max,
+                kernel,
+            );
+
+            // 1c. 写入本层 miss_kv[l]（供本节点及其未命中后代注意力读取）
+            let l_base = l * kv_layer_stride;
+            for m_idx in 0..bsz {
+                let qkv_base = m_idx * 3 * d;
+                let dst_k = l_base + m_idx * 2 * d;
+                let dst_v = dst_k + d;
+                self.scratch.miss_kv[dst_k..dst_k + d]
+                    .copy_from_slice(&self.scratch.qkv[qkv_base + d..qkv_base + 2 * d]);
+                self.scratch.miss_kv[dst_v..dst_v + d]
+                    .copy_from_slice(&self.scratch.qkv[qkv_base + 2 * d..qkv_base + 3 * d]);
+            }
+
+            // 1d. 沿父指针链执行全整数因果多头自注意力
+            for (m_idx, &dag_idx) in miss_nodes.iter().enumerate() {
+                self.scratch.ancestors.clear();
+                let mut cur = Some(dag_idx);
+                while let Some(a) = cur {
+                    self.scratch.ancestors.push(a);
+                    cur = nodes[a].parent;
+                }
+                self.scratch.ancestors.reverse();
+                let t_len = self.scratch.ancestors.len();
+
+                let q_all = &self.scratch.qkv[m_idx * 3 * d..m_idx * 3 * d + d];
+                let out_all = &mut self.scratch.attn_out[m_idx * d..(m_idx + 1) * d];
+
+                for h in 0..n_heads {
+                    let h_off = h * head_dim;
+                    let q_h = &q_all[h_off..h_off + head_dim];
+                    let scores = &mut self.scratch.attn_scores[..t_len];
+                    for (j, &anc_dag) in self.scratch.ancestors.iter().enumerate() {
+                        let k_full = match locations[anc_dag] {
+                            NodeLocation::Cached(slot) => self.cache.slot_k(slot, l),
+                            NodeLocation::Miss(am) => {
+                                let off = l_base + am * 2 * d;
+                                &self.scratch.miss_kv[off..off + d]
+                            }
+                        };
+                        scores[j] =
+                            rescore::attn_dot_q16(q_h, &k_full[h_off..h_off + head_dim], scale_qm);
+                    }
+
+                    let w_q30 = &mut self.scratch.attn_w_q30[..t_len];
+                    rescore::softmax_q16_to_q30(scores, w_q30);
+
+                    let acc_q46 = &mut self.scratch.attn_acc_q46[..head_dim];
+                    acc_q46.fill(0);
+                    for (j, &anc_dag) in self.scratch.ancestors.iter().enumerate() {
+                        let v_full = match locations[anc_dag] {
+                            NodeLocation::Cached(slot) => self.cache.slot_v(slot, l),
+                            NodeLocation::Miss(am) => {
+                                let off = l_base + am * 2 * d + d;
+                                &self.scratch.miss_kv[off..off + d]
+                            }
+                        };
+                        rescore::attn_acc_weighted_v_q46(
+                            acc_q46,
+                            w_q30[j],
+                            &v_full[h_off..h_off + head_dim],
+                        );
+                    }
+                    rescore::attn_finalize_q46_to_q16(
+                        acc_q46,
+                        &mut out_all[h_off..h_off + head_dim],
+                    );
+                }
+            }
+
+            // 1e. 输出投影 + 饱和残差连接
+            blk.proj_w.as_view(backing).linear_batch_q16(
+                Some(&blk.proj_b),
+                &self.scratch.attn_out[..bsz * d],
+                &mut self.scratch.proj_out[..bsz * d],
+                bsz,
+                &mut self.scratch.q_act,
+                &mut self.scratch.act_max,
+                kernel,
+            );
+            rescore::add_inplace_q16(
+                &mut self.scratch.x[..bsz * d],
+                &self.scratch.proj_out[..bsz * d],
+            );
+
+            // 1f. LayerNorm2 + MLP (fc_in -> 定点 GELU -> fc_out) + 残差连接
+            rescore::layernorm_q16(
+                &self.scratch.x[..bsz * d],
+                &mut self.scratch.norm[..bsz * d],
+                &blk.ln2_w,
+                &blk.ln2_b,
+                bsz,
+                d,
+                eps_q32,
+            );
+            blk.fc_in_w.as_view(backing).linear_batch_q16(
+                Some(&blk.fc_in_b),
+                &self.scratch.norm[..bsz * d],
+                &mut self.scratch.mlp_mid[..bsz * 4 * d],
+                bsz,
+                &mut self.scratch.q_act,
+                &mut self.scratch.act_max,
+                kernel,
+            );
+            rescore::gelu_inplace_q16(&mut self.scratch.mlp_mid[..bsz * 4 * d], use_tanh_gelu);
+            blk.fc_out_w.as_view(backing).linear_batch_q16(
+                Some(&blk.fc_out_b),
+                &self.scratch.mlp_mid[..bsz * 4 * d],
+                &mut self.scratch.mlp_out[..bsz * d],
+                bsz,
+                &mut self.scratch.q_act,
+                &mut self.scratch.act_max,
+                kernel,
+            );
+            rescore::add_inplace_q16(
+                &mut self.scratch.x[..bsz * d],
+                &self.scratch.mlp_out[..bsz * d],
+            );
+        }
+
+        // Step 2: Final LayerNorm
+        rescore::layernorm_q16(
+            &self.scratch.x[..bsz * d],
+            &mut self.scratch.h_norm[..bsz * d],
+            &inn.ln_f_w,
+            &inn.ln_f_b,
+            bsz,
+            d,
+            eps_q32,
+        );
+    }
+
+    /// 词表分块流式定点 `log_Z`（`V_BLK=256`、`M_TILE=8`，预量化 `h_norm` 一次复用全词表，零浮点）。
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    #[allow(clippy::too_many_arguments)]
+    fn compute_tiled_log_z(
+        &mut self,
+        lm: &NeuralLm,
+        locations: &[NodeLocation],
+        need_dag: &[usize],
+        root_dag_idx: usize,
+        trie_targets: &[Vec<u16>],
+        node_log_z: &mut [Act],
+        computed_logits: &mut [Vec<(u16, Act)>],
+    ) {
+        let inn = &lm.inner;
+        let backing: &[u8] = &inn.backing;
+        let emb_view = inn.emb_w.as_view(backing);
+        let d = inn.meta.d_model;
+        let v = inn.meta.vocab_size;
+        let ng = d / rescore::GROUP_SIZE;
+        let m_need = need_dag.len();
+        let kernel = self.backend.to_rescore_kernel();
+        const V_BLK: usize = rescore::LOGZ_TILE_V_BLK;
+        const M_TILE: usize = 8;
+
+        // 连续收集并一次性量化全部待投影节点的 h_norm，避免在 V_BLK 循环内重复量化 29 遍
+        self.scratch.q_act.resize(m_need * d, 0);
+        self.scratch.act_max.resize(m_need * ng, 0);
+        for (idx, &dag_idx) in need_dag.iter().enumerate() {
+            let src = match locations[dag_idx] {
+                NodeLocation::Cached(slot) => self.cache.slot_h_norm(slot),
+                NodeLocation::Miss(m_idx) => &self.scratch.h_norm[m_idx * d..(m_idx + 1) * d],
+            };
+            rescore::quantize_act_g32_q16(
+                src,
+                &mut self.scratch.q_act[idx * d..(idx + 1) * d],
+                &mut self.scratch.act_max[idx * ng..(idx + 1) * ng],
+            );
+            if dag_idx >= root_dag_idx {
+                let u = dag_idx - root_dag_idx;
+                computed_logits[u].clear();
+                computed_logits[u].reserve(trie_targets[u].len());
+            }
+        }
+
+        // L1d 驻留分块 logits 缓冲（仅 8 * 256 * 4 = 8 KB）
+        self.scratch.logits_tile.resize(M_TILE * V_BLK, 0);
+        let mut acc_max = vec![i32::MIN; m_need];
+        let mut acc_sum = vec![0u64; m_need];
+
+        let mut row_start = 0usize;
+        while row_start < v {
+            let blk_len = (v - row_start).min(V_BLK);
+            let row_end = row_start + blk_len;
+            let emb_slice = emb_view.row_slice(row_start, blk_len);
+            let bias_slice = &inn.out_bias[row_start..row_end];
+
+            let mut m = 0usize;
+            while m < m_need {
+                let chunk = (m_need - m).min(M_TILE);
+                rescore::linear_w8a8_g32_batch(
+                    emb_slice.q_w,
+                    emb_slice.w_qms,
+                    blk_len,
+                    d,
+                    Some(bias_slice),
+                    &self.scratch.q_act[m * d..(m + chunk) * d],
+                    &self.scratch.act_max[m * ng..(m + chunk) * ng],
+                    &mut self.scratch.logits_tile[..chunk * blk_len],
+                    chunk,
+                    kernel,
+                );
+
+                for c in 0..chunk {
+                    let idx = m + c;
+                    let row = &self.scratch.logits_tile[c * blk_len..(c + 1) * blk_len];
+                    let (bm, bs) = rescore::logsumexp_block_q16(row);
+                    let (nm, ns) = rescore::logsumexp_merge_q16(acc_max[idx], acc_sum[idx], bm, bs);
+                    acc_max[idx] = nm;
+                    acc_sum[idx] = ns;
+
+                    let dag_idx = need_dag[idx];
+                    if dag_idx >= root_dag_idx {
+                        let u = dag_idx - root_dag_idx;
+                        for &tok in &trie_targets[u] {
+                            let ti = tok as usize;
+                            if ti >= row_start && ti < row_end {
+                                computed_logits[u].push((tok, row[ti - row_start]));
+                            }
+                        }
+                    }
+                }
+                m += chunk;
+            }
+            row_start = row_end;
+        }
+
+        for (idx, &dag_idx) in need_dag.iter().enumerate() {
+            node_log_z[dag_idx] = rescore::logsumexp_finalize_q16(acc_max[idx], acc_sum[idx]);
+        }
+    }
+
+    /// `eval_sequence` 专用的无缓存全量前向，返回 `(h_norm, log_z, target_logits)`（legacy 浮点回滚路径）。
+    #[cfg(feature = "legacy_float_neural_lm")]
     fn run_dag_uncached<F>(
         &mut self,
         lm: &NeuralLm,
@@ -1927,7 +2784,8 @@ impl NeuralLmSession {
         )
     }
 
-    /// 对 `miss_nodes` 批量执行 Embedding + `L` 层 Pre-LN 因果 Transformer + `ln_f`。
+    /// 对 `miss_nodes` 批量执行 Embedding + `L` 层 Pre-LN 因果 Transformer + `ln_f`（legacy 浮点回滚路径）。
+    #[cfg(feature = "legacy_float_neural_lm")]
     fn run_backbone_batch(
         &mut self,
         lm: &NeuralLm,
@@ -2139,8 +2997,8 @@ impl NeuralLmSession {
         );
     }
 
-    /// 词表分块流式 `log_Z`（外层按 `V_BLK=256` 切块，让 3.79 MB `emb.weight` 仅从 L3/RAM 流式读 1 遍；
-    /// 内层 `6×256` 仅占 6 KB 驻留 L1d 缓存，并用 f64 在线精确归并 `logsumexp`）。
+    /// 词表分块流式 `log_Z`（legacy 浮点回滚路径）。
+    #[cfg(feature = "legacy_float_neural_lm")]
     #[allow(clippy::too_many_arguments)]
     fn compute_tiled_log_z(
         &mut self,
@@ -2237,10 +3095,11 @@ impl NeuralLmSession {
 }
 
 // ============================================================================
-// 通用数学算子分发与纯标量实现
+// 旧版浮点数学算子与 SIMD 微核（仅 `legacy_float_neural_lm` feature 启用，默认编译期剔除）
 // ============================================================================
 
 /// 精确 IEEE-754 half (`u16`) → single (`f32`) 标量转换（与硬件 F16C 逐位等价）。
+#[cfg(feature = "legacy_float_neural_lm")]
 #[inline]
 pub fn f16_to_f32_scalar(bits: u16) -> f32 {
     let sign = ((bits & 0x8000) as u32) << 16;
@@ -2274,6 +3133,7 @@ pub fn f16_to_f32_scalar(bits: u16) -> f32 {
 }
 
 /// 高精度 `erf(x)`（Abramowitz & Stegun 7.1.26，全局绝对误差 <= 1.5e-7）。
+#[cfg(feature = "legacy_float_neural_lm")]
 #[inline]
 fn erf_f32_scalar(x: f32) -> f32 {
     let sign = if x < 0.0 { -1.0f64 } else { 1.0f64 };
@@ -2286,6 +3146,7 @@ fn erf_f32_scalar(x: f32) -> f32 {
     (sign * y) as f32
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 #[inline]
 fn add_inplace(dst: &mut [f32], src: &[f32]) {
     for (a, &b) in dst.iter_mut().zip(src.iter()) {
@@ -2293,6 +3154,7 @@ fn add_inplace(dst: &mut [f32], src: &[f32]) {
     }
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 fn layernorm_batch(
     inp: &[f32],
     out: &mut [f32],
@@ -2325,6 +3187,7 @@ fn layernorm_batch(
     }
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 fn gelu_inplace(x: &mut [f32], use_tanh: bool, backend: SimdBackend) {
     if !use_tanh {
         #[cfg(target_arch = "x86_64")]
@@ -2351,11 +3214,13 @@ fn gelu_inplace(x: &mut [f32], use_tanh: bool, backend: SimdBackend) {
     }
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 fn logsumexp(logits: &[f32], backend: SimdBackend) -> f32 {
     let (max_v, sum) = logsumexp_pair(logits, backend);
     max_v + (sum.ln() as f32)
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 #[inline]
 fn logsumexp_pair(logits: &[f32], backend: SimdBackend) -> (f32, f64) {
     #[cfg(target_arch = "x86_64")]
@@ -2367,12 +3232,14 @@ fn logsumexp_pair(logits: &[f32], backend: SimdBackend) -> (f32, f64) {
     logsumexp_pair_scalar(logits)
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 #[allow(dead_code)]
 fn logsumexp_scalar(logits: &[f32]) -> f32 {
     let (max_v, sum) = logsumexp_pair_scalar(logits);
     max_v + (sum.ln() as f32)
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 #[inline]
 fn logsumexp_pair_scalar(logits: &[f32]) -> (f32, f64) {
     let mut max_v = f32::NEG_INFINITY;
@@ -2388,6 +3255,7 @@ fn logsumexp_pair_scalar(logits: &[f32]) -> (f32, f64) {
     (max_v, sum)
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 #[inline]
 fn dot_f32(a: &[f32], b: &[f32], backend: SimdBackend) -> f32 {
     #[cfg(target_arch = "x86_64")]
@@ -2403,6 +3271,7 @@ fn dot_f32(a: &[f32], b: &[f32], backend: SimdBackend) -> f32 {
     s
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 #[inline]
 fn axpy_f32(dst: &mut [f32], alpha: f32, src: &[f32], backend: SimdBackend) {
     #[cfg(target_arch = "x86_64")]
@@ -2419,6 +3288,7 @@ fn axpy_f32(dst: &mut [f32], alpha: f32, src: &[f32], backend: SimdBackend) {
     }
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 fn emb_lookup_add_pos(
     backing: &[u8],
     emb: &WeightMatrix2D,
@@ -2478,6 +3348,7 @@ fn emb_lookup_add_pos(
     }
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 fn dot_weight_row(
     backing: &[u8],
     mat: &WeightMatrix2D,
@@ -2564,6 +3435,7 @@ fn dot_weight_row(
 }
 
 /// 批量线性层 `Y[bsz, N] = X[bsz, K] @ W[N, K]^T + bias[N]`。
+#[cfg(feature = "legacy_float_neural_lm")]
 fn linear_batch(
     backing: &[u8],
     mat: &WeightMatrix2D,
@@ -2599,6 +3471,7 @@ fn linear_batch(
     linear_batch_scalar(backing, mat, bias, x, y, bsz);
 }
 
+#[cfg(feature = "legacy_float_neural_lm")]
 fn linear_batch_scalar(
     backing: &[u8],
     mat: &WeightMatrix2D,
@@ -2683,14 +3556,18 @@ fn linear_batch_scalar(
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(
+    feature = "legacy_float_neural_lm",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
 mod aarch64;
 
 // ============================================================================
-// x86_64 AVX2 + FMA + F16C 高性能寄存器分块微核
+// x86_64 AVX2 + FMA + F16C 高性能寄存器分块微核（legacy 浮点回滚路径）
 // ============================================================================
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "legacy_float_neural_lm", target_arch = "x86_64"))]
 mod avx2 {
     use std::arch::x86_64::*;
 
@@ -4280,11 +5157,21 @@ mod avx2 {
 // 零依赖纯 Rust SHA-256（FIPS 180-4，用于 vocab_sha256 启动期校验）
 // ============================================================================
 
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
     total_bits: u64,
+}
+
+/// 计算任意字节切片的 SHA-256 前 128 位（供 `Provenance.models` 零依赖复用）。
+pub(crate) fn sha256_trunc128(data: &[u8]) -> [u8; 16] {
+    let mut h = Sha256::new();
+    h.update(data);
+    let full = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
 }
 
 impl Sha256 {
@@ -4306,7 +5193,7 @@ impl Sha256 {
         0xc67178f2,
     ];
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Self::H0,
             buf: [0u8; 64],
@@ -4315,7 +5202,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -4340,7 +5227,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_bits;
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -4464,6 +5351,7 @@ mod tests {
         target_ids: Vec<u16>,
         offset: isize,
         step_logprobs: Vec<f32>,
+        #[allow(dead_code)]
         step_log_z: Vec<f32>,
         total_logprob: f32,
     }
@@ -4474,7 +5362,33 @@ mod tests {
         context: String,
         candidates: Vec<String>,
         trie_nodes: usize,
+        #[allow(dead_code)]
         scores: Vec<f32>,
+    }
+
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    #[derive(Deserialize)]
+    struct FixedGoldenBundle {
+        spec_version: u32,
+        quant_scheme: u32,
+        vocab_size: usize,
+        vocab_sha256: String,
+        w8a8_model: String,
+        sequences: Vec<FixedGoldenSequence>,
+    }
+
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    #[derive(Deserialize)]
+    struct FixedGoldenSequence {
+        id: String,
+        context: String,
+        text: String,
+        input_ids: Vec<u16>,
+        target_ids: Vec<u16>,
+        offset: isize,
+        step_log_z_q16: Vec<i32>,
+        step_logprob_q16: Vec<i32>,
+        total_logprob: i32,
     }
 
     fn fixtures_dir() -> PathBuf {
@@ -4484,6 +5398,7 @@ mod tests {
             .join("neural_lm")
     }
 
+    #[cfg(feature = "legacy_float_neural_lm")]
     fn verify_model_against_golden(model_path: &Path, golden: &GoldenPayload, label: &str) {
         let lm = NeuralLm::open(model_path).expect("打开黄金 TSNL0001 失败");
         assert_eq!(lm.vocab_size(), golden.vocab_size);
@@ -4679,6 +5594,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "legacy_float_neural_lm")]
     #[test]
     fn test_golden_ci_fp32_and_hybrid_dual_backend() {
         let dir = fixtures_dir();
@@ -4699,10 +5615,187 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    #[test]
+    fn test_golden_ci_w8a8_bit_exact_dual_backend() {
+        let dir = fixtures_dir();
+        let fixed_json = std::fs::read_to_string(dir.join("rescore_fixed_golden.json"))
+            .expect("读取 rescore_fixed_golden.json 失败");
+        let fixed_bundle: FixedGoldenBundle =
+            serde_json::from_str(&fixed_json).expect("解析 rescore_fixed_golden.json 失败");
+        assert_eq!(fixed_bundle.spec_version, rescore::FIXED_POINT_SPEC_VERSION);
+        assert_eq!(fixed_bundle.quant_scheme, QUANT_W8A8_G32_FIXED);
+
+        let lm = NeuralLm::open(&dir.join(&fixed_bundle.w8a8_model))
+            .expect("打开 tiny_tf_w8a8.tsnl 失败");
+        assert_eq!(lm.meta().quant_scheme, QUANT_W8A8_G32_FIXED);
+        assert_eq!(lm.vocab_size(), fixed_bundle.vocab_size);
+        assert_eq!(lm.meta().vocab_sha256_hex(), fixed_bundle.vocab_sha256);
+
+        let mut sess_scalar = lm.new_session_with_config(64, SimdBackend::Scalar);
+        let backend = lm.backend();
+        let has_simd = backend != SimdBackend::Scalar;
+        let mut sess_simd = lm.new_session_with_config(64, backend);
+
+        if !SimdBackend::is_avx2_fma_f16c_available() {
+            let fallback = lm.new_session_with_config(64, SimdBackend::Avx2FmaF16c);
+            assert_eq!(
+                fallback.backend(),
+                SimdBackend::Scalar,
+                "w8a8: requesting AVX2 without support must resolve to Scalar"
+            );
+        }
+
+        // 1. 20 组单序列与 rescore_fixed_golden.json 逐位相等（0 LSB 偏差）
+        for seq in &fixed_bundle.sequences {
+            let ev_s = sess_scalar.eval_sequence(&lm, &seq.context, &seq.text);
+            assert_eq!(ev_s.input_ids, seq.input_ids, "w8a8/{}: input_ids", seq.id);
+            assert_eq!(
+                ev_s.target_ids, seq.target_ids,
+                "w8a8/{}: target_ids",
+                seq.id
+            );
+            assert_eq!(ev_s.offset, seq.offset, "w8a8/{}: offset", seq.id);
+            assert_eq!(
+                ev_s.step_log_z_q16, seq.step_log_z_q16,
+                "w8a8/{}: scalar step_log_z_q16 与黄金不逐位一致",
+                seq.id
+            );
+            assert_eq!(
+                ev_s.step_logprobs_q16, seq.step_logprob_q16,
+                "w8a8/{}: scalar step_logprobs_q16 与黄金不逐位一致",
+                seq.id
+            );
+            assert_eq!(
+                ev_s.total_logprob_fixed, seq.total_logprob,
+                "w8a8/{}: scalar total_logprob_fixed 与黄金不逐位一致",
+                seq.id
+            );
+
+            if has_simd {
+                let ev_a = sess_simd.eval_sequence(&lm, &seq.context, &seq.text);
+                assert_eq!(
+                    ev_a.step_log_z_q16, ev_s.step_log_z_q16,
+                    "w8a8/{}: {backend:?} vs scalar step_log_z_q16",
+                    seq.id
+                );
+                assert_eq!(
+                    ev_a.step_logprobs_q16, ev_s.step_logprobs_q16,
+                    "w8a8/{}: {backend:?} vs scalar step_logprobs_q16",
+                    seq.id
+                );
+                assert_eq!(
+                    ev_a.total_logprob_fixed, ev_s.total_logprob_fixed,
+                    "w8a8/{}: {backend:?} vs scalar total_logprob_fixed",
+                    seq.id
+                );
+            }
+        }
+
+        // 2. Trie 批量冷热缓存 & 跨后端逐位相等（0 LSB 偏差）
+        let py_json = std::fs::read_to_string(dir.join("neural_lm_golden.json"))
+            .expect("读取 neural_lm_golden.json 失败");
+        let py_bundle: GoldenBundle =
+            serde_json::from_str(&py_json).expect("解析 neural_lm_golden.json 失败");
+        for batch in &py_bundle.hybrid_golden.trie_batches {
+            let cand_refs: Vec<&str> = batch.candidates.iter().map(|s| s.as_str()).collect();
+            let rep_s1 = sess_scalar.score_candidates(&lm, &batch.context, &cand_refs);
+            let rep_s2 = sess_scalar.score_candidates(&lm, &batch.context, &cand_refs);
+            assert_eq!(rep_s1.trie_nodes, batch.trie_nodes);
+            assert_eq!(rep_s2.cache_hits, batch.trie_nodes);
+            assert_eq!(rep_s2.cache_misses, 0);
+            assert_eq!(
+                rep_s1.scores_fixed, rep_s2.scores_fixed,
+                "w8a8/{}: 冷热缓存 scores_fixed 必须逐位一致",
+                batch.batch_id
+            );
+            // 与 eval_sequence 单条直算逐位一致
+            for (i, &c) in cand_refs.iter().enumerate() {
+                let ev = sess_scalar.eval_sequence(&lm, &batch.context, c);
+                assert_eq!(
+                    rep_s1.scores_fixed[i], ev.total_logprob_fixed,
+                    "w8a8/{} cand {i}: Trie 与 eval_sequence 必须逐位一致",
+                    batch.batch_id
+                );
+            }
+            if has_simd {
+                let rep_a1 = sess_simd.score_candidates(&lm, &batch.context, &cand_refs);
+                let rep_a2 = sess_simd.score_candidates(&lm, &batch.context, &cand_refs);
+                assert_eq!(rep_a1.scores_fixed, rep_s1.scores_fixed);
+                assert_eq!(rep_a2.scores_fixed, rep_s1.scores_fixed);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "legacy_float_neural_lm"))]
+    #[test]
+    fn test_legacy_containers_fp32_and_hybrid_run_fixed_point_bit_exact() {
+        let dir = fixtures_dir();
+        let json_str = std::fs::read_to_string(dir.join("neural_lm_golden.json"))
+            .expect("读取 neural_lm_golden.json 失败");
+        let bundle: GoldenBundle =
+            serde_json::from_str(&json_str).expect("解析 neural_lm_golden.json 失败");
+
+        for (model_file, golden, label) in [
+            (&bundle.fp32_model, &bundle.fp32_golden, "legacy_fp32"),
+            (&bundle.hybrid_model, &bundle.hybrid_golden, "legacy_hybrid"),
+        ] {
+            let lm = NeuralLm::open(&dir.join(model_file)).expect("加载旧版 TSNL 容器失败");
+            assert_eq!(lm.vocab_size(), golden.vocab_size);
+            assert_eq!(lm.meta().vocab_sha256_hex(), golden.vocab_sha256);
+
+            let mut sess_scalar = lm.new_session_with_config(64, SimdBackend::Scalar);
+            let backend = lm.backend();
+            let has_simd = backend != SimdBackend::Scalar;
+            let mut sess_simd = lm.new_session_with_config(64, backend);
+
+            for seq in &golden.sequences {
+                let ev_s = sess_scalar.eval_sequence(&lm, &seq.context, &seq.text);
+                assert_eq!(ev_s.input_ids, seq.input_ids);
+                assert_eq!(ev_s.target_ids, seq.target_ids);
+                assert_eq!(ev_s.offset, seq.offset);
+                assert_eq!(ev_s.step_logprobs.len(), seq.step_logprobs.len());
+                // 定点量化有界精度校验（避免加载期转换损坏）
+                let avg_step_err = (ev_s.total_logprob - seq.total_logprob).abs()
+                    / (ev_s.step_logprobs.len().max(1) as f32);
+                assert!(
+                    avg_step_err < 0.15,
+                    "{label}/{}: 定点化后平均步误差过大: {avg_step_err}",
+                    seq.id
+                );
+                if has_simd {
+                    let ev_a = sess_simd.eval_sequence(&lm, &seq.context, &seq.text);
+                    assert_eq!(ev_a.step_log_z_q16, ev_s.step_log_z_q16);
+                    assert_eq!(ev_a.step_logprobs_q16, ev_s.step_logprobs_q16);
+                    assert_eq!(ev_a.total_logprob_fixed, ev_s.total_logprob_fixed);
+                }
+            }
+
+            for batch in &golden.trie_batches {
+                let cand_refs: Vec<&str> = batch.candidates.iter().map(|s| s.as_str()).collect();
+                let r_s1 = sess_scalar.score_candidates(&lm, &batch.context, &cand_refs);
+                let r_s2 = sess_scalar.score_candidates(&lm, &batch.context, &cand_refs);
+                assert_eq!(r_s1.trie_nodes, batch.trie_nodes);
+                assert_eq!(r_s2.cache_hits, batch.trie_nodes);
+                assert_eq!(r_s1.scores_fixed, r_s2.scores_fixed);
+                if has_simd {
+                    let r_a1 = sess_simd.score_candidates(&lm, &batch.context, &cand_refs);
+                    let r_a2 = sess_simd.score_candidates(&lm, &batch.context, &cand_refs);
+                    assert_eq!(r_a1.scores_fixed, r_s1.scores_fixed);
+                    assert_eq!(r_a2.scores_fixed, r_s1.scores_fixed);
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_incremental_prefix_cache_and_circuit_breaker_and_eviction() {
         let dir = fixtures_dir();
-        let lm = NeuralLm::open(&dir.join("tiny_tf_hybrid.tsnl")).expect("加载 tiny_hybrid 失败");
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        let fixture = dir.join("tiny_tf_w8a8.tsnl");
+        #[cfg(feature = "legacy_float_neural_lm")]
+        let fixture = dir.join("tiny_tf_hybrid.tsnl");
+        let lm = NeuralLm::open(&fixture).expect("加载 CI fixture 失败");
 
         // 熔断测试：T01 有 25 个内部节点，上限设 10 应直接返回 None
         let mut sess = lm.new_session_with_config(64, lm.backend());
@@ -4720,6 +5813,8 @@ mod tests {
         let step1 = ["杯子里的茶", "被子里的茶"];
         let r1 = sess.score_candidates(&lm, "", &step1);
         let r1_ref = sess_nocache.score_candidates(&lm, "", &step1);
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        assert_eq!(r1.scores_fixed, r1_ref.scores_fixed);
         for (a, b) in r1.scores.iter().zip(&r1_ref.scores) {
             assert!((a - b).abs() < 1e-5, "step1 diff: {a} vs {b}");
         }
@@ -4728,6 +5823,8 @@ mod tests {
         let r2 = sess.score_candidates(&lm, "", &cands);
         let r2_ref = sess_nocache.score_candidates(&lm, "", &cands);
         assert!(r2.cache_hits > 0, "连续按键应命中前缀缓存");
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        assert_eq!(r2.scores_fixed, r2_ref.scores_fixed);
         for (a, b) in r2.scores.iter().zip(&r2_ref.scores) {
             assert!((a - b).abs() < 1e-5, "step2 diff: {a} vs {b}");
         }
@@ -4747,6 +5844,11 @@ mod tests {
             &["你先吃晚饭不用等我了", "你先吃晚饭不用登我了"],
         );
         assert_eq!(sess_tiny.cache_len(), 8);
+        #[cfg(not(feature = "legacy_float_neural_lm"))]
+        {
+            assert_eq!(rt1.scores_fixed, r2_ref.scores_fixed);
+            assert_eq!(rt2.scores_fixed, rt2_ref.scores_fixed);
+        }
         for (a, b) in rt1.scores.iter().zip(&r2_ref.scores) {
             assert!((a - b).abs() < 1e-5);
         }
@@ -4758,57 +5860,68 @@ mod tests {
     #[test]
     fn test_fail_closed_corruption_checks() {
         let dir = fixtures_dir();
-        let raw = std::fs::read(dir.join("tiny_tf_hybrid.tsnl")).expect("读取 fixture 失败");
+        for fname in ["tiny_tf_hybrid.tsnl", "tiny_tf_w8a8.tsnl"] {
+            let raw = std::fs::read(dir.join(fname)).expect("读取 fixture 失败");
 
-        // 1. 截断文件
-        assert!(NeuralLm::from_bytes(raw[..16].to_vec()).is_err());
+            // 1. 截断文件
+            assert!(NeuralLm::from_bytes(raw[..16].to_vec()).is_err());
 
-        // 2. 损坏魔数
-        let mut bad_magic = raw.clone();
-        bad_magic[0] = b'X';
-        assert!(NeuralLm::from_bytes(bad_magic).is_err());
+            // 2. 损坏魔数
+            let mut bad_magic = raw.clone();
+            bad_magic[0] = b'X';
+            assert!(NeuralLm::from_bytes(bad_magic).is_err());
 
-        // 3. 损坏版本
-        let mut bad_ver = raw.clone();
-        bad_ver[8] = 99;
-        assert!(NeuralLm::from_bytes(bad_ver).is_err());
+            // 3. 损坏版本
+            let mut bad_ver = raw.clone();
+            bad_ver[8] = 99;
+            assert!(NeuralLm::from_bytes(bad_ver).is_err());
 
-        // 4. 损坏 vocab_sha256（位于 Sec 40 偏移 +40）
-        let view = ContainerView::parse_with_header(
-            Backing::from_vec(raw.clone()),
-            NEURAL_CONTAINER_MAGIC,
-            NEURAL_CONTAINER_VERSION,
-        )
-        .expect("解析合法容器");
-        let (meta_off, _) = view.section_range(SEC_NL_META).expect("META 段");
-        let mut bad_sha = raw.clone();
-        bad_sha[meta_off + 40] ^= 0xFF;
-        let err = NeuralLm::from_bytes(bad_sha).unwrap_err();
-        assert!(err.contains("SHA256"), "预期 SHA256 错误，实得: {err}");
+            // 4. 损坏 vocab_sha256（位于 Sec 40 偏移 +40）
+            let view = ContainerView::parse_with_header(
+                Backing::from_vec(raw.clone()),
+                NEURAL_CONTAINER_MAGIC,
+                NEURAL_CONTAINER_VERSION,
+            )
+            .expect("解析合法容器");
+            let (meta_off, _) = view.section_range(SEC_NL_META).expect("META 段");
+            let mut bad_sha = raw.clone();
+            bad_sha[meta_off + 40] ^= 0xFF;
+            let err = NeuralLm::from_bytes(bad_sha).unwrap_err();
+            assert!(err.contains("SHA256"), "预期 SHA256 错误，实得: {err}");
 
-        // 5. 篡改 d_model 导致维度校验失败
-        let mut bad_dim = raw.clone();
-        bad_dim[meta_off + 4] ^= 0x10;
-        assert!(NeuralLm::from_bytes(bad_dim).is_err());
+            // 5. 篡改 d_model 导致维度校验失败
+            let mut bad_dim = raw.clone();
+            bad_dim[meta_off + 4] ^= 0x10;
+            assert!(NeuralLm::from_bytes(bad_dim).is_err());
+
+            // 6. 篡改 quant_scheme 为未知值（99）fail-closed 拒绝
+            let mut bad_q = raw.clone();
+            bad_q[meta_off + 24] = 99;
+            assert!(NeuralLm::from_bytes(bad_q).is_err());
+        }
     }
 
     #[test]
     fn test_truncation_fallback_matches_eval_sequence() {
         let dir = fixtures_dir();
-        let lm = NeuralLm::open(&dir.join("tiny_tf_hybrid.tsnl")).expect("加载 tiny_hybrid 失败");
-        let mut sess = lm.new_session();
-        // tiny 模型 max_seq_len = 32；构造 > 32 字符的上文触发左截断回退路径
-        let long_ctx = "今天天气真好明天上午去公司开会下午三点在大会议室讨论请你再仔细核对";
-        let cands = ["杯子里的茶水已经凉了", "被子里的茶水已经凉了"];
-        let rep = sess.score_candidates(&lm, long_ctx, &cands);
-        assert!(rep.truncated_fallback);
-        for (i, &c) in cands.iter().enumerate() {
-            let ev = sess.eval_sequence(&lm, long_ctx, c);
-            assert!((rep.scores[i] - ev.total_logprob).abs() < 1e-5);
+        for fname in ["tiny_tf_hybrid.tsnl", "tiny_tf_w8a8.tsnl"] {
+            let lm = NeuralLm::open(&dir.join(fname)).expect("加载 fixture 失败");
+            let mut sess = lm.new_session();
+            // tiny 模型 max_seq_len = 32；构造 > 32 字符的上文触发左截断回退路径
+            let long_ctx = "今天天气真好明天上午去公司开会下午三点在大会议室讨论请你再仔细核对";
+            let cands = ["杯子里的茶水已经凉了", "被子里的茶水已经凉了"];
+            let rep = sess.score_candidates(&lm, long_ctx, &cands);
+            assert!(rep.truncated_fallback);
+            for (i, &c) in cands.iter().enumerate() {
+                let ev = sess.eval_sequence(&lm, long_ctx, c);
+                #[cfg(not(feature = "legacy_float_neural_lm"))]
+                assert_eq!(rep.scores_fixed[i], ev.total_logprob_fixed);
+                assert!((rep.scores[i] - ev.total_logprob).abs() < 1e-5);
+            }
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "legacy_float_neural_lm"))]
     #[test]
     fn test_avx2_f16_and_exp_precision() {
         if !SimdBackend::is_avx2_fma_f16c_available() {

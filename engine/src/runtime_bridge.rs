@@ -252,3 +252,100 @@ pub unsafe extern "C" fn taishen_server_classify_sync(
         KeyVerdict::EatAndStep => 2,
     }
 }
+
+/// 将神经 LM 与 n-gram LM 的 128 位内容哈希域分离合并为 `protocol::Provenance.models`（S1-2）。
+///
+/// 任一模型权重字节发生 1 位变动，或任一模型启停状态改变，返回的 `Hash128` 必随之变化。
+pub fn combine_models_provenance(
+    neural_hash: Option<[u8; 16]>,
+    ngram_hash: Option<[u8; 16]>,
+) -> runtime::protocol::Hash128 {
+    let mut h = crate::neural_lm::Sha256::new();
+    h.update(b"taishen.provenance.models.v1");
+    match neural_hash {
+        Some(bytes) => {
+            h.update(&[1]);
+            h.update(&bytes);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    match ngram_hash {
+        Some(bytes) => {
+            h.update(&[1]);
+            h.update(&bytes);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+/// 返回当前进程内已加载模型（神经 LM + n-gram LM）的合并溯源哈希。
+pub fn current_models_provenance() -> runtime::protocol::Hash128 {
+    combine_models_provenance(
+        crate::neural_lm::global_model_hash128(),
+        crate::lm::global_model_hash128(),
+    )
+}
+
+/// 返回填充了真实 `models` 哈希的 `protocol::Provenance` 快照（供 N6 复现锚点使用）。
+pub fn current_provenance() -> runtime::protocol::Provenance {
+    runtime::protocol::Provenance {
+        models: current_models_provenance(),
+        ..runtime::protocol::Provenance::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn provenance_models_changes_on_neural_or_ngram_update() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("neural_lm");
+        let raw_w8a8 = std::fs::read(dir.join("tiny_tf_w8a8.tsnl")).expect("读取 w8a8 fixture");
+        let lm1 = crate::neural_lm::NeuralLm::from_bytes(raw_w8a8.clone()).expect("解析 w8a8");
+
+        // 篡改最后一个权重字节（非元数据、非 vocab），验证模型哈希与 Provenance.models 必变
+        let mut mutated = raw_w8a8;
+        let last = mutated.len() - 1;
+        mutated[last] ^= 0x01;
+        let lm2 = crate::neural_lm::NeuralLm::from_bytes(mutated).expect("解析修改后权重");
+
+        let nh1 = lm1.content_hash128();
+        let nh2 = lm2.content_hash128();
+        assert_ne!(nh1, nh2, "神经权重修改后 content_hash128 必变");
+
+        let g1 = [0x11u8; 16];
+        let g2 = [0x22u8; 16];
+        let p_base = combine_models_provenance(Some(nh1), Some(g1));
+        let p_same = combine_models_provenance(Some(nh1), Some(g1));
+        let p_nn_changed = combine_models_provenance(Some(nh2), Some(g1));
+        let p_ng_changed = combine_models_provenance(Some(nh1), Some(g2));
+        let p_no_nn = combine_models_provenance(None, Some(g1));
+        let p_no_ng = combine_models_provenance(Some(nh1), None);
+
+        assert_eq!(p_base, p_same);
+        assert_ne!(p_base, p_nn_changed);
+        assert_ne!(p_base, p_ng_changed);
+        assert_ne!(p_base, p_no_nn);
+        assert_ne!(p_base, p_no_ng);
+        assert_ne!(p_no_nn, p_no_ng);
+
+        let prov = runtime::protocol::Provenance {
+            models: p_base,
+            ..runtime::protocol::Provenance::default()
+        };
+        assert_eq!(prov.models, p_base);
+    }
+}

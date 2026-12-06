@@ -117,10 +117,24 @@ pub fn layernorm_q16(
         };
         let half_std = std_q24 >> 1;
 
+        let std_u64_ok = std_q24 <= (u64::MAX as u128);
+        let std_u64 = std_q24 as u64;
+        let half_std_u64 = half_std as u64;
+
         for i in 0..d {
             let diff = (x[i] as i64) - mean;
-            let ad = diff.unsigned_abs() as u128;
-            let norm_mag = ((ad << 32) + half_std) / std_q24;
+            let ad_u64 = diff.unsigned_abs();
+            // 绝大多数真实激活满足 |diff| < 2^31，(ad << 32) + half_std 严格落入 u64，
+            // 走硬件 64 位整除而非软件 128 位 __udivti3，数学逐位等价。
+            let norm_mag: u64 = if std_u64_ok && ad_u64 < (1u64 << 31) {
+                let num = (ad_u64 << 32).checked_add(half_std_u64);
+                match num {
+                    Some(n) => n / std_u64,
+                    None => ((((ad_u64 as u128) << 32) + half_std) / std_q24) as u64,
+                }
+            } else {
+                ((((ad_u64 as u128) << 32) + half_std) / std_q24) as u64
+            };
             let norm_q24: i64 = if diff < 0 {
                 -(norm_mag as i64)
             } else {
@@ -266,11 +280,21 @@ pub fn softmax_q16_to_q30(scores_q16: &[i32], out_w_q30: &mut [i64]) {
         out_w_q30.fill(0);
         return;
     }
-    let sum_u128 = sum_e as u128;
-    let half = sum_u128 >> 1;
-    for w in out_w_q30.iter_mut() {
-        let e = *w as u128;
-        *w = (((e << 30) + half) / sum_u128) as i64;
+    let half_u64 = sum_e >> 1;
+    // 注意力序列长度 n <= 1024 时 sum_e <= 2^40，(e << 30) + half_u64 <= 2^60 + 2^39 < u64::MAX，
+    // 走硬件 64 位除法（免软件 __udivti3），数学严格逐位等价。
+    if sum_e <= (u64::MAX - (1u64 << 60)) {
+        for w in out_w_q30.iter_mut() {
+            let e = *w as u64;
+            *w = (((e << 30) + half_u64) / sum_e) as i64;
+        }
+    } else {
+        let sum_u128 = sum_e as u128;
+        let half = sum_u128 >> 1;
+        for w in out_w_q30.iter_mut() {
+            let e = *w as u128;
+            *w = (((e << 30) + half) / sum_u128) as i64;
+        }
     }
 }
 

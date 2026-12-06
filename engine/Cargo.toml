@@ -11,6 +11,8 @@ name = "taishen_engine"
 [features]
 default = []
 sentence_legacy = []
+# S1-2 过渡对照/回滚开关：默认关闭；开启后恢复旧的 FP32/F16/W8A32 浮点神经推理路径
+legacy_float_neural_lm = []
 
 [dependencies]
 rusqlite = { version = "0.31", features = ["bundled"] }
@@ -23,4 +25,6 @@ serde_json = "1"
 memmap2 = "0.9"
 # S0.5-5 过渡桥接：taishen_server.exe 单一静态库导出 runtime 的 classify.bin 构建与 EditState 编解码（S1-6 拆除 taishen_engine）
 runtime = { path = "../crates/runtime" }
+# S1-2 全链路零浮点定点神经重排引擎（N5 跨内核逐位一致；S1-6 随 core_engine 收拢）
+rescore = { path = "../crates/rescore" }
 # [profile.release] 统一在仓库根 Cargo.toml 中配置（workspace 成员级 profile 会被 Cargo 忽略）

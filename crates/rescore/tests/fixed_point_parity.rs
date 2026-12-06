@@ -127,7 +127,18 @@ fn test_g32_gemm_batch_bit_exact_across_kernels() {
         (5, 130, 256),
         (6, 129, 256),
         (7, 35, 1024),
+        (8, 33, 256),
+        (9, 5, 1056),
+        (11, 19, 256),
+        (12, 17, 256),
         (13, 257, 64),
+        (14, 15, 512),
+        (15, 19, 256),
+        (16, 33, 256),
+        (17, 21, 256),
+        (29, 37, 256),
+        (31, 13, 1024),
+        (32, 25, 256),
     ] {
         let ng = k / GROUP_SIZE;
         let w_q: Vec<i8> = (0..n * k).map(|_| rng.next_sym_i8()).collect();
@@ -135,6 +146,9 @@ fn test_g32_gemm_batch_bit_exact_across_kernels() {
             .map(|i| {
                 let scale = if i % 29 == 0 {
                     0.0f32
+                } else if i % 43 == 0 {
+                    // 触发 shift > -2 回退路径，验证与标量逐位一致
+                    200.0f32
                 } else {
                     0.0005f32 + ((rng.next_u64() % 1000) as f32) * 0.00004f32
                 };

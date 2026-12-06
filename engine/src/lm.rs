@@ -404,6 +404,8 @@ struct Lm {
     uni_tab: [f32; 256],
     bg_tab: [f32; 16],
     bo_tab: [f32; 256],
+    /// 惰性计算的容器完整内容 128 位哈希（供 `Provenance.models` 溯源，零启动耗时开销）。
+    content_hash: OnceLock<[u8; 16]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -503,7 +505,15 @@ impl Lm {
             uni_tab,
             bg_tab,
             bo_tab,
+            content_hash: OnceLock::new(),
         })
+    }
+
+    /// 返回当前已加载 n-gram 语言模型容器完整字节流的 128 位内容哈希（SHA-256 截断，惰性缓存）。
+    fn content_hash128(&self) -> [u8; 16] {
+        *self
+            .content_hash
+            .get_or_init(|| crate::neural_lm::sha256_trunc128(&self.backing))
     }
 
     fn load_from_cache(cache_path: &Path, data_len: u64, words_len: u64) -> Result<Self, String> {
@@ -928,6 +938,16 @@ pub fn init(dir: &Path) {
 
 pub fn available() -> bool {
     enabled() && matches!(LM.get(), Some(Some(_)))
+}
+
+/// 返回全局已加载 n-gram 语言模型容器的 128 位内容哈希（供 `Provenance.models` 使用）。
+/// 未启用或未加载时返回 `None`。
+pub fn global_model_hash128() -> Option<[u8; 16]> {
+    if !enabled() {
+        return None;
+    }
+    let lm = LM.get()?.as_ref()?;
+    Some(lm.content_hash128())
 }
 
 /// `prev → curr` 的 log10 条件概率；未知词返回 `None`。
@@ -1410,7 +1430,46 @@ mod tests {
         // 验证源大小不匹配时 load_from_cache 拒绝过期缓存
         assert!(Lm::load_from_cache(&cache_path, 1, 1).is_err());
 
+        // S1-2: 验证 n-gram LM 容器哈希稳定且随权重变化必变（供 Provenance.models 使用）
+        let lm_a = Lm::load_from_cache(&cache_path, lm_data_len(&dir), lm_words_len(&dir))
+            .expect("reload valid cache");
+        let h_a = lm_a.content_hash128();
+        let h_a2 = lm_a.content_hash128();
+        assert_eq!(h_a, h_a2);
+        let mut raw_bytes = std::fs::read(&cache_path).expect("read cache bytes");
+        // 改动 meta 中的 unigram 表某个字节（不破坏结构校验）
+        let view = ContainerView::parse_with_header(
+            Backing::from_vec(raw_bytes.clone()),
+            LM_CONTAINER_MAGIC,
+            LM_CONTAINER_VERSION,
+        )
+        .expect("parse valid container");
+        let (meta_off, _) = view.section_range(SEC_LM_META).expect("meta section");
+        raw_bytes[meta_off + 20] ^= 0x01;
+        let view_mut = ContainerView::parse_with_header(
+            Backing::from_vec(raw_bytes),
+            LM_CONTAINER_MAGIC,
+            LM_CONTAINER_VERSION,
+        )
+        .expect("parse mutated container");
+        let lm_b = Lm::from_container(view_mut, None).expect("build mutated lm");
+        assert_ne!(h_a, lm_b.content_hash128(), "n-gram 权重变化后哈希必变");
+        drop(lm_a);
+        drop(lm_b);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lm_data_len(dir: &Path) -> u64 {
+        std::fs::metadata(dir.join("lm_data.bin"))
+            .expect("meta lm_data")
+            .len()
+    }
+
+    fn lm_words_len(dir: &Path) -> u64 {
+        std::fs::metadata(dir.join("lm_words.json"))
+            .expect("meta lm_words")
+            .len()
     }
 
     #[test]

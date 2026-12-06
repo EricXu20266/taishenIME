@@ -164,9 +164,22 @@ pub const fn apply_multiplier_i64(x: i64, qm: QuantizedMultiplier) -> i64 {
         return 0;
     }
     let neg = x < 0;
-    let mag = x.unsigned_abs() as u128;
-    let prod = mag * (qm.mult as u128);
+    let mag_u64 = x.unsigned_abs();
     let rshift = 31i32 - (qm.shift as i32);
+
+    // 高频快速路径（覆盖几乎全部权重分组 scale）：rs ∈ [33, 63] 且 mag < 2^52 时，
+    // prod = mag * mult < 2^83，floor((prod + 2^(rs-1)) / 2^rs) 与
+    // ((prod >> 32) + 2^(rs-33)) >> (rs - 32) 在整数域严格逐位相等（免 128 位可变移位）。
+    if rshift >= 33 && rshift <= 63 && mag_u64 < (1u64 << 52) {
+        let prod = (mag_u64 as u128) * (qm.mult as u128);
+        let q32 = (prod >> 32) as u64;
+        let rs2 = (rshift - 32) as u32;
+        let res = (q32 + (1u64 << (rs2 - 1))) >> rs2;
+        return if neg { -(res as i64) } else { res as i64 };
+    }
+
+    let mag = mag_u64 as u128;
+    let prod = mag * (qm.mult as u128);
 
     let res: u128 = if rshift > 0 {
         let rs = rshift as u32;
