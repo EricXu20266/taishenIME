@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAGIC: [u8; 4] = *b"TSCG";
 pub const HEADER_SIZE: usize = 0x3C;
 pub const HASH_COVERAGE_OFFSET: usize = 0x1C;
+pub const DAG_NODE_SIZE: usize = 12;
 pub const MAX_DAG_NODES: usize = 4096;
 pub const DAG_TERMINAL_NEXT: u16 = 0xFFFF;
 
