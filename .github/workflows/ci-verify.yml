@@ -182,7 +182,8 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --quiet psutil
-          cargo build --release --examples --manifest-path engine/Cargo.toml
+          # 只构建门禁实际用到的两个 example：--examples 会编译全部 54 个，实测多耗 10+ 分钟
+          cargo build --release --manifest-path engine/Cargo.toml --example exam --example lat_probe
           python tools/baseline/collect_baseline.py --out docs/baseline/ci-latest
           python tools/baseline/collect_baseline.py --diff tools/baseline/2026-12/baseline.json --cur docs/baseline/ci-latest/baseline.json
 
