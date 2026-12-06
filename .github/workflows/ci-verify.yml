@@ -184,7 +184,8 @@ jobs:
           python -m pip install --quiet psutil
           # 只构建门禁实际用到的两个 example：--examples 会编译全部 54 个，实测多耗 10+ 分钟
           cargo build --release --manifest-path engine/Cargo.toml --example exam --example lat_probe
-          python tools/baseline/collect_baseline.py --out docs/baseline/ci-latest
+          # determinism 由默认 2 次提到 5 次：单进程约 3 秒，成本可忽略，但 2 次碰巧一致的概率不低
+          python tools/baseline/collect_baseline.py --out docs/baseline/ci-latest --determinism-runs 5
           python tools/baseline/collect_baseline.py --diff tools/baseline/2026-12/baseline.json --cur docs/baseline/ci-latest/baseline.json
 
       - name: Corpus inversion gate (S0-4)
