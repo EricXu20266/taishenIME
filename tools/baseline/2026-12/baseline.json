@@ -1,8 +1,8 @@
 {
-  "collected_at": "2026-12-06 13:42:23",
+  "collected_at": "2026-12-06 14:08:00",
   "version": {
     "cargo": "0.2.4",
-    "git": "cea9f3c",
+    "git": "4b56a53",
     "dict": {
       "version": "2026.12.03.1",
       "built_at": "2026-12-03T13:28:33",
@@ -40,7 +40,7 @@
         }
       }
     },
-    "dirty": true
+    "dirty": false
   },
   "binaries": [
     {
@@ -75,8 +75,8 @@
       "path": "target/release/taishen_engine.dll",
       "bytes": 4930048,
       "mb": 4.7,
-      "sha256": "e539fffe4ed81c6e",
-      "mtime": "2026-12-06 13:41",
+      "sha256": "a9ea090aa256160c",
+      "mtime": "2026-12-06 14:02",
       "deps": [
         "ws2_32.dll"
       ]
@@ -233,91 +233,91 @@
       {
         "input": "nihao",
         "limit": 5,
-        "total_us": 4519,
-        "peak_us": 1408
+        "total_us": 4869,
+        "peak_us": 1639
       },
       {
         "input": "nihao",
         "limit": 9,
-        "total_us": 4106,
-        "peak_us": 1299
+        "total_us": 4478,
+        "peak_us": 1399
       },
       {
         "input": "keyima",
         "limit": 5,
-        "total_us": 11513,
-        "peak_us": 4718
+        "total_us": 10458,
+        "peak_us": 4117
       },
       {
         "input": "keyima",
         "limit": 9,
-        "total_us": 5440,
-        "peak_us": 1363
+        "total_us": 6461,
+        "peak_us": 1573
       },
       {
         "input": "shurushi",
         "limit": 5,
-        "total_us": 11428,
-        "peak_us": 2261
+        "total_us": 13643,
+        "peak_us": 2837
       },
       {
         "input": "shurushi",
         "limit": 9,
-        "total_us": 11900,
-        "peak_us": 2576
+        "total_us": 14541,
+        "peak_us": 3093
       },
       {
         "input": "womenyiqi",
         "limit": 5,
-        "total_us": 16687,
-        "peak_us": 4605
+        "total_us": 20134,
+        "peak_us": 4931
       },
       {
         "input": "womenyiqi",
         "limit": 9,
-        "total_us": 11887,
-        "peak_us": 2565
+        "total_us": 12462,
+        "peak_us": 3007
       },
       {
         "input": "yigezuci",
         "limit": 5,
-        "total_us": 20516,
-        "peak_us": 4663
+        "total_us": 17809,
+        "peak_us": 3991
       },
       {
         "input": "yigezuci",
         "limit": 9,
-        "total_us": 12391,
-        "peak_us": 2623
+        "total_us": 12828,
+        "peak_us": 2513
       },
       {
         "input": "jintiantianqi",
         "limit": 5,
-        "total_us": 36262,
-        "peak_us": 6460
+        "total_us": 35141,
+        "peak_us": 5068
       },
       {
         "input": "jintiantianqi",
         "limit": 9,
-        "total_us": 24672,
-        "peak_us": 3275
+        "total_us": 28634,
+        "peak_us": 4878
       },
       {
         "input": "zhongguorenmin",
         "limit": 5,
-        "total_us": 39843,
-        "peak_us": 7320
+        "total_us": 42710,
+        "peak_us": 8086
       },
       {
         "input": "zhongguorenmin",
         "limit": 9,
-        "total_us": 29971,
-        "peak_us": 3616
+        "total_us": 33731,
+        "peak_us": 4575
       }
     ],
-    "peak_us_max": 7320,
-    "peak_private_mb": 19.73,
-    "peak_workset_mb": 62.2,
+    "peak_us_max": 8086,
+    "peak_private_mb": 19.91,
+    "peak_workset_mb": 62.41,
     "bigram_load": null
   },
   "determinism": {

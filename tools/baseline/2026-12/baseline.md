@@ -1,7 +1,7 @@
 ﻿# 泰深输入法基线报告 v0.2.4
 
-- 采集时间：2026-12-06 13:42:23
-- commit：`cea9f3c`（工作区有未提交改动）
+- 采集时间：2026-12-06 14:08:00
+- commit：`4b56a53`（工作区无未提交改动）
 - 词库版本：`2026.12.03.1`
 
 ## 1. 构建产物与依赖（V4 打薄基准）
@@ -11,7 +11,7 @@
 | `platform/windows/out/taishen_ime.dll` | 0.74 MB | `f110927accea63a7` | 无 |
 | `platform/windows/out/taishen_ime_x86.dll` | 0.63 MB | `8f15ec96f928bf37` | 无 |
 | `platform/windows/out/taishen_server.exe` | 5.5 MB | `ddac17b068dd09b5` | d2d1.dll, DWrite.dll, ws2_32.dll |
-| `target/release/taishen_engine.dll` | 4.7 MB | `e539fffe4ed81c6e` | ws2_32.dll |
+| `target/release/taishen_engine.dll` | 4.7 MB | `a9ea090aa256160c` | ws2_32.dll |
 
 ## 2. V4 收口状态
 
@@ -62,22 +62,22 @@ exam 退出码：1（0=全通过，1=有 FAIL）
 
 | 输入 | limit | 总耗时(us) | 单键峰值(us) |
 |---|---:|---:|---:|
-| `nihao` | 5 | 4519 | 1408 |
-| `nihao` | 9 | 4106 | 1299 |
-| `keyima` | 5 | 11513 | 4718 |
-| `keyima` | 9 | 5440 | 1363 |
-| `shurushi` | 5 | 11428 | 2261 |
-| `shurushi` | 9 | 11900 | 2576 |
-| `womenyiqi` | 5 | 16687 | 4605 |
-| `womenyiqi` | 9 | 11887 | 2565 |
-| `yigezuci` | 5 | 20516 | 4663 |
-| `yigezuci` | 9 | 12391 | 2623 |
-| `jintiantianqi` | 5 | 36262 | 6460 |
-| `jintiantianqi` | 9 | 24672 | 3275 |
-| `zhongguorenmin` | 5 | 39843 | 7320 |
-| `zhongguorenmin` | 9 | 29971 | 3616 |
+| `nihao` | 5 | 4869 | 1639 |
+| `nihao` | 9 | 4478 | 1399 |
+| `keyima` | 5 | 10458 | 4117 |
+| `keyima` | 9 | 6461 | 1573 |
+| `shurushi` | 5 | 13643 | 2837 |
+| `shurushi` | 9 | 14541 | 3093 |
+| `womenyiqi` | 5 | 20134 | 4931 |
+| `womenyiqi` | 9 | 12462 | 3007 |
+| `yigezuci` | 5 | 17809 | 3991 |
+| `yigezuci` | 9 | 12828 | 2513 |
+| `jintiantianqi` | 5 | 35141 | 5068 |
+| `jintiantianqi` | 9 | 28634 | 4878 |
+| `zhongguorenmin` | 5 | 42710 | 8086 |
+| `zhongguorenmin` | 9 | 33731 | 4575 |
 
-峰值私有内存：**19.73 MB**，峰值工作集 62.2 MB
+峰值私有内存：**19.91 MB**，峰值工作集 62.41 MB
 
 ## 7. 确定性
 
