@@ -1,0 +1,51 @@
+name: kani-verify
+
+# V4 Kani 形式化验证轨道（第③项：crates/interp 零 panic、无越界、结构终止）
+# 对应 docs/IMPLEMENTATION-PLAN-OMNIPLATFORM.md §五 V4 与 S0.5 完成判据。
+"on":
+  schedule:
+    # 每日 UTC 03:30 夜间执行
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/interp/**'
+      - 'crates/protocol/**'
+      - '.github/workflows/kani-verify.yml'
+
+concurrency:
+  group: kani-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kani-interp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Kani toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-${{ runner.os }}-v1
+
+      - name: Install and setup Kani
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier
+          fi
+          cargo kani setup
+
+      - name: Run V4 #3 Kani proofs on crates/interp
+        run: cargo kani -p interp
