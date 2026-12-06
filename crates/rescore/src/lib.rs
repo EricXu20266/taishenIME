@@ -1,15 +1,31 @@
+//! 泰深输入法全链路零浮点定点神经重排引擎（`#![no_std]`，N5 跨 kernel 逐位一致）。
+//!
+//! - 生产路径严格零浮点运算（由 `deny(clippy::float_arithmetic)` 编译期强制约束）；
+//! - 提供 gemmlowp 定点重定量、标量 / AVX2 / NEON 三套逐位一致的 `INT8 × INT8 → i32` GEMM、
+//!   全整数非线性算子与完整定点 `CharTransformer` 前向，直接输出 `protocol::LogProb`（`1/1024 nat`）。
+
 #![no_std]
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
 
-use protocol::LogProb;
+extern crate alloc;
 
-/// INT8 x INT8 -> i32 累加的标量参考实现（N5 逐位一致基线）
-pub fn dot_i8_scalar(a: &[i8], b: &[i8]) -> LogProb {
-    debug_assert_eq!(a.len(), b.len());
-    let mut acc: i32 = 0;
-    let mut i = 0;
-    while i < a.len() {
-        acc = acc.wrapping_add((a[i] as i32) * (b[i] as i32));
-        i += 1;
-    }
-    acc
-}
+pub mod fixed;
+pub mod gemm;
+
+pub use fixed::{
+    FIXED_POINT_SPEC_VERSION, GROUP_SIZE, Q_FRAC, Q_ONE, Q16_TO_LOGPROB_SHIFT, QuantizedMultiplier,
+    apply_multiplier, apply_multiplier_i64, f16_bits_to_q16, f32_bits_to_q16, f32_bits_to_q32_u32,
+    q16_sum_to_log_prob, quantize_multiplier, quantize_multiplier_div127_from_bits,
+    quantize_multiplier_from_bits, quantize_q16_row_to_w8g32, quantize_ratio_u64_pow2,
+    round_shift_right_i64, sat_i32,
+};
+pub use gemm::{
+    MAX_SAFE_DOT_LEN, SimdKernel, dot_i8, dot_i8_g32_groups, dot_i8_g32_scaled, dot_i8_scalar,
+    emb_lookup_add_pos_q16, linear_w8a8_g32_batch, matvec_row_i8_g32, quantize_act_g32_q16,
+};
+
+#[cfg(target_arch = "x86_64")]
+pub use gemm::dot_i8_avx2;
+
+#[cfg(target_arch = "aarch64")]
+pub use gemm::dot_i8_neon;

@@ -2,7 +2,16 @@
 name = "rescore"
 version = "0.1.0"
 edition = "2024"
-description = "泰深输入法纯整数神经重排（#![no_std]，跨 kernel 逐位一致，N5）"
+description = "泰深输入法全链路零浮点定点神经重排引擎（#![no_std]，跨 kernel 逐位一致，N5）"
+
+[features]
+default = []
+# 仅测试对照用，release 产物严禁开启
+float-ref = []
 
 [dependencies]
 protocol = { path = "../protocol" }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
