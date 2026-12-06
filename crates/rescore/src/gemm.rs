@@ -490,11 +490,11 @@ pub unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> LogProb {
     let pa = a.as_ptr();
     let pb = b.as_ptr();
     let mut i = 0usize;
-    let mut acc0 = vdupq_n_s32(0);
-    let mut acc1 = vdupq_n_s32(0);
 
     // SAFETY: 循环条件保证 32B / 16B / 8B 读取均在切片边界内。
     unsafe {
+        let mut acc0 = vdupq_n_s32(0);
+        let mut acc1 = vdupq_n_s32(0);
         while i + 32 <= len {
             let va0 = vld1q_s8(pa.add(i));
             let vb0 = vld1q_s8(pb.add(i));
@@ -1444,17 +1444,19 @@ unsafe fn linear_w8a8_g32_batch_neon(
                     let qm = wqm[g];
                     let x_ptrs = [x0, x1, x2, x3];
                     let x_ms = [xm0[g], xm1[g], xm2[g], xm3[g]];
-                    let accs = [&mut a0, &mut a1, &mut a2, &mut a3];
-                    for idx in 0..4 {
-                        let vx0 = vld1q_s8(x_ptrs[idx].add(gb));
-                        let vx1 = vld1q_s8(x_ptrs[idx].add(gb + 16));
+                    let mut accs = [&mut a0, &mut a1, &mut a2, &mut a3];
+                    for ((acc_ref, &x_ptr), &xm_val) in
+                        accs.iter_mut().zip(x_ptrs.iter()).zip(x_ms.iter())
+                    {
+                        let vx0 = vld1q_s8(x_ptr.add(gb));
+                        let vx1 = vld1q_s8(x_ptr.add(gb + 16));
                         let mut vsum = vpaddlq_s16(vmull_s8(w0_lo, vget_low_s8(vx0)));
                         vsum = vpadalq_s16(vsum, vmull_s8(w0_hi, vget_high_s8(vx0)));
                         vsum = vpadalq_s16(vsum, vmull_s8(w1_lo, vget_low_s8(vx1)));
                         vsum = vpadalq_s16(vsum, vmull_s8(w1_hi, vget_high_s8(vx1)));
                         let dot_g = vaddvq_s32(vsum);
-                        *accs[idx] = accs[idx].saturating_add(apply_multiplier_i64(
-                            (dot_g as i64) * (x_ms[idx] as i64),
+                        **acc_ref = acc_ref.saturating_add(apply_multiplier_i64(
+                            (dot_g as i64) * (xm_val as i64),
                             qm,
                         ));
                     }

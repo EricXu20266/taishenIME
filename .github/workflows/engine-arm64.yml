@@ -1,11 +1,12 @@
 name: engine-arm64
 
-# ARM64 内核的远端编译验证。
-# 背景：engine/src/neural_lm/aarch64.rs 被
-# `#[cfg(all(target_arch = "aarch64", target_endian = "little"))]` 门控，
-# 现有 windows-latest workflow 不会编译它。
-# 本 job 在 Linux runner 上交叉编译 aarch64 目标，确保该模块
-# 至少被真实编译（语法/类型/可见性），不依赖本地 ARM 机器。
+# ARM64 内核的远端交叉编译与 QEMU NEON 逐位一致性实跑验证（N5 / S1-2）。
+# 背景：
+# - `crates/rescore` 包含 `#[cfg(target_arch = "aarch64")]` 的 NEON 纯整数点积与 W8A8 GEMM 微核；
+# - `engine/src/neural_lm.rs` 通过 `rescore` 驱动默认全定点推理，旧浮点 NEON 模块位于
+#   `legacy_float_neural_lm` feature gate 后。
+# 本 job 在 Linux runner 上交叉编译 aarch64 目标，并用 `qemu-aarch64-static` 真实执行
+# `crates/rescore` 全部单测与 20 条黄金向量对拍，证明 aarch64 NEON 与标量/x86_64 AVX2 逐位一致。
 
 "on":
   pull_request:
@@ -13,7 +14,10 @@ name: engine-arm64
       - master
       - main
     paths:
+      - 'crates/rescore/**'
+      - 'crates/protocol/**'
       - 'engine/**'
+      - 'tools/check_rescore_no_float.py'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
@@ -24,7 +28,10 @@ name: engine-arm64
       - main
       - 'feature/**'
     paths:
+      - 'crates/rescore/**'
+      - 'crates/protocol/**'
       - 'engine/**'
+      - 'tools/check_rescore_no_float.py'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
@@ -48,19 +55,40 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.97.0
         with:
+          components: clippy
           targets: aarch64-unknown-linux-gnu
 
-      # rusqlite 的 bundled sqlite 走 cc 编译，交叉目标需要对应 gcc。
-      - name: Install aarch64 cross toolchain
+      # rusqlite 的 bundled sqlite 与 aarch64 链接依赖 gcc-aarch64-linux-gnu；
+      # qemu-user-static 提供 qemu-aarch64-static 真实执行 NEON 机器码。
+      - name: Install aarch64 cross toolchain & QEMU user emulator
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
 
-      - name: Check engine for aarch64 (compiles NEON module)
+      - name: Clippy rescore for aarch64 (verifies NEON module)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo clippy -p rescore --all-targets \
+            --target aarch64-unknown-linux-gnu -- -D warnings
+
+      - name: Run rescore NEON bit-exact parity & golden tests under QEMU (aarch64)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64-static
+          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+        run: |
+          cargo test --release -p rescore \
+            --target aarch64-unknown-linux-gnu -- --nocapture
+
+      - name: Check engine for aarch64 (default fixed-point + legacy feature gate)
         env:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           cargo check --manifest-path engine/Cargo.toml \
+            --target aarch64-unknown-linux-gnu --lib
+          cargo check --manifest-path engine/Cargo.toml \
+            --features legacy_float_neural_lm \
             --target aarch64-unknown-linux-gnu --lib
