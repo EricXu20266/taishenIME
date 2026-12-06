@@ -22,6 +22,7 @@ name: engine-arm64
     branches:
       - master
       - main
+      - 'feature/**'
     paths:
       - 'engine/**'
       - 'Cargo.toml'

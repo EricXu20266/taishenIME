@@ -13,6 +13,7 @@ name: ci-verify
     branches:
       - master
       - main
+      - 'feature/**'
     paths-ignore:
       - 'docs/**'
       - '**.md'
