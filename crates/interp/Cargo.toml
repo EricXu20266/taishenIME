@@ -1,0 +1,9 @@
+[package]
+name = "interp"
+version = "0.1.0"
+edition = "2024"
+description = "泰深输入法冻结解释器（#![no_std] + alloc，key 路径零分配，ISA v1）"
+
+[dependencies]
+protocol = { path = "../protocol" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }

@@ -1,0 +1,6 @@
+# 慢脑反事实门禁目标函数配置（IMPLEMENTATION-PLAN-OMNIPLATFORM.md S3-5 / §10.2）
+[objective]
+kspc = 0.50
+regret = 0.30
+stability = 0.20
+exam_hard_constraint = true

@@ -1,0 +1,321 @@
+{
+  "collected_at": "2026-12-06 12:34:49",
+  "version": {
+    "cargo": "0.2.4",
+    "git": "ddf4c3d",
+    "dict": {
+      "version": "2026.12.03.1",
+      "built_at": "2026-12-03T13:28:33",
+      "git_commit": "80e335e",
+      "dicts": {
+        "system_dict.db": {
+          "sha256": "26110979e27d964ca335112f4954dc975d6f8ba37927023d94440aa1af6b9c58",
+          "size": 34140160,
+          "rows": {
+            "system_dict": 371902,
+            "system_dict_trad": 18669
+          }
+        },
+        "domains/domains.db": {
+          "sha256": "2d0f56702d2acbdf8c4633d9172ba488c10c145f89d4b80fb928dff7ba8c797b",
+          "size": 26869760,
+          "rows": {
+            "domain_words": 176620,
+            "domain_words_trad": 19872
+          }
+        },
+        "common.db": {
+          "sha256": "88356d179682875b4f97268985bcde2731beed18a98a16a45b4d7ba7c4d655e2",
+          "size": 73728,
+          "rows": {
+            "common_words": 2729
+          }
+        },
+        "bigram.db": {
+          "sha256": "9af2bc2f2e105fd675aca2cfa7424911d433c4f065cf34bb537c4a69953a025c",
+          "size": 24559616,
+          "rows": {
+            "context_prior": 385992
+          }
+        }
+      }
+    },
+    "dirty": true
+  },
+  "binaries": [
+    {
+      "path": "platform/windows/out/taishen_ime.dll",
+      "bytes": 777216,
+      "mb": 0.74,
+      "sha256": "f110927accea63a7",
+      "mtime": "2026-12-05 21:55",
+      "deps": []
+    },
+    {
+      "path": "platform/windows/out/taishen_ime_x86.dll",
+      "bytes": 664064,
+      "mb": 0.63,
+      "sha256": "8f15ec96f928bf37",
+      "mtime": "2026-12-05 21:56",
+      "deps": []
+    },
+    {
+      "path": "platform/windows/out/taishen_server.exe",
+      "bytes": 5770752,
+      "mb": 5.5,
+      "sha256": "ddac17b068dd09b5",
+      "mtime": "2026-12-05 21:56",
+      "deps": [
+        "d2d1.dll",
+        "DWrite.dll",
+        "ws2_32.dll"
+      ]
+    },
+    {
+      "path": "target/release/taishen_engine.dll",
+      "bytes": 4930048,
+      "mb": 4.7,
+      "sha256": "0f61eb688b90daed",
+      "mtime": "2026-12-06 12:30",
+      "deps": [
+        "ws2_32.dll"
+      ]
+    }
+  ],
+  "v4": {
+    "use_server_render_default": [
+      {
+        "line": 235,
+        "text": "bool use_server_render = true;"
+      }
+    ],
+    "use_server_engine_default": [
+      {
+        "line": 237,
+        "text": "bool use_server_engine = true;"
+      }
+    ],
+    "ipc_version": [
+      {
+        "line": 23,
+        "text": "constexpr uint32_t kMinSupportedIpcVersion = 2;"
+      },
+      {
+        "line": 24,
+        "text": "constexpr uint32_t kRenderIpcVersion = 3;"
+      }
+    ],
+    "container_force": [
+      {
+        "line": 330,
+        "text": "const bool isContainer = taishen::IsAppContainerProcess();"
+      },
+      {
+        "line": 468,
+        "text": "if (!taishen::IsAppContainerProcess()) {"
+      },
+      {
+        "line": 481,
+        "text": "const bool isContainer = taishen::IsAppContainerProcess();"
+      }
+    ],
+    "ime_link_engine": [],
+    "ime_link_d2d": []
+  },
+  "scale": {
+    "engine_src_rs": {
+      "files": 32,
+      "lines": 51995
+    },
+    "engine_all_rs": {
+      "files": 144,
+      "lines": 104761
+    },
+    "win_src_cpp_h": {
+      "files": 62,
+      "lines": 24693
+    },
+    "win_all_cpp_h": {
+      "files": 126,
+      "lines": 39646
+    },
+    "rust_test_fns": 493
+  },
+  "dicts": {
+    "system_dict.db": {
+      "bytes": 34140160,
+      "mb": 32.56,
+      "tables": {
+        "sqlite_sequence": 2,
+        "system_dict": 371902,
+        "system_dict_trad": 18669
+      }
+    },
+    "domains.db": {
+      "bytes": 26869760,
+      "mb": 25.62,
+      "tables": {
+        "domain_words": 176620,
+        "domain_words_trad": 19872
+      }
+    },
+    "common.db": {
+      "bytes": 73728,
+      "mb": 0.07,
+      "tables": {
+        "common_words": 2730
+      }
+    },
+    "bigram.db": {
+      "bytes": 24559616,
+      "mb": 23.42,
+      "tables": {
+        "context_prior": 385992
+      }
+    },
+    "system_dict.db.bin": {
+      "bytes": 74256048
+    },
+    "bigram.db.bin": {
+      "bytes": 4751352
+    }
+  },
+  "exam": {
+    "exit": 1,
+    "grades": {
+      "L1": {
+        "pass": 101,
+        "total": 101,
+        "pct": "100.0%"
+      },
+      "L2": {
+        "pass": 60,
+        "total": 60,
+        "pct": "100.0%"
+      },
+      "L3": {
+        "pass": 12,
+        "total": 14,
+        "pct": "85.7%"
+      },
+      "L4": {
+        "pass": 70,
+        "total": 72,
+        "pct": "97.2%"
+      },
+      "L5": {
+        "pass": 59,
+        "total": 60,
+        "pct": "98.3%"
+      }
+    },
+    "total": {
+      "pass": 291,
+      "all": 296,
+      "pct": "98.3"
+    },
+    "known_defect": {
+      "pass": 11,
+      "all": 11,
+      "pct": "100.0"
+    },
+    "candidate_lines_sha": "7ed2e74cb5750c53"
+  },
+  "latency": {
+    "latency_rows": [
+      {
+        "input": "nihao",
+        "limit": 5,
+        "total_us": 3683,
+        "peak_us": 1260
+      },
+      {
+        "input": "nihao",
+        "limit": 9,
+        "total_us": 3464,
+        "peak_us": 1159
+      },
+      {
+        "input": "keyima",
+        "limit": 5,
+        "total_us": 8631,
+        "peak_us": 3408
+      },
+      {
+        "input": "keyima",
+        "limit": 9,
+        "total_us": 4944,
+        "peak_us": 1259
+      },
+      {
+        "input": "shurushi",
+        "limit": 5,
+        "total_us": 9999,
+        "peak_us": 2021
+      },
+      {
+        "input": "shurushi",
+        "limit": 9,
+        "total_us": 10055,
+        "peak_us": 1997
+      },
+      {
+        "input": "womenyiqi",
+        "limit": 5,
+        "total_us": 14106,
+        "peak_us": 3822
+      },
+      {
+        "input": "womenyiqi",
+        "limit": 9,
+        "total_us": 9240,
+        "peak_us": 1904
+      },
+      {
+        "input": "yigezuci",
+        "limit": 5,
+        "total_us": 14102,
+        "peak_us": 2789
+      },
+      {
+        "input": "yigezuci",
+        "limit": 9,
+        "total_us": 9983,
+        "peak_us": 1917
+      },
+      {
+        "input": "jintiantianqi",
+        "limit": 5,
+        "total_us": 28187,
+        "peak_us": 4233
+      },
+      {
+        "input": "jintiantianqi",
+        "limit": 9,
+        "total_us": 21591,
+        "peak_us": 2993
+      },
+      {
+        "input": "zhongguorenmin",
+        "limit": 5,
+        "total_us": 31655,
+        "peak_us": 5941
+      },
+      {
+        "input": "zhongguorenmin",
+        "limit": 9,
+        "total_us": 22877,
+        "peak_us": 2518
+      }
+    ],
+    "peak_us_max": 5941,
+    "peak_private_mb": 19.66,
+    "peak_workset_mb": 62.31,
+    "bigram_load": null
+  },
+  "determinism": {
+    "run1": "7ed2e74cb5750c53",
+    "run2": "7ed2e74cb5750c53",
+    "identical": true
+  }
+}

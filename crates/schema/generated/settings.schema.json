@@ -1,0 +1,412 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "app_ascii": {
+      "type": "array",
+      "x-affects-classify": true,
+      "x-page": "apps"
+    },
+    "app_cn": {
+      "type": "array",
+      "x-affects-classify": true,
+      "x-page": "apps"
+    },
+    "app_inline": {
+      "type": "array",
+      "x-affects-classify": false,
+      "x-page": "apps"
+    },
+    "app_no_inline": {
+      "type": "array",
+      "x-affects-classify": false,
+      "x-page": "apps"
+    },
+    "app_no_self_draw": {
+      "type": "array",
+      "x-affects-classify": false,
+      "x-page": "apps"
+    },
+    "app_self_draw": {
+      "type": "array",
+      "x-affects-classify": false,
+      "x-page": "apps"
+    },
+    "app_vim": {
+      "type": "array",
+      "x-affects-classify": true,
+      "x-page": "apps"
+    },
+    "ascii_punct": {
+      "type": "boolean",
+      "x-affects-classify": true,
+      "x-page": "input"
+    },
+    "candidate_count": {
+      "maximum": 20,
+      "minimum": 1,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "basic"
+    },
+    "candidate_spacing": {
+      "maximum": 40,
+      "minimum": 0,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "completion": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "basic"
+    },
+    "context_assoc": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "basic"
+    },
+    "corner_radius": {
+      "maximum": 16,
+      "minimum": 1,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "correction": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "basic"
+    },
+    "debug_log": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "advanced"
+    },
+    "dict_path": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "dict"
+    },
+    "domain_dicts": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "dict"
+    },
+    "emoji": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "basic"
+    },
+    "font_face": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "font_size": {
+      "maximum": 32,
+      "minimum": 12,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "fuzzy": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "fuzzy_an_ang": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "fuzzy_c_ch": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "fuzzy_en_eng": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "fuzzy_f_h": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "fuzzy_in_ing": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "fuzzy_n_l": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "fuzzy_r_l": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "fuzzy_s_sh": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "fuzzy_z_zh": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "fuzzy"
+    },
+    "hilite_corner_radius": {
+      "maximum": 16,
+      "minimum": 1,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "inline_preedit": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "key_toggle_ascii_ctrl_space": {
+      "type": "boolean",
+      "x-affects-classify": true,
+      "x-page": "keys"
+    },
+    "key_toggle_ascii_shift": {
+      "type": "boolean",
+      "x-affects-classify": true,
+      "x-page": "keys"
+    },
+    "key_toggle_fullwidth": {
+      "maximum": 1,
+      "minimum": 0,
+      "type": "integer",
+      "x-affects-classify": true,
+      "x-page": "keys"
+    },
+    "key_toggle_punct": {
+      "maximum": 1,
+      "minimum": 0,
+      "type": "integer",
+      "x-affects-classify": true,
+      "x-page": "keys"
+    },
+    "key_toggle_traditional": {
+      "maximum": 90,
+      "minimum": 0,
+      "type": "integer",
+      "x-affects-classify": true,
+      "x-page": "keys"
+    },
+    "label_format": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "mix_mode": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "basic"
+    },
+    "padding": {
+      "maximum": 20,
+      "minimum": 0,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "page_brackets": {
+      "type": "boolean",
+      "x-affects-classify": true,
+      "x-page": "keys"
+    },
+    "page_comma_period": {
+      "type": "boolean",
+      "x-affects-classify": true,
+      "x-page": "keys"
+    },
+    "page_minus_equal": {
+      "type": "boolean",
+      "x-affects-classify": true,
+      "x-page": "keys"
+    },
+    "page_numpad": {
+      "type": "boolean",
+      "x-affects-classify": true,
+      "x-page": "keys"
+    },
+    "pair_punct": {
+      "type": "boolean",
+      "x-affects-classify": true,
+      "x-page": "input"
+    },
+    "phrase": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "basic"
+    },
+    "phrase_path": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "dict"
+    },
+    "shuangpin": {
+      "type": "boolean",
+      "x-affects-classify": true,
+      "x-page": "input"
+    },
+    "shuangpin_full_preedit": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "input"
+    },
+    "shuangpin_scheme": {
+      "type": "string",
+      "x-affects-classify": true,
+      "x-page": "input"
+    },
+    "sort_mode": {
+      "maximum": 2,
+      "minimum": 0,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "basic"
+    },
+    "theme_bg": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "theme_border": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "theme_comment": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "theme_dim": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "theme_highlight": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "theme_highlight_label": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "theme_highlight_text": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "theme_label": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "theme_mark": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "theme_mode": {
+      "maximum": 2,
+      "minimum": 0,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "theme_text": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "theme"
+    },
+    "toolbar": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "traditional": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "basic"
+    },
+    "user_dict_path": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "dict"
+    },
+    "vertical_candidates": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "appearance"
+    },
+    "voice_enabled": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "voice"
+    },
+    "voice_engine": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "voice"
+    },
+    "voice_engine_flavor": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "voice"
+    },
+    "voice_language": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "voice"
+    },
+    "voice_model_size": {
+      "type": "string",
+      "x-affects-classify": false,
+      "x-page": "voice"
+    },
+    "voice_server_port": {
+      "maximum": 65535,
+      "minimum": 1024,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "voice"
+    },
+    "voice_vad_min_speech_ds": {
+      "maximum": 20,
+      "minimum": 3,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "voice"
+    },
+    "voice_vad_silence_timeout_ds": {
+      "maximum": 50,
+      "minimum": 5,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "voice"
+    },
+    "voice_vad_threshold": {
+      "maximum": 200,
+      "minimum": 5,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "voice"
+    }
+  },
+  "title": "TaishenIME Settings Schema",
+  "type": "object"
+}

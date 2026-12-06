@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "engine",
+    "crates/protocol",
+    "crates/dict",
+    "crates/rescore",
+    "crates/core",
+    "crates/interp",
+    "crates/compiler",
+    "crates/runtime",
+    "crates/trace",
+    "xtask",
+    "tools/corpus_invert",
+]
+exclude = [
+    "platform/macos/nsh",
+]
+
+# 注：按 IMPLEMENTATION-PLAN-OMNIPLATFORM.md P0-2，
+# 产品版本号唯一真源暂保留在 engine/Cargo.toml（S1 结束后再迁入 workspace.package）。
+[profile.release]
+lto = "thin"
+codegen-units = 1

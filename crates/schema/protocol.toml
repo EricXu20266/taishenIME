@@ -1,0 +1,10 @@
+# 泰深输入法全平台契约真源（ARCHITECTURE-OMNIPLATFORM.md §5.1）
+[protocol]
+version = 1
+isa_version = 1
+min_ipc_version = 2
+current_ipc_version = 4
+edit_state_max_bytes = 2048
+buffer_capacity = 128
+rolling_cjk_capacity = 32
+compose_stack_capacity = 16

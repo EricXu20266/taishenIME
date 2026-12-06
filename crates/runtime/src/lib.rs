@@ -1,0 +1,79 @@
+//! 宿主运行时骨架（S1-4 / S1-6 落地完整 UserMemory、EventLog 与 N12 回环校验）。
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// N12 网络出站唯一校验：仅允许本机回环地址（127.0.0.1 / ::1 / localhost），
+/// 严格拒绝 userinfo (`@`)、反斜杠、控制字符与非法端口，防 SSRF 绕过。
+pub fn is_loopback_url(url: &str) -> bool {
+    let Some(scheme_end) = url.find("://") else {
+        return false;
+    };
+    let scheme = &url[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let rest = &url[scheme_end + 3..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+
+    if let Some(after) = authority.strip_prefix("[::1]") {
+        return after.is_empty() || after.strip_prefix(':').is_some_and(is_valid_port);
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port
+        && !is_valid_port(p)
+    {
+        return false;
+    }
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_url;
+
+    #[test]
+    fn n12_loopback_only() {
+        assert!(is_loopback_url("http://127.0.0.1:9080/inference"));
+        assert!(is_loopback_url("https://127.0.0.1/inference"));
+        assert!(is_loopback_url("http://[::1]:9080/inference"));
+        assert!(is_loopback_url("http://[::1]/inference"));
+        assert!(is_loopback_url("http://localhost:9080/inference"));
+        assert!(is_loopback_url("HTTP://LOCALHOST:9080/inference"));
+        assert!(is_loopback_url("http://127.0.0.1:9080?x=1"));
+
+        // 非回环主机一律拒绝
+        assert!(!is_loopback_url("http://192.168.1.10:9080/inference"));
+        assert!(!is_loopback_url("https://api.openai.com/v1/audio"));
+        assert!(!is_loopback_url("http://localhost.evil.com:9080/inference"));
+        assert!(!is_loopback_url("ftp://127.0.0.1:21/file"));
+
+        // userinfo / 端口 / 畸形 authority SSRF 绕过用例一律拒绝
+        assert!(!is_loopback_url("http://127.0.0.1@evil.com/inference"));
+        assert!(!is_loopback_url("http://127.0.0.1:80@evil.com/inference"));
+        assert!(!is_loopback_url("http://localhost:9080@evil.com/inference"));
+        assert!(!is_loopback_url("http://[::1]:80@evil.com/inference"));
+        assert!(!is_loopback_url("http://127.0.0.1\\@evil.com/inference"));
+        assert!(!is_loopback_url("http://127.0.0.1:/inference"));
+        assert!(!is_loopback_url("http://127.0.0.1:0/inference"));
+        assert!(!is_loopback_url("http://127.0.0.1:99999/inference"));
+        assert!(!is_loopback_url("http://127.0.0.1:abc/inference"));
+        assert!(!is_loopback_url("http://[::1]:9080:extra/inference"));
+    }
+}

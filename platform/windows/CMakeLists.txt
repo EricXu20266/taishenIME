@@ -48,7 +48,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
 else()
     set(ENGINE_TARGET_SUBDIR "release")
 endif()
-set(ENGINE_LIB_DIR "${CMAKE_SOURCE_DIR}/../../engine/target/${ENGINE_TARGET_SUBDIR}")
+set(ENGINE_LIB_DIR "${CMAKE_SOURCE_DIR}/../../target/${ENGINE_TARGET_SUBDIR}")
 set(ENGINE_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/include")
 
 # 防呆：静态库必须不早于 engine/src 下任一库源码（排除 src/bin 独立 bin target）。

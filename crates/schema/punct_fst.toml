@@ -1,0 +1,331 @@
+# 泰深输入法标点与配对 Mealy 状态机真源（S2-1 并集定稿：10 组全角配对 + 数字后小数点保半角）
+# 状态变量：
+#   double_quote_open: bool
+#   single_quote_open: bool
+#   after_digit: bool
+#   pair_punct_enabled: bool (编译期配置位)
+
+[meta]
+isa_target = 1
+pair_count = 10
+
+# 10 组全角配对表（取 Win/Mac 并集，统一 tsf_keyevent.cpp:67-72 与 punctuation.rs:81-91）
+[[pair]]
+open = "（"
+close = "）"
+caret_delta = -1
+
+[[pair]]
+open = "《"
+close = "》"
+caret_delta = -1
+
+[[pair]]
+open = "【"
+close = "】"
+caret_delta = -1
+
+[[pair]]
+open = "｛"
+close = "｝"
+caret_delta = -1
+
+[[pair]]
+open = "「"
+close = "」"
+caret_delta = -1
+
+[[pair]]
+open = "『"
+close = "』"
+caret_delta = -1
+
+[[pair]]
+open = "〖"
+close = "〗"
+caret_delta = -1
+
+[[pair]]
+open = "〈"
+close = "〉"
+caret_delta = -1
+
+[[pair]]
+open = "“"
+close = "”"
+caret_delta = -1
+
+[[pair]]
+open = "‘"
+close = "’"
+caret_delta = -1
+
+# ── Mealy 转移表（节选核心有状态与无状态转移）──
+
+[[transition]]
+id = "period_after_digit"
+on = "Period"
+shift = false
+guard = "after_digit == true"
+out = "."
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "period_normal"
+on = "Period"
+shift = false
+guard = "after_digit == false"
+out = "。"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "double_quote_open_pair"
+on = "Quote"
+shift = true
+guard = "pair_punct == true"
+out = "“”"
+caret_delta = -1
+set_after_digit = false
+
+[[transition]]
+id = "double_quote_open_single"
+on = "Quote"
+shift = true
+guard = "pair_punct == false && double_quote_open == false"
+out = "“"
+caret_delta = 0
+toggle_double_quote = true
+set_after_digit = false
+
+[[transition]]
+id = "double_quote_close_single"
+on = "Quote"
+shift = true
+guard = "pair_punct == false && double_quote_open == true"
+out = "”"
+caret_delta = 0
+toggle_double_quote = true
+set_after_digit = false
+
+[[transition]]
+id = "single_quote_open_pair"
+on = "Quote"
+shift = false
+guard = "pair_punct == true"
+out = "‘’"
+caret_delta = -1
+set_after_digit = false
+
+[[transition]]
+id = "single_quote_open_single"
+on = "Quote"
+shift = false
+guard = "pair_punct == false && single_quote_open == false"
+out = "‘"
+caret_delta = 0
+toggle_single_quote = true
+set_after_digit = false
+
+[[transition]]
+id = "single_quote_close_single"
+on = "Quote"
+shift = false
+guard = "pair_punct == false && single_quote_open == true"
+out = "’"
+caret_delta = 0
+toggle_single_quote = true
+set_after_digit = false
+
+[[transition]]
+id = "comma_cn"
+on = "Comma"
+shift = false
+out = "，"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "book_open_pair"
+on = "Comma"
+shift = true
+guard = "pair_punct == true"
+out = "《》"
+caret_delta = -1
+set_after_digit = false
+
+[[transition]]
+id = "book_open_single"
+on = "Comma"
+shift = true
+guard = "pair_punct == false"
+out = "《"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "book_close"
+on = "Period"
+shift = true
+out = "》"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "paren_open_pair"
+on = "Digit9"
+shift = true
+guard = "pair_punct == true"
+out = "（）"
+caret_delta = -1
+set_after_digit = false
+
+[[transition]]
+id = "paren_open_single"
+on = "Digit9"
+shift = true
+guard = "pair_punct == false"
+out = "（"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "paren_close"
+on = "Digit0"
+shift = true
+out = "）"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "bracket_open_pair"
+on = "LeftBracket"
+shift = false
+guard = "pair_punct == true"
+out = "【】"
+caret_delta = -1
+set_after_digit = false
+
+[[transition]]
+id = "bracket_open_single"
+on = "LeftBracket"
+shift = false
+guard = "pair_punct == false"
+out = "【"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "bracket_close"
+on = "RightBracket"
+shift = false
+out = "】"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "brace_open_pair"
+on = "LeftBracket"
+shift = true
+guard = "pair_punct == true"
+out = "｛｝"
+caret_delta = -1
+set_after_digit = false
+
+[[transition]]
+id = "brace_open_single"
+on = "LeftBracket"
+shift = true
+guard = "pair_punct == false"
+out = "｛"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "brace_close"
+on = "RightBracket"
+shift = true
+out = "｝"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "question_cn"
+on = "Slash"
+shift = true
+out = "？"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "slash_half"
+on = "Slash"
+shift = false
+out = "/"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "colon_cn"
+on = "Semicolon"
+shift = true
+out = "："
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "semicolon_cn"
+on = "Semicolon"
+shift = false
+out = "；"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "dunhao_cn"
+on = "Backslash"
+shift = false
+out = "、"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "middledot_cn"
+on = "Backquote"
+shift = false
+out = "·"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "dash_cn"
+on = "Minus"
+shift = true
+out = "——"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "ellipsis_cn"
+on = "Digit6"
+shift = true
+out = "……"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "exclaim_cn"
+on = "Digit1"
+shift = true
+out = "！"
+caret_delta = 0
+set_after_digit = false
+
+[[transition]]
+id = "yuan_cn"
+on = "Digit4"
+shift = true
+out = "¥"
+caret_delta = 0
+set_after_digit = false

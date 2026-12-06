@@ -1,4 +1,4 @@
-﻿# 泰深输入法架构边界自检脚本（对应 docs/ARCHITECT-V4.md §13.2）
+﻿# 泰深输入法架构边界自检脚本（对应 docs/ARCHITECT-V4.md §13.2 & docs/ARCHITECTURE-OMNIPLATFORM.md §2.3/§9）
 # 用法：pwsh -NoProfile -File tools\check-structure.ps1 [-StrictLineLimit]
 
 param(
@@ -71,6 +71,15 @@ if ($blocked.Count -gt 0) {
     Write-Host "[FAIL] 超 $lineLimit 行 C++ 文件：" -ForegroundColor Red
     $blocked | Sort-Object Lines -Descending | Format-Table -AutoSize | Out-String | Write-Host
     $failed++
+}
+
+# 4. 全平台 workspace 依赖矩阵、N2、C1 红项、C2、N12（S0-3）
+if ($python) {
+    $omniCheck = & $python.Source (Join-Path $repoRoot "tools\check_structure.py") 2>&1 | Out-String
+    Write-Host $omniCheck.TrimEnd()
+    if ($LASTEXITCODE -ne 0) {
+        $failed++
+    }
 }
 
 if ($failed -gt 0) {

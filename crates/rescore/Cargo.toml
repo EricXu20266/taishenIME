@@ -1,0 +1,8 @@
+[package]
+name = "rescore"
+version = "0.1.0"
+edition = "2024"
+description = "泰深输入法纯整数神经重排（#![no_std]，跨 kernel 逐位一致，N5）"
+
+[dependencies]
+protocol = { path = "../protocol" }

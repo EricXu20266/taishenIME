@@ -1,0 +1,10 @@
+[package]
+name = "core_engine"
+version = "0.1.0"
+edition = "2024"
+description = "泰深输入法唯一确定性内核（#![no_std] + alloc，仅公开 classify_ref 与 step）"
+
+[dependencies]
+protocol = { path = "../protocol" }
+dict = { path = "../dict" }
+rescore = { path = "../rescore" }

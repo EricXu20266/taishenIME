@@ -1,0 +1,8 @@
+[package]
+name = "dict"
+version = "0.1.0"
+edition = "2024"
+description = "泰深输入法只读知识层 LexiconSnapshot（允许平台 mmap 分支，禁止 EditState 与写方法）"
+
+[dependencies]
+protocol = { path = "../protocol" }

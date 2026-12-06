@@ -81,12 +81,12 @@ if (Test-Path $verFile) {
 if ($LASTEXITCODE -ne 0) { throw "常用词表校验失败（详见上面的问题清单）" }
 
 # ---- 2. Rust 引擎 Release 编译 ----
-# 必须步骤：CMake 只链接 engine/target/release 下现成的静态库，不会触发 cargo。
+# 必须步骤：CMake 只链接 target/release 下现成的静态库，不会触发 cargo。
 # 漏掉本步会让新 C++ 协议链接到旧引擎（FFI 契约不匹配 → 选词静默失效）。
 Write-Host ""
 Write-Host "── 2/5 Rust 引擎 Release 编译 ──" -ForegroundColor Yellow
 $engineDir = Join-Path $repoRoot "engine"
-$engineLib = Join-Path $engineDir "target\release\taishen_engine.lib"
+$engineLib = Join-Path $repoRoot "target\release\taishen_engine.lib"
 if (-not $SkipBuild) {
     Push-Location $engineDir
     try {
@@ -116,7 +116,7 @@ if (-not $SkipBuild) {
 
 # ---- 2b. Rust 引擎 32 位静态库（32 位宿主进程用）----
 # 32 位 TSF DLL 必须链接 i686 目标的静态库，否则 32 位应用（战网等）加载不了。
-$engineLibX86 = Join-Path $engineDir "target\i686-pc-windows-msvc\release\taishen_engine.lib"
+$engineLibX86 = Join-Path $repoRoot "target\i686-pc-windows-msvc\release\taishen_engine.lib"
 if (-not $SkipBuild) {
     Push-Location $engineDir
     try {

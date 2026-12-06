@@ -35,7 +35,7 @@ BINARIES = [
     "platform/windows/out/taishen_ime.dll",
     "platform/windows/out/taishen_ime_x86.dll",
     "platform/windows/out/taishen_server.exe",
-    "engine/target/release/taishen_engine.dll",
+    "target/release/taishen_engine.dll",
 ]
 
 # 前 6 个是链接依赖（DLL 名），后 3 个是内嵌标记（crate/库字符串），用于识别「引擎被静态链进来」
@@ -187,7 +187,7 @@ def collect_v4_state():
 
 
 def run_exam(tag):
-    exe = os.path.join(ROOT, "engine/target/release/examples/exam.exe")
+    exe = os.path.join(ROOT, "target/release/examples/exam.exe")
     if not os.path.exists(exe):
         return {"error": "exam.exe 未构建（先跑 cargo build --release --examples）"}
     r = run([exe], timeout=600)
@@ -210,7 +210,7 @@ def run_exam(tag):
 
 
 def run_lat_and_mem():
-    exe = os.path.join(ROOT, "engine/target/release/examples/lat_probe.exe")
+    exe = os.path.join(ROOT, "target/release/examples/lat_probe.exe")
     if not os.path.exists(exe):
         return {"error": "lat_probe.exe 未构建"}
     env = dict(os.environ, TS_MEM_REPORT="1")
@@ -407,6 +407,7 @@ def diff_baselines(old, cur, old_label, cur_label):
 
     # 1. binaries[].deps + volume delta
     old_bins = {b["path"]: b for b in (old.get("binaries") or []) if "path" in b}
+    old_bins_by_name = {os.path.basename(p).lower(): b for p, b in old_bins.items()}
     cur_bins = {b["path"]: b for b in (cur.get("binaries") or []) if "path" in b}
     old_all_deps = set().union(*(set(b.get("deps") or []) for b in old_bins.values()))
     dep_regressions = []
@@ -414,7 +415,7 @@ def diff_baselines(old, cur, old_label, cur_label):
         if cur_b.get("missing"):
             print(f"  [SKIP] {path}: 当前基线未构建（missing）")
             continue
-        old_b = old_bins.get(path, {})
+        old_b = old_bins.get(path) or old_bins_by_name.get(os.path.basename(path).lower(), {})
         old_deps = set(old_b.get("deps") or [])
         cur_deps = set(cur_b.get("deps") or [])
         added = sorted(cur_deps - old_deps)

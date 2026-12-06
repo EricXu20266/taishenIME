@@ -1,0 +1,691 @@
+# 泰深输入法单一配置真源（共 75 项，对应 S0-1）
+
+[[setting]]
+key = "candidate_count"
+type = "int"
+default = 7
+range = [1, 20]
+page = "basic"
+control = "number"
+i18n = "settings.candidate_count"
+affects_classify = false
+
+[[setting]]
+key = "sort_mode"
+type = "int"
+default = 0
+range = [0, 2]
+page = "basic"
+control = "select"
+i18n = "settings.sort_mode"
+affects_classify = false
+
+[[setting]]
+key = "context_assoc"
+type = "bool"
+default = true
+page = "basic"
+control = "toggle"
+i18n = "settings.context_assoc"
+affects_classify = false
+
+[[setting]]
+key = "completion"
+type = "bool"
+default = true
+page = "basic"
+control = "toggle"
+i18n = "settings.completion"
+affects_classify = false
+
+[[setting]]
+key = "correction"
+type = "bool"
+default = true
+page = "basic"
+control = "toggle"
+i18n = "settings.correction"
+affects_classify = false
+
+[[setting]]
+key = "mix_mode"
+type = "bool"
+default = true
+page = "basic"
+control = "toggle"
+i18n = "settings.mix_mode"
+affects_classify = false
+
+[[setting]]
+key = "traditional"
+type = "bool"
+default = false
+page = "basic"
+control = "select"
+i18n = "settings.traditional"
+affects_classify = false
+
+[[setting]]
+key = "phrase"
+type = "bool"
+default = true
+page = "basic"
+control = "toggle"
+i18n = "settings.phrase"
+affects_classify = false
+
+[[setting]]
+key = "phrase_path"
+type = "string"
+default = ""
+page = "dict"
+control = "path"
+i18n = "settings.phrase_path"
+affects_classify = false
+
+[[setting]]
+key = "emoji"
+type = "bool"
+default = false
+page = "basic"
+control = "toggle"
+i18n = "settings.emoji"
+affects_classify = false
+
+[[setting]]
+key = "dict_path"
+type = "string"
+default = ""
+page = "dict"
+control = "path"
+i18n = "settings.dict_path"
+affects_classify = false
+
+[[setting]]
+key = "user_dict_path"
+type = "string"
+default = ""
+page = "dict"
+control = "path"
+i18n = "settings.user_dict_path"
+affects_classify = false
+
+[[setting]]
+key = "domain_dicts"
+type = "string"
+default = ""
+page = "dict"
+control = "path"
+i18n = "settings.domain_dicts"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy_z_zh"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy_z_zh"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy_c_ch"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy_c_ch"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy_s_sh"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy_s_sh"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy_an_ang"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy_an_ang"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy_en_eng"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy_en_eng"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy_in_ing"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy_in_ing"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy_n_l"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy_n_l"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy_f_h"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy_f_h"
+affects_classify = false
+
+[[setting]]
+key = "fuzzy_r_l"
+type = "bool"
+default = false
+page = "fuzzy"
+control = "toggle"
+i18n = "settings.fuzzy_r_l"
+affects_classify = false
+
+[[setting]]
+key = "shuangpin"
+type = "bool"
+default = false
+page = "input"
+control = "toggle"
+i18n = "settings.shuangpin"
+affects_classify = true
+
+[[setting]]
+key = "shuangpin_scheme"
+type = "string"
+default = "mspy"
+page = "input"
+control = "select"
+i18n = "settings.shuangpin_scheme"
+affects_classify = true
+
+[[setting]]
+key = "shuangpin_full_preedit"
+type = "bool"
+default = false
+page = "input"
+control = "toggle"
+i18n = "settings.shuangpin_full_preedit"
+affects_classify = false
+
+[[setting]]
+key = "ascii_punct"
+type = "bool"
+default = false
+page = "input"
+control = "toggle"
+i18n = "settings.ascii_punct"
+affects_classify = true
+
+[[setting]]
+key = "pair_punct"
+type = "bool"
+default = true
+page = "input"
+control = "toggle"
+i18n = "settings.pair_punct"
+affects_classify = true
+
+[[setting]]
+key = "key_toggle_ascii_ctrl_space"
+type = "bool"
+default = true
+page = "keys"
+control = "toggle"
+i18n = "settings.key_toggle_ascii_ctrl_space"
+affects_classify = true
+
+[[setting]]
+key = "key_toggle_ascii_shift"
+type = "bool"
+default = true
+page = "keys"
+control = "toggle"
+i18n = "settings.key_toggle_ascii_shift"
+affects_classify = true
+
+[[setting]]
+key = "key_toggle_fullwidth"
+type = "int"
+default = 1
+range = [0, 1]
+page = "keys"
+control = "select"
+i18n = "settings.key_toggle_fullwidth"
+affects_classify = true
+
+[[setting]]
+key = "key_toggle_punct"
+type = "int"
+default = 1
+range = [0, 1]
+page = "keys"
+control = "select"
+i18n = "settings.key_toggle_punct"
+affects_classify = true
+
+[[setting]]
+key = "key_toggle_traditional"
+type = "int"
+default = 70
+range = [0, 90]
+page = "keys"
+control = "select"
+i18n = "settings.key_toggle_traditional"
+affects_classify = true
+
+[[setting]]
+key = "page_comma_period"
+type = "bool"
+default = false
+page = "keys"
+control = "toggle"
+i18n = "settings.page_comma_period"
+affects_classify = true
+
+[[setting]]
+key = "page_minus_equal"
+type = "bool"
+default = true
+page = "keys"
+control = "toggle"
+i18n = "settings.page_minus_equal"
+affects_classify = true
+
+[[setting]]
+key = "page_brackets"
+type = "bool"
+default = false
+page = "keys"
+control = "toggle"
+i18n = "settings.page_brackets"
+affects_classify = true
+
+[[setting]]
+key = "page_numpad"
+type = "bool"
+default = false
+page = "keys"
+control = "toggle"
+i18n = "settings.page_numpad"
+affects_classify = true
+
+[[setting]]
+key = "inline_preedit"
+type = "bool"
+default = true
+page = "appearance"
+control = "toggle"
+i18n = "settings.inline_preedit"
+affects_classify = false
+
+[[setting]]
+key = "vertical_candidates"
+type = "bool"
+default = false
+page = "appearance"
+control = "select"
+i18n = "settings.vertical_candidates"
+affects_classify = false
+
+[[setting]]
+key = "toolbar"
+type = "bool"
+default = true
+page = "appearance"
+control = "toggle"
+i18n = "settings.toolbar"
+affects_classify = false
+
+[[setting]]
+key = "theme_mode"
+type = "int"
+default = 0
+range = [0, 2]
+page = "appearance"
+control = "select"
+i18n = "settings.theme_mode"
+affects_classify = false
+
+[[setting]]
+key = "font_face"
+type = "string"
+default = "Microsoft YaHei"
+page = "appearance"
+control = "font"
+i18n = "settings.font_face"
+affects_classify = false
+
+[[setting]]
+key = "font_size"
+type = "int"
+default = 16
+range = [12, 32]
+page = "appearance"
+control = "number"
+i18n = "settings.font_size"
+affects_classify = false
+
+[[setting]]
+key = "label_format"
+type = "string"
+default = "%d."
+page = "appearance"
+control = "select"
+i18n = "settings.label_format"
+affects_classify = false
+
+[[setting]]
+key = "corner_radius"
+type = "int"
+default = 8
+range = [1, 16]
+page = "appearance"
+control = "number"
+i18n = "settings.corner_radius"
+affects_classify = false
+
+[[setting]]
+key = "hilite_corner_radius"
+type = "int"
+default = 6
+range = [1, 16]
+page = "appearance"
+control = "number"
+i18n = "settings.hilite_corner_radius"
+affects_classify = false
+
+[[setting]]
+key = "padding"
+type = "int"
+default = 10
+range = [0, 20]
+page = "appearance"
+control = "number"
+i18n = "settings.padding"
+affects_classify = false
+
+[[setting]]
+key = "candidate_spacing"
+type = "int"
+default = 12
+range = [0, 40]
+page = "appearance"
+control = "number"
+i18n = "settings.candidate_spacing"
+affects_classify = false
+
+[[setting]]
+key = "theme_bg"
+type = "string"
+default = "#1E1E1E"
+page = "theme"
+control = "color"
+i18n = "settings.theme_bg"
+affects_classify = false
+
+[[setting]]
+key = "theme_text"
+type = "string"
+default = "#E8E8E8"
+page = "theme"
+control = "color"
+i18n = "settings.theme_text"
+affects_classify = false
+
+[[setting]]
+key = "theme_label"
+type = "string"
+default = "#9A9A9A"
+page = "theme"
+control = "color"
+i18n = "settings.theme_label"
+affects_classify = false
+
+[[setting]]
+key = "theme_comment"
+type = "string"
+default = "#808080"
+page = "theme"
+control = "color"
+i18n = "settings.theme_comment"
+affects_classify = false
+
+[[setting]]
+key = "theme_border"
+type = "string"
+default = "#333333"
+page = "theme"
+control = "color"
+i18n = "settings.theme_border"
+affects_classify = false
+
+[[setting]]
+key = "theme_highlight"
+type = "string"
+default = "#4C8DFF"
+page = "theme"
+control = "color"
+i18n = "settings.theme_highlight"
+affects_classify = false
+
+[[setting]]
+key = "theme_highlight_text"
+type = "string"
+default = "#FFFFFF"
+page = "theme"
+control = "color"
+i18n = "settings.theme_highlight_text"
+affects_classify = false
+
+[[setting]]
+key = "theme_highlight_label"
+type = "string"
+default = "#FFFFFF"
+page = "theme"
+control = "color"
+i18n = "settings.theme_highlight_label"
+affects_classify = false
+
+[[setting]]
+key = "theme_dim"
+type = "string"
+default = "#9A9A9A"
+page = "theme"
+control = "color"
+i18n = "settings.theme_dim"
+affects_classify = false
+
+[[setting]]
+key = "theme_mark"
+type = "string"
+default = "#3A3A3A"
+page = "theme"
+control = "color"
+i18n = "settings.theme_mark"
+affects_classify = false
+
+[[setting]]
+key = "app_ascii"
+type = "list"
+default = []
+page = "apps"
+control = "list"
+i18n = "settings.app_ascii"
+affects_classify = true
+
+[[setting]]
+key = "app_cn"
+type = "list"
+default = []
+page = "apps"
+control = "list"
+i18n = "settings.app_cn"
+affects_classify = true
+
+[[setting]]
+key = "app_inline"
+type = "list"
+default = []
+page = "apps"
+control = "list"
+i18n = "settings.app_inline"
+affects_classify = false
+
+[[setting]]
+key = "app_no_inline"
+type = "list"
+default = []
+page = "apps"
+control = "list"
+i18n = "settings.app_no_inline"
+affects_classify = false
+
+[[setting]]
+key = "app_vim"
+type = "list"
+default = []
+page = "apps"
+control = "list"
+i18n = "settings.app_vim"
+affects_classify = true
+
+[[setting]]
+key = "app_self_draw"
+type = "list"
+default = []
+page = "apps"
+control = "list"
+i18n = "settings.app_self_draw"
+affects_classify = false
+
+[[setting]]
+key = "app_no_self_draw"
+type = "list"
+default = []
+page = "apps"
+control = "list"
+i18n = "settings.app_no_self_draw"
+affects_classify = false
+
+[[setting]]
+key = "voice_enabled"
+type = "bool"
+default = false
+page = "voice"
+control = "toggle"
+i18n = "settings.voice_enabled"
+affects_classify = false
+
+[[setting]]
+key = "voice_engine"
+type = "string"
+default = "whisper"
+page = "voice"
+control = "select"
+i18n = "settings.voice_engine"
+affects_classify = false
+
+[[setting]]
+key = "voice_model_size"
+type = "string"
+default = "large-v3-turbo"
+page = "voice"
+control = "select"
+i18n = "settings.voice_model_size"
+affects_classify = false
+
+[[setting]]
+key = "voice_server_port"
+type = "int"
+default = 9080
+range = [1024, 65535]
+page = "voice"
+control = "number"
+i18n = "settings.voice_server_port"
+affects_classify = false
+
+[[setting]]
+key = "voice_language"
+type = "string"
+default = "zh"
+page = "voice"
+control = "select"
+i18n = "settings.voice_language"
+affects_classify = false
+
+[[setting]]
+key = "voice_engine_flavor"
+type = "string"
+default = "cpu"
+page = "voice"
+control = "select"
+i18n = "settings.voice_engine_flavor"
+affects_classify = false
+
+[[setting]]
+key = "voice_vad_threshold"
+type = "int"
+default = 20
+range = [5, 200]
+page = "voice"
+control = "number"
+i18n = "settings.voice_vad_threshold"
+affects_classify = false
+
+[[setting]]
+key = "voice_vad_silence_timeout_ds"
+type = "int"
+default = 18
+range = [5, 50]
+page = "voice"
+control = "number"
+i18n = "settings.voice_vad_silence_timeout_ds"
+affects_classify = false
+
+[[setting]]
+key = "voice_vad_min_speech_ds"
+type = "int"
+default = 8
+range = [3, 20]
+page = "voice"
+control = "number"
+i18n = "settings.voice_vad_min_speech_ds"
+affects_classify = false
+
+[[setting]]
+key = "debug_log"
+type = "bool"
+default = false
+page = "advanced"
+control = "toggle"
+i18n = "settings.debug_log"
+affects_classify = false

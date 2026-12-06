@@ -102,31 +102,48 @@ jobs:
           git checkout -- resources/common_dict.txt
           python tools/build_common_db.py
 
+      - name: Schema codegen zero-diff check (S0-1)
+        shell: pwsh
+        run: cargo run -p xtask -- codegen --check
+
       - name: Rust format check
         shell: pwsh
-        run: cargo fmt --manifest-path engine/Cargo.toml -- --check
+        run: cargo fmt --all -- --check
 
       - name: Rust clippy (-D warnings)
         shell: pwsh
-        run: cargo clippy --manifest-path engine/Cargo.toml -- -D warnings
+        run: |
+          cargo clippy --manifest-path engine/Cargo.toml -- -D warnings
+          cargo clippy -p protocol -p core_engine -p rescore -p interp -p dict -p runtime -p compiler -p trace -p xtask -p corpus_invert -- -D warnings
+
+      - name: Workspace build check (P0-2)
+        shell: pwsh
+        run: cargo build --workspace --release
 
       - name: Rust i686 target check
         shell: pwsh
         run: cargo check --manifest-path engine/Cargo.toml --target i686-pc-windows-msvc
 
+      - name: Omniplatform contract & invariant tests (S0-2)
+        shell: pwsh
+        run: cargo test -p protocol -p core_engine -p rescore -p interp -p runtime
+
       - name: Rust unit and integration tests
         shell: pwsh
         run: cargo test --release --lib --tests --manifest-path engine/Cargo.toml -- --test-threads=1
 
-      - name: Architecture boundary check
+      - name: Architecture boundary check (S0-3)
         shell: pwsh
         run: pwsh -NoProfile -File tools/check-structure.ps1
 
-      - name: Exam baseline gate
-        if: vars.RUN_EXAM_GATE == '1'
+      - name: Exam baseline gate (S0-4)
         shell: pwsh
         run: |
           python -m pip install --quiet psutil
           cargo build --release --examples --manifest-path engine/Cargo.toml
           python tools/baseline/collect_baseline.py --out docs/baseline/ci-latest
-          python tools/baseline/collect_baseline.py --diff docs/baseline/v0.1.90/baseline.json --cur docs/baseline/ci-latest/baseline.json
+          python tools/baseline/collect_baseline.py --diff tools/baseline/2026-12/baseline.json --cur docs/baseline/ci-latest/baseline.json
+
+      - name: Corpus inversion check (S0-4)
+        shell: pwsh
+        run: cargo run --release -p corpus_invert -- --out docs/baseline/ci-latest/corpus_invert.json

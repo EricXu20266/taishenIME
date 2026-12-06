@@ -1,0 +1,11 @@
+[package]
+name = "runtime"
+version = "0.1.0"
+edition = "2024"
+description = "泰深输入法宿主运行时（SessionMap、UserMemory WAL、EventLog、N12 回环边界）"
+
+[dependencies]
+protocol = { path = "../protocol" }
+core_engine = { path = "../core" }
+dict = { path = "../dict" }
+interp = { path = "../interp" }

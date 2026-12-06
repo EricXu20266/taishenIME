@@ -1,0 +1,181 @@
+# 泰深输入法吞键裁决与模式状态机真源（v1.4.1 K1/K2/K3）
+# 严格只读 α(state) 与事件参数 (code, keypad, mods)，禁止读取平台全局按键状态。
+# 覆盖 platform/windows/src/tsf_keyevent.cpp:241-402 的每一条分支。
+
+[meta]
+isa_target = 1
+alpha_fields = [
+    "mode.ascii",
+    "mode.ascii_punct",
+    "mode.full_width",
+    "mode.traditional",
+    "mode.vim_app",
+    "mode.secure",
+    "special",
+    "semicolon_active",
+    "in_compose",
+    "buffer_empty",
+    "cursor_at_end",
+    "page_len",
+    "punct.double_quote_open",
+    "punct.single_quote_open",
+    "punct.after_digit",
+]
+
+# ── 规则按自顶向下无回跳 DAG 优先级求值 ──
+
+[[rule]]
+id = "secure_passthrough"
+desc = "N11 安全密码框纵深直通"
+when = "mode.secure == true"
+verdict = "Pass"
+
+[[rule]]
+id = "vim_escape_passthrough"
+desc = "tsf_keyevent.cpp:243 Vim 模式下 Esc / Ctrl+C / Ctrl+[ 透传"
+when = "mode.vim_app == true && key in [Escape, Ctrl+C, Ctrl+LeftBracket]"
+verdict = "Pass"
+
+[[rule]]
+id = "pre_shift_tap"
+desc = "tsf_keyevent.cpp:246 Shift 键交由 tap 状态机处理"
+when = "key == Shift"
+verdict = "Eat"
+
+[[rule]]
+id = "pre_toggle_ascii_ctrl_space"
+desc = "tsf_keyevent.cpp:249 Ctrl+Space 中英切换"
+when = "key == Ctrl+Space && setting.key_toggle_ascii_ctrl_space == true"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "pre_toggle_fullwidth"
+desc = "tsf_keyevent.cpp:253 Shift+Space 全半角切换"
+when = "key == Shift+Space && setting.key_toggle_fullwidth == 1"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "pre_toggle_punct"
+desc = "tsf_keyevent.cpp:257 Ctrl+Period 中英标点切换"
+when = "key == Ctrl+Period && setting.key_toggle_punct == 1"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "pre_toggle_traditional"
+desc = "tsf_keyevent.cpp:261 Ctrl+Shift+<key> 简繁切换"
+when = "mods == [ctrl, shift] && setting.key_toggle_traditional != 0 && key == setting.key_toggle_traditional"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "pre_delete_user_candidate_hotkey"
+desc = "tsf_keyevent.cpp:267 Ctrl+Shift+1..9 快捷删词"
+when = "mods == [ctrl, shift] && key in Digit1..Digit9"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "special_mode_digits"
+desc = "tsf_keyevent.cpp:292-298 计算器/大写数字/Unicode 模式下吞数字与小数点"
+when = "special in [Calculator, NumberUpper, Unicode] && (key in Digit0..Digit9 || (special == NumberUpper && key == Period && !mods.shift))"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "special_calculator_ops"
+desc = "tsf_keyevent.cpp:299-311 计算器模式吞运算符与小键盘"
+when = "special == Calculator && key in [Plus, Minus, Slash, Period, Quote, Backslash, Shift+6, Shift+8, Keypad0..9, KeypadOps]"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "page_comma_period"
+desc = "tsf_keyevent.cpp:315 逗号/句号翻页"
+when = "key in [Comma, Period] && !keypad && !mods.shift && setting.page_comma_period == true && page_len > 0"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "shuangpin_semicolon"
+desc = "tsf_keyevent.cpp:321 双拼分号编码键"
+when = "key == Semicolon && !mods.shift && semicolon_active == true"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "pinyin_apostrophe_separator"
+desc = "tsf_keyevent.cpp:326 全拼显式隔音符"
+when = "key == Apostrophe && !mods.shift && !mods.ctrl && !mods.alt && !mode.ascii && !in_compose && special == None && !buffer_empty"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "chinese_fullwidth_punct"
+desc = "tsf_keyevent.cpp:336 中文模式标点全角化（交由 punct_fst Mealy 机）"
+when = "!mode.ascii && !mode.ascii_punct && key in PunctSet"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "ascii_mode_letter_pass"
+desc = "tsf_keyevent.cpp:344 英文模式字母透传"
+when = "mode.ascii == true && key in AlphaA..AlphaZ"
+verdict = "Pass"
+
+[[rule]]
+id = "chinese_letter_eat"
+desc = "tsf_keyevent.cpp:351 中文模式无 Ctrl/Alt 修饰字母吞键"
+when = "key in AlphaA..AlphaZ && !mods.ctrl && !mods.alt"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "edit_keys_with_buffer"
+desc = "tsf_keyevent.cpp:360-373 有拼音时接管 Backspace/Return/Tab/Left/Right/Home/End"
+when = "!buffer_empty && (key in [Backspace, Return, Tab] || (key in [Left, Right, Home, End] && !mods.alt))"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "ctrl_delete_candidate"
+desc = "tsf_keyevent.cpp:374 Ctrl+Delete 删除候选词"
+when = "key == Delete && mods.ctrl && page_len > 0"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "space_commit_first"
+desc = "tsf_keyevent.cpp:377 有候选时空格选首位"
+when = "key == Space && page_len > 0"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "digit_in_buffer_or_compose"
+desc = "tsf_keyevent.cpp:380 组词或有拼音时数字键吞键"
+when = "key in Digit0..Digit9 && (in_compose || !buffer_empty)"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "digit_select_candidate"
+desc = "tsf_keyevent.cpp:383 非小键盘 1..9 按 page_len 选词（K1）"
+when = "!keypad && key in Digit1..Digit9 && page_len > digit_index(key)"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "page_nav_keys"
+desc = "tsf_keyevent.cpp:386-391 PgUp/PgDn/Up/Down 翻页与移动高亮"
+when = "key in [PageUp, PageDown, Up, Down] && page_len > 0"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "escape_pass_when_idle"
+desc = "tsf_keyevent.cpp:392 Escape 交由状态机（空闲态透传）"
+when = "key == Escape && buffer_empty && page_len == 0"
+verdict = "Pass"
+
+[[rule]]
+id = "page_minus_equal_or_numpad"
+desc = "tsf_keyevent.cpp:395 主键盘/小键盘 +/- 翻页"
+when = "key in [Minus, Equal] && page_len > 0 && ((keypad && setting.page_numpad) || (!keypad && setting.page_minus_equal))"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "page_brackets"
+desc = "tsf_keyevent.cpp:399 方括号翻页/以词定字"
+when = "key in [LeftBracket, RightBracket] && page_len > 0 && setting.page_brackets"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "default_pass"
+desc = "兜底透传"
+when = "true"
+verdict = "Pass"

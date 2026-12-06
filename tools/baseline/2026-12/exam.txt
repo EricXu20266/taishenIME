@@ -1,0 +1,26 @@
+词库: resources/system_dict.db
+用例: engine/tests/exam-cases.tsv（307 条，取前 9 个候选，补全开）
+首条分组: L1-A 全拼单字
+
+分级统计：
+L1         通过  101/101   100.0%
+L2         通过   60/60    100.0%
+L3         通过   12/14     85.7%
+L4         通过   70/72     97.2%（含已知缺陷）
+  └ 不含已知缺陷   59/61     96.7%
+L5         通过   59/60     98.3%
+
+总计 291/296 通过（98.3%）
+已知缺陷 11/11 通过（100.0%，FAIL 不计入总计与退出码）
+
+失败明细（不计已知缺陷）：
+  [L3-A 全拼与简拼混合] nihaoshj 你好世界 → 范围 5，未进前 9 候选 
+        实际: #1 你好时间(Sentence)  #2 你好手机(Sentence)  #3 你好睡觉(Sentence)  #4 你好(Dictionary)  #5 你(Dictionary)  #6 呢(Dictionary)  #7 泥(Dictionary)  #8 尼(Dictionary)  #9 拟(Dictionary)
+  [L3-B 混拼组词适用性] dianjishiyong >点击使用>电机使用 → 范围 9，未进候选: 电机使用 
+        实际: #1 点击使用(Dictionary)  #2 奠基石(Dictionary)  #3 点击(Dictionary)  #4 点(Dictionary)  #5 电(Dictionary)  #6 殿(Dictionary)  #7 店(Dictionary)  #8 典(Dictionary)  #9 垫(Dictionary)
+  [L4-A 纠错命中] nihaoa >你好>鸟氨酸 → 范围 9，未进候选: 鸟氨酸 
+        实际: #1 你好(Correction)  #2 你好啊(Sentence)  #3 嗯好啊(Correction)  #4 你(Dictionary)  #5 呢(Dictionary)  #6 泥(Dictionary)  #7 尼(Dictionary)  #8 拟(Dictionary)  #9 逆(Dictionary)
+  [L4-B 纠错不抢占] nihao @no_src=Fuzzy → 范围 4，命中禁用来源: #4 利好(Fuzzy) 
+        实际: #1 你好(Dictionary)  #2 你好好休息(Dictionary)  #3 你好坏(Dictionary)  #4 利好(Fuzzy)  #5 理好(Fuzzy)  #6 立号(Fuzzy)  #7 立好(Fuzzy)  #8 李好(Fuzzy)  #9 李好义(Fuzzy)
+  [L5-B 姓名专名网络新词与术语] xswl 笑死我了 → 范围 1，排在 #2，超出 #1 
+        实际: #1 吓死我了(Combo)  #2 笑死我了(Combo)  #3 xswl(English)

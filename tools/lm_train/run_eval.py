@@ -138,7 +138,7 @@ def main() -> int:
     if unknown or not tasks:
         raise ValueError(f"非法 --tasks: {args.tasks!r}（仅支持 blind,corpus,exam）")
 
-    examples_dir = root / "engine" / "target" / "release" / "examples"
+    examples_dir = root / "target" / "release" / "examples"
     exe_map = {
         "blind": examples_dir / "sentence_blind_eval.exe",
         "corpus": examples_dir / "corpus_eval.exe",

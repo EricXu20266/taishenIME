@@ -1,0 +1,10 @@
+# 移动端规范布局占位（坐标系 0..=65535，满足 A2 无像素度量）
+layout = "TouchQwerty"
+coord_max = 65535
+
+[[key]]
+label = "q"
+cx = 3276
+cy = 8192
+w = 6553
+h = 16384
