@@ -97,25 +97,37 @@ S2 和 S3 都只依赖 S1，**可以并行推进**。
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
 | **P0-1** v1.4.1 修订 `[已完成]` | S | K1–K7、`classify.toml`、N12、C2 `heapless` 与 `ModeBits.secure` 全部写入 `ARCHITECTURE-OMNIPLATFORM.md` v1.4.1 | 已合入定稿 |
-| **P0-2** workspace 骨架 | M | 仓库根目录新建 `Cargo.toml` workspace，成员为 `engine` + `crates/*`（先放空壳）；确认 `.cargo/config.toml` 的 crt-static 对所有成员生效；CI 改为构建整个 workspace。**版本号的唯一来源暂时仍是 `engine/Cargo.toml`**（`AGENTS.md`），到 S1 结束时再迁到 `workspace.package`，同时更新 `package.ps1:31`、`CMakeLists.txt:76-87` 和 `AGENTS.md` | `cargo build --workspace` 通过；现有 4 个 CI 全绿；依赖表不变 + `exam` 与语料反演不退化（产物 SHA256 记录留档；workspace 迁移改变内嵌 target 路径元数据，不以原始字节哈希作为阻断判据） |
-| **P0-3** 基线冻结 | M | 在 `tools/baseline/2026-12/` 下记录：exam 各级通过数、`sentence-blind-500` 的 Top-1/Top-3、article 回放结果、单键 `process_key` 延迟的 P50/P99、server 内存峰值、同一输入在两个进程中各跑一次的输出差异（用来量化现有的非确定性） | 基线文件入库；后续所有“不退化”都以它为准 |
+| **P0-2** workspace 骨架 `[已完成]` | M | 仓库根目录新建 `Cargo.toml` workspace，成员为 `engine` + `crates/*`（先放空壳）；确认 `.cargo/config.toml` 的 crt-static 对所有成员生效；CI 改为构建整个 workspace。**版本号的唯一来源暂时仍是 `engine/Cargo.toml`**（`AGENTS.md`），到 S1 结束时再迁到 `workspace.package`，同时更新 `package.ps1:31`、`CMakeLists.txt:76-87` 和 `AGENTS.md` | `cargo build --workspace` 通过；现有 4 个 CI 全绿；依赖表不变 + `exam` 与语料反演不退化（产物 SHA256 记录留档；workspace 迁移改变内嵌 target 路径元数据，不以原始字节哈希作为阻断判据） |
+| **P0-3** 基线冻结 `[已完成]` | M | 在 `tools/baseline/2026-12/` 下记录：exam 各级通过数、`sentence-blind-500` 的 Top-1/Top-3、article 回放结果、单键 `process_key` 延迟的 P50/P99、server 内存峰值、同一输入在两个进程中各跑一次的输出差异（用来量化现有的非确定性） | 基线文件入库；后续所有“不退化”都以它为准 |
 
 ### S0 · 契约、生成与裁判
 
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
-| **S0-1** schema 与 codegen | M | `settings.toml` 录入现有 66 个键，并标注 `affects_classify`；`keymaps/win.toml`（含 `keypad` 维度）；`classify.toml`（把 `EvalPreEngineEat` 和 `EvalEngineKeyEat` 的规则声明化）；`punct_fst.toml` 骨架；`xtask codegen` 生成 Rust 和 C++ | CI 运行 `git diff --exit-code` 零差异 |
-| **S0-2** protocol crate | M | 按 v1.4.1 定义全部类型（包括 K1/K2/K4 字段与 `ModeBits.secure`）；`#![no_std] + alloc`，仅依赖 `serde` + `heapless`（C2）；N4 的三条断言；契约快照测试 | N2、C2 检查通过；`size_of` 和编码后长度断言通过；serde 往返相等 |
-| **S0-3** 结构检查 | M | 扩展 `tools/check-structure.ps1`：架构 §2.3 的完整依赖表（`cargo metadata`）、N2、C2（`serde` + `heapless`）、C4（`cargo public-api`）、N12 网络边界静态扫描（`core`/`dict`/`interp` 禁网络 crate）。新增 `clippy.toml`：用 `disallowed-types` 禁用 `std::collections::HashMap/HashSet` 的默认哈希器，用 `disallowed-methods` 禁用 `partial_cmp` 排序（先只作用于 `crates/core` 和 `crates/rescore`）。C1：维护一份禁止出现在 C++ 适配层的全局业务符号清单（`g_lastCommitEndsWithDigit` 等） | 脚本可运行；**允许已知的红项**，但必须逐条登记，后续阶段逐条清零 |
-| **S0-4** 裁判三件套 | L | ① exam 进 CI（只要有新失败的用例就判红）；② **语料反演** `tools/corpus_invert`：把文本反推成全拼、双拼和注入错误的按键序列，送进引擎解码，比对原文，输出 Top-1 字准确率、KSPC、首选位置分布。语料先用仓库里已有的 article 和 sentence 集，注音靠词库反查（多音字按词条确定读音）；③ **事件流录制**：开发构建在 server 端记录 `(按键, 输出)`，供 S1 做差分 | ① 和 ② 跑通现有引擎并得到基线；②的结果用 bootstrap 给出置信区间，用作后续“不退化”的噪声阈值 |
+| **S0-1** schema 与 codegen `[已完成]` | M | `settings.toml` 录入现有键（实际 **75 项**：66 项同名直映 + `key_toggle_ascii` / `key_page_extra` 拆分 + `voice_vad_*` 单位变更，逐键对照见 [reference/settings-migration.md](reference/settings-migration.md)），并标注 `affects_classify`；`keymaps/win.toml`（含 `keypad` 维度）与 `keymaps/mac.toml`；`classify.toml`（把 `EvalPreEngineEat` 和 `EvalEngineKeyEat` 的规则声明化）；`punct_fst.toml` 骨架；`xtask codegen` 生成 Rust 和 C++（另含 Markdown 与 JSON Schema，共 4 产物） | CI 运行 `git diff --exit-code` 零差异 |
+| **S0-2** protocol crate `[已完成]` | M | 按 v1.4.1 定义全部类型（包括 K1/K2/K4 字段与 `ModeBits.secure`）；`#![no_std] + alloc`，仅依赖 `serde` + `heapless`（C2）；N4 的三条断言；契约快照测试 | N2、C2 检查通过；`size_of` 和编码后长度断言通过；serde 往返相等 |
+| **S0-3** 结构检查 `[部分完成]` | M | 扩展 `tools/check-structure.ps1`：架构 §2.3 的完整依赖表（`cargo metadata`）、N2、C2（`serde` + `heapless`）、C4（`cargo public-api`）、N12 网络边界静态扫描（`core`/`dict`/`interp` 禁网络 crate）。新增 `clippy.toml`：用 `disallowed-types` 禁用 `std::collections::HashMap/HashSet` 的默认哈希器，用 `disallowed-methods` 禁用 `partial_cmp` 排序（先只作用于 `crates/core` 和 `crates/rescore`）。C1：维护一份禁止出现在 C++ 适配层的全局业务符号清单（`g_lastCommitEndsWithDigit` 等） | 脚本可运行；**允许已知的红项**，但必须逐条登记，后续阶段逐条清零 |
+| **S0-4** 裁判三件套 `[部分完成]` | L | ① exam 进 CI（只要有新失败的用例就判红）；② **语料反演** `tools/corpus_invert`：把文本反推成全拼、双拼和注入错误的按键序列，送进引擎解码，比对原文，输出 Top-1 字准确率、KSPC、首选位置分布。语料先用仓库里已有的 article 和 sentence 集，注音靠词库反查（多音字按词条确定读音）；③ **事件流录制**：开发构建在 server 端记录 `(按键, 输出)`，供 S1 做差分 | ① 和 ② 跑通现有引擎并得到基线；②的结果用 bootstrap 给出置信区间，用作后续“不退化”的噪声阈值 |
 
 **S0 完成判据**：codegen 零差异；`protocol` 通过 N2 和 N4；裁判三件套都在 CI 中留有基线；红项清单已登记。
+
+> **S0 实际交付状态（2026-12-06，分支 `feature/omniplatform-p0-s0-s05`，HEAD `e2154c4`）**
+>
+> 已落地：`cargo build --workspace` 通过；`codegen --check` 零漂移（75 键 + 8 份 schema 全量校验）；`protocol` 的 N2/C2/N4 与 `EditState` 2KB 编译期断言；`check-structure` 的依赖矩阵 / N2 / C2 / N12 传递依赖 / C1 include 词边界扫描 / IPC 版本对账；`clippy.toml` 的 `disallowed-types`（HashMap/HashSet）与 `disallowed-methods`（`partial_cmp`）；exam 逐用例新增失败门禁 + 解析自洽断言；`corpus_invert` 以 CI95 下界为硬门禁。基线在 `tools/baseline/2026-12/`。
+>
+> 尚未完成（不计入"已交付"）：
+>
+> - **S0-3**：C4 的 `cargo public-api` 检查未接入（`core` 只公开 `classify_ref` / `step` 目前靠约定，无机器校验）。
+> - **S0-4 ③**：事件流录制（server 端记录 `(按键, 输出)` 供 S1 差分）未实现。
+> - **S0-4 ②**：语料反演只做了全拼与纠错注入两条序列，**双拼反演未实现**；article 组样本仅 69 条，CI95 下界被拉低到 48.2%。
+> - **S0-2**：`size_of` 与编码长度断言只覆盖 `EditState`，serde 往返只覆盖 `EditState` + 2 个契约类型，`GridSpec`（含 `Range<usize>`）等未逐类型往返。
+> - **P0-3**：延迟只采 `total_us` / `peak_us`，未按计划采 P50/P99。
 
 ### S0.5 · 解释器与 classify.bin v1
 
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
-| **S0.5-1** ISA v1 规格 | M | `docs/modules/interp/ISA-v1.md`。**设计方案**：图 = 状态变量表（位域和小计数器）+ 无回跳判定 DAG（结构上保证终止）+ Mealy 转移表；预留操作码空间和特性位；版本协商取 `max(共同 ISA)`；用 S2 的完整 `punct_fst` 草案试编一遍以验证表达力 | S2 `punct_fst` 草案试编通过；规格文档冻结（默认按 §10 方案推进，可由负责人复核） |
+| **S0.5-1** ISA v1 规格 `[静态推演完成]` | M | `docs/modules/interp/ISA-v1.md`。**设计方案**：图 = 状态变量表（位域和小计数器）+ 无回跳判定 DAG（结构上保证终止）+ Mealy 转移表；预留操作码空间和特性位；版本协商取 `max(共同 ISA)`；用 S2 的完整 `punct_fst` 草案试编一遍以验证表达力 | S2 `punct_fst` 草案试编通过；规格文档冻结（默认按 §10 方案推进，可由负责人复核） |
 | **S0.5-2** `crates/interp` | M | `no_std` + `alloc`（`key` 路径零分配）；为 `x86_64-pc-windows-msvc` 和 `i686-pc-windows-msvc` 构建 staticlib；实现架构 §4.1 的 3 个入口；对畸形图做 fuzz（`cargo fuzz`） | fuzz 跑满 1 小时零 panic；链接进 DLL 后体积增量 ≤ 100KB |
 | **S0.5-3** `classify_ref` 与 `compiler classify` | L | 用 Rust 在 `crates/core` 中写参考实现 `classify_ref`（对应原有 C++ 规则）；`compiler` 根据 `keymaps` + `classify.toml` + 设置生成 `classify.bin`；**翻译验证**：在 α 空间 × 全部按键上，穷举比对 `interp` 和 `classify_ref` | 穷举等价 100%；耗时 ≤ 10 秒 |
 | **S0.5-4** 临时差分预言机 | S | 测试代码中，把 `classify_ref` 和现有 C++ `EvalEngineKeyEat` 放在同一个 α 空间上比对，确认行为保持不变；凡是有意改变的行为，逐条记录在 WP 文档中 | 差异只出现在登记过的条目上；**本 WP 结束时删除该测试** |
@@ -123,6 +135,8 @@ S2 和 S3 都只依赖 S1，**可以并行推进**。
 | **S0.5-6** 回退路径 | M | ISA 不受支持时走同步 IPC classify，预算 50ms，超时则 Pass；server 没有推送图时（例如旧 server），DLL 一律 Pass | 故障注入测试：杀掉 server、推送坏图、推送不支持的 ISA，三种情况下都不吞键、不卡住 |
 
 **S0.5 完成判据**：§7 的兼容矩阵全部通过；Kani 轨道（V4 第③项：解释器不 panic 且终止）启动。
+
+> **S0.5 实际交付状态**：`docs/modules/interp/ISA-v1.md` 完成静态推演（二进制容器格式、状态变量表、无回跳 DAG 指令集、Mealy 转移表，以及 `punct_fst.toml` 的表达力推演），但**真实 `compiler` 试编尚未发生**——`crates/compiler` 目前 `compiler_ready()` 返回 `false`，`crates/interp` 的 `load()` 恒返回 `None`、`key()` 触发 `unimplemented!`。S0.5-2 与 S0.5-3 是下一步的必做项。
 
 > **真机验证的约束**：AI 终端可能运行在隔离桌面里，看不到真实宿主中的候选窗（`AGENTS.md`）。凡是需要在 AppContainer 宿主（例如任务栏搜索）中实际操作的验证，要么交给用户在 `Default` 桌面执行，要么使用 `Default` 桌面上的自动化工具。验证脚本由 AI 写好，用户只需要运行。
 

@@ -2,6 +2,8 @@
 
 > 新需求先记账再开发。每项需求标注：状态、涉及 Root、预计工时、验证标准。
 > **当前活跃排期（2026-11-23，基线 `v0.1.90`）**：[V4 打薄与工程强化排期（Wave 0–Wave 5，29 项原子任务）](#v4-打薄与工程强化排期2026-11-23基线-v0190) · 统一验收与自测标准见 [AUDIT-CHECKLIST.md](AUDIT-CHECKLIST.md)。按评估方案 v3.0 / 实施计划书 v2.0，本轮取消工时估算，推进节奏由基线门禁控制；旧未启待办（`V0.7`/`V0.8`/英文输入体验）顺延至第一档 V4 打薄收口后再排。
+>
+> **全平台架构（OMNIPLATFORM，2026-12-06 起并行主线）**：开发分支 `feature/omniplatform-p0-s0-s05`，**不逐步合并 master**（master 保持稳定版本状态，阶段交付时一次性 `--no-ff` 合并）。当前进度：P0 已完成、S0 部分完成（缺 C4 `public-api`、事件流录制、双拼反演）、S0.5-1 静态推演完成。工作包状态与缺口详见 [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)。
 
 ## V0.1 MVP（第一期：能打字就行）
 
