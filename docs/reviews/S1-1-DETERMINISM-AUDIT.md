@@ -1,4 +1,4 @@
-# S1-1 确定性清扫 — 盘点与分类审计报告
+﻿# S1-1 确定性清扫 — 盘点与分类审计报告
 
 > **工作包**：S1-1（`docs/IMPLEMENTATION-PLAN-OMNIPLATFORM.md` §四 S1）
 > **分支 / 基线**：`feature/omniplatform-p0-s0-s05`（HEAD `6b25783`）· 词库 `2026.12.03.1` · `tools/baseline/2026-12/baseline.json`
@@ -155,3 +155,45 @@
    - 覆盖：`307` 条用例 × 前 `9` 个候选（归一化 `6` 个 `Datetime` 槽位）
    - 结果：**20/20 次独立进程全一致**，`unique_hashes = 1`（`35bb37cc83e2c1da`），`identical = true`，`first_diff = null`。
 3. **结论**：该实测结果与阶段 1 源码审计完全吻合——**当前无用户词库的默认 `exam` 代码路径尚未暴露 `HashMap` 随机种子非确定性**（288 行 B/C 类确实不泄漏迭代序）；3 处 A 类 `HashMap` 位于用户词库自愈/写回及 LM 词表构建路径，10 处 A 类 `partial_cmp` 为浮点偏序与 N5 规范违例隐患。阶段 3 将定向修复这 3 + 10 处 A 类问题，绝不误伤 B/C 类。
+
+---
+
+## 七、主会话复核（2026-12-06）
+
+复核方式：不采信自述，逐项实跑。
+
+| 门禁 | 结论 | 实测 |
+|---|---|---|
+| `cargo test --release --lib --tests -- --test-threads=1` | ✅ | 489 passed / 5 ignored；集成测试 30 passed / 0 failed |
+| `exam`（`engine/tests/exam-cases.tsv` 307 用例） | ✅ | 291/296，`failed_cases` 5 条与基线逐条相同（L3-A `nihaoshj`、L3-B `dianjishiyong`、L4-A `nihaoa`、L4-B `nihao`、L5-B `xswl`） |
+| 跨进程确定性 `--determinism-runs 20 --determinism-top 9` | ✅ | 20/20 一致，`unique_hashes=1`，`cases_covered=307`，`datetime_slots_normalized=6` |
+| `corpus_invert --baseline` | ✅ | full_pinyin / typo_injected / article_words 全 PASS，KSPC 3.089 / 3.089 / 2.719 与基线逐位相同 |
+| `cargo fmt -- --check` | ✅ | 0 |
+| `cargo clippy -- -D warnings`（CI 口径，默认 targets） | ✅ | 0 |
+| `cargo clippy --lib --tests -- -D warnings` | ⚠️ | 9 个既有测试代码风格告警（与本 WP 改动无关），见 §7.2 第 4 条 |
+
+### 7.1 最强证据：改动前后输出逐位相同
+
+| 时点 | HEAD | 20 进程唯一哈希 |
+|---|---|---|
+| 改动前 | `51ab32d` | `35bb37cc83e2c1da` |
+| 改动后 | `d3eea1f` | `35bb37cc83e2c1da` |
+
+排序实现重写、容器类型替换后，307 条用例 × 前 9 候选的完整输出哈希**完全不变**，证明两点：
+
+1. 本 WP 未引入任何候选顺序回归；
+2. 该隐患在 `exam` 覆盖的路径上从未暴露（与 §一 的源码审计结论一致）。
+
+`engine/src` 下 `partial_cmp` 复核为 **0 处残留**；H1/H2/H3 三处 `BTreeMap` 替换与配套 `ORDER BY pinyin, word`、`sort_by_exact_then_freq_user` 的 `word` 决胜键均已到位；`sentence::RankKey` 与 `protocol::RankKey` 的 `Ord` 语义（score 降序 → len 升序 → entry_id 升序）逐项一致。
+
+### 7.2 复核发现（不入本 WP 门禁，登记待后续）
+
+1. **同分语义发生变化（有意，需知情）**：同分比较由 `text` 字典序改为 `len` 升序 → `entry_id`(FNV) → `text`。同分但长度不同的候选顺序会翻转（短词优先）。`exam` 未触发该分支，真机在长句 / 用户词库场景可能触发——这是对齐 N5 的有意变更，不是缺陷。
+2. **比较器每次 O(len) 重算（P2 性能）**：`node_rank_key` / `cmp_tagged_node` 每次比较都执行 `chars().count()` 与 FNV 哈希，而 `prune_at` 每 32 节点调用一次。建议在 `Node` 创建时预计算 `RankKey` 缓存到字段，比较时 O(1)；可与 S1-2 整数化一并处理。
+3. **`RankKey` 双份定义（P2 技术债）**：`engine/src/sentence.rs` 自建 `RankKey` 与 `crates/protocol/src/lib.rs::RankKey` 字段 / 顺序一致但未共享（engine 尚不能依赖 protocol）。需在 S1-3 抽取后收口，避免两处语义漂移。
+4. **clippy 口径未标注（P2 文档）**：`cargo clippy -- -D warnings`（CI 口径）为 0；补 `--lib --tests` 后报 9 个既有测试代码告警——`engine/tests/repro_issues.rs:31`、`engine/tests/repro_learn.rs:30,75`（`unused_unsafe`）、`engine/tests/first_char_verify.rs:180`（`manual_div_ceil`）、`engine/src/lm.rs:1381`（`bool_assert_comparison`）、`engine/src/neural_lm.rs:4823`（`needless_range_loop`）、`engine/src/lib.rs:7244,8090,8537`（测试段风格）。均为历史遗留，非本 WP 引入。
+5. **墙钟依赖已隔离但未消除**：`Determinism` 裁判对 3 条 `sj` 用例的 6 个 `Datetime` 槽位做保序文本归一化（归一化前 20 进程 20 个不同哈希，差异全部落在此处）。归口 S1-4 / S1-5（N9 → `InputEvent::Tick` 注入），**不得遗漏**——否则真机 CPU 抖动仍可造成跨进程差异。
+
+### 7.3 CI 侧加固
+
+`Exam baseline gate` 的确定性比对由默认 2 次进程提升到 **5 次**（单进程约 3 秒，成本可忽略），降低「2 次碰巧一致」的漏检概率。
