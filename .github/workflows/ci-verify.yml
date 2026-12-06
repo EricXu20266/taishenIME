@@ -20,6 +20,10 @@ name: ci-verify
       - 'sessions/**'
   workflow_dispatch:
 
+concurrency:
+  group: ci-verify-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

@@ -31,6 +31,10 @@ name: engine-arm64
       - '.github/workflows/engine-arm64.yml'
   workflow_dispatch:
 
+concurrency:
+  group: engine-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
