@@ -4,7 +4,7 @@
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const ISA_VERSION: u16 = 1;
 pub const MIN_IPC_VERSION: u32 = 2;
-pub const CURRENT_IPC_VERSION: u32 = 3;
+pub const CURRENT_IPC_VERSION: u32 = 4;
 pub const PLANNED_IPC_VERSION: u32 = 4;
 pub const EDIT_STATE_MAX_BYTES: usize = 2048;
 pub const BUFFER_CAPACITY: usize = 128;

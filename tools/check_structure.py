@@ -31,7 +31,8 @@ ALLOWED_INTERNAL_DEPS = {
     "trace": {"protocol"},
     "xtask": set(),
     "corpus_invert": {"taishen_engine"},
-    "taishen_engine": set(),
+    # S0.5-5 过渡桥接：taishen_server.exe 单一静态库复用 runtime（S1-6 拆除 taishen_engine）
+    "taishen_engine": {"runtime"},
 }
 
 # N2: protocol 源码禁用平台键码标识符
@@ -67,9 +68,15 @@ C1_BANNED_CPP_SYMBOLS = [
     ("g_lastCommitEndsWithDigit", "platform/windows/src/imm32/imm32_ipc.cpp", "S2-3 清零"),
     ("g_pairPunctEnabled", "platform/windows/src/tsf_keyevent.cpp", "S2-3 清零"),
     ("g_fullWidth", "platform/windows/src/tsf_keyevent.cpp", "S2-3 清零"),
-    ("EvalEngineKeyEat", "platform/windows/src/tsf_keyevent.cpp", "S0.5-5 清零"),
-    ("EvalPreEngineEat", "platform/windows/src/tsf_keyevent.cpp", "S0.5-5 清零"),
 ]
+
+# C1 已清零符号（S0.5-5）：严禁在 platform/windows/{src,include} 任意位置重新出现
+C1_STRICT_BANNED_CPP_SYMBOLS = (
+    "EvalEngineKeyEat",
+    "EvalPreEngineEat",
+    "ShouldEatKeyRemote",
+    "RemoteEngineMirror",
+)
 
 
 def _collect_normal_transitive_deps(resolve_nodes, start_id, pkg_name_by_id):
@@ -283,6 +290,21 @@ def check_c1_registered_red_list():
         for sym, rel, allowed in unregistered:
             print(f"[FAIL] C1 未登记扩散: {sym} 出现在 {rel}（登记位置仅允许 {', '.join(allowed)}）")
         return len(unregistered)
+
+    strict_hits = []
+    for sym in C1_STRICT_BANNED_CPP_SYMBOLS:
+        pat = re.compile(rf"\b{re.escape(sym)}\b")
+        for rel, text in sorted(cpp_texts.items()):
+            if pat.search(text):
+                strict_hits.append((sym, rel))
+    if strict_hits:
+        for sym, rel in strict_hits:
+            print(f"[FAIL] C1 严禁回归: 已清零的吞键符号 `{sym}` 出现在 {rel}")
+        return len(strict_hits)
+    print(
+        "[OK]   C1: C++ 宿主侧零吞键规则符号 "
+        f"({', '.join(C1_STRICT_BANNED_CPP_SYMBOLS)} 均已清零)"
+    )
     return 0
 
 

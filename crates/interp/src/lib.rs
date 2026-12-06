@@ -5,6 +5,8 @@ extern crate alloc;
 mod eval;
 mod ffi;
 mod format;
+#[cfg(kani)]
+mod kani_proofs;
 mod sha256;
 
 /// 静态库运行时桥接：

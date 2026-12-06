@@ -9,3 +9,4 @@ protocol = { path = "../protocol" }
 core_engine = { path = "../core" }
 dict = { path = "../dict" }
 interp = { path = "../interp" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }

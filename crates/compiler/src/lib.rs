@@ -327,4 +327,61 @@ mod tests {
         );
         assert_ne!(got, exp, "mutated graph must diverge from classify_ref");
     }
+
+    #[test]
+    fn runtime_windows_classify_bin_matches_compiler_byte_for_byte() {
+        use protocol::{CapsMode, EditState, ModeBits, Mods, SpecialMode};
+
+        let bundle = SchemaBundle::load_default().unwrap();
+        let mut extra_configs: Vec<ClassifyConfig> =
+            standard_config_profiles().iter().map(|&(_, c)| c).collect();
+        extra_configs.push(ClassifyConfig {
+            key_toggle_traditional: b'A',
+            page_comma_period: true,
+            page_brackets: true,
+            page_numpad: true,
+            pair_punct: false,
+            ..ClassifyConfig::default()
+        });
+        extra_configs.push(ClassifyConfig {
+            key_toggle_traditional: b'Z',
+            key_toggle_ascii_ctrl_space: false,
+            key_toggle_fullwidth: 0,
+            key_toggle_punct: 0,
+            page_minus_equal: false,
+            ..ClassifyConfig::default()
+        });
+
+        for cfg in &extra_configs {
+            let compiled = compile_classify(&bundle, TargetPlatform::Windows, cfg).unwrap();
+            let rt_bytes = runtime::compile_windows_classify_bin(cfg).unwrap();
+            assert_eq!(
+                rt_bytes, compiled.bytes,
+                "runtime::compile_windows_classify_bin 必须与 compiler::compile_classify 逐字节一致"
+            );
+
+            // 同步校验 runtime::classify_windows_key_sync 与 interp::key 一致
+            let graph = interp::load(&rt_bytes).unwrap();
+            let mut st = EditState {
+                page_len: 5,
+                special: SpecialMode::Calculator,
+                ..EditState::default()
+            };
+            st.mode.set(ModeBits::VIM_APP, true);
+            for &(code, mods) in &[
+                (0x1Bu32, Mods::NONE),
+                (0x20, Mods(Mods::CTRL)),
+                (0x6B, Mods(Mods::KEYPAD)),
+                (0x6A, Mods(Mods::KEYPAD)),
+                (0xBE, Mods::NONE),
+                (b'A' as u32, Mods::NONE),
+                (b'3' as u32, Mods::NONE),
+            ] {
+                let g_res = interp::key(&graph, &st, code, mods, CapsMode::Lower);
+                let s_res =
+                    runtime::classify_windows_key_sync(cfg, &st, code, mods, CapsMode::Lower);
+                assert_eq!(g_res, s_res);
+            }
+        }
+    }
 }

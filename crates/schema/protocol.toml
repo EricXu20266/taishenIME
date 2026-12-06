@@ -5,7 +5,7 @@
 version = 1
 isa_version = 1
 min_ipc_version = 2
-current_ipc_version = 3
+current_ipc_version = 4
 planned_ipc_version = 4
 edit_state_max_bytes = 2048
 buffer_capacity = 128

@@ -1,4 +1,15 @@
-//! 宿主运行时骨架（S1-4 / S1-6 落地完整 UserMemory、EventLog 与 N12 回环校验）。
+//! 宿主运行时骨架（S0.5-5 落地 classify.bin 推送、EditState 编解码与同步 classify 回退；
+//! S1-4 / S1-6 落地完整 UserMemory、EventLog 与 N12 回环校验）。
+
+mod classify_builder;
+mod generated_classify_tables;
+
+pub use classify_builder::{
+    classify_windows_key_sync, compile_windows_classify_bin, decode_edit_state, encode_edit_state,
+    encode_key_intent, windows_vk_to_logical_key,
+};
+pub use core_engine::ClassifyConfig;
+pub use protocol;
 
 fn is_valid_port(port: &str) -> bool {
     !port.is_empty()

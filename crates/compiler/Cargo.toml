@@ -10,3 +10,6 @@ core_engine = { path = "../core" }
 interp = { path = "../interp" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+
+[dev-dependencies]
+runtime = { path = "../runtime" }

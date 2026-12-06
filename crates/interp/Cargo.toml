@@ -16,3 +16,6 @@ standalone-nostd = []
 [dependencies]
 protocol = { path = "../protocol" }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

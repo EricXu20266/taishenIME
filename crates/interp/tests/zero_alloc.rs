@@ -13,6 +13,7 @@ thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
 }
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -23,6 +24,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if TRACKING.with(Cell::get) {
+            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -384,8 +388,78 @@ fn key_and_ffi_paths_perform_zero_heap_allocations() {
         "taishen_interp_key 路径发生意外堆分配: {ffi_allocs} 次"
     );
 
-    // 回收测试中通过 Box::into_raw 分配的句柄，避免测试进程内存泄漏
-    unsafe {
-        drop(Box::from_raw(handle as *mut interp::ClassifyGraph));
+    // 3. P1-1 生命周期验证：
+    //    (a) 相同 content_hash 重复 load 幂等返回同一句柄；
+    //    (b) 损坏图 load 返回 null 且不破坏既有活跃图；
+    //    (c) 反复加载 50 个不同合法图自动替换并释放旧图（净存活分配增量 == 0）；
+    //    (d) 已替换的旧句柄传入 taishen_interp_key 必须 fail-safe 返回 0 (Pass) 且绝不 UAF。
+    let handle_same = unsafe { interp::taishen_interp_load(raw.as_ptr(), raw.len()) };
+    assert_eq!(
+        handle_same, handle,
+        "相同 content_hash 重复加载必须幂等返回原句柄"
+    );
+
+    assert!(unsafe { interp::taishen_interp_load(b"TSCG_BAD".as_ptr(), 8) }.is_null());
+    let v_after_bad = unsafe {
+        interp::taishen_interp_key(
+            handle,
+            state_bytes.as_ptr(),
+            state_bytes.len(),
+            0x20,
+            0,
+            0,
+            intent_out.as_mut_ptr(),
+            intent_out.len(),
+            &mut intent_len,
+        )
+    };
+    assert_eq!(v_after_bad, 2, "损坏图加载失败不得破坏既有活跃图");
+
+    let build_variant = |target_code: u32| -> Vec<u8> {
+        let mut g = raw.clone();
+        // 修改 DAG[0].imm（位于 header(0x3C) + keymap(12) + 2）并重算 content_hash
+        let imm_off = 0x3C + 12 + 2;
+        g[imm_off..imm_off + 4].copy_from_slice(&target_code.to_le_bytes());
+        let h = sha256_128(&g[0x1C..]);
+        g[0x0C..0x1C].copy_from_slice(&h);
+        g
+    };
+
+    // 先做一次预热替换，使堆上槽位处于稳定基线，再测 50 次不同图热替换净分配量
+    let warm = build_variant(0x41);
+    let mut prev_handle = unsafe { interp::taishen_interp_load(warm.as_ptr(), warm.len()) };
+    assert!(!prev_handle.is_null());
+    // 原 handle 已被替换，传入必须安全返回 Pass(0)
+    let v_stale = unsafe {
+        interp::taishen_interp_key(
+            handle,
+            state_bytes.as_ptr(),
+            state_bytes.len(),
+            0x20,
+            0,
+            0,
+            intent_out.as_mut_ptr(),
+            intent_out.len(),
+            &mut intent_len,
+        )
+    };
+    assert_eq!(v_stale, 0, "过期句柄必须安全返回 Pass(0)");
+
+    let variants: Vec<Vec<u8>> = (0..50u32).map(|i| build_variant(0x42 + i)).collect();
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    DEALLOC_COUNT.store(0, Ordering::SeqCst);
+    TRACKING.with(|f| f.set(true));
+    for v in &variants {
+        let next = unsafe { interp::taishen_interp_load(v.as_ptr(), v.len()) };
+        assert!(!next.is_null());
+        prev_handle = next;
     }
+    TRACKING.with(|f| f.set(false));
+    let reload_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let reload_deallocs = DEALLOC_COUNT.load(Ordering::SeqCst);
+    assert_eq!(
+        reload_allocs, reload_deallocs,
+        "热替换 50 次不同图后存在内存泄漏: allocs={reload_allocs}, deallocs={reload_deallocs}"
+    );
+    assert!(!prev_handle.is_null());
 }
