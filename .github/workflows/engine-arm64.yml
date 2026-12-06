@@ -67,12 +67,31 @@ jobs:
           platforms: arm64
 
       # rusqlite 的 bundled sqlite 与 aarch64 链接依赖 gcc-aarch64-linux-gnu。
-      - name: Install aarch64 cross toolchain
+      - name: Install aarch64 cross toolchain & QEMU (binfmt fallback)
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
-          # 提前暴露 qemu 缺失，避免后续 cargo test 报 Exec format error 难以定位
-          qemu-aarch64-static --version | head -1
+          # Ubuntu 26.04 起 qemu-user-static 为虚包；qemu-user-binfmt 提供 aarch64 binfmt。
+          # 与 setup-qemu-action 并行安装，二者任一可用即可。
+          sudo apt-get install -y qemu-user-binfmt binfmt-support || true
+          ls /proc/sys/fs/binfmt_misc/ 2>/dev/null | grep -i aarch64 || echo "binfmt_misc: no aarch64 entry (will rely on explicit qemu binary)"
+
+      # 不依赖固定包名/路径：探测可用的 qemu-aarch64 可执行文件；找不到就明确失败并打印诊断
+      # （上一版用 `qemu-aarch64-static --version | head -1` 校验，管道吞掉了失败，导致缺陷延后暴露）
+      - name: Resolve QEMU aarch64 binary
+        run: |
+          for c in qemu-aarch64-static qemu-aarch64 /usr/libexec/qemu-binfmt/aarch64-binfmt-P; do
+            if command -v "$c" >/dev/null 2>&1 || [ -x "$c" ]; then
+              echo "QEMU_BIN=$c" >> "$GITHUB_ENV"
+              echo "resolved qemu binary: $c"
+              "$c" --version 2>&1 | head -1 || true
+              exit 0
+            fi
+          done
+          echo "ERROR: no qemu-aarch64 binary found"
+          ls -la /usr/bin/qemu* 2>/dev/null || true
+          ls -la /usr/libexec/qemu-binfmt/ 2>/dev/null || true
+          exit 1
 
       - name: Clippy rescore for aarch64 (verifies NEON module)
         env:
@@ -84,7 +103,7 @@ jobs:
       - name: Run rescore NEON bit-exact parity & golden tests under QEMU (aarch64)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64-static
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: ${{ env.QEMU_BIN }}
           QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
         run: |
           cargo test --release -p rescore \
