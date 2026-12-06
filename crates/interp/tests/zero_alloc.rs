@@ -1,19 +1,22 @@
 //! 零堆分配验证测试：`interp::key` 在求值期间绝不触发任何堆分配。
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::cell::Cell;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
 
 use protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, Mods};
 
 struct CountingAlloc;
 
-static TRACKING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+}
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
+        if TRACKING.with(Cell::get) {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(layout) }
@@ -24,14 +27,14 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
+        if TRACKING.with(Cell::get) {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
+        if TRACKING.with(Cell::get) {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc_zeroed(layout) }
@@ -257,23 +260,132 @@ fn build_sample_graph() -> Vec<u8> {
 }
 
 #[test]
-fn key_path_performs_zero_heap_allocations() {
+fn key_and_ffi_paths_perform_zero_heap_allocations() {
     let raw = build_sample_graph();
     let graph = interp::load(&raw).expect("sample graph must load");
     let state = EditState::default();
 
+    // 1. Rust API: interp::key 零堆分配验证
     ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    TRACKING.with(|f| f.set(true));
 
     let r1 = interp::key(&graph, &state, 0x20, Mods::NONE, CapsMode::Lower);
     let r2 = interp::key(&graph, &state, 0xBE, Mods::NONE, CapsMode::Lower);
     let r3 = interp::key(&graph, &state, 0x41, Mods::NONE, CapsMode::Lower);
 
-    TRACKING.store(false, Ordering::SeqCst);
-    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    TRACKING.with(|f| f.set(false));
+    let rust_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
 
     assert_eq!(r1, (KeyVerdict::EatAndStep, Some(KeyIntent::Confirm)));
     assert_eq!(r2, (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。'))));
     assert_eq!(r3, (KeyVerdict::Pass, None));
-    assert_eq!(allocs, 0, "interp::key 路径发生意外堆分配: {allocs} 次");
+    assert_eq!(
+        rust_allocs, 0,
+        "interp::key 路径发生意外堆分配: {rust_allocs} 次"
+    );
+
+    // 2. C FFI: taishen_interp_load / taishen_interp_key / taishen_interp_spec_match
+    let handle = unsafe { interp::taishen_interp_load(raw.as_ptr(), raw.len()) };
+    assert!(!handle.is_null(), "valid graph must return non-null handle");
+
+    // 畸形输入与空指针必须安全返回 null / 0 / -1
+    assert!(unsafe { interp::taishen_interp_load(core::ptr::null(), 0) }.is_null());
+    assert!(unsafe { interp::taishen_interp_load(b"BAD!".as_ptr(), 4) }.is_null());
+    assert_eq!(
+        unsafe {
+            interp::taishen_interp_spec_match(core::ptr::null(), 0, 0, 0, core::ptr::null(), 0)
+        },
+        -1
+    );
+
+    let mut state_buf = [0u8; 2048];
+    let state_bytes = postcard::to_slice(&state, &mut state_buf).expect("encode EditState");
+    let mut intent_out = [0u8; 64];
+    let mut intent_len = 0usize;
+
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    TRACKING.with(|f| f.set(true));
+
+    // Space -> EatAndStep(2) + Confirm
+    let v1 = unsafe {
+        interp::taishen_interp_key(
+            handle,
+            state_bytes.as_ptr(),
+            state_bytes.len(),
+            0x20,
+            0,
+            0,
+            intent_out.as_mut_ptr(),
+            intent_out.len(),
+            &mut intent_len,
+        )
+    };
+    let intent1: KeyIntent =
+        postcard::from_bytes(&intent_out[..intent_len]).expect("decode Confirm");
+
+    // Period -> EatAndStep(2) + Char('。')
+    let v2 = unsafe {
+        interp::taishen_interp_key(
+            handle,
+            state_bytes.as_ptr(),
+            state_bytes.len(),
+            0xBE,
+            0,
+            0,
+            intent_out.as_mut_ptr(),
+            intent_out.len(),
+            &mut intent_len,
+        )
+    };
+    let intent2: KeyIntent = postcard::from_bytes(&intent_out[..intent_len]).expect("decode '。'");
+
+    // 损坏 state 字节流 -> fail-safe Pass(0)
+    let v_bad = unsafe {
+        interp::taishen_interp_key(
+            handle,
+            b"\xFF\xFF".as_ptr(),
+            2,
+            0x20,
+            0,
+            0,
+            intent_out.as_mut_ptr(),
+            intent_out.len(),
+            &mut intent_len,
+        )
+    };
+
+    // 空句柄 -> fail-safe Pass(0)
+    let v_null = unsafe {
+        interp::taishen_interp_key(
+            core::ptr::null(),
+            state_bytes.as_ptr(),
+            state_bytes.len(),
+            0x20,
+            0,
+            0,
+            intent_out.as_mut_ptr(),
+            intent_out.len(),
+            &mut intent_len,
+        )
+    };
+
+    TRACKING.with(|f| f.set(false));
+    let ffi_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+
+    assert_eq!(v1, 2);
+    assert_eq!(intent1, KeyIntent::Confirm);
+    assert_eq!(v2, 2);
+    assert_eq!(intent2, KeyIntent::Char('。'));
+    assert_eq!(v_bad, 0);
+    assert_eq!(v_null, 0);
+    assert_eq!(intent_len, 0);
+    assert_eq!(
+        ffi_allocs, 0,
+        "taishen_interp_key 路径发生意外堆分配: {ffi_allocs} 次"
+    );
+
+    // 回收测试中通过 Box::into_raw 分配的句柄，避免测试进程内存泄漏
+    unsafe {
+        drop(Box::from_raw(handle as *mut interp::ClassifyGraph));
+    }
 }

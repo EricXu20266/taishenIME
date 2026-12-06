@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2024"
 description = "泰深输入法冻结解释器（#![no_std] + alloc，key 路径零分配，ISA v1）"
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+# 纯 no_std 独立静态库运行时（需配合 -C panic=abort 构建，供宿主 DLL 静态链接，
+# 彻底剥离 libstd 与 ws2_32/userenv/bcrypt；不可与 workspace 内 std crate 同次混编）。
+standalone-nostd = []
+
 [dependencies]
 protocol = { path = "../protocol" }
 postcard = { version = "1", default-features = false, features = ["alloc"] }

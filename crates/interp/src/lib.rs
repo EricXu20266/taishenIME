@@ -3,11 +3,100 @@
 extern crate alloc;
 
 mod eval;
+mod ffi;
 mod format;
 mod sha256;
 
+/// 静态库运行时桥接：
+/// - 启用 `standalone-nostd`（需配合 `-C panic=abort`）：零 `std` 链接，仅通过 ANSI C89
+///   `malloc`/`free`/`abort` 提供 `#[global_allocator]` 与 `#[panic_handler]`（无平台分支）。
+/// - 默认模式：因 `[lib]` 同时声明 `rlib` 与 `staticlib`，且 workspace 内 `compiler`/`runtime`
+///   与 `engine`（`catch_unwind`）运行在 `panic = "unwind"` + `std` 下，此处仅做匿名链接桥接
+///   `extern crate std as _`，`std` 标识符不在本 crate 任何模块作用域内，纯 `no_std` 契约由
+///   `--features standalone-nostd` 构建在编译期严格校验。
+mod staticlib_rt {
+    #[cfg(not(feature = "standalone-nostd"))]
+    extern crate std as _;
+
+    #[cfg(all(not(test), feature = "standalone-nostd"))]
+    mod nostd {
+        use core::alloc::{GlobalAlloc, Layout};
+        use core::mem::size_of;
+        use core::panic::PanicInfo;
+        use core::ptr;
+
+        unsafe extern "C" {
+            fn malloc(size: usize) -> *mut u8;
+            fn free(ptr: *mut u8);
+            fn abort() -> !;
+        }
+
+        struct CrtAlignedAlloc;
+
+        unsafe impl GlobalAlloc for CrtAlignedAlloc {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let ptr_size = size_of::<*mut u8>();
+                let align = layout.align().max(ptr_size);
+                let Some(extra) = align.checked_sub(1).and_then(|v| v.checked_add(ptr_size)) else {
+                    return ptr::null_mut();
+                };
+                let Some(total) = layout.size().checked_add(extra) else {
+                    return ptr::null_mut();
+                };
+                // SAFETY: ANSI C malloc 返回未初始化堆块或 null。
+                let raw = unsafe { malloc(total) };
+                if raw.is_null() {
+                    return ptr::null_mut();
+                }
+                let base = raw as usize;
+                let Some(shifted) = base
+                    .checked_add(ptr_size)
+                    .and_then(|v| v.checked_add(align - 1))
+                else {
+                    // SAFETY: raw 来自上方 malloc。
+                    unsafe { free(raw) };
+                    return ptr::null_mut();
+                };
+                let aligned = shifted & !(align - 1);
+                let offset = aligned - base;
+                // SAFETY: offset >= ptr_size 且 offset + layout.size() <= total。
+                let aligned_ptr = unsafe { raw.add(offset) };
+                let slot = unsafe { aligned_ptr.sub(ptr_size).cast::<*mut u8>() };
+                // SAFETY: slot 位于 [raw, aligned_ptr) 内且按指针大小对齐。
+                unsafe {
+                    ptr::write(slot, raw);
+                }
+                aligned_ptr
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+                if ptr.is_null() {
+                    return;
+                }
+                let ptr_size = size_of::<*mut u8>();
+                // SAFETY: ptr 来自本分配器的 alloc，紧邻前一个指针槽保存原始 malloc 指针。
+                let slot = unsafe { ptr.sub(ptr_size).cast::<*mut u8>() };
+                let raw = unsafe { ptr::read(slot) };
+                unsafe {
+                    free(raw);
+                }
+            }
+        }
+
+        #[global_allocator]
+        static ALLOC: CrtAlignedAlloc = CrtAlignedAlloc;
+
+        #[panic_handler]
+        fn panic(_info: &PanicInfo) -> ! {
+            // SAFETY: 纯 no_std 静态库在 abort 模式下遇不可恢复错误直接终止进程。
+            unsafe { abort() }
+        }
+    }
+}
+
 use protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, Mods};
 
+pub use ffi::{taishen_interp_key, taishen_interp_load, taishen_interp_spec_match};
 pub use format::ClassifyGraph;
 
 /// 校验 ISA 版本、内容哈希、各段边界/不重叠与无回跳 DAG 合法性，返回只读图句柄。
