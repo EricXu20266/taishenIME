@@ -227,9 +227,6 @@ fn exercise_loaded(graph: &interp::ClassifyGraph, raw_bytes: &[u8], seed: &[u8])
                 &mut out_len,
             )
         };
-        unsafe {
-            drop(Box::from_raw(handle as *mut interp::ClassifyGraph));
-        }
     }
 }
 

@@ -15,6 +15,7 @@ pub mod number;
 pub mod pinyin;
 pub mod radical;
 pub mod ranking;
+pub mod runtime_bridge;
 pub mod sentence;
 pub mod shuangpin;
 pub mod symbol;
