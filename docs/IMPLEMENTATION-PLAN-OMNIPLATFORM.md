@@ -164,7 +164,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
-| **S1-1** 确定性清扫（在旧引擎里做） | M | 凡是会影响输出的 `HashMap/HashSet` 迭代，换成 `BTreeMap` 或固定种子的哈希；引入 `RankKey` 决胜键；`partial_cmp` 改为全序比较 | P0-3 的“双进程差异”降为 0；exam 和语料反演不退化 |
+| **S1-1** 确定性清扫（在旧引擎里做） `[已完成（A 类定向修复 / B·C 类已确认无需修改）/ 未 review]` | M | 凡是会影响输出的 `HashMap/HashSet` 迭代，换成 `BTreeMap` 或固定种子的哈希；引入 `RankKey` 决胜键；`partial_cmp` 改为全序比较（盘点报告见 [S1-1-DETERMINISM-AUDIT.md](reviews/S1-1-DETERMINISM-AUDIT.md)：291 行 `HashMap/HashSet` 中仅 3 处 A 类换 `BTreeMap`，其余 288 行 B/C 类已确认无需修改；10 处 `partial_cmp` 全部清零并改用 `LogProb = i32` + `RankKey { score, len, entry_id }` 全序；确定性裁判加固为 307 用例 × 前 9 候选完整列表 + `--determinism-runs N`） | 自身门禁全部满足：20 进程完整候选比对 20/20 全一致（`35bb37cc83e2c1da`，仅对 3 条 `sj` 用例的 6 个 `Datetime` 墙钟槽位做保序文本归一化）；`exam` 291/296（0 新增失败，现存 5 条不变）；`corpus_invert` 三组与基线逐位一致；`cargo test --release -- --test-threads=1`（489 单测 + 15 集成测试）全绿、`clippy -D warnings` = 0、`fmt` = 0。**未满足/待后续 WP 闭环项**：尚未经主会话/负责人 review；`datetime.rs` / `set_group_limits(10ms)` / `unix_now()` 墙钟依赖归口 S1-4/S1-5（N9），`neural_lm` 跨架构 kernel 与剩余 3 处已有全序 `total_cmp` 归口 S1-2/S1-3（N5） |
 | **S1-2** `rescore` 整数化 | L | 把 `neural_lm` 的 FP16 路径改为 INT8 × INT8 → i32 累加；整理出 NEON、AVX2、标量三套 kernel；新建 `crates/rescore` | **三套 kernel 输出逐位一致**（CI 中包含 ARM64 runner，即现有的 `engine-arm64`）；语料反演 Top-1 不低于基线减去噪声阈值，低于则需要负责人签字 |
 | **S1-3** `crates/dict` 抽取 | L | 定义 `LexiconSnapshot` trait；`mapped.rs` 和 `dictionary/mod.rs` 的只读部分迁入 `dict`（允许平台分支） | H2：`dict` 中没有 `EditState`；没有写方法 |
 | **S1-4** `UserMemory` | L | `write_back.rs` 和 `user_io.rs` 迁入 runtime；实现多版本叠加层 + `memory_epoch` + WAL + 哈希链 | N9 属性测试：注入随机线程调度，输出不变 |
