@@ -62,7 +62,7 @@ def run(cmd, timeout=600, env=None):
         return {"rc": -1, "out": "", "err": str(ex)}
 
 
-def read_version():
+def read_version(ignore_prefix=None):
     v = {"cargo": None, "git": None, "dict": None}
     try:
         with open(os.path.join(ROOT, "engine/Cargo.toml"), encoding="utf-8") as f:
@@ -73,7 +73,17 @@ def read_version():
     r = run(["git", "rev-parse", "--short", "HEAD"], timeout=30)
     v["git"] = r["out"].strip() or None
     r = run(["git", "status", "--porcelain"], timeout=30)
-    v["dirty"] = bool(r["out"].strip())
+    lines = []
+    prefix = None
+    if ignore_prefix:
+        prefix = ignore_prefix.strip("./").replace("\\", "/") + "/"
+    for line in (r["out"] or "").splitlines():
+        rel = line[3:].strip().strip('"').replace("\\", "/")
+        # 采集基线本身会写输出目录，不应被算作「工作区有未提交改动」
+        if prefix and rel.startswith(prefix):
+            continue
+        lines.append(line)
+    v["dirty"] = bool(lines)
     try:
         with open(os.path.join(ROOT, "resources/VERSION.json"), encoding="utf-8") as f:
             v["dict"] = json.load(f)
@@ -488,6 +498,17 @@ def diff_baselines(old, cur, old_label, cur_label):
             op, cp = og.get("pass"), cg.get("pass")
             if op is not None and cp is not None and cp < op:
                 print(f"  [WARN] exam {g}: {cp}/{cg.get('total')} < old {op}/{og.get('total')}")
+        # S0-4 解析自洽门禁：失败明细条数必须等于 total.all - total.pass。
+        # 不等即说明 exam 输出格式漂移导致 _parse_exam_failed_cases 解析失效——
+        # 此时若继续按集合比较，会把现存失败全判成「新通过」并静默放行，故必须判红。
+        expected_failed = cur_all - cur_pass
+        parsed_failed = len(set(cur_exam.get("failed_cases") or []))
+        if expected_failed != parsed_failed:
+            print(
+                f"  [FAIL] exam 失败明细解析异常: 统计失败 {expected_failed} 条，"
+                f"解析到 {parsed_failed} 条（检查 exam 输出格式或 _parse_exam_failed_cases）"
+            )
+            failed += 1
         # S0-4 / P1-4 逐用例门禁：只要出现基线未失败的新失败用例即判红（防止同级一升一降掩盖退化）
         if "failed_cases" in old_exam and "failed_cases" in cur_exam:
             old_failed = set(old_exam.get("failed_cases") or [])
@@ -563,7 +584,7 @@ def main():
 
     data = {
         "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "version": read_version(),
+        "version": read_version(args.out),
         "binaries": collect_binaries(),
         "v4": collect_v4_state(),
         "scale": count_scale(),
