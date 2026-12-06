@@ -919,7 +919,7 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 详细工作包、并行泳道与机器门禁见 [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)。
 
 **P0 · 开工准备**
-- 仓库根目录新建 workspace，`engine` 作为成员，产物哈希与迁移前一致
+- 仓库根目录新建 workspace，`engine` 作为成员，依赖表不变且 exam 与语料反演不退化（产物 SHA256 记录留档）
 - 冻结基线（`tools/baseline/2026-12/`）：exam、`sentence-blind-500`、article、单键延迟、内存峰值、双进程差异
 
 **S0-1 · schema 与 codegen**

@@ -97,7 +97,7 @@ S2 和 S3 都只依赖 S1，**可以并行推进**。
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
 | **P0-1** v1.4.1 修订 `[已完成]` | S | K1–K7、`classify.toml`、N12、C2 `heapless` 与 `ModeBits.secure` 全部写入 `ARCHITECTURE-OMNIPLATFORM.md` v1.4.1 | 已合入定稿 |
-| **P0-2** workspace 骨架 | M | 仓库根目录新建 `Cargo.toml` workspace，成员为 `engine` + `crates/*`（先放空壳）；确认 `.cargo/config.toml` 的 crt-static 对所有成员生效；CI 改为构建整个 workspace。**版本号的唯一来源暂时仍是 `engine/Cargo.toml`**（`AGENTS.md`），到 S1 结束时再迁到 `workspace.package`，同时更新 `package.ps1:31`、`CMakeLists.txt:76-87` 和 `AGENTS.md` | `cargo build --workspace` 通过；现有 4 个 CI 全绿；产物哈希和迁移前一致 |
+| **P0-2** workspace 骨架 | M | 仓库根目录新建 `Cargo.toml` workspace，成员为 `engine` + `crates/*`（先放空壳）；确认 `.cargo/config.toml` 的 crt-static 对所有成员生效；CI 改为构建整个 workspace。**版本号的唯一来源暂时仍是 `engine/Cargo.toml`**（`AGENTS.md`），到 S1 结束时再迁到 `workspace.package`，同时更新 `package.ps1:31`、`CMakeLists.txt:76-87` 和 `AGENTS.md` | `cargo build --workspace` 通过；现有 4 个 CI 全绿；依赖表不变 + `exam` 与语料反演不退化（产物 SHA256 记录留档；workspace 迁移改变内嵌 target 路径元数据，不以原始字节哈希作为阻断判据） |
 | **P0-3** 基线冻结 | M | 在 `tools/baseline/2026-12/` 下记录：exam 各级通过数、`sentence-blind-500` 的 Top-1/Top-3、article 回放结果、单键 `process_key` 延迟的 P50/P99、server 内存峰值、同一输入在两个进程中各跑一次的输出差异（用来量化现有的非确定性） | 基线文件入库；后续所有“不退化”都以它为准 |
 
 ### S0 · 契约、生成与裁判
@@ -286,14 +286,14 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | # | 任务 | 状态 | 验收命令 / 产物 |
 |---|---|---|---|
 | 1 | 把 K1–K7 等修订写进架构文档 v1.4.1 | **已完成** | `ARCHITECTURE-OMNIPLATFORM.md` v1.4.1 |
-| 2 | 新建根 workspace，`engine` 作为成员 | 待执行（下一棒） | `cargo build --workspace --release`；产物 SHA256 与迁移前一致 |
-| 3 | 冻结基线（exam / blind-500 / article / 延迟 / 双进程差异） | 待执行 | `tools/baseline/2026-12/*.json` |
-| 4 | `crates/protocol` 空壳 + N4 断言（`serde` + `heapless`） | 待执行 | `cargo test -p protocol` |
-| 5 | `clippy.toml` 禁用规则（先只作用于新 crate） | 待执行 | `cargo clippy -p protocol -- -D warnings` |
-| 6 | `check-structure.ps1` 增加依赖表与 N12 静态检查 | 待执行 | `pwsh -File tools/check-structure.ps1` |
-| 7 | 把 exam 接入 CI，任何新增失败都判红 | 待执行 | 在 CI 中看到结果 |
-| 8 | `tools/corpus_invert` 跑通现有引擎 | 待执行 | 报告 Top-1 / KSPC 和置信区间 |
-| 9 | 从 `EvalEngineKeyEat` 中提取规则，写出 `classify.toml` 草案 | 待执行 | 草案覆盖 `:285-402` 的每一条分支 |
-| 10 | ISA v1 规格草案（含 S2 `punct_fst` 草案试编验证） | 待执行 | `docs/modules/interp/ISA-v1.md` |
+| 2 | 新建根 workspace，`engine` 作为成员 | **已完成** | `cargo build --workspace --release`；依赖表不变且 exam/语料反演不退化（SHA256 留档） |
+| 3 | 冻结基线（exam / blind-500 / article / 延迟 / 双进程差异） | **已完成** | `tools/baseline/2026-12/baseline.json`、`corpus_invert.json`、`determinism.json`、`exam.txt` |
+| 4 | `crates/protocol` 空壳 + N4 断言（`serde` + `heapless`） | **已完成** | `cargo test -p protocol`（含 `protocol.toml` codegen 唯一真源） |
+| 5 | `clippy.toml` 禁用规则（先只作用于新 crate） | **已完成** | `cargo clippy -p protocol -p core_engine -p rescore -p interp -- -D warnings` |
+| 6 | `check-structure.ps1` 增加依赖表与 N12 静态检查 | **已完成** | `pwsh -File tools/check-structure.ps1`（含 N12 传递依赖、C1 全目录词边界扫描、IPC 版本对账） |
+| 7 | 把 exam 接入 CI，任何新增失败都判红 | **已完成** | `ci-verify.yml` + `collect_baseline.py` 逐用例新增失败门禁 |
+| 8 | `tools/corpus_invert` 跑通现有引擎 | **已完成** | 报告 Top-1 / KSPC 和 95% CI，并在 CI 中以 `--baseline` 门禁比对 |
+| 9 | 从 `EvalEngineKeyEat` 中提取规则，写出 `classify.toml` 草案 | **已完成** | 草案覆盖 `:241-402` 并接入 `xtask` schema 校验（S0.5-3 逐行翻译验证勾销） |
+| 10 | ISA v1 规格草案（含 S2 `punct_fst` 草案试编验证） | **静态推演完成（自动试编待 S0.5-2/3）** | `docs/modules/interp/ISA-v1.md` |
 
-任务 1 已完成；2–3 决定后续所有工作的起点与基准，建议按顺序执行；4–10 可以按 §6 的泳道并行推进。
+任务 1–9 已在分支 `feature/omniplatform-p0-s0-s05` 落地；任务 10 完成静态推演，待 S0.5-2/S0.5-3 接入真实 `compiler` 试编后正式冻结。

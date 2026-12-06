@@ -1,8 +1,8 @@
 {
-  "collected_at": "2026-12-06 12:34:49",
+  "collected_at": "2026-12-06 13:42:23",
   "version": {
     "cargo": "0.2.4",
-    "git": "ddf4c3d",
+    "git": "cea9f3c",
     "dict": {
       "version": "2026.12.03.1",
       "built_at": "2026-12-03T13:28:33",
@@ -75,8 +75,8 @@
       "path": "target/release/taishen_engine.dll",
       "bytes": 4930048,
       "mb": 4.7,
-      "sha256": "0f61eb688b90daed",
-      "mtime": "2026-12-06 12:30",
+      "sha256": "e539fffe4ed81c6e",
+      "mtime": "2026-12-06 13:41",
       "deps": [
         "ws2_32.dll"
       ]
@@ -219,6 +219,13 @@
       "all": 11,
       "pct": "100.0"
     },
+    "failed_cases": [
+      "[L3-A 全拼与简拼混合] nihaoshj 你好世界",
+      "[L3-B 混拼组词适用性] dianjishiyong >点击使用>电机使用",
+      "[L4-A 纠错命中] nihaoa >你好>鸟氨酸",
+      "[L4-B 纠错不抢占] nihao @no_src=Fuzzy",
+      "[L5-B 姓名专名网络新词与术语] xswl 笑死我了"
+    ],
     "candidate_lines_sha": "7ed2e74cb5750c53"
   },
   "latency": {
@@ -226,91 +233,91 @@
       {
         "input": "nihao",
         "limit": 5,
-        "total_us": 3683,
-        "peak_us": 1260
+        "total_us": 4519,
+        "peak_us": 1408
       },
       {
         "input": "nihao",
         "limit": 9,
-        "total_us": 3464,
-        "peak_us": 1159
+        "total_us": 4106,
+        "peak_us": 1299
       },
       {
         "input": "keyima",
         "limit": 5,
-        "total_us": 8631,
-        "peak_us": 3408
+        "total_us": 11513,
+        "peak_us": 4718
       },
       {
         "input": "keyima",
         "limit": 9,
-        "total_us": 4944,
-        "peak_us": 1259
+        "total_us": 5440,
+        "peak_us": 1363
       },
       {
         "input": "shurushi",
         "limit": 5,
-        "total_us": 9999,
-        "peak_us": 2021
+        "total_us": 11428,
+        "peak_us": 2261
       },
       {
         "input": "shurushi",
         "limit": 9,
-        "total_us": 10055,
-        "peak_us": 1997
+        "total_us": 11900,
+        "peak_us": 2576
       },
       {
         "input": "womenyiqi",
         "limit": 5,
-        "total_us": 14106,
-        "peak_us": 3822
+        "total_us": 16687,
+        "peak_us": 4605
       },
       {
         "input": "womenyiqi",
         "limit": 9,
-        "total_us": 9240,
-        "peak_us": 1904
+        "total_us": 11887,
+        "peak_us": 2565
       },
       {
         "input": "yigezuci",
         "limit": 5,
-        "total_us": 14102,
-        "peak_us": 2789
+        "total_us": 20516,
+        "peak_us": 4663
       },
       {
         "input": "yigezuci",
         "limit": 9,
-        "total_us": 9983,
-        "peak_us": 1917
+        "total_us": 12391,
+        "peak_us": 2623
       },
       {
         "input": "jintiantianqi",
         "limit": 5,
-        "total_us": 28187,
-        "peak_us": 4233
+        "total_us": 36262,
+        "peak_us": 6460
       },
       {
         "input": "jintiantianqi",
         "limit": 9,
-        "total_us": 21591,
-        "peak_us": 2993
+        "total_us": 24672,
+        "peak_us": 3275
       },
       {
         "input": "zhongguorenmin",
         "limit": 5,
-        "total_us": 31655,
-        "peak_us": 5941
+        "total_us": 39843,
+        "peak_us": 7320
       },
       {
         "input": "zhongguorenmin",
         "limit": 9,
-        "total_us": 22877,
-        "peak_us": 2518
+        "total_us": 29971,
+        "peak_us": 3616
       }
     ],
-    "peak_us_max": 5941,
-    "peak_private_mb": 19.66,
-    "peak_workset_mb": 62.31,
+    "peak_us_max": 7320,
+    "peak_private_mb": 19.73,
+    "peak_workset_mb": 62.2,
     "bigram_load": null
   },
   "determinism": {

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use taishen_engine::Engine;
 
 #[derive(Deserialize)]
@@ -21,14 +22,14 @@ struct ArticleWord {
     pinyin: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct CorpusReport {
     full_pinyin: ModeMetrics,
     typo_injected: ModeMetrics,
     article_words: ModeMetrics,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct ModeMetrics {
     samples: usize,
     top1_exact_pct: f64,
@@ -216,13 +217,42 @@ fn eval_pairs(engine: &mut Engine, pairs: &[(String, String)]) -> ModeMetrics {
     }
 }
 
-fn main() {
+fn check_against_baseline(cur: &CorpusReport, base: &CorpusReport) -> bool {
+    let checks = [
+        ("full_pinyin", &cur.full_pinyin, &base.full_pinyin),
+        ("typo_injected", &cur.typo_injected, &base.typo_injected),
+        ("article_words", &cur.article_words, &base.article_words),
+    ];
+    let mut ok = true;
+    for (name, c, b) in checks {
+        let floor = b.top1_char_acc_ci95[0];
+        if c.top1_char_acc_pct + 1e-9 < floor {
+            eprintln!(
+                "[FAIL] corpus_invert {name}: top1_char_acc={:.2}% < baseline CI95 下界 {:.2}% (baseline={:.2}%)",
+                c.top1_char_acc_pct, floor, b.top1_char_acc_pct
+            );
+            ok = false;
+        } else {
+            println!(
+                "[PASS] corpus_invert {name}: top1_char_acc={:.2}% >= baseline CI95 下界 {:.2}% (KSPC={:.3}, baseline={:.3})",
+                c.top1_char_acc_pct, floor, c.kspc, b.kspc
+            );
+        }
+    }
+    ok
+}
+
+fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut out_path: Option<PathBuf> = None;
+    let mut baseline_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--out" && i + 1 < args.len() {
             out_path = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--baseline" && i + 1 < args.len() {
+            baseline_path = Some(PathBuf::from(&args[i + 1]));
             i += 2;
         } else {
             i += 1;
@@ -291,4 +321,15 @@ fn main() {
     } else {
         print!("{json}");
     }
+
+    if let Some(base_path) = baseline_path {
+        let base_raw = fs::read_to_string(&base_path)
+            .unwrap_or_else(|e| panic!("read baseline {}: {e}", base_path.display()));
+        let base: CorpusReport = serde_json::from_str(&base_raw)
+            .unwrap_or_else(|e| panic!("parse baseline {}: {e}", base_path.display()));
+        if !check_against_baseline(&report, &base) {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
 }

@@ -17,6 +17,7 @@
 | [功能与UI设计审计报告-2026-11-21.md](功能与UI设计审计报告-2026-11-21.md) | **功能与 UI 设计代码级审计报告（21 项：7 P0 / 8 P1 / 6 P2）**：候选窗/设置窗/自研控件库/工具栏/按键路由/引擎排序问题与三阶段改进路线图 | 📋 待修复 |
 | [AUDIT-CHECKLIST.md](AUDIT-CHECKLIST.md) | **交付审计清单**：开发自测与独立审计共用。五条拒收铁律 + 通用前置 P1–P6 + V1–V4/S1–S3/Q1–Q4 逐条判据（每条带可执行命令与阈值）+ 交付说明模板 | ✅ 现行 |
 | [AUDIT-REPORT-2026-11-25.md](AUDIT-REPORT-2026-11-25.md) | **V4 打薄与三档实施交付审计**：`c43606b..b2587be` 34 提交。打薄超额达成（ime.dll 0.71 MB、依赖清零），P1×3 架构代价 + P2×6 遗留；含 3 处首轮误判的修正记录与 17 项人工签收清单 | ✅ 已审计 |
+| [audit/2026-12-06-omniplatform-p0-s0.md](audit/2026-12-06-omniplatform-p0-s0.md) | **全平台架构 P0–S0–S0.5-1 实施审计**：`cea9f3c` 55 文件。构建/测试/基线实测通过；P0×3（check_structure GBK 崩溃、settings 键 15 项不匹配含 voice 单位破坏性变更、interp/core 静默占位）+ P1×5 + P2×5；含复现命令与逐项处置建议 | ✅ 已按报告修复（待复核） |
 | [商业化对标与工程强化评估方案-2026-11-23.md](商业化对标与工程强化评估方案-2026-11-23.md) | **评估方案 v3.0**：V4 打薄提为第一目标（ime.dll 依赖清零），剩余工作分两档；含 v0.1.90 实测基线、V4 精确到 CMake 源文件的施工图、v2.0 断言抽验结果（v2.0 原稿见 archive/） | 📋 已排期（见 DEV-TRACKER Wave 0–5） |
 | [商业化升级与工程强化实施计划书-2026-11-23.md](商业化升级与工程强化实施计划书-2026-11-23.md) | **实施计划书 v2.0**：三档工作包（V1–V4 打薄 / S1–S3 稳定手感 / Q1–Q4 质量生态），取消工期估算，节奏由基线门禁控制 | 📋 已排期（见 DEV-TRACKER Wave 0–5，待启 Wave 0） |
 | [engine/ENGINE_ARCHITECTURE_REVIEW_2026-11-27.md](engine/ENGINE_ARCHITECTURE_REVIEW_2026-11-27.md) | **核心引擎深度审阅与商业化对标演进方案**：基于 v0.1.96 代码基线确认六大基础设施、首屏垃圾闭环解法、对标商业输入法的六项结构性差距与四阶段路线图 | 📋 审阅与演进规划 |
@@ -104,6 +105,7 @@
 | [reference/build-deploy.md](reference/build-deploy.md) | 2026-08-08 taishen_ime.dll 构建与部署手册（VS2022 BuildTools + CMake + regsvr32） |
 | [reference/candidate-ranking-logic.md](reference/candidate-ranking-logic.md) | 候选排序逻辑全景（2026-11-16 修订：现行装配顺序 + 三分区 + 整句插入，B-22/23/24 根因保留） |
 | [reference/settings-schema.md](reference/settings-schema.md) | 设置项单一真源 Schema 清单（由 `xtask codegen` 从 `crates/schema/settings.toml` 自动生成） |
+| [reference/settings-migration.md](reference/settings-migration.md) | 旧 `config.ini` / macOS `NSUserDefaults` → `settings.toml` 逐键迁移与兼容对照表（含 `voice_vad_*` 单位变更） |
 | [reference/](reference/) | 资料目录 |
 
 ## 会话交接
@@ -146,7 +148,7 @@
 | #2 · 排序参数外置 | [modules/ENGINE-TUNING.md](modules/ENGINE-TUNING.md) | ✅ 已实现（tuning.json，2026-10-31） |
 | #2 · 引擎审计与优化方案 | [modules/ENGINE-AUDIT-20261031.md](modules/ENGINE-AUDIT-20261031.md) | ✅ 审计完成，A/B 批已落地 |
 | #2 · 引擎层重构独立复审 | [modules/AUDIT-REVIEW-20261031.md](modules/AUDIT-REVIEW-20261031.md) | ✅ 已闭环（2 P1 + 8 P2 全部修复） |
-| #4 · 宿主侧冻结解释器 ISA v1 | [modules/interp/ISA-v1.md](modules/interp/ISA-v1.md) | 📐 S0.5-1 冻结草案（无回跳 DAG + Mealy 转移表，已通过 `punct_fst` 试编验证） |
+| #4 · 宿主侧冻结解释器 ISA v1 | [modules/interp/ISA-v1.md](modules/interp/ISA-v1.md) | 📐 S0.5-1 草案（静态推演通过，真实 `compiler` 试编验证待 S0.5-2/S0.5-3） |
 
 ## 归档
 

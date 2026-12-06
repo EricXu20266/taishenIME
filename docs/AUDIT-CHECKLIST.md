@@ -22,7 +22,7 @@
 |:--|:---|:---|:---|
 | P1 | 编译通过 | `cargo build --release --manifest-path engine/Cargo.toml` | exit 0 |
 | P2 | 单元测试全绿 | `cargo test --release --manifest-path engine/Cargo.toml -- --test-threads=1` | failed = 0，passed ≥ 439 |
-| P3 | 考试成绩不劣化 | `engine\target\release\examples\exam.exe` | 非缺陷组 ≥ 279/292 |
+| P3 | 考试成绩不劣化 | `target\release\examples\exam.exe` | 非缺陷组 ≥ 279/292 |
 | P4 | 确定性 | 同上跑两次，比对候选行哈希 | 两次一致 |
 | P5 | 基线快照 | `python tools/baseline/collect_baseline.py --out docs/baseline/<版本> --with-tests` | 生成 baseline.json/md |
 | P6 | 改动范围 | `git diff --stat <基线commit>..HEAD` | 与工作包声明一致，无越界文件 |

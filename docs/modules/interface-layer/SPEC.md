@@ -131,4 +131,4 @@ OnKeyDown(VK_*)
 
 - **TSF 加载验证**：编译成功 ≠ TSF 能激活。真实验证需注册后在系统输入法设置中启用——由用户手动验证，本步骤交付「可注册、可激活、可吞键」的 DLL
 - **依赖 0.1.7**：选词暂存后上屏逻辑在 0.1.7 实现，本步骤数字/空格选词只更新内部状态
-- **Rust 链接**：CMake 链接 `engine/target/release/taishen_engine.lib`（staticlib 在 MSVC 下产出 .lib），需先 cargo build --release
+- **Rust 链接**：CMake 链接 `target/release/taishen_engine.lib`（staticlib 在 MSVC 下产出 .lib），需先 cargo build --release

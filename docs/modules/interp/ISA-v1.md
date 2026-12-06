@@ -2,7 +2,7 @@
 
 > **依据**：`docs/ARCHITECTURE-OMNIPLATFORM.md` v1.4.1（§2.4、§3.4、§4.1、§7）、`docs/IMPLEMENTATION-PLAN-OMNIPLATFORM.md`（S0.5-1）
 > **目标**：定义宿主侧冻结解释器 `crates/interp`（`#![no_std] + alloc`，`key` 路径零分配）的二进制图格式 `classify.bin` 与求值语义。ISA v1 是未来十年的宿主侧 ABI。
-> **状态**：v1.0 草案（已通过 S2 `punct_fst.toml` 试编验证）
+> **状态**：v1.0 草案（静态推演通过，真实 `compiler` 自动试编验证待 S0.5-2/S0.5-3；验证通过前不视为最终冻结）
 
 ## 一、设计约束
 
@@ -54,6 +54,8 @@ Offset  Size  Field           Description
 | `0x10..=0x1F` | 事件输入寄存器 | u32 | `0x10=code`, `0x11=mods`, `0x12=keypad`, `0x13=caps`, `0x14=mapped_intent` |
 | `0x20..=0xFF` | 预留扩展 | — | 未来 ISA 扩展位 |
 
+> **小键盘符号键归一化（S0.5-3 翻译验证项）**：Windows 小键盘 `+`（`VK_ADD`）与 `*`（`VK_MULTIPLY`）在现行 `tsf_keyevent.cpp:183-189` 中通过 `KeypadShiftEquivalent` 补齐 Shift 语义。在 ISA v1 中，适配器应将原始键码连同 `Mods::KEYPAD` 标志直接传入 `interp::key`，由 `keymaps/win.toml` 的 `(code, keypad, mods)` 三元组将小键盘 `+`/`*` 显式映射到对应意图或标点键 ID，不在 `Mods` 中另设平台专用 `keypad_shift` 位；S0.5-3 翻译验证须覆盖该分支。
+
 ## 四、无回跳判定 DAG 指令集（每节点固定 12 字节）
 
 ```text
@@ -99,9 +101,9 @@ struct MealyEntry {
 }
 ```
 
-## 六、S2 `punct_fst.toml` 草案试编验证
+## 六、S2 `punct_fst.toml` 草案手工静态推演（自动试编待 S0.5-2/S0.5-3）
 
-用本规格对 `crates/schema/punct_fst.toml` 的全部规则做手工/静态试编检验：
+本节对 `crates/schema/punct_fst.toml` 全部规则做手工静态推演检验（真实 `compiler` 字节码试编与穷举翻译验证将在 S0.5-2/S0.5-3 落地并纳入 CI 门禁）：
 
 1. **10 组全角配对符号**（`（）` `《》` `【】` `｛｝` `「」` `『』` `〖〗` `〈〉` `“”` `‘’`）：
    - 编译期 `pair_punct_enabled = true` 时，每组生成 1 条 `MealyEntry`：`str = "（）"`、`caret_delta = -1`、`state_clear = AFTER_DIGIT`。
@@ -110,4 +112,4 @@ struct MealyEntry {
    - `pair_punct_enabled = false` 时，双引号生成两条互斥 `MealyEntry`：`guard_mask = SHIFT | DOUBLE_QUOTE_OPEN`，`guard_val = SHIFT` 输出 `“` 且 `state_xor = DOUBLE_QUOTE_OPEN`；`guard_val = SHIFT | DOUBLE_QUOTE_OPEN` 输出 `”` 且 `state_xor = DOUBLE_QUOTE_OPEN`。单引号同理。
 3. **数字后小数点保半角**：
    - `Period` 无 Shift 生成两条互斥 `MealyEntry`：`guard_mask = SHIFT | AFTER_DIGIT`，`guard_val = AFTER_DIGIT` 输出 `.`；`guard_val = 0` 输出 `。`；两者均置 `state_clear = AFTER_DIGIT`。
-4. **结论**：ISA v1（`DagNode` + `MealyEntry` + 编译期配置特化）可 100% 表达 `classify.toml` 与 S2 完整 `punct_fst.toml`，无须新增指令；总图体积预计 < 8KB，远低于宿主侧 64KB 预算。
+4. **阶段结论**：静态推演表明 ISA v1（`DagNode` + `MealyEntry` + 编译期配置特化）可表达 `classify.toml` 与 S2 完整 `punct_fst.toml`；总图体积预计 < 8KB，远低于宿主侧 64KB 预算。正式冻结需在 S0.5-2/S0.5-3 完成真实 `compiler` 试编与穷举验证后确认。

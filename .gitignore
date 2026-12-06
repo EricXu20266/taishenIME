@@ -1,5 +1,6 @@
 # Rust
 /target/
+# 旧单 crate 布局遗留目录（本地未手动清理时防污染 git 状态）
 engine/target/
 
 # C++ build
@@ -111,6 +112,9 @@ taishenIME.md
 # CI 用词库打包产物（本地生成后上传 Release，不入库）
 dist/
 /platform/macos/.build/
+
+# CI 临时基线输出
+docs/baseline/ci-latest/
 
 # 私密计划与个人笔记（本地保留，永不入库）
 .private/

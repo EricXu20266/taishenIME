@@ -1,6 +1,8 @@
 # 泰深输入法吞键裁决与模式状态机真源（v1.4.1 K1/K2/K3）
 # 严格只读 α(state) 与事件参数 (code, keypad, mods)，禁止读取平台全局按键状态。
 # 覆盖 platform/windows/src/tsf_keyevent.cpp:241-402 的每一条分支。
+# 注：小键盘 +/* 的 Shift 等价归一化（原 KeypadShiftEquivalent）在事件归一化/keymap 层处理，
+#     S0.5-3 翻译验证须将本表逐条与 tsf_keyevent.cpp 行号对照勾销。
 
 [meta]
 isa_target = 1
@@ -62,14 +64,14 @@ verdict = "EatAndStep"
 
 [[rule]]
 id = "pre_toggle_traditional"
-desc = "tsf_keyevent.cpp:261 Ctrl+Shift+<key> 简繁切换"
-when = "mods == [ctrl, shift] && setting.key_toggle_traditional != 0 && key == setting.key_toggle_traditional"
+desc = "tsf_keyevent.cpp:261 Ctrl+Shift+<key> 简繁切换（contains 语义，对齐 GetKeyState）"
+when = "mods.ctrl && mods.shift && setting.key_toggle_traditional != 0 && key == setting.key_toggle_traditional"
 verdict = "EatAndStep"
 
 [[rule]]
 id = "pre_delete_user_candidate_hotkey"
-desc = "tsf_keyevent.cpp:267 Ctrl+Shift+1..9 快捷删词"
-when = "mods == [ctrl, shift] && key in Digit1..Digit9"
+desc = "tsf_keyevent.cpp:267 Ctrl+Shift+1..9 快捷删词（contains 语义，对齐 GetKeyState）"
+when = "mods.ctrl && mods.shift && key in Digit1..Digit9"
 verdict = "EatAndStep"
 
 [[rule]]
@@ -80,8 +82,8 @@ verdict = "EatAndStep"
 
 [[rule]]
 id = "special_calculator_ops"
-desc = "tsf_keyevent.cpp:299-311 计算器模式吞运算符与小键盘"
-when = "special == Calculator && key in [Plus, Minus, Slash, Period, Quote, Backslash, Shift+6, Shift+8, Keypad0..9, KeypadOps]"
+desc = "tsf_keyevent.cpp:299-311 计算器模式吞运算符与小键盘（含 VK_OEM_8）"
+when = "special == Calculator && key in [Plus, Minus, Slash, Period, Quote, Oem8, Backslash, Shift+6, Shift+8, Keypad0..9, KeypadOps]"
 verdict = "EatAndStep"
 
 [[rule]]

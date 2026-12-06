@@ -8,12 +8,10 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use serde::{Deserialize, Serialize};
 
+pub mod generated_protocol;
 pub mod generated_settings;
 
-/// 契约版本号（对应 crates/schema/protocol.toml）
-pub const PROTOCOL_VERSION: u32 = 1;
-/// 解释器指令集版本（ISA v1）
-pub const ISA_VERSION: u16 = 1;
+pub use generated_protocol::*;
 
 /// 128 位内容哈希（Provenance 与图内容寻址）
 pub type Hash128 = [u8; 16];
@@ -406,24 +404,24 @@ pub struct PunctState {
 /// 会话级极薄瞬时态（§3.10，N4 强约束 ≤ 2KB）
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditState {
-    pub buffer: heapless::Vec<char, 128>,
+    pub buffer: heapless::Vec<char, BUFFER_CAPACITY>,
     pub cursor: u8,
-    pub compose_stack: heapless::Vec<u8, 16>,
+    pub compose_stack: heapless::Vec<u8, COMPOSE_STACK_CAPACITY>,
     pub mode: ModeBits,
     pub special: SpecialMode,
     pub semicolon_active: bool,
     pub in_compose: bool,
     pub page_len: u8,
     pub punct: PunctState,
-    pub rolling_cjk: heapless::Vec<char, 32>,
+    pub rolling_cjk: heapless::Vec<char, ROLLING_CJK_CAPACITY>,
     pub page_cursor: u16,
     pub memory_epoch: u64,
     pub view_rev: u64,
     pub last_ts_ms: u64,
 }
 
-// N4 编译期硬断言：EditState 内存大小严格 <= 2048 字节
-const _: () = assert!(core::mem::size_of::<EditState>() <= 2048);
+// N4 编译期硬断言：EditState 内存大小严格 <= EDIT_STATE_MAX_BYTES (2048 字节)
+const _: () = assert!(core::mem::size_of::<EditState>() <= EDIT_STATE_MAX_BYTES);
 
 /// 溯源哈希组（§3.8，N6 逐位复现锚点）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

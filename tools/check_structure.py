@@ -8,7 +8,14 @@ import os
 import re
 import subprocess
 import sys
+from collections import deque
 from pathlib import Path
+
+# 中文 Windows 默认 GBK 控制台下统一 UTF-8 输出，防止打印中文/符号报错
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -30,12 +37,30 @@ ALLOWED_INTERNAL_DEPS = {
 # N2: protocol 源码禁用平台键码标识符
 N2_BANNED = re.compile(r"\b(vk_[a-z0-9_]+|scan_code|keycode|win32|hwnd|hkl|cmd_key)\b", re.I)
 
-# N12: core / dict / interp / protocol / rescore 禁止任何网络 crate 与 std::net
+# N12: core / dict / interp / protocol / rescore 禁止任何网络 crate（含传递依赖）与网络标准库调用
 N12_NO_NET_CRATES = {"protocol", "dict", "rescore", "core_engine", "interp"}
-N12_NET_CRATES = {"reqwest", "hyper", "h2", "ureq", "curl", "tungstenite", "tokio-tungstenite"}
+N12_NET_CRATES = {
+    "reqwest",
+    "hyper",
+    "hyper-util",
+    "h2",
+    "ureq",
+    "curl",
+    "tungstenite",
+    "tokio-tungstenite",
+    "socket2",
+    "mio",
+    "quinn",
+}
+N12_NET_SOURCE_PATTERNS = [
+    re.compile(r"\bstd::net\b"),
+    re.compile(r"\buse\s+std::\{[^}]*\bnet\b"),
+    re.compile(r"\b(TcpStream|TcpListener|UdpSocket|ToSocketAddrs)\b"),
+]
 
 # C1: 禁止出现在 C++ 适配层的历史全局业务符号（S0-3 红项登记表，S0.5/S2 逐条清零）
 C1_BANNED_CPP_SYMBOLS = [
+    ("g_lastCommitEndsWithDigit", "platform/windows/include/tsf_keyevent.h", "S2-3 清零"),
     ("g_lastCommitEndsWithDigit", "platform/windows/src/tsf_keyevent.cpp", "S2-3 清零"),
     ("g_lastCommitEndsWithDigit", "platform/windows/src/tsf_key_sink.cpp", "S2-3 清零"),
     ("g_lastCommitEndsWithDigit", "platform/windows/src/imm32/imm32_ime.cpp", "S2-3 清零"),
@@ -47,16 +72,45 @@ C1_BANNED_CPP_SYMBOLS = [
 ]
 
 
+def _collect_normal_transitive_deps(resolve_nodes, start_id, pkg_name_by_id):
+    """沿 normal（非 dev/build）依赖边 BFS 收集全部传递依赖包名。"""
+    node_by_id = {n["id"]: n for n in resolve_nodes}
+    visited = set()
+    queue = deque([start_id])
+    result = set()
+    while queue:
+        cur = queue.popleft()
+        node = node_by_id.get(cur)
+        if not node:
+            continue
+        for dep in node.get("deps", []):
+            dep_kinds = dep.get("dep_kinds") or []
+            # 仅沿 normal 依赖边传播（kind 为 None）；忽略 dev/build 依赖
+            is_normal = (not dep_kinds) or any(k.get("kind") is None for k in dep_kinds)
+            if not is_normal:
+                continue
+            dep_id = dep["pkg"]
+            if dep_id not in visited:
+                visited.add(dep_id)
+                name = pkg_name_by_id.get(dep_id)
+                if name:
+                    result.add(name)
+                queue.append(dep_id)
+    return result
+
+
 def check_cargo_metadata():
     failed = 0
     env = dict(os.environ)
     cargo_bin = str(Path.home() / ".cargo" / "bin")
     env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}" if env.get("PATH") else cargo_bin
+    # 显式 UTF-8 解码，避免中文 Windows 默认 GBK 抛 UnicodeDecodeError（P0-1）
     proc = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+        ["cargo", "metadata", "--format-version", "1"],
         cwd=ROOT,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
     )
     if proc.returncode != 0:
@@ -64,9 +118,14 @@ def check_cargo_metadata():
         return 1
 
     meta = json.loads(proc.stdout)
-    ws_names = {p["name"] for p in meta["packages"]}
+    ws_member_ids = set(meta.get("workspace_members") or [])
+    pkg_by_id = {p["id"]: p for p in meta["packages"]}
+    pkg_name_by_id = {p["id"]: p["name"] for p in meta["packages"]}
+    ws_pkgs = [pkg_by_id[pid] for pid in ws_member_ids if pid in pkg_by_id]
+    ws_names = {p["name"] for p in ws_pkgs}
+    resolve_nodes = (meta.get("resolve") or {}).get("nodes") or []
 
-    for pkg in meta["packages"]:
+    for pkg in ws_pkgs:
         name = pkg["name"]
         normal_deps = [d["name"] for d in pkg["dependencies"] if d.get("kind") is None]
         internal_deps = {d for d in normal_deps if d in ws_names}
@@ -96,15 +155,18 @@ def check_cargo_metadata():
             else:
                 print("[OK]   §2.3: interp 仅依赖 protocol + postcard")
 
-        # N12: 禁止网络 crate
+        # N12: 禁止网络 crate（直接 + 全部传递依赖）
         if name in N12_NO_NET_CRATES:
-            bad_net = set(normal_deps) & N12_NET_CRATES
+            all_deps = set(normal_deps) | _collect_normal_transitive_deps(
+                resolve_nodes, pkg["id"], pkg_name_by_id
+            )
+            bad_net = all_deps & N12_NET_CRATES
             if bad_net:
-                print(f"[FAIL] N12 违规: {name} 禁止依赖网络 crate {sorted(bad_net)}")
+                print(f"[FAIL] N12 违规: {name} 禁止直接或传递依赖网络 crate {sorted(bad_net)}")
                 failed += 1
 
     if failed == 0:
-        print("[OK]   §2.3 workspace 依赖图与 N12 依赖检查通过")
+        print("[OK]   §2.3 workspace 依赖图与 N12 传递依赖检查通过")
     return failed
 
 
@@ -131,20 +193,66 @@ def check_n12_source_scan():
             continue
         for p in base.rglob("*.rs"):
             text = p.read_text(encoding="utf-8", errors="ignore")
-            if "std::net" in text:
-                print(f"[FAIL] N12 违规: {p.relative_to(ROOT)} 引用了 std::net")
-                failed += 1
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for pat in N12_NET_SOURCE_PATTERNS:
+                    m = pat.search(line)
+                    if m:
+                        print(
+                            f"[FAIL] N12 违规: {p.relative_to(ROOT)}:{lineno} 命中网络标准库模式 `{m.group(0)}`"
+                        )
+                        failed += 1
     if failed == 0:
-        print("[OK]   N12: core/dict/interp/protocol/rescore 零 std::net 引用")
+        print("[OK]   N12: core/dict/interp/protocol/rescore 零网络标准库引用")
+    return failed
+
+
+def check_protocol_ipc_sync():
+    """校验 crates/schema/protocol.toml 与 C++ render_ipc.h 的 IPC 版本一致（P1-2 防双真源漂移）。"""
+    proto_toml = ROOT / "crates/schema/protocol.toml"
+    ipc_hdr = ROOT / "platform/windows/include/render_ipc.h"
+    if not proto_toml.exists() or not ipc_hdr.exists():
+        return 0
+    toml_text = proto_toml.read_text(encoding="utf-8", errors="ignore")
+    hdr_text = ipc_hdr.read_text(encoding="utf-8", errors="ignore")
+
+    m_min_toml = re.search(r"^min_ipc_version\s*=\s*(\d+)", toml_text, re.M)
+    m_cur_toml = re.search(r"^current_ipc_version\s*=\s*(\d+)", toml_text, re.M)
+    m_min_cpp = re.search(r"kMinSupportedIpcVersion\s*=\s*(\d+)", hdr_text)
+    m_cur_cpp = re.search(r"kRenderIpcVersion\s*=\s*(\d+)", hdr_text)
+    if not all([m_min_toml, m_cur_toml, m_min_cpp, m_cur_cpp]):
+        print("[FAIL] protocol.toml / render_ipc.h 缺少 IPC 版本常量，无法对账")
+        return 1
+
+    failed = 0
+    if int(m_min_toml.group(1)) != int(m_min_cpp.group(1)):
+        print(
+            f"[FAIL] IPC 版本双真源漂移: protocol.toml min_ipc_version={m_min_toml.group(1)} "
+            f"!= render_ipc.h kMinSupportedIpcVersion={m_min_cpp.group(1)}"
+        )
+        failed += 1
+    if int(m_cur_toml.group(1)) != int(m_cur_cpp.group(1)):
+        print(
+            f"[FAIL] IPC 版本双真源漂移: protocol.toml current_ipc_version={m_cur_toml.group(1)} "
+            f"!= render_ipc.h kRenderIpcVersion={m_cur_cpp.group(1)}"
+        )
+        failed += 1
+    if failed == 0:
+        print(
+            f"[OK]   protocol.toml 与 render_ipc.h IPC 版本一致 "
+            f"(min={m_min_cpp.group(1)}, current={m_cur_cpp.group(1)})"
+        )
     return failed
 
 
 def check_c1_registered_red_list():
-    # S0-3: 允许已知红项，但必须逐条登记并透出剩余数量；同时扫描整个 platform/windows/src 防迁移漏网
-    win_src = ROOT / "platform/windows/src"
+    # S0-3: 允许已知红项，但必须逐条登记并透出剩余数量；
+    # 使用词边界正则同时扫描 platform/windows/src 与 platform/windows/include，防迁移扩散与子串误报。
     cpp_texts = {}
-    if win_src.exists():
-        for p in win_src.rglob("*"):
+    for sub in ("platform/windows/src", "platform/windows/include"):
+        base = ROOT / sub
+        if not base.exists():
+            continue
+        for p in base.rglob("*"):
             if p.suffix in {".cpp", ".h"}:
                 cpp_texts[p.relative_to(ROOT).as_posix()] = p.read_text(
                     encoding="utf-8", errors="ignore"
@@ -157,8 +265,9 @@ def check_c1_registered_red_list():
     present = []
     unregistered = []
     for sym, allowed_map in registered_by_sym.items():
+        pat = re.compile(rf"\b{re.escape(sym)}\b")
         for rel, text in sorted(cpp_texts.items()):
-            if sym in text:
+            if pat.search(text):
                 if rel in allowed_map:
                     present.append((sym, rel, allowed_map[rel]))
                 else:
@@ -182,6 +291,7 @@ def main():
     failed += check_cargo_metadata()
     failed += check_n2_protocol()
     failed += check_n12_source_scan()
+    failed += check_protocol_ipc_sync()
     failed += check_c1_registered_red_list()
     if failed > 0:
         print(f"\n[FAIL] 全平台架构不变量检查共失败 {failed} 项")

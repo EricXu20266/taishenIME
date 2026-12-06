@@ -1,9 +1,12 @@
 # 泰深输入法全平台契约真源（ARCHITECTURE-OMNIPLATFORM.md §5.1）
+# 由 `cargo run -p xtask -- codegen` 同步生成 crates/protocol/src/generated_protocol.rs，
+# 并由 tools/check_structure.py 与 platform/windows/include/render_ipc.h 对账。
 [protocol]
 version = 1
 isa_version = 1
 min_ipc_version = 2
-current_ipc_version = 4
+current_ipc_version = 3
+planned_ipc_version = 4
 edit_state_max_bytes = 2048
 buffer_capacity = 128
 rolling_cjk_capacity = 32

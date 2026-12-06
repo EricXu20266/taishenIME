@@ -144,6 +144,6 @@ jobs:
           python tools/baseline/collect_baseline.py --out docs/baseline/ci-latest
           python tools/baseline/collect_baseline.py --diff tools/baseline/2026-12/baseline.json --cur docs/baseline/ci-latest/baseline.json
 
-      - name: Corpus inversion check (S0-4)
+      - name: Corpus inversion gate (S0-4)
         shell: pwsh
-        run: cargo run --release -p corpus_invert -- --out docs/baseline/ci-latest/corpus_invert.json
+        run: cargo run --release -p corpus_invert -- --baseline tools/baseline/2026-12/corpus_invert.json --out docs/baseline/ci-latest/corpus_invert.json

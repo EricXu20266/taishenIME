@@ -186,6 +186,26 @@ def collect_v4_state():
     }
 
 
+def _parse_exam_failed_cases(text):
+    """解析 exam 输出中的「失败明细（不计已知缺陷）」，返回稳定的失败用例标识列表。"""
+    failed_cases = []
+    in_real_failures = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("失败明细（不计已知缺陷）"):
+            in_real_failures = True
+            continue
+        if in_real_failures:
+            if not s or s.startswith("已知缺陷 FAIL 明细"):
+                in_real_failures = False
+                continue
+            if s.startswith("[") and "→" in s:
+                case_id = s.split("→", 1)[0].strip()
+                if case_id:
+                    failed_cases.append(case_id)
+    return sorted(set(failed_cases))
+
+
 def run_exam(tag):
     exe = os.path.join(ROOT, "target/release/examples/exam.exe")
     if not os.path.exists(exe):
@@ -203,6 +223,7 @@ def run_exam(tag):
         "total": {"pass": int(tot.group(1)), "all": int(tot.group(2)), "pct": tot.group(3)} if tot else None,
         "known_defect": {"pass": int(known.group(1)), "all": int(known.group(2)),
                          "pct": known.group(3)} if known else None,
+        "failed_cases": _parse_exam_failed_cases(text),
         "candidate_lines_sha": hashlib.sha256(
             "\n".join(l.strip() for l in text.splitlines()
                       if l.strip().startswith(("[L", "实际", "总计"))).encode()).hexdigest()[:16],
@@ -467,6 +488,21 @@ def diff_baselines(old, cur, old_label, cur_label):
             op, cp = og.get("pass"), cg.get("pass")
             if op is not None and cp is not None and cp < op:
                 print(f"  [WARN] exam {g}: {cp}/{cg.get('total')} < old {op}/{og.get('total')}")
+        # S0-4 / P1-4 逐用例门禁：只要出现基线未失败的新失败用例即判红（防止同级一升一降掩盖退化）
+        if "failed_cases" in old_exam and "failed_cases" in cur_exam:
+            old_failed = set(old_exam.get("failed_cases") or [])
+            cur_failed = set(cur_exam.get("failed_cases") or [])
+            new_failures = sorted(cur_failed - old_failed)
+            fixed_cases = sorted(old_failed - cur_failed)
+            if fixed_cases:
+                print(f"  [INFO] exam 新通过用例 ({len(fixed_cases)} 条): {', '.join(fixed_cases)}")
+            if new_failures:
+                print(f"  [FAIL] exam 新增失败用例 ({len(new_failures)} 条):")
+                for cid in new_failures:
+                    print(f"         - {cid}")
+                failed += 1
+            else:
+                print(f"  [PASS] exam 逐用例门禁: 0 条新增失败（现存 {len(cur_failed)} 条均在基线内）")
 
     # 3. determinism.identical
     cur_det = cur.get("determinism") or {}
