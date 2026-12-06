@@ -133,6 +133,15 @@ jobs:
         shell: pwsh
         run: cargo test -p protocol -p core_engine -p rescore -p interp -p runtime
 
+      # 纯 no_std 静态库必须独立构建：启用 standalone-nostd 后本 crate 不再桥接 std，
+      # 与 workspace 内 std crate（engine/compiler/runtime）不可同次混编（见 crates/interp/src/lib.rs）。
+      - name: interp standalone no_std build (S0.5-2)
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = '-C panic=abort'
+          cargo build -p interp --release --features standalone-nostd --target x86_64-pc-windows-msvc
+          cargo build -p interp --release --features standalone-nostd --target i686-pc-windows-msvc
+
       - name: Rust unit and integration tests
         shell: pwsh
         run: cargo test --release --lib --tests --manifest-path engine/Cargo.toml -- --test-threads=1
