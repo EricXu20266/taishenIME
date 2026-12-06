@@ -15,6 +15,7 @@ members = [
 ]
 exclude = [
     "platform/macos/nsh",
+    "fuzz",
 ]
 
 # 注：按 IMPLEMENTATION-PLAN-OMNIPLATFORM.md P0-2，

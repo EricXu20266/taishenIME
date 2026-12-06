@@ -1,0 +1,24 @@
+[package]
+name = "interp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+interp = { path = "../crates/interp" }
+protocol = { path = "../crates/protocol" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[[bin]]
+name = "load_and_key"
+path = "fuzz_targets/load_and_key.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
