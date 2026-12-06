@@ -58,12 +58,21 @@ jobs:
           components: clippy
           targets: aarch64-unknown-linux-gnu
 
-      # rusqlite 的 bundled sqlite 与 aarch64 链接依赖 gcc-aarch64-linux-gnu；
-      # qemu-user-static 提供 qemu-aarch64-static 真实执行 NEON 机器码。
-      - name: Install aarch64 cross toolchain & QEMU user emulator
+      # Ubuntu 26.04（resolute）起 `qemu-user-static` 变成虚包，apt 安装直接 exit 100
+      # （提供者改为 qemu-user-binfmt / qemu-user-binfmt-hwe）。改用官方 action 注册
+      # binfmt_misc 并提供 /usr/bin/qemu-aarch64-static，不依赖 apt 包名。
+      - name: Set up QEMU (aarch64 binfmt)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      # rusqlite 的 bundled sqlite 与 aarch64 链接依赖 gcc-aarch64-linux-gnu。
+      - name: Install aarch64 cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          # 提前暴露 qemu 缺失，避免后续 cargo test 报 Exec format error 难以定位
+          qemu-aarch64-static --version | head -1
 
       - name: Clippy rescore for aarch64 (verifies NEON module)
         env:
