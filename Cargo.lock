@@ -76,6 +76,8 @@ dependencies = [
  "core_engine",
  "interp",
  "protocol",
+ "serde",
+ "toml",
 ]
 
 [[package]]
