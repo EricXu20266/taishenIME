@@ -45,10 +45,13 @@ endif()
 # 因此 32 位构建必须链接 i686 目标产出的静态库。
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     set(ENGINE_TARGET_SUBDIR "i686-pc-windows-msvc/release")
+    set(INTERP_TARGET_SUBDIR "i686-pc-windows-msvc/release")
 else()
     set(ENGINE_TARGET_SUBDIR "release")
+    set(INTERP_TARGET_SUBDIR "x86_64-pc-windows-msvc/release")
 endif()
 set(ENGINE_LIB_DIR "${CMAKE_SOURCE_DIR}/../../target/${ENGINE_TARGET_SUBDIR}")
+set(INTERP_LIB_DIR "${CMAKE_SOURCE_DIR}/../../target/${INTERP_TARGET_SUBDIR}")
 set(ENGINE_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/include")
 
 # 防呆：静态库必须不早于 engine/src 下任一库源码（排除 src/bin 独立 bin target）。
@@ -67,6 +70,25 @@ if(EXISTS "${ENGINE_LIB_FILE}")
                 message(FATAL_ERROR
                     "Rust 引擎静态库早于源码：${_rust_src}\n"
                     "先执行 cargo build --release --manifest-path engine/Cargo.toml")
+            endif()
+        endif()
+    endforeach()
+endif()
+
+# S0.5-5：冻结解释器纯 no_std 静态库（standalone-nostd，零 std、零网络、零堆分配热路径）
+file(GLOB_RECURSE INTERP_RUST_SOURCES
+    "${CMAKE_SOURCE_DIR}/../../crates/interp/src/*.rs")
+set(INTERP_LIB_FILE "${INTERP_LIB_DIR}/interp.lib")
+if(EXISTS "${INTERP_LIB_FILE}")
+    file(TIMESTAMP "${INTERP_LIB_FILE}" _interp_lib_ts "%Y%m%d%H%M%S")
+    foreach(_interp_src ${INTERP_RUST_SOURCES})
+        if(EXISTS "${_interp_src}")
+            file(TIMESTAMP "${_interp_src}" _interp_src_ts "%Y%m%d%H%M%S")
+            if(_interp_src_ts GREATER _interp_lib_ts)
+                message(FATAL_ERROR
+                    "冻结解释器静态库早于源码：${_interp_src}\n"
+                    "先以 RUSTFLAGS='-C panic=abort -C target-feature=+crt-static' 执行 "
+                    "cargo build -p interp --release --features standalone-nostd --target <triple>")
             endif()
         endif()
     endforeach()
@@ -167,9 +189,11 @@ target_sources(taishen_ime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/taishen_ime.def)
 
 target_include_directories(taishen_ime PRIVATE ${ENGINE_INCLUDE_DIR})
 target_compile_definitions(taishen_ime PRIVATE TAISHEN_THIN_DLL=1)
+target_link_directories(taishen_ime PRIVATE ${INTERP_LIB_DIR})
 
-# Windows 特有链接（V3.1 已摘除 taishen_engine / d2d1 / dwrite / dwmapi / ws2_32）
+# Windows 特有链接（V3.1 已摘除 taishen_engine / d2d1 / dwrite / dwmapi / ws2_32；S0.5-5 链接纯 no_std interp.lib）
 target_link_libraries(taishen_ime PRIVATE
+    interp
     advapi32
     shell32
     ole32
@@ -182,6 +206,7 @@ target_link_libraries(taishen_ime PRIVATE
 
 # 输出目录
 set_target_properties(taishen_ime PROPERTIES
+    LINK_DEPENDS "${INTERP_LIB_FILE}"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
 )
@@ -212,8 +237,10 @@ target_include_directories(taishen_ime_imm32 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_compile_definitions(taishen_ime_imm32 PRIVATE TAISHEN_THIN_DLL=1)
+target_link_directories(taishen_ime_imm32 PRIVATE ${INTERP_LIB_DIR})
 
 target_link_libraries(taishen_ime_imm32 PRIVATE
+    interp
     imm32
     advapi32
     shell32
@@ -226,6 +253,7 @@ target_link_libraries(taishen_ime_imm32 PRIVATE
 
 # 输出 .ime（IMM32 IME 标准扩展名）
 set_target_properties(taishen_ime_imm32 PROPERTIES
+    LINK_DEPENDS "${INTERP_LIB_FILE}"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     PREFIX ""
@@ -396,12 +424,14 @@ target_link_libraries(test_ui_controls PRIVATE
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     )
 
-    # V4 D2/D3 进程外渲染与引擎 IPC 冒烟测试
+    # V4 D2/D3 + S0.5-5/6 进程外渲染、冻结解释器与回退路径综合冒烟测试
     add_executable(test_render_ipc test/test_render_ipc.cpp
         src/ipc_render_client.cpp src/debug_log.cpp)
     target_include_directories(test_render_ipc PRIVATE ${ENGINE_INCLUDE_DIR})
-    target_link_libraries(test_render_ipc PRIVATE advapi32 shell32 user32)
+    target_link_directories(test_render_ipc PRIVATE ${INTERP_LIB_DIR})
+    target_link_libraries(test_render_ipc PRIVATE interp advapi32 shell32 user32)
     set_target_properties(test_render_ipc PROPERTIES
+        LINK_DEPENDS "${INTERP_LIB_FILE}"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     )
 
@@ -477,12 +507,14 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     set_target_properties(taishen_ime PROPERTIES OUTPUT_NAME "taishen_ime_x86")
     set_target_properties(taishen_ime_imm32 PROPERTIES OUTPUT_NAME "taishen_ime_imm32_x86")
 
-    # 32 位客户端连 64 位 taishen_server.exe 跨位数 IPC 冒烟测试
+    # 32 位客户端连 64 位 taishen_server.exe 跨位数 IPC + 冻结解释器 + 回退路径冒烟测试
     add_executable(test_render_ipc_x86 test/test_render_ipc.cpp
         src/ipc_render_client.cpp src/debug_log.cpp)
     target_include_directories(test_render_ipc_x86 PRIVATE ${ENGINE_INCLUDE_DIR})
-    target_link_libraries(test_render_ipc_x86 PRIVATE advapi32 shell32 user32)
+    target_link_directories(test_render_ipc_x86 PRIVATE ${INTERP_LIB_DIR})
+    target_link_libraries(test_render_ipc_x86 PRIVATE interp advapi32 shell32 user32)
     set_target_properties(test_render_ipc_x86 PROPERTIES
+        LINK_DEPENDS "${INTERP_LIB_FILE}"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     )
 

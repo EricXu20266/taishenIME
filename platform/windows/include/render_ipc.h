@@ -21,7 +21,7 @@ namespace taishen {
 namespace ipc {
 
 constexpr uint32_t kMinSupportedIpcVersion = 2;
-constexpr uint32_t kRenderIpcVersion = 3;
+constexpr uint32_t kRenderIpcVersion = 4;
 constexpr uint32_t kMaxFrameBytes = 64 * 1024;
 
 inline constexpr bool IsSupportedIpcVersion(uint32_t ver)
@@ -73,6 +73,7 @@ enum class RenderOp : uint8_t {
     Ack,
     FocusState,
     ShowLangBarMenu,
+    Classify,
 };
 
 /// 服务端通过 PostMessageW 回调宿主 TSF STA 隐藏消息窗的异步命令（跨 32/64 位与 AppContainer）
@@ -102,6 +103,8 @@ struct RenderCommand {
     /// 本轮首帧：坐标可能来自宿主旧页面（TSF 切页面后仍返回旧 selection 矩形）。
     /// 服务端收到后先按住短暂不显示，期间同轮第二键的 Show 会按新坐标直接显示。
     bool holdFirstFrame = false;
+    /// IPC v4（S0.5-5）：宿主上报的冻结解释器指令集版本（`Capabilities.interp_isa`，旧 v2/v3 为 0）
+    uint16_t interpIsa = 0;
 };
 
 /// 统一将导航虚拟键映射到 `engine_move_cursor(delta)` 参数（±1 音节 / ±2 字符 / ∓3 首尾）
@@ -139,6 +142,8 @@ struct KeyInputRequest {
     bool asciiMode = false;
     bool fresh = false;
     uint32_t flags = 0;
+    /// IPC v4：客户端当前加载的 `classify.bin` 世代号（与服务端不一致时由回包顺带推送新图）
+    uint64_t graphGen = 0;
 };
 
 struct CandidateListResponse {
@@ -162,6 +167,12 @@ struct CandidateListResponse {
     int32_t inputMode = 0;
     bool symbolPrefix = false;
     bool semicolonActive = false;
+    /// IPC v4：权威 postcard 编码的 `EditState`（Base64）及可选热更新 `classify.bin`
+    std::string stateB64;
+    uint64_t graphGen = 0;
+    uint16_t graphIsa = 0;
+    std::string graphHash;
+    std::string graphB64;
 };
 
 struct CommitRequest {
@@ -188,6 +199,31 @@ struct PongInfo {
     bool shuangpin = false;
     bool asciiPunct = false;
     bool toolbarEnabled = true;
+    /// IPC v4：服务端 ISA 能力、协商后下发的 `classify.bin` 与初始 `EditState`（Base64）
+    uint16_t serverIsa = 0;
+    uint16_t graphIsa = 0;
+    uint64_t graphGen = 0;
+    std::string graphHash;
+    std::string graphB64;
+    std::string stateB64;
+};
+
+/// IPC v4（S0.5-6）：宿主 ISA 超出本地解释器版本时的同步 IPC classify 回退请求（50ms 预算）
+struct ClassifyRequest {
+    uint32_t version = kRenderIpcVersion;
+    uint64_t sessionId = 0;
+    uint32_t hostPid = 0;
+    uint32_t code = 0;
+    uint32_t mods = 0;
+    uint32_t caps = 0;
+    std::string stateB64;
+};
+
+struct ClassifyResponse {
+    uint32_t version = 0;
+    bool ok = false;
+    uint8_t verdict = 0; // 0=Pass, 1=Eat, 2=EatAndStep
+    std::string intentB64;
 };
 
 struct FocusStateMessage {
@@ -329,7 +365,9 @@ inline std::string EncodeReloadCommand()
     return "{\"v\":" + std::to_string(kRenderIpcVersion) + ",\"op\":\"reload\"}";
 }
 
-inline std::string EncodePingCommand(uint64_t sessionId = 0, uint32_t hostPid = 0)
+inline std::string EncodePingCommand(uint64_t sessionId = 0,
+                                     uint32_t hostPid = 0,
+                                     uint16_t interpIsa = 1)
 {
     std::string j = "{\"v\":";
     j += std::to_string(kRenderIpcVersion);
@@ -337,6 +375,10 @@ inline std::string EncodePingCommand(uint64_t sessionId = 0, uint32_t hostPid = 
     j += std::to_string(sessionId);
     j += ",\"pid\":";
     j += std::to_string(hostPid);
+    if (interpIsa > 0) {
+        j += ",\"isa\":";
+        j += std::to_string(interpIsa);
+    }
     j += "}";
     return j;
 }
@@ -380,10 +422,14 @@ inline std::string EncodePongReply(bool dictReady, int32_t entries, const std::s
                                    bool uiAccess = false, uint32_t windowBand = 0,
                                    bool traditional = false, bool shuangpin = false,
                                    uint32_t protocolVersion = kRenderIpcVersion,
-                                   bool asciiPunct = false, bool toolbarEnabled = true)
+                                   bool asciiPunct = false, bool toolbarEnabled = true,
+                                   uint16_t serverIsa = 0, uint16_t graphIsa = 0,
+                                   uint64_t graphGen = 0, const std::string& graphHash = "",
+                                   const std::string& graphB64 = "",
+                                   const std::string& stateB64 = "")
 {
     std::string j;
-    j.reserve(224 + build.size());
+    j.reserve(256 + build.size() + graphHash.size() + graphB64.size() + stateB64.size());
     j += "{\"v\":";
     j += std::to_string(protocolVersion);
     j += ",\"op\":\"pong\",\"ok\":1,\"dictReady\":";
@@ -404,6 +450,26 @@ inline std::string EncodePongReply(bool dictReady, int32_t entries, const std::s
     j += (asciiPunct ? "1" : "0");
     j += ",\"toolbar\":";
     j += (toolbarEnabled ? "1" : "0");
+    if (protocolVersion >= 4) {
+        j += ",\"serverIsa\":";
+        j += std::to_string(serverIsa);
+        j += ",\"graphIsa\":";
+        j += std::to_string(graphIsa);
+        j += ",\"graphGen\":";
+        j += std::to_string(graphGen);
+        if (!graphHash.empty()) {
+            j += ",\"graphHash\":";
+            AppendJsonEscaped(j, graphHash);
+        }
+        if (!graphB64.empty()) {
+            j += ",\"graphB64\":";
+            AppendJsonEscaped(j, graphB64);
+        }
+        if (!stateB64.empty()) {
+            j += ",\"stateB64\":";
+            AppendJsonEscaped(j, stateB64);
+        }
+    }
     j += "}";
     return j;
 }
@@ -497,6 +563,10 @@ inline std::string EncodeKeyInput(const KeyInputRequest& req)
     j += (req.fresh ? "1" : "0");
     j += ",\"flags\":";
     j += std::to_string(req.flags);
+    if (req.graphGen > 0) {
+        j += ",\"graphGen\":";
+        j += std::to_string(req.graphGen);
+    }
     j += "}";
     return j;
 }
@@ -506,7 +576,7 @@ inline std::string EncodeCandidateList(const CandidateListResponse& resp,
 {
     std::string j;
     j.reserve(384 + resp.pinyin.size() + resp.preedit.size() + resp.syllable.size() +
-              resp.candidates.size() * 48);
+              resp.candidates.size() * 48 + resp.stateB64.size() + resp.graphB64.size());
     j += "{\"v\":";
     j += std::to_string(protocolVersion);
     j += ",\"op\":\"candidate_list\",\"seq\":";
@@ -567,6 +637,28 @@ inline std::string EncodeCandidateList(const CandidateListResponse& resp,
     j += (resp.symbolPrefix ? "1" : "0");
     j += ",\"semicolonActive\":";
     j += (resp.semicolonActive ? "1" : "0");
+    if (protocolVersion >= 4) {
+        if (!resp.stateB64.empty()) {
+            j += ",\"stateB64\":";
+            AppendJsonEscaped(j, resp.stateB64);
+        }
+        if (resp.graphGen > 0) {
+            j += ",\"graphGen\":";
+            j += std::to_string(resp.graphGen);
+        }
+        if (resp.graphIsa > 0) {
+            j += ",\"graphIsa\":";
+            j += std::to_string(resp.graphIsa);
+        }
+        if (!resp.graphHash.empty()) {
+            j += ",\"graphHash\":";
+            AppendJsonEscaped(j, resp.graphHash);
+        }
+        if (!resp.graphB64.empty()) {
+            j += ",\"graphB64\":";
+            AppendJsonEscaped(j, resp.graphB64);
+        }
+    }
     j += "}";
     return j;
 }
@@ -587,6 +679,47 @@ inline std::string EncodeCommit(const CommitRequest& req)
     AppendJsonEscaped(j, req.word);
     j += ",\"index\":";
     j += std::to_string(req.index);
+    j += "}";
+    return j;
+}
+
+inline std::string EncodeClassifyRequest(const ClassifyRequest& req)
+{
+    std::string j;
+    j.reserve(160 + req.stateB64.size());
+    j += "{\"v\":";
+    j += std::to_string(kRenderIpcVersion);
+    j += ",\"op\":\"classify\",\"sid\":";
+    j += std::to_string(req.sessionId);
+    j += ",\"pid\":";
+    j += std::to_string(req.hostPid);
+    j += ",\"code\":";
+    j += std::to_string(req.code);
+    j += ",\"mods\":";
+    j += std::to_string(req.mods);
+    j += ",\"caps\":";
+    j += std::to_string(req.caps);
+    j += ",\"stateB64\":";
+    AppendJsonEscaped(j, req.stateB64);
+    j += "}";
+    return j;
+}
+
+inline std::string EncodeClassifyResponse(const ClassifyResponse& resp,
+                                          uint32_t protocolVersion = kRenderIpcVersion)
+{
+    std::string j;
+    j.reserve(96 + resp.intentB64.size());
+    j += "{\"v\":";
+    j += std::to_string(protocolVersion);
+    j += ",\"op\":\"classify_reply\",\"ok\":";
+    j += (resp.ok ? "1" : "0");
+    j += ",\"verdict\":";
+    j += std::to_string(static_cast<uint32_t>(resp.verdict));
+    if (!resp.intentB64.empty()) {
+        j += ",\"intentB64\":";
+        AppendJsonEscaped(j, resp.intentB64);
+    }
     j += "}";
     return j;
 }
@@ -750,6 +883,17 @@ inline bool ParseUint8(const std::string& s, size_t& pos, uint8_t& out)
         return false;
     }
     out = static_cast<uint8_t>(v);
+    return true;
+}
+
+inline bool ParseUint16(const std::string& s, size_t& pos, uint16_t& out)
+{
+    uint64_t v = 0;
+    if (!ParseUint64(s, pos, v) ||
+        v > static_cast<uint64_t>((std::numeric_limits<uint16_t>::max)())) {
+        return false;
+    }
+    out = static_cast<uint16_t>(v);
     return true;
 }
 
@@ -938,7 +1082,11 @@ inline bool DecodeCommand(const std::string& json, RenderCommand& out)
             else if (op == "ping") out.op = RenderOp::Ping;
             else if (op == "open_settings") out.op = RenderOp::OpenSettings;
             else if (op == "toggle_voice") out.op = RenderOp::ToggleVoice;
+            else if (op == "classify") out.op = RenderOp::Classify;
             return true;
+        }
+        if (key == "isa") {
+            return detail::ParseUint16(json, p, out.interpIsa);
         }
         if (key == "tab") {
             int32_t v = 0;
@@ -1105,6 +1253,24 @@ inline bool DecodePong(const std::string& json, PongInfo& out)
         if (key == "got") {
             return detail::ParseUint32(json, p, out.gotVersion);
         }
+        if (key == "serverIsa") {
+            return detail::ParseUint16(json, p, out.serverIsa);
+        }
+        if (key == "graphIsa") {
+            return detail::ParseUint16(json, p, out.graphIsa);
+        }
+        if (key == "graphGen") {
+            return detail::ParseUint64(json, p, out.graphGen);
+        }
+        if (key == "graphHash") {
+            return detail::ParseString(json, p, out.graphHash);
+        }
+        if (key == "graphB64") {
+            return detail::ParseString(json, p, out.graphB64);
+        }
+        if (key == "stateB64") {
+            return detail::ParseString(json, p, out.stateB64);
+        }
         return detail::SkipValue(json, p);
     });
     return parsed && out.version > 0 && (op == "pong" || op == "error");
@@ -1130,6 +1296,7 @@ inline bool DecodeKeyInput(const std::string& json, KeyInputRequest& out)
         if (key == "asciiMode") return detail::ParseBoolOrInt(json, p, out.asciiMode);
         if (key == "fresh") return detail::ParseBoolOrInt(json, p, out.fresh);
         if (key == "flags") return detail::ParseUint32(json, p, out.flags);
+        if (key == "graphGen") return detail::ParseUint64(json, p, out.graphGen);
         return detail::SkipValue(json, p);
     });
     return parsed && IsSupportedIpcVersion(out.version) && op == "key_input";
@@ -1183,9 +1350,51 @@ inline bool DecodeCandidateList(const std::string& json, CandidateListResponse& 
         if (key == "inputMode") return detail::ParseInt32(json, p, out.inputMode);
         if (key == "symbolPrefix") return detail::ParseBoolOrInt(json, p, out.symbolPrefix);
         if (key == "semicolonActive") return detail::ParseBoolOrInt(json, p, out.semicolonActive);
+        if (key == "stateB64") return detail::ParseString(json, p, out.stateB64);
+        if (key == "graphGen") return detail::ParseUint64(json, p, out.graphGen);
+        if (key == "graphIsa") return detail::ParseUint16(json, p, out.graphIsa);
+        if (key == "graphHash") return detail::ParseString(json, p, out.graphHash);
+        if (key == "graphB64") return detail::ParseString(json, p, out.graphB64);
         return detail::SkipValue(json, p);
     });
     return parsed && IsSupportedIpcVersion(out.version) && op == "candidate_list";
+}
+
+inline bool DecodeClassifyRequest(const std::string& json, ClassifyRequest& out)
+{
+    out = ClassifyRequest{};
+    out.version = 0;
+    std::string op;
+    size_t pos = 0;
+    const bool parsed = detail::ParseJsonObject(json, pos, [&](const std::string& key, size_t& p) {
+        if (key == "v") return detail::ParseUint32(json, p, out.version);
+        if (key == "op") return detail::ParseString(json, p, op);
+        if (key == "sid") return detail::ParseUint64(json, p, out.sessionId);
+        if (key == "pid") return detail::ParseUint32(json, p, out.hostPid);
+        if (key == "code") return detail::ParseUint32(json, p, out.code);
+        if (key == "mods") return detail::ParseUint32(json, p, out.mods);
+        if (key == "caps") return detail::ParseUint32(json, p, out.caps);
+        if (key == "stateB64") return detail::ParseString(json, p, out.stateB64);
+        return detail::SkipValue(json, p);
+    });
+    return parsed && IsSupportedIpcVersion(out.version) && op == "classify";
+}
+
+inline bool DecodeClassifyResponse(const std::string& json, ClassifyResponse& out)
+{
+    out = ClassifyResponse{};
+    out.version = 0;
+    std::string op;
+    size_t pos = 0;
+    const bool parsed = detail::ParseJsonObject(json, pos, [&](const std::string& key, size_t& p) {
+        if (key == "v") return detail::ParseUint32(json, p, out.version);
+        if (key == "op") return detail::ParseString(json, p, op);
+        if (key == "ok") return detail::ParseBoolOrInt(json, p, out.ok);
+        if (key == "verdict") return detail::ParseUint8(json, p, out.verdict);
+        if (key == "intentB64") return detail::ParseString(json, p, out.intentB64);
+        return detail::SkipValue(json, p);
+    });
+    return parsed && IsSupportedIpcVersion(out.version) && op == "classify_reply";
 }
 
 inline bool DecodeCommit(const std::string& json, CommitRequest& out)

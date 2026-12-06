@@ -159,6 +159,18 @@ CRenderIpcClient::CRenderIpcClient(std::wstring pipeName)
     : m_pipeName(pipeName.empty() ? std::wstring(ipc::kRenderPipeName)
                                   : std::move(pipeName))
 {
+    if (m_pipeName == ipc::kRenderPipeName) {
+        wchar_t envPipe[256] = {0};
+        const DWORD n = GetEnvironmentVariableW(
+            L"TAISHEN_TEST_PIPE_NAME", envPipe,
+            static_cast<DWORD>(sizeof(envPipe) / sizeof(envPipe[0])));
+        if (n > 0 && n < 256) {
+            const std::wstring cand(envPipe, n);
+            if (cand.rfind(L"\\\\.\\pipe\\taishen-ime-test-", 0) == 0) {
+                m_pipeName = cand;
+            }
+        }
+    }
 }
 
 CRenderIpcClient::~CRenderIpcClient()
@@ -173,6 +185,103 @@ void CRenderIpcClient::Disconnect()
         m_pipe = INVALID_HANDLE_VALUE;
     }
     m_dictNotReadyUntil = 0;
+    // 断连后立刻撤下本地图与回退标记，保证服务端失联/被杀期间 ClassifyKey 恒 Pass
+    m_classifyGraph = nullptr;
+    m_classifyGraphGen = 0;
+    m_classifyGraphIsa = 0;
+    m_classifyGraphHash.clear();
+    m_needsSyncClassifyFallback = false;
+}
+
+void CRenderIpcClient::ApplyServerStateB64(const std::string& stateB64)
+{
+    if (stateB64.empty()) {
+        return;
+    }
+    std::vector<uint8_t> decoded;
+    if (Base64Decode(stateB64, decoded) && !decoded.empty() &&
+        decoded.size() <= kEditStateMaxBytes) {
+        m_lastServerStatePostcard = std::move(decoded);
+    }
+}
+
+void CRenderIpcClient::ApplyGraphPayload(uint16_t serverIsa,
+                                         uint16_t graphIsa,
+                                         uint64_t graphGen,
+                                         const std::string& graphHash,
+                                         const std::string& graphB64,
+                                         bool isPong)
+{
+    if (graphB64.empty()) {
+        if (!isPong && graphIsa <= kSupportedInterpIsa) {
+            // 普通 key_input 未附带新图时维持既有已装载图
+            return;
+        }
+        m_classifyGraph = nullptr;
+        if (serverIsa > kSupportedInterpIsa || graphIsa > kSupportedInterpIsa) {
+            m_needsSyncClassifyFallback = true;
+            m_classifyGraphIsa = (graphIsa > 0) ? graphIsa : serverIsa;
+            m_classifyGraphGen = graphGen;
+            m_classifyGraphHash = graphHash;
+            ForceLog("RenderIpc: server ISA=" + std::to_string(m_classifyGraphIsa) +
+                     " exceeds local interp ISA=" + std::to_string(kSupportedInterpIsa) +
+                     " without v1 graph -> sync IPC classify fallback (50ms)");
+        } else {
+            m_needsSyncClassifyFallback = false;
+            m_classifyGraphIsa = 0;
+            m_classifyGraphGen = 0;
+            m_classifyGraphHash.clear();
+        }
+        return;
+    }
+
+    std::vector<uint8_t> raw;
+    if (!Base64Decode(graphB64, raw) || raw.empty()) {
+        m_classifyGraph = nullptr;
+        m_needsSyncClassifyFallback = false;
+        m_classifyGraphIsa = 0;
+        m_classifyGraphGen = 0;
+        m_classifyGraphHash.clear();
+        ForceLog("RenderIpc: corrupt classify.bin base64 -> fail-safe Pass");
+        return;
+    }
+
+    const uint16_t headerIsa = PeekTscgIsaVersion(raw.data(), raw.size());
+    if (graphIsa > kSupportedInterpIsa || headerIsa > kSupportedInterpIsa) {
+        // 依然过一遍 taishen_interp_load 确认高 ISA 被 fail-closed 拒绝
+        (void)taishen_interp_load(raw.data(), raw.size());
+        m_classifyGraph = nullptr;
+        m_needsSyncClassifyFallback = true;
+        m_classifyGraphIsa = (headerIsa > 0) ? headerIsa : graphIsa;
+        m_classifyGraphGen = graphGen;
+        m_classifyGraphHash = graphHash;
+        ForceLog("RenderIpc: unsupported classify.bin ISA=" +
+                 std::to_string(m_classifyGraphIsa) +
+                 " (local=" + std::to_string(kSupportedInterpIsa) +
+                 ") -> sync IPC classify fallback (50ms)");
+        return;
+    }
+
+    const TaishenClassifyGraph* loaded = taishen_interp_load(raw.data(), raw.size());
+    if (loaded == nullptr) {
+        m_classifyGraph = nullptr;
+        m_needsSyncClassifyFallback = false;
+        m_classifyGraphIsa = 0;
+        m_classifyGraphGen = 0;
+        m_classifyGraphHash.clear();
+        ForceLog("RenderIpc: taishen_interp_load rejected corrupt classify.bin -> fail-safe Pass");
+        return;
+    }
+
+    m_classifyGraph = loaded;
+    m_needsSyncClassifyFallback = false;
+    m_classifyGraphIsa = (graphIsa > 0) ? graphIsa : kSupportedInterpIsa;
+    m_classifyGraphGen = graphGen;
+    m_classifyGraphHash = graphHash;
+    DebugLog("RenderIpc: loaded classify.bin isa=" + std::to_string(m_classifyGraphIsa) +
+             " gen=" + std::to_string(m_classifyGraphGen) +
+             " bytes=" + std::to_string(raw.size()) +
+             " hash=" + m_classifyGraphHash);
 }
 
 bool CRenderIpcClient::IsInHardBackoff() const
@@ -207,6 +316,10 @@ void CRenderIpcClient::EnsureServerRunning(const std::wstring& dllDir)
 {
     if (!dllDir.empty()) {
         m_dllDir = dllDir;
+    }
+    // 隔离测试管道不触发默认生产服务端自拉起，避免误触真实桌面常驻进程
+    if (m_pipeName != ipc::kRenderPipeName) {
+        return;
     }
     // V1 硬约束：AppContainer 进程禁止拉起 server（子进程会继承容器令牌）
     if (IsAppContainerProcess() || m_dllDir.empty()) {
@@ -297,7 +410,10 @@ bool CRenderIpcClient::PerformHandshake(HANDLE hPipe, DWORD timeoutMs, ipc::Pong
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     const DWORD writeMs = (std::min)(kWriteTimeoutMs, ipc::RemainingBudgetMs(deadline));
     if (writeMs == 0 ||
-        !ipc::WritePipeFrameTimed(hPipe, ipc::EncodePingCommand(0, GetCurrentProcessId()), writeMs)) {
+        !ipc::WritePipeFrameTimed(
+            hPipe,
+            ipc::EncodePingCommand(0, GetCurrentProcessId(), kSupportedInterpIsa),
+            writeMs)) {
         return false;
     }
     const DWORD readMs = ipc::RemainingBudgetMs(deadline);
@@ -458,6 +574,9 @@ bool CRenderIpcClient::EnsureConnected(bool ignoreBackoff, DWORD budgetMs, bool 
             }
             m_pipe = h;
             m_lastPong = pong;
+            ApplyGraphPayload(pong.serverIsa, pong.graphIsa, pong.graphGen,
+                              pong.graphHash, pong.graphB64, true);
+            ApplyServerStateB64(pong.stateB64);
             m_lastFailTick = 0;
             m_hardFailUntil = 0;
             m_consecutiveFails = 0;
@@ -708,7 +827,6 @@ bool CRenderIpcClient::SendKeyInput(const ipc::KeyInputRequest& req,
                                     DWORD budgetMs)
 {
     const ULONGLONG deadline = GetTickCount64() + budgetMs;
-    const std::string payload = ipc::EncodeKeyInput(req);
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         const bool wasConnected = (m_pipe != INVALID_HANDLE_VALUE);
@@ -733,9 +851,17 @@ bool CRenderIpcClient::SendKeyInput(const ipc::KeyInputRequest& req,
                 return false;
             }
             m_lastPong = refreshed;
+            ApplyGraphPayload(refreshed.serverIsa, refreshed.graphIsa, refreshed.graphGen,
+                              refreshed.graphHash, refreshed.graphB64, true);
+            ApplyServerStateB64(refreshed.stateB64);
             m_dictNotReadyUntil =
                 refreshed.dictReady ? 0 : (GetTickCount64() + kDictNotReadyBackoffMs);
         }
+        ipc::KeyInputRequest wiredReq = req;
+        if (wiredReq.graphGen == 0) {
+            wiredReq.graphGen = m_classifyGraphGen;
+        }
+        const std::string payload = ipc::EncodeKeyInput(wiredReq);
         const DWORD writeBudget = (std::min)(kWriteTimeoutMs, ipc::RemainingBudgetMs(deadline));
         if (writeBudget == 0 || !ipc::WritePipeFrameTimed(m_pipe, payload, writeBudget)) {
             if (attempt == 0 && wasConnected && ipc::RemainingBudgetMs(deadline) >= 15) {
@@ -774,6 +900,11 @@ bool CRenderIpcClient::SendKeyInput(const ipc::KeyInputRequest& req,
                      "," + std::to_string(outResp.sessionId) + ")");
             HandleSendFailure();
             return false;
+        }
+        ApplyServerStateB64(outResp.stateB64);
+        if (!outResp.graphB64.empty() || outResp.graphIsa > kSupportedInterpIsa) {
+            ApplyGraphPayload(m_lastPong.serverIsa, outResp.graphIsa, outResp.graphGen,
+                              outResp.graphHash, outResp.graphB64, false);
         }
         if (outResp.eaten && !m_lastPong.dictReady) {
             m_lastPong.dictReady = true;
@@ -851,11 +982,183 @@ bool CRenderIpcClient::Ping()
         return false;
     }
     m_lastPong = pong;
+    ApplyGraphPayload(pong.serverIsa, pong.graphIsa, pong.graphGen,
+                      pong.graphHash, pong.graphB64, true);
+    ApplyServerStateB64(pong.stateB64);
     m_consecutiveFails = 0;
     m_lastFailTick = 0;
     m_hardFailUntil = 0;
     m_dictNotReadyUntil = pong.dictReady ? 0 : (GetTickCount64() + kDictNotReadyBackoffMs);
     return true;
+}
+
+bool CRenderIpcClient::RefreshClassifyGraph(DWORD budgetMs)
+{
+    if (budgetMs == 0) {
+        return false;
+    }
+    const ULONGLONG deadline = GetTickCount64() + budgetMs;
+    const bool wasConnected = (m_pipe != INVALID_HANDLE_VALUE);
+    if (!wasConnected) {
+        return EnsureConnected(false, budgetMs, false);
+    }
+    ipc::PongInfo pong;
+    const DWORD rem = ipc::RemainingBudgetMs(deadline);
+    if (rem == 0 || !PerformHandshake(m_pipe, rem, pong)) {
+        HandleSendFailure();
+        return false;
+    }
+    m_lastPong = pong;
+    ApplyGraphPayload(pong.serverIsa, pong.graphIsa, pong.graphGen,
+                      pong.graphHash, pong.graphB64, true);
+    ApplyServerStateB64(pong.stateB64);
+    m_dictNotReadyUntil = pong.dictReady ? 0 : (GetTickCount64() + kDictNotReadyBackoffMs);
+    return true;
+}
+
+bool CRenderIpcClient::SendClassifySync(uint64_t sessionId,
+                                        uint32_t code,
+                                        uint32_t mods,
+                                        uint32_t caps,
+                                        const uint8_t* stateBytes,
+                                        size_t stateLen,
+                                        uint8_t& outVerdict,
+                                        std::vector<uint8_t>* outIntent,
+                                        DWORD budgetMs)
+{
+    outVerdict = kKeyVerdictPass;
+    if (stateBytes == nullptr || stateLen == 0 || stateLen > kEditStateMaxBytes || budgetMs == 0) {
+        return false;
+    }
+    // S0.5-6 硬预算：同步 classify 往返严格不超过 50ms，超时一律 Pass
+    const DWORD effectiveBudget = (std::min)(budgetMs, static_cast<DWORD>(50));
+    const ULONGLONG deadline = GetTickCount64() + effectiveBudget;
+    if (m_pipe == INVALID_HANDLE_VALUE) {
+        const DWORD connBudget = ipc::RemainingBudgetMs(deadline);
+        if (connBudget == 0 || !EnsureConnected(false, connBudget, false)) {
+            return false;
+        }
+    }
+
+    ipc::ClassifyRequest req;
+    req.sessionId = sessionId;
+    req.hostPid = GetCurrentProcessId();
+    req.code = code;
+    req.mods = mods;
+    req.caps = caps;
+    req.stateB64 = Base64Encode(stateBytes, stateLen);
+    const std::string payload = ipc::EncodeClassifyRequest(req);
+
+    const DWORD writeBudget = (std::min)(kWriteTimeoutMs, ipc::RemainingBudgetMs(deadline));
+    if (writeBudget == 0 || !ipc::WritePipeFrameTimed(m_pipe, payload, writeBudget)) {
+        ForceLog("RenderIpc: sync classify write timeout/fail -> Pass");
+        HandleSendFailure();
+        return false;
+    }
+
+    const DWORD readBudget = ipc::RemainingBudgetMs(deadline);
+    std::string reply;
+    if (readBudget == 0 || !ipc::ReadPipeFrameTimed(m_pipe, reply, readBudget)) {
+        ForceLog("RenderIpc: sync classify read timeout (" +
+                 std::to_string(effectiveBudget) + "ms) -> Pass");
+        HandleSendFailure();
+        return false;
+    }
+
+    ipc::ClassifyResponse resp;
+    if (!ipc::DecodeClassifyResponse(reply, resp) || !resp.ok) {
+        ForceLog("RenderIpc: sync classify invalid reply -> Pass");
+        HandleSendFailure();
+        return false;
+    }
+
+    outVerdict = (resp.verdict <= kKeyVerdictEatAndStep) ? resp.verdict : kKeyVerdictPass;
+    if (outIntent != nullptr && !resp.intentB64.empty()) {
+        std::vector<uint8_t> decodedIntent;
+        if (Base64Decode(resp.intentB64, decodedIntent)) {
+            *outIntent = std::move(decodedIntent);
+        }
+    }
+    return true;
+}
+
+uint8_t CRenderIpcClient::ClassifyKey(const EditStateCache& state,
+                                      uint32_t code,
+                                      uint32_t mods,
+                                      uint32_t caps,
+                                      uint64_t sessionId,
+                                      std::vector<uint8_t>* outIntent,
+                                      DWORD syncBudgetMs)
+{
+    if (outIntent != nullptr) {
+        outIntent->clear();
+    }
+    // N11 硬规则：安全/密码输入框绝对不吞键
+    if (state.IsSecure()) {
+        return kKeyVerdictPass;
+    }
+    if (m_protocolMismatch.load() || IsInHardBackoff()) {
+        return kKeyVerdictPass;
+    }
+    if (m_pipe == INVALID_HANDLE_VALUE) {
+        if (!EnsureConnected(false, 25)) {
+            return kKeyVerdictPass;
+        }
+    } else {
+        // 非阻塞探活（~微秒级）：服务端被杀时立刻感知 ERROR_BROKEN_PIPE 并对首键就 Pass
+        DWORD avail = 0;
+        if (!PeekNamedPipe(m_pipe, nullptr, 0, nullptr, &avail, nullptr)) {
+            HandleSendFailure();
+            return kKeyVerdictPass;
+        }
+        // F1：词库未就绪时窗口到期自动重探一次，未就绪前不吞键
+        if (!m_lastPong.dictReady && m_dictNotReadyUntil != 0 &&
+            GetTickCount64() >= m_dictNotReadyUntil) {
+            RefreshClassifyGraph(25);
+        }
+    }
+    if (!m_lastPong.dictReady) {
+        return kKeyVerdictPass;
+    }
+
+    uint8_t stateBuf[kEditStateMaxBytes];
+    const size_t stateLen = EncodeEditStatePostcard(state, stateBuf, sizeof(stateBuf));
+    if (stateLen == 0) {
+        return kKeyVerdictPass;
+    }
+
+    // 正常快路径：本地冻结解释器（零 IPC、零堆分配）
+    if (m_classifyGraph != nullptr && !m_needsSyncClassifyFallback) {
+        uint8_t intentBuf[256] = {0};
+        size_t intentLen = 0;
+        const uint8_t verdict = taishen_interp_key(
+            m_classifyGraph,
+            stateBuf,
+            stateLen,
+            code,
+            mods,
+            caps,
+            intentBuf,
+            sizeof(intentBuf),
+            &intentLen);
+        if (outIntent != nullptr && intentLen > 0 && intentLen <= sizeof(intentBuf)) {
+            outIntent->assign(intentBuf, intentBuf + intentLen);
+        }
+        return verdict;
+    }
+
+    // S0.5-6 回退路径：服务端 ISA 超出本地且无 N-1 降级图 → 50ms 同步 IPC classify，超时恒 Pass
+    if (m_needsSyncClassifyFallback) {
+        uint8_t verdict = kKeyVerdictPass;
+        if (!SendClassifySync(sessionId, code, mods, caps, stateBuf, stateLen,
+                              verdict, outIntent, syncBudgetMs)) {
+            return kKeyVerdictPass;
+        }
+        return verdict;
+    }
+
+    // 未下发图或畸形图被拒 → fail-safe 恒 Pass
+    return kKeyVerdictPass;
 }
 
 } // namespace taishen

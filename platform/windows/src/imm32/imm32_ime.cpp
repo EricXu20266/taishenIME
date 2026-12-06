@@ -99,14 +99,14 @@ DWORD WINAPI ImeConversionList(HIMC /*hIMC*/, LPCWSTR /*lpSrc*/,
     int selectedIndex = 0;
     {
         std::lock_guard<std::mutex> lock(g_ipcMutex);
-        if (g_remote.candidates.empty()) {
+        if (g_viewCache.candidates.empty()) {
             return 0;
         }
-        cands.reserve(g_remote.candidates.size());
-        for (const auto& item : g_remote.candidates) {
+        cands.reserve(g_viewCache.candidates.size());
+        for (const auto& item : g_viewCache.candidates) {
             cands.push_back(taishen::Utf8ToWide(item.text));
         }
-        selectedIndex = g_remote.selectedIndex;
+        selectedIndex = g_viewCache.selectedIndex;
     }
 
     DWORD needed = sizeof(CANDIDATELIST) +
@@ -166,7 +166,8 @@ BOOL WINAPI ImeDestroy(UINT_PTR /*uForce*/)
         g_resultString.clear();
     }
     std::lock_guard<std::mutex> ipcLock(g_ipcMutex);
-    g_remote.ClearInput();
+    g_editState.ClearComposition();
+    g_viewCache.Clear();
     if (g_clientPtr != nullptr) {
         g_clientPtr->SendHide(g_renderSessionId);
         g_clientPtr->Disconnect();
@@ -187,45 +188,35 @@ BOOL WINAPI ImeProcessKey(HIMC /*hIMC*/, UINT uVirKey, LPARAM /*lParam*/,
     }
     const int rawVk = static_cast<int>(uVirKey);
     const int effVk = taishen::NormalizeKeypad(rawVk);
+    const bool shiftRaw = KeyDownInState(VK_SHIFT, lpbKeyState);
     const bool ctrlDown = KeyDownInState(VK_CONTROL, lpbKeyState);
     const bool altDown = KeyDownInState(VK_MENU, lpbKeyState);
-    const bool shiftDown = KeyDownInState(VK_SHIFT, lpbKeyState) ||
-                           taishen::KeypadShiftEquivalent(rawVk);
+    const bool superDown = KeyDownInState(VK_LWIN, lpbKeyState) ||
+                           KeyDownInState(VK_RWIN, lpbKeyState);
+    const bool keypad = taishen::IsKeypadKey(rawVk);
+    const bool capsLock = CapsLockInState(lpbKeyState);
+
+    uint32_t mods = 0;
+    uint32_t caps = taishen::kInterpCapsLower;
+    taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown, superDown,
+                                    keypad, capsLock, mods, caps);
 
     std::lock_guard<std::mutex> lock(g_ipcMutex);
     if (Client().IsProtocolIncompatible()) {
         Client().TryReconnectIfMismatchDue();
     }
-    if (Client().IsProtocolIncompatible() || Client().IsInHardBackoff() ||
-        !Client().IsServerDictReady()) {
-        if (g_remote.rawPinyin.empty() && !g_remote.inCompose) {
-            return FALSE;
-        }
-    }
 
-    const auto& kb = taishen::GetKeyBindings();
-    if (effVk == VK_SPACE && ctrlDown && kb.toggleAsciiCtrlSpace) {
-        return TRUE;
-    }
-    if (effVk == VK_SPACE && shiftDown && !ctrlDown && kb.toggleFullwidth == 1) {
-        return TRUE;
-    }
-    if (effVk == VK_OEM_PERIOD && ctrlDown && !shiftDown && kb.togglePunct == 1) {
-        return TRUE;
-    }
-    if (kb.toggleTraditionalKey != 0 && effVk == kb.toggleTraditionalKey &&
-        ctrlDown && shiftDown) {
-        return TRUE;
-    }
-    if (taishen::AppStateIsVimForeground(g_appCfg) &&
-        taishen::IsVimModeKey(rawVk)) {
-        return FALSE;
-    }
+    taishen::EditStateCache snap = g_editState;
+    snap.SetFullWidth(taishen::IsFullWidthMode());
+    snap.SetVimApp(taishen::AppStateIsVimForeground(g_appCfg));
+    snap.doubleQuoteOpen = g_dquoteOpen;
+    snap.singleQuoteOpen = g_quoteOpen;
+    snap.afterDigit = taishen::g_lastCommitEndsWithDigit;
 
-    const bool vimPass = taishen::AppStateIsVimForeground(g_appCfg);
-    const bool eat = taishen::ShouldEatKeyRemote(
-        effVk, vimPass, rawVk, g_remote, Client().IsInHardBackoff(),
-        Client().IsProtocolIncompatible());
+    const uint8_t verdict = Client().ClassifyKey(
+        snap, static_cast<uint32_t>(rawVk), mods, caps, g_renderSessionId);
+    const bool eat = (verdict != taishen::kKeyVerdictPass);
+    const bool shiftDown = shiftRaw || taishen::KeypadShiftEquivalent(rawVk);
     if (!eat) {
         taishen::UpdateDigitFollowOnPassthrough(effVk, rawVk, shiftDown,
                                                 ctrlDown, altDown);
@@ -245,7 +236,9 @@ BOOL WINAPI ImeSelect(HIMC hIMC, BOOL fSelect)
         g_activeHimc = hIMC;
         std::lock_guard<std::mutex> lock(g_ipcMutex);
         ReloadConfigIfChangedLocked();
-        taishen::AppStateApplyRemote(g_appCfg, g_remote.asciiMode);
+        bool ascii = g_editState.IsAscii();
+        taishen::AppStateApplyRemote(g_appCfg, ascii);
+        g_editState.SetAscii(ascii);
         Client().EnsureServerRunning(GetDllDir());
     } else {
         ClearPendingMessages(hIMC);
@@ -258,10 +251,11 @@ BOOL WINAPI ImeSelect(HIMC hIMC, BOOL fSelect)
             g_resultString.clear();
         }
         std::lock_guard<std::mutex> ipcLock(g_ipcMutex);
-        if (!g_remote.rawPinyin.empty() || g_remote.inCompose) {
+        if (g_editState.HasBuffer() || g_editState.inCompose) {
             SendRemoteResetCommitLocked();
         }
-        g_remote.ClearInput();
+        g_editState.ClearComposition();
+        g_viewCache.Clear();
         Client().SendHide(g_renderSessionId);
         g_activeHimc = nullptr;
     }
@@ -285,10 +279,11 @@ BOOL WINAPI ImeSetActiveContext(HIMC hIMC, BOOL fActivate)
         }
         if (g_clientInitialized) {
             std::lock_guard<std::mutex> ipcLock(g_ipcMutex);
-            if (!g_remote.rawPinyin.empty() || g_remote.inCompose) {
+            if (g_editState.HasBuffer() || g_editState.inCompose) {
                 SendRemoteResetCommitLocked();
             }
-            g_remote.ClearInput();
+            g_editState.ClearComposition();
+            g_viewCache.Clear();
             Client().SendHide(g_renderSessionId);
         }
     }
@@ -331,8 +326,15 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
     {
         std::lock_guard<std::mutex> lock(g_ipcMutex);
         ReloadConfigIfChangedLocked();
-        taishen::AppStateApplyRemote(g_appCfg, g_remote.asciiMode);
+        bool ascii = g_editState.IsAscii();
+        taishen::AppStateApplyRemote(g_appCfg, ascii);
+        g_editState.SetAscii(ascii);
         const auto& kb = taishen::GetKeyBindings();
+
+        auto clearState = [&]() {
+            g_editState.ClearComposition();
+            g_viewCache.Clear();
+        };
 
         auto scheduleClearUi = [&]() {
             needSyncComp = true;
@@ -352,67 +354,72 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
 
         // 1) 本地快捷键
         if (effVk == VK_SPACE && ctrlDown && kb.toggleAsciiCtrlSpace) {
-            if (!g_remote.rawPinyin.empty() || g_remote.inCompose) {
+            if (g_editState.HasBuffer() || g_editState.inCompose) {
                 SendRemoteResetCommitLocked();
-                g_remote.ClearInput();
+                clearState();
             }
-            g_remote.asciiMode = !g_remote.asciiMode;
-            taishen::AppStateSetAsciiRemote(g_remote.asciiMode);
+            const bool nextAscii = !g_editState.IsAscii();
+            g_editState.SetAscii(nextAscii);
+            taishen::AppStateSetAsciiRemote(nextAscii);
             scheduleClearUi();
         } else if (effVk == VK_SPACE && shiftDown && !ctrlDown &&
                    kb.toggleFullwidth == 1) {
-            taishen::SetFullWidthMode(!taishen::IsFullWidthMode());
+            const bool nextFw = !taishen::IsFullWidthMode();
+            taishen::SetFullWidthMode(nextFw);
+            g_editState.SetFullWidth(nextFw);
         } else if (effVk == VK_OEM_PERIOD && ctrlDown && !shiftDown &&
                    kb.togglePunct == 1) {
-            g_remote.asciiPunct = !g_remote.asciiPunct;
+            g_editState.SetAsciiPunct(!g_editState.IsAsciiPunct());
         } else if (kb.toggleTraditionalKey != 0 &&
                    effVk == kb.toggleTraditionalKey && ctrlDown && shiftDown) {
-            g_remote.traditional = !g_remote.traditional;
+            g_editState.SetTraditional(!g_editState.IsTraditional());
         } else if ((effVk == VK_UP || effVk == VK_DOWN) &&
-                   !g_remote.candidates.empty()) {
+                   !g_viewCache.candidates.empty()) {
             g_multiRowExpanded = (effVk == VK_DOWN);
             needUiUpdate = true;
             uiPinyin = BuildDisplayPinyinWideLocked();
         } else if (effVk == VK_ESCAPE) {
-            if (!g_remote.rawPinyin.empty() || g_remote.inCompose) {
+            if (g_editState.HasBuffer() || g_editState.inCompose) {
                 SendRemoteResetCommitLocked();
-                g_remote.ClearInput();
+                clearState();
                 scheduleClearUi();
             }
-        } else if (effVk == VK_RETURN && !g_remote.inCompose &&
-                   !g_remote.rawPinyin.empty()) {
-            const std::wstring pyWide = taishen::Utf8ToWide(g_remote.rawPinyin);
+        } else if (effVk == VK_RETURN && !g_editState.inCompose &&
+                   g_editState.HasBuffer()) {
+            const std::wstring pyWide = taishen::Utf8ToWide(g_editState.bufferUtf8);
             SendRemoteResetCommitLocked();
-            g_remote.ClearInput();
+            clearState();
             scheduleCommit(pyWide);
-        } else if (effVk == VK_RETURN && !g_remote.inCompose &&
-                   g_remote.rawPinyin.empty()) {
+        } else if (effVk == VK_RETURN && !g_editState.inCompose &&
+                   !g_editState.HasBuffer()) {
             // 透传回车
         } else if (Client().IsProtocolIncompatible()) {
-            if (!g_remote.rawPinyin.empty()) {
-                scheduleCommit(taishen::Utf8ToWide(g_remote.rawPinyin));
+            if (g_editState.HasBuffer()) {
+                scheduleCommit(taishen::Utf8ToWide(g_editState.bufferUtf8));
             } else {
                 scheduleClearUi();
             }
-            g_remote.ClearInput();
+            clearState();
         } else {
             // 2) 判断是否需要优先进服务端（组词退格回车/特殊模式/翻页/[ ]/双拼分号）
             bool routeToServer = false;
             bool isPaginationKey = false;
             bool collapseMultiRow = false;
 
-            if (g_remote.inCompose &&
+            if (g_editState.inCompose &&
                 (effVk == VK_RETURN || (effVk == VK_BACK && !ctrlDown))) {
                 routeToServer = true;
             }
             if (!routeToServer &&
-                (g_remote.inputMode == 1 || g_remote.inputMode == 2 ||
-                 g_remote.inputMode == 3)) {
+                (g_editState.special == taishen::kSpecialModeCalculator ||
+                 g_editState.special == taishen::kSpecialModeNumberUpper ||
+                 g_editState.special == taishen::kSpecialModeUnicode)) {
                 const bool isSpecialDigit =
                     (!shiftRaw || effVk == '8' || effVk == '9' || effVk == '0') &&
                     (effVk >= '0' && effVk <= '9');
                 const bool isSpecialCalcOp =
-                    (g_remote.inputMode == 1 || g_remote.inputMode == 2) &&
+                    (g_editState.special == taishen::kSpecialModeCalculator ||
+                     g_editState.special == taishen::kSpecialModeNumberUpper) &&
                     ((keypad &&
                       (rawVk == VK_ADD || rawVk == VK_SUBTRACT ||
                        rawVk == VK_MULTIPLY || rawVk == VK_DIVIDE ||
@@ -426,7 +433,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                     routeToServer = true;
                 }
             }
-            if (!routeToServer && !g_remote.candidates.empty()) {
+            if (!routeToServer && !g_viewCache.candidates.empty()) {
                 const bool plusMinus =
                     (effVk == VK_OEM_PLUS || effVk == VK_OEM_MINUS) &&
                     (keypad ? kb.pageNumpad : kb.pageMinusEqual);
@@ -440,31 +447,32 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                 }
             }
             if (!routeToServer && (effVk == VK_OEM_4 || effVk == VK_OEM_6) &&
-                !shiftDown && kb.pageBrackets && !g_remote.candidates.empty()) {
+                !shiftDown && kb.pageBrackets && !g_viewCache.candidates.empty()) {
                 routeToServer = true;
             }
             if (!routeToServer && effVk == VK_OEM_1 && !shiftRaw &&
-                g_remote.semicolonKeyActive) {
+                g_editState.semicolonActive) {
                 routeToServer = true;
                 collapseMultiRow = true;
             }
             if (!routeToServer && effVk == VK_OEM_7 && !shiftRaw && !ctrlDown &&
-                !altDown && !g_remote.asciiMode && !g_appCfg.shuangpin_mode &&
-                !g_remote.inCompose && g_remote.inputMode == 0 &&
-                !g_remote.rawPinyin.empty()) {
+                !altDown && !g_editState.IsAscii() && !g_appCfg.shuangpin_mode &&
+                !g_editState.inCompose &&
+                g_editState.special == taishen::kSpecialModeNone &&
+                g_editState.HasBuffer()) {
                 routeToServer = true;
                 collapseMultiRow = true;
             }
 
             auto tryPunct = [&]() -> bool {
-                if (g_remote.asciiMode || g_remote.asciiPunct || ctrlDown ||
-                    altDown) {
+                if (g_editState.IsAscii() || g_editState.IsAsciiPunct() ||
+                    ctrlDown || altDown) {
                     return false;
                 }
                 const bool hadDigitBefore = taishen::g_lastCommitEndsWithDigit;
-                const bool hasActiveInput = !g_remote.rawPinyin.empty() ||
-                                            g_remote.inCompose ||
-                                            !g_remote.candidates.empty();
+                const bool hasActiveInput = g_editState.HasBuffer() ||
+                                            g_editState.inCompose ||
+                                            !g_viewCache.candidates.empty();
                 if (effVk == VK_OEM_7) {
                     taishen::g_lastCommitEndsWithDigit = false;
                     std::string prefix;
@@ -520,7 +528,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                 if (tryPunct()) {
                     doneLocally = true;
                 } else if (effVk >= 'A' && effVk <= 'Z') {
-                    if (!ctrlDown && !altDown && !g_remote.asciiMode) {
+                    if (!ctrlDown && !altDown && !g_editState.IsAscii()) {
                         if (capsLock || shiftRaw) {
                             std::string prefix;
                             ConsumePrefixForPunctLocked(prefix);
@@ -538,29 +546,29 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                         }
                     }
                 } else if (effVk == VK_SPACE &&
-                           (!g_remote.candidates.empty() || g_remote.inCompose)) {
+                           (!g_viewCache.candidates.empty() || g_editState.inCompose)) {
                     // 统一交服务端实时选词，保证候选窗右键提降权/删词后与提交严格一致
                     routeToServer = true;
                 } else if (!keypad && effVk >= '1' && effVk <= '9') {
-                    if (g_remote.isSymbolPrefix ||
-                        !g_remote.candidates.empty() ||
-                        !g_remote.rawPinyin.empty() ||
-                        g_remote.inCompose) {
+                    if (g_viewCache.isSymbolPrefix ||
+                        !g_viewCache.candidates.empty() ||
+                        g_editState.HasBuffer() ||
+                        g_editState.inCompose) {
                         routeToServer = true;
                     }
                 } else if (effVk == VK_BACK &&
-                           (!g_remote.rawPinyin.empty() || g_remote.inCompose)) {
+                           (g_editState.HasBuffer() || g_editState.inCompose)) {
                     routeToServer = true;
                     collapseMultiRow = true;
-                } else if (effVk == VK_TAB && !g_remote.rawPinyin.empty()) {
+                } else if (effVk == VK_TAB && g_editState.HasBuffer()) {
                     routeToServer = true;
                     collapseMultiRow = true;
                 } else if ((effVk == VK_LEFT || effVk == VK_RIGHT ||
                             effVk == VK_HOME || effVk == VK_END) &&
-                           !g_remote.rawPinyin.empty() && !altDown) {
+                           g_editState.HasBuffer() && !altDown) {
                     routeToServer = true;
                 } else if (effVk == VK_DELETE && ctrlDown &&
-                           !g_remote.candidates.empty()) {
+                           !g_viewCache.candidates.empty()) {
                     routeToServer = true;
                     collapseMultiRow = true;
                 }
@@ -578,12 +586,12 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                     (ctrlDown ? taishen::ipc::kModCtrl : 0u) |
                     (altDown ? taishen::ipc::kModAlt : 0u) |
                     (capsLock ? taishen::ipc::kModCapsLock : 0u);
-                req.asciiMode = g_remote.asciiMode;
+                req.asciiMode = g_editState.IsAscii();
                 req.fresh =
-                    g_remote.rawPinyin.empty() && !g_remote.inCompose;
+                    !g_editState.HasBuffer() && !g_editState.inCompose;
                 req.flags = taishen::ipc::kFlagHasTraditional |
                             taishen::ipc::kFlagHasShuangpin |
-                            (g_remote.traditional
+                            (g_editState.IsTraditional()
                                  ? taishen::ipc::kFlagTraditional
                                  : 0u) |
                             (g_appCfg.shuangpin_mode
@@ -593,12 +601,12 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                 taishen::ipc::CandidateListResponse resp;
                 const bool ipcOk = Client().SendKeyInput(req, resp, 50);
                 if (!ipcOk) {
-                    if (!g_remote.rawPinyin.empty()) {
-                        scheduleCommit(taishen::Utf8ToWide(g_remote.rawPinyin));
+                    if (g_editState.HasBuffer()) {
+                        scheduleCommit(taishen::Utf8ToWide(g_editState.bufferUtf8));
                     } else {
                         scheduleClearUi();
                     }
-                    g_remote.ClearInput();
+                    clearState();
                 } else if (isPaginationKey && !resp.eaten) {
                     tryPunct();
                 } else if (resp.eaten) {
@@ -607,20 +615,20 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                     }
                     ApplyRemoteResponseLocked(resp);
                     if (!resp.committed.empty() && !resp.inCompose) {
-                        g_remote.ClearInput();
+                        clearState();
                         scheduleCommit(taishen::Utf8ToWide(resp.committed));
-                    } else if (!g_remote.rawPinyin.empty() ||
-                               g_remote.inCompose ||
-                               !g_remote.candidates.empty()) {
+                    } else if (g_editState.HasBuffer() ||
+                               g_editState.inCompose ||
+                               !g_viewCache.candidates.empty()) {
                         const std::wstring displayPy =
                             BuildDisplayPinyinWideLocked();
                         needSyncComp = true;
                         compText = g_inlinePreedit ? displayPy : std::wstring();
                         needUiUpdate = true;
                         uiPinyin = displayPy;
-                        notifyOpen = !g_remote.candidates.empty();
+                        notifyOpen = !g_viewCache.candidates.empty();
                     } else {
-                        g_remote.ClearInput();
+                        clearState();
                         scheduleClearUi();
                     }
                 }

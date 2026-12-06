@@ -16,7 +16,9 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "interp_host.h"
 #include "render_ipc.h"
 
 namespace taishen {
@@ -73,6 +75,46 @@ public:
     /// 同步健康检查（发 ping 并校验当前协议 pong，供冒烟测试与诊断使用）
     bool Ping();
 
+    /// S0.5-5：通过轻握手刷新服务端最新 `classify.bin` 与元信息（配置变更后调用）
+    bool RefreshClassifyGraph(DWORD budgetMs = 50);
+
+    /// S0.5-5 / S0.5-6：宿主侧统一吞键判定入口（0=Pass / 1=Eat / 2=EatAndStep）。
+    /// - 正常态直接调用进程内冻结解释器 `taishen_interp_key`（零 IPC、零堆分配）；
+    /// - 服务端 ISA 高于本地且无 N-1 降级图时，自动回退 50ms 同步 IPC `classify`（超时恒 Pass）；
+    /// - 未下发图 / 畸形图 / 服务端失联 / 密码框（N11）一律安全返回 `kKeyVerdictPass(0)`。
+    uint8_t ClassifyKey(const EditStateCache& state,
+                        uint32_t code,
+                        uint32_t mods,
+                        uint32_t caps,
+                        uint64_t sessionId = 0,
+                        std::vector<uint8_t>* outIntent = nullptr,
+                        DWORD syncBudgetMs = 50);
+
+    /// S0.5-6：显式同步 IPC classify 请求（总往返预算硬上限 50ms；超时断管并返回 false / Pass）
+    bool SendClassifySync(uint64_t sessionId,
+                          uint32_t code,
+                          uint32_t mods,
+                          uint32_t caps,
+                          const uint8_t* stateBytes,
+                          size_t stateLen,
+                          uint8_t& outVerdict,
+                          std::vector<uint8_t>* outIntent = nullptr,
+                          DWORD budgetMs = 50);
+
+    /// 本地冻结解释器是否已持有有效 `classify.bin` 图句柄
+    bool HasClassifyGraph() const { return m_classifyGraph != nullptr; }
+
+    /// 是否处于不支持 ISA 引发的同步 IPC classify 回退态
+    bool NeedsSyncClassifyFallback() const { return m_needsSyncClassifyFallback; }
+
+    /// 当前已加载分类图的代数、ISA 版本与 32 位小写十六进制哈希
+    uint64_t ClassifyGraphGen() const { return m_classifyGraphGen; }
+    uint16_t ClassifyGraphIsa() const { return m_classifyGraphIsa; }
+    const std::string& ClassifyGraphHash() const { return m_classifyGraphHash; }
+
+    /// 最近一次服务端下发的权威 `EditState` postcard 字节流（用于诊断与测试对拍）
+    const std::vector<uint8_t>& LastServerStatePostcard() const { return m_lastServerStatePostcard; }
+
     /// 是否正处于硬失败退避窗口内（超时/断管/版本不匹配后短期快速透传）
     bool IsInHardBackoff() const;
 
@@ -105,6 +147,14 @@ private:
     bool SendControlCommand(const std::string& payload, ipc::AckReply& outAck, DWORD budgetMs);
     /// 发送失败后的自愈：清句柄 → 进入指数退避窗口 → 普通宿主进程尝试重新拉起 server
     void HandleSendFailure(bool alreadyCountedFail = false);
+    /// 校验并装载服务端推送的 `classify.bin`（或识别高 ISA 进入 50ms 同步回退 / 畸形图清零）
+    void ApplyGraphPayload(uint16_t serverIsa,
+                           uint16_t graphIsa,
+                           uint64_t graphGen,
+                           const std::string& graphHash,
+                           const std::string& graphB64,
+                           bool isPong);
+    void ApplyServerStateB64(const std::string& stateB64);
 
     HANDLE m_pipe = INVALID_HANDLE_VALUE;
     ULONGLONG m_lastFailTick = 0;
@@ -127,6 +177,12 @@ private:
     ULONGLONG m_mismatchRetryAfter = 0;
     ULONGLONG m_lastMismatchLogTick = 0;
     ipc::PongInfo m_lastPong;
+    const TaishenClassifyGraph* m_classifyGraph = nullptr;
+    uint64_t m_classifyGraphGen = 0;
+    uint16_t m_classifyGraphIsa = 0;
+    std::string m_classifyGraphHash;
+    bool m_needsSyncClassifyFallback = false;
+    std::vector<uint8_t> m_lastServerStatePostcard;
 };
 
 } // namespace taishen

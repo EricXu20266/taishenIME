@@ -1,6 +1,7 @@
 #ifndef TAISHEN_ENGINE_BRIDGE_H
 #define TAISHEN_ENGINE_BRIDGE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -320,6 +321,63 @@ int engine_reconvert(const char* text, int max_count,
 
 /// 销毁引擎
 void engine_destroy(void);
+
+// ── S0.5-5 / S0.5-6 服务端运行时桥接（crates/runtime 过渡导出，S1-6 迁入独立 runtime staticlib）──
+
+typedef struct ServerClassifyConfigC {
+    uint8_t key_toggle_ascii_ctrl_space;
+    uint8_t key_toggle_ascii_shift;
+    uint8_t key_toggle_fullwidth;
+    uint8_t key_toggle_punct;
+    uint8_t key_toggle_traditional;
+    uint8_t page_comma_period;
+    uint8_t page_minus_equal;
+    uint8_t page_brackets;
+    uint8_t page_numpad;
+    uint8_t pair_punct;
+} ServerClassifyConfigC;
+
+typedef struct ServerEditStateC {
+    const uint8_t* buffer_utf8;
+    size_t buffer_utf8_len;
+    uint8_t cursor;
+    uint16_t mode_bits;
+    uint8_t special;
+    uint8_t semicolon_active;
+    uint8_t in_compose;
+    uint8_t page_len;
+    uint8_t double_quote_open;
+    uint8_t single_quote_open;
+    uint8_t after_digit;
+    uint16_t page_cursor;
+    uint64_t memory_epoch;
+    uint64_t view_rev;
+    uint64_t last_ts_ms;
+} ServerEditStateC;
+
+/// 释放由 `taishen_server_build_classify_graph` / `taishen_server_encode_edit_state` 返回的缓冲区
+void taishen_server_free_bytes(uint8_t* ptr, size_t len);
+
+/// 按当前设置编译 Windows ISA v1 `classify.bin`（TSCG），成功返回 0
+int32_t taishen_server_build_classify_graph(const ServerClassifyConfigC* cfg,
+                                            uint8_t** out_ptr,
+                                            size_t* out_len);
+
+/// 将 `ServerEditStateC` 编码为权威 `protocol::EditState` postcard 字节流，成功返回 0
+int32_t taishen_server_encode_edit_state(const ServerEditStateC* st,
+                                         uint8_t** out_ptr,
+                                         size_t* out_len);
+
+/// S0.5-6 同步 IPC classify 回退（调用 `core_engine::classify_ref`），返回 0=Pass / 1=Eat / 2=EatAndStep
+uint8_t taishen_server_classify_sync(const ServerClassifyConfigC* cfg,
+                                     const uint8_t* state_ptr,
+                                     size_t state_len,
+                                     uint32_t code,
+                                     uint32_t mods,
+                                     uint32_t caps,
+                                     uint8_t* intent_out,
+                                     size_t intent_cap,
+                                     size_t* intent_len);
 
 #ifdef __cplusplus
 }

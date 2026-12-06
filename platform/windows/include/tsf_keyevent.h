@@ -39,61 +39,41 @@ struct KeyEventResult {
     int punct_quote = 0;
 };
 
-/// 判断是否应吞掉该键（无副作用，供 OnTestKeyDown 预测试使用）。
-/// 只做键位与状态的只读判断，绝不修改引擎状态。
-/// @param vk              虚拟键码（VK_*）——已由 NormalizeKeypad 归一为等价键
-/// @param vimPassthrough  vim_mode 进程（V0.2.36）：true 时 Esc/Ctrl+C/Ctrl+[ 强制透传
-///                        （vim 需要收到这些键退出插入模式）
-/// @param rawVk           原始虚拟键码（未归一），默认 0 = 未知。用于区分小键盘
-///                        符号键（+ - * / . ,），避免被当成主键盘翻页/选词语义
-/// @return                true 输入法会处理该键（应吞） / false 透传给应用
+#ifndef TAISHEN_THIN_DLL
+/// 仅测试目标（链接 Rust `taishen_engine`）使用的按键预测试包装：直接经由
+/// `taishen_server_classify_sync`（`core_engine::classify_ref`）求值，零 C++ 吞键规则。
 bool ShouldEatKey(int vk, bool vimPassthrough = false, int rawVk = 0);
+#endif
 
-/// 服务端引擎本地镜像（V4 D3）：供 OnTestKeyDown 零 IPC 判定吞键，并支持普通选词即时上屏。
-struct RemoteEngineMirror {
-    bool asciiMode = false;
-    bool asciiPunct = false;
-    bool traditional = false;
-    std::string rawPinyin;
+/// 纯 UI 展示视图缓存（S0.5-5）：与语义状态 `EditStateCache` 解耦，仅承载候选渲染、
+/// TSF UIElement 协商与行内组合显示字段，绝不参与吞键判定。
+struct PresentationViewCache {
     std::string preedit;
     std::string syllableDisplay;
+    std::string composePrefix;
     std::vector<ipc::CandidateItem> candidates;
     int32_t page = 0;
     int32_t totalPages = 0;
     int32_t totalCandidates = 0;
     int32_t pageSize = 5;
     int32_t selectedIndex = 0;
-    int32_t cursor = -1;
-    bool inCompose = false;
-    std::string composePrefix;
-    int32_t inputMode = 0;
+    int32_t rawCursor = -1;
     bool isSymbolPrefix = false;
-    bool semicolonKeyActive = false;
 
-    void ClearInput()
+    void Clear()
     {
-        rawPinyin.clear();
         preedit.clear();
         syllableDisplay.clear();
+        composePrefix.clear();
         candidates.clear();
         page = 0;
         totalPages = 0;
         totalCandidates = 0;
         selectedIndex = 0;
-        cursor = -1;
-        inCompose = false;
-        composePrefix.clear();
-        inputMode = 0;
+        rawCursor = -1;
         isSymbolPrefix = false;
-        semicolonKeyActive = false;
     }
 };
-
-/// 服务端引擎模式（V4 D3）：纯本地镜像判定是否吞键（0 IPC，硬退避无输入时直接透传）。
-bool ShouldEatKeyRemote(int vk, bool vimPassthrough, int rawVk,
-                        const RemoteEngineMirror& mirror,
-                        bool serverHardBackoff,
-                        bool protocolIncompatible = false);
 
 /// 查询中文全角标点映射（供远程模式复用同一标点表，返回 nullptr 表示无映射）。
 const wchar_t* MapFullWidthPunctForKey(int vk, bool shift);

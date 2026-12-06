@@ -250,8 +250,9 @@ private:
     std::wstring m_committedText;
     BOOL m_fActive;
 
-    // V3.1：进程内引擎已摘除，所有引擎状态统一经 IPC 镜像自 taishen_server.exe
-    taishen::RemoteEngineMirror m_remoteState;
+    // S0.5-5：极薄语义状态缓存（供冻结 interp 判定吞键）与纯 UI 视图缓存分离
+    taishen::EditStateCache m_editState;
+    taishen::PresentationViewCache m_viewCache;
     uint64_t m_ipcKeySeq = 0;
     bool m_remoteTradOverride = false;
     bool m_remoteShuangpinOverride = false;

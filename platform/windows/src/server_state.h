@@ -22,6 +22,7 @@
 #include "candidate_context_menu.h"
 #include "candidate_window.h"
 #include "config_reader.h"
+#include "engine_bridge.h"
 #include "render_ipc.h"
 #include "server_toolbar_menu.h"
 
@@ -83,8 +84,27 @@ struct ServerState {
     std::wstring dictDir;
     std::wstring configDir;
     std::wstring configPath;
+    std::wstring pipeName = taishen::ipc::kRenderPipeName;
     FILETIME configMtime = {};
     taishen::ImeConfig cfg;
+
+    // 测试隔离与 S0.5-6 故障注入开关（仅在命令行显式携带 --test-pipe 时启用）
+    bool testIsolatedMode = false;
+    uint16_t serverMaxIsa = 1;
+    bool testNoV1Fallback = false;
+    bool testCorruptGraph = false;
+    bool testNoGraph = false;
+    DWORD testClassifyDelayMs = 0;
+
+    // IPC v4 吞键分类图缓存（独立于 engineMutex，保证 ping / classify 零阻塞词库加载）
+    std::mutex classifyMutex;
+    ServerClassifyConfigC classifyCfg{};
+    uint64_t classifyGraphGen = 0;
+    uint16_t classifyGraphIsa = 1;
+    std::string classifyGraphHash;
+    std::string classifyGraphB64;
+    std::vector<uint8_t> classifyGraphRaw;
+    std::atomic<uint64_t> stateViewRev{0};
 
     // 渲染活跃会话（UI 线程独占）
     uint64_t activeSessionId = 0;
@@ -151,6 +171,34 @@ LONG WINAPI ServerCrashFilter(EXCEPTION_POINTERS* info);
 
 // ---- server_keyinput.cpp：按键语义与候选响应 ----
 void PopulateCandidateResponse(taishen::ipc::CandidateListResponse& resp);
+/// 将 `ImeConfig` 映射为 `ServerClassifyConfigC`（仅含 `affects_classify = true` 字段）
+ServerClassifyConfigC BuildServerClassifyConfig(const taishen::ImeConfig& cfg);
+/// 按最新配置重新编译 Windows ISA v1 `classify.bin` 并刷新缓存代数（仅哈希变化时递增 `graphGen`）
+void RebuildServerClassifyGraph(ServerState& st, const taishen::ImeConfig& cfg);
+/// 为指定客户端协商下发的图（支持 N-1 降级及测试故障注入）
+void SelectGraphForClient(ServerState& st,
+                          uint16_t clientIsa,
+                          uint16_t& outServerIsa,
+                          uint16_t& outGraphIsa,
+                          uint64_t& outGraphGen,
+                          std::string& outGraphHash,
+                          std::string& outGraphB64);
+/// 在持有 `st.engineMutex` 下将当前引擎状态编码为权威 `EditState` postcard Base64
+std::string BuildServerEditStateB64Locked(ServerState& st,
+                                          bool asciiMode,
+                                          const std::string& rawPinyin,
+                                          int32_t cursor,
+                                          int32_t inputMode,
+                                          bool semicolonActive,
+                                          bool inCompose,
+                                          size_t pageLen,
+                                          int32_t page);
+/// 构造无组合态初始 `EditState` postcard Base64（用于 `ping` 握手下发）
+std::string BuildInitialEditStateB64(ServerState& st);
+/// 处理 IPC v4 同步 `classify` 回退请求（调用 `taishen_server_classify_sync`）
+bool HandleServerClassify(ServerState& st,
+                          const taishen::ipc::ClassifyRequest& req,
+                          taishen::ipc::ClassifyResponse& resp);
 /// 处理来自 DLL 的单次按键请求（须在持有 `st->engineMutex` 下调用）
 void ProcessServerKeyInputLocked(ServerState& st,
                                  const taishen::ipc::KeyInputRequest& req,
@@ -165,7 +213,7 @@ bool ReadServerPipeFrame(HANDLE hPipe,
                          bool isFirstFrame,
                          const std::atomic<bool>& shuttingDown);
 void HandleClientConnection(HANDLE hPipe, ServerState* st);
-HANDLE CreateAppContainerPipeInstance(const std::wstring& sddl);
+HANDLE CreateAppContainerPipeInstance(const std::wstring& pipeName, const std::wstring& sddl);
 void PipeAcceptorLoop(ServerState* st);
 
 // ---- taishen_server.cpp：配置应用与引擎初始化（供 UI 线程与管道线程共用）----

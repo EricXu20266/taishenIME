@@ -11,9 +11,11 @@
 #ifndef TAISHEN_THIN_DLL
 #include "engine_bridge.h"
 #include "engine_text.h"
+#include "interp_host.h"
 #endif
 #include "app_state.h"
 
+#include <algorithm>
 #include <utility> // std::move
 
 namespace taishen {
@@ -236,220 +238,66 @@ bool IsVimModeKey(int vk)
     return ctrl && (vk == 'C' || vk == VK_OEM_4);
 }
 
-/// 无副作用的按键预测试前段（纯本地快捷键/Shift/vim，不依赖引擎态）：
-/// 返回 1=吞键, 0=透传, -1=需继续结合引擎态判定。
-static int EvalPreEngineEat(int vk, bool vimPassthrough)
-{
-    if (vimPassthrough && IsVimModeKey(vk)) {
-        return 0;
-    }
-    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
-        return 1;
-    }
-    if (vk == VK_SPACE && (GetKeyState(VK_CONTROL) & 0x8000) &&
-        g_keyBindings.toggleAsciiCtrlSpace) {
-        return 1;
-    }
-    if (vk == VK_SPACE && (GetKeyState(VK_SHIFT) & 0x8000) &&
-        g_keyBindings.toggleFullwidth == 1) {
-        return 1;
-    }
-    if (vk == VK_OEM_PERIOD && (GetKeyState(VK_CONTROL) & 0x8000) &&
-        g_keyBindings.togglePunct == 1) {
-        return 1;
-    }
-    if (g_keyBindings.toggleTraditionalKey != 0 &&
-        vk == g_keyBindings.toggleTraditionalKey &&
-        (GetKeyState(VK_CONTROL) & 0x8000) &&
-        (GetKeyState(VK_SHIFT) & 0x8000)) {
-        return 1;
-    }
-    if (vk >= '1' && vk <= '9' && (GetKeyState(VK_CONTROL) & 0x8000) &&
-        (GetKeyState(VK_SHIFT) & 0x8000)) {
-        return 1;
-    }
-    return -1;
-}
+#ifndef TAISHEN_THIN_DLL
+/// 仅非薄 DLL 测试目标使用的按键预测试包装：直接委托 Rust `core_engine::classify_ref`
+/// （通过 `taishen_server_classify_sync`），C++ 侧零吞键规则（S0.5-5 / C1）。
+bool ShouldEatKey(int vk, bool vimPassthrough, int rawVk) {
+    const uint32_t code = static_cast<uint32_t>(rawVk != 0 ? rawVk : vk);
+    const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const bool superDown = ((GetKeyState(VK_LWIN) & 0x8000) != 0) ||
+                           ((GetKeyState(VK_RWIN) & 0x8000) != 0);
+    const bool keypad = IsKeypadKey(static_cast<int>(code));
+    const bool capsLock = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
 
-/// 按键吞吐决策的引擎态只读快照（本地 FFI 与远程镜像共用同一套判定规则）。
-struct KeyEvalSnapshot {
-    int inputMode = 0;
-    bool semicolonActive = false;
-    bool asciiMode = false;
-    bool asciiPunct = false;
-    bool hasPinyin = false;
-    bool inCompose = false;
-    int candidateCount = 0;
-};
+    uint32_t mods = 0;
+    uint32_t caps = kInterpCapsLower;
+    BuildInterpModsAndCaps(shiftDown, ctrlDown, altDown, superDown,
+                           keypad, capsLock, mods, caps);
 
-static bool EvalEngineKeyEat(int vk, int rawVk, const KeyEvalSnapshot& s)
-{
-    const bool keypad = IsKeypadKey(rawVk);
-    const bool keypadShift = KeypadShiftEquivalent(rawVk);
-    const bool shiftDown = ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+    EditStateCache st;
+    ReadEnginePinyin(st.bufferUtf8);
+    const int cur = engine_get_cursor();
+    st.cursor = static_cast<uint8_t>((cur >= 0)
+        ? (std::min)(static_cast<size_t>(cur), kEditStateBufferCap)
+        : (std::min)(st.bufferUtf8.size(), kEditStateBufferCap));
+    st.SetAscii(engine_get_ascii_mode() == 1);
+    st.SetAsciiPunct(engine_get_ascii_punct() == 1);
+    st.SetFullWidth(IsFullWidthMode());
+    st.SetTraditional(engine_get_traditional() == 1);
+    st.SetVimApp(vimPassthrough);
+    const int mode = engine_input_mode();
+    st.special = (mode >= 1 && mode <= 3) ? static_cast<uint8_t>(mode) : kSpecialModeNone;
+    st.semicolonActive = (engine_semicolon_key_active() == 1);
+    st.inCompose = (engine_in_compose() == 1);
+    const int cands = engine_get_candidate_count();
+    st.pageLen = static_cast<uint8_t>(cands > 0 ? (std::min)(cands, 10) : 0);
+    st.afterDigit = g_lastCommitEndsWithDigit;
 
-    // P1-4 特殊模式吞键：计算器/数字大写/Unicode 模式激活时
-    if (s.inputMode == 1 || s.inputMode == 2 || s.inputMode == 3) {
-        if (vk >= '0' && vk <= '9') {
-            return true;
-        }
-        if (s.inputMode == 2 && vk == VK_OEM_PERIOD && !shiftDown) {
-            return true;
-        }
-        if (s.inputMode == 1) {
-            if (vk == VK_OEM_PLUS || vk == VK_OEM_MINUS ||
-                vk == VK_OEM_2 || vk == VK_OEM_PERIOD ||
-                vk == VK_OEM_7 || vk == VK_OEM_8 || vk == VK_OEM_5 ||
-                (vk == '6' && shiftDown) || (vk == '8' && shiftDown) ||
-                vk == VK_NUMPAD0 || vk == VK_NUMPAD1 || vk == VK_NUMPAD2 ||
-                vk == VK_NUMPAD3 || vk == VK_NUMPAD4 || vk == VK_NUMPAD5 ||
-                vk == VK_NUMPAD6 || vk == VK_NUMPAD7 || vk == VK_NUMPAD8 ||
-                vk == VK_NUMPAD9 || vk == VK_DECIMAL || vk == VK_ADD ||
-                vk == VK_SUBTRACT || vk == VK_MULTIPLY || vk == VK_DIVIDE) {
-                return true;
-            }
-        }
-    }
-
-    // 逗号/句号翻页
-    if ((vk == VK_OEM_COMMA || vk == VK_OEM_PERIOD) && !keypad &&
-        !shiftDown && g_keyBindings.pageCommaPeriod && s.candidateCount > 0) {
-        return true;
-    }
-
-    // 双拼分号编码键
-    if (vk == VK_OEM_1 && !keypadShift && !shiftDown && s.semicolonActive) {
-        return true;
-    }
-
-    // 全拼显式隔音符 '（xi'an / fan'gan）：中文全拼输入非空时吞键（中/英文标点态均支持）
-    if (vk == VK_OEM_7 && !keypadShift && !shiftDown && !s.asciiMode &&
-        !s.inCompose && s.inputMode == 0 && s.hasPinyin) {
-        const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        if (!ctrlDown && !altDown) {
-            return true;
-        }
-    }
-
-    // 中文模式标点全角化（含数字后仅 '.' 保半角——在 KeyDown 提交阶段原子消费尾随数字状态）
-    if (!s.asciiMode && !s.asciiPunct) {
-        const bool shift = shiftDown || keypadShift;
-        if (MapFullWidthPunct(vk, shift) != nullptr || vk == VK_OEM_7) {
-            return true;
-        }
-    }
-
-    // 英文模式：字母透传
-    if (s.asciiMode) {
-        if (vk >= 'A' && vk <= 'Z') {
-            return false;
-        }
-    }
-
-    // 字母键：Ctrl/Alt 放行，其余吞键
-    if (vk >= 'A' && vk <= 'Z') {
-        const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        if (ctrlDown || altDown) {
-            return false;
-        }
-        return true;
-    }
-
-    if (vk == VK_BACK) {
-        return s.hasPinyin;
-    }
-    if (vk == VK_RETURN) {
-        return s.hasPinyin;
-    }
-    if (vk == VK_TAB && s.hasPinyin) {
-        return true;
-    }
-    // S2.1：有拼音且非 Alt 时，接管 ←/→（逐字）与 Home/End（首尾）移动光标
-    if ((vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END) &&
-        s.hasPinyin && !(GetKeyState(VK_MENU) & 0x8000)) {
-        return true;
-    }
-    if (vk == VK_DELETE && (GetKeyState(VK_CONTROL) & 0x8000) && s.candidateCount > 0) {
-        return true;
-    }
-    if (vk == VK_SPACE) {
-        return s.candidateCount > 0;
-    }
-    if (vk >= '0' && vk <= '9' && (s.inCompose || s.hasPinyin)) {
-        return true;
-    }
-    if (!keypad && vk >= '1' && vk <= '9') {
-        return s.candidateCount > (vk - '1');
-    }
-    if (vk == VK_PRIOR || vk == VK_NEXT) {
-        return s.candidateCount > 0;
-    }
-    if (vk == VK_DOWN || vk == VK_UP) {
-        return s.candidateCount > 0;
-    }
-    if (vk == VK_ESCAPE) {
+    uint8_t stateBuf[kEditStateMaxBytes];
+    const size_t stateLen = EncodeEditStatePostcard(st, stateBuf, sizeof(stateBuf));
+    if (stateLen == 0) {
         return false;
     }
-    if ((vk == VK_OEM_PLUS || vk == VK_OEM_MINUS) &&
-        (keypad ? g_keyBindings.pageNumpad : g_keyBindings.pageMinusEqual)) {
-        return s.candidateCount > 0;
-    }
-    if ((vk == VK_OEM_4 || vk == VK_OEM_6) && g_keyBindings.pageBrackets) {
-        return s.candidateCount > 0;
-    }
-    return false;
-}
 
-#ifndef TAISHEN_THIN_DLL
-/// 无副作用的按键预测试——只判断键位是否由输入法处理。
-/// 注意：绝不调用引擎的修改性 FFI（process_key/backspace/select_candidate）。
-/// TSF 中 OnTestKeyDown 会先于 OnKeyDown 调用，有副作用的处理只允许在 OnKeyDown。
-bool ShouldEatKey(int vk, bool vimPassthrough, int rawVk) {
-    const int pre = EvalPreEngineEat(vk, vimPassthrough);
-    if (pre >= 0) {
-        return pre != 0;
-    }
-    KeyEvalSnapshot snap;
-    snap.inputMode = engine_input_mode();
-    snap.semicolonActive = (engine_semicolon_key_active() == 1);
-    snap.asciiMode = (engine_get_ascii_mode() == 1);
-    snap.asciiPunct = (engine_get_ascii_punct() == 1);
-    snap.hasPinyin = (engine_get_pinyin_str(nullptr, 0) > 1);
-    snap.inCompose = (engine_in_compose() == 1);
-    snap.candidateCount = engine_get_candidate_count();
-    return EvalEngineKeyEat(vk, rawVk, snap);
+    ServerClassifyConfigC cfg{};
+    cfg.key_toggle_ascii_ctrl_space = g_keyBindings.toggleAsciiCtrlSpace ? 1u : 0u;
+    cfg.key_toggle_ascii_shift = g_keyBindings.toggleAsciiShift ? 1u : 0u;
+    cfg.key_toggle_fullwidth = static_cast<uint8_t>(g_keyBindings.toggleFullwidth & 0xFF);
+    cfg.key_toggle_punct = static_cast<uint8_t>(g_keyBindings.togglePunct & 0xFF);
+    cfg.key_toggle_traditional = static_cast<uint8_t>(g_keyBindings.toggleTraditionalKey & 0xFF);
+    cfg.page_comma_period = g_keyBindings.pageCommaPeriod ? 1u : 0u;
+    cfg.page_minus_equal = g_keyBindings.pageMinusEqual ? 1u : 0u;
+    cfg.page_brackets = g_keyBindings.pageBrackets ? 1u : 0u;
+    cfg.page_numpad = g_keyBindings.pageNumpad ? 1u : 0u;
+    cfg.pair_punct = IsPairPunctEnabled() ? 1u : 0u;
+
+    const uint8_t verdict = taishen_server_classify_sync(
+        &cfg, stateBuf, stateLen, code, mods, caps, nullptr, 0, nullptr);
+    return verdict != kKeyVerdictPass;
 }
 #endif // !TAISHEN_THIN_DLL
-
-bool ShouldEatKeyRemote(int vk, bool vimPassthrough, int rawVk,
-                        const RemoteEngineMirror& mirror,
-                        bool serverHardBackoff,
-                        bool protocolIncompatible)
-{
-    // 协议版本不兼容：即使本地镜像有残留拼音或处于组词态，也一律不吞键
-    if (protocolIncompatible) {
-        return false;
-    }
-    const int pre = EvalPreEngineEat(vk, vimPassthrough);
-    if (pre >= 0) {
-        return pre != 0;
-    }
-    // server 熔断/超时退避期间且无未完成拼音：直接放行全部输入键，绝不卡住或吞键
-    if (serverHardBackoff && mirror.rawPinyin.empty() && !mirror.inCompose) {
-        return false;
-    }
-    KeyEvalSnapshot snap;
-    snap.inputMode = mirror.inputMode;
-    snap.semicolonActive = mirror.semicolonKeyActive;
-    snap.asciiMode = mirror.asciiMode;
-    snap.asciiPunct = mirror.asciiPunct;
-    snap.hasPinyin = !mirror.rawPinyin.empty();
-    snap.inCompose = mirror.inCompose;
-    snap.candidateCount = static_cast<int>(mirror.candidates.size());
-    return EvalEngineKeyEat(vk, rawVk, snap);
-}
 
 #ifndef TAISHEN_THIN_DLL
 bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {

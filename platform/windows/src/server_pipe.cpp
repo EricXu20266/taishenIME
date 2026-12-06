@@ -186,6 +186,7 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
     uint64_t connLastSid = 0;
     uint32_t connLastTid = 0;
     uint32_t connVersion = 0;
+    uint16_t connClientIsa = 1;
     bool isFirstFrame = true;
 
     while (!st->shuttingDown.load()) {
@@ -239,6 +240,18 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
             }
             char buildBuf[128] = {0};
             engine_build_id(buildBuf, static_cast<int>(sizeof(buildBuf)));
+            uint16_t serverIsa = 0;
+            uint16_t graphIsa = 0;
+            uint64_t graphGen = 0;
+            std::string graphHash;
+            std::string graphB64;
+            std::string stateB64;
+            if (connVersion >= 4) {
+                connClientIsa = (pingCmd.interpIsa > 0) ? pingCmd.interpIsa : 1;
+                SelectGraphForClient(
+                    *st, connClientIsa, serverIsa, graphIsa, graphGen, graphHash, graphB64);
+                stateB64 = BuildInitialEditStateB64(*st);
+            }
             const std::string reply = taishen::ipc::EncodePongReply(
                 engine_dict_ready() == 1,
                 engine_dict_entry_count(),
@@ -249,8 +262,37 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 st->curShuangpin.load(),
                 connVersion,
                 st->curAsciiPunct.load(),
-                st->curToolbarEnabled.load());
+                st->curToolbarEnabled.load(),
+                serverIsa,
+                graphIsa,
+                graphGen,
+                graphHash,
+                graphB64,
+                stateB64);
             if (!taishen::ipc::WritePipeFrameTimed(hPipe, reply, kServerWriteTimeoutMs)) {
+                break;
+            }
+            continue;
+        }
+
+        if (op == "classify") {
+            taishen::ipc::ClassifyRequest clsReq;
+            if (!taishen::ipc::DecodeClassifyRequest(payload, clsReq)) {
+                taishen::ForceLog("taishen_server: invalid classify payload clientPid=" +
+                                  std::to_string(clientPid));
+                break;
+            }
+            if (clsReq.hostPid != 0 && clsReq.hostPid != clientPid) {
+                taishen::ForceLog("taishen_server: hostPid mismatch on classify claimed=" +
+                                  std::to_string(clsReq.hostPid) +
+                                  " actual=" + std::to_string(clientPid));
+                break;
+            }
+            taishen::ipc::ClassifyResponse clsResp;
+            HandleServerClassify(*st, clsReq, clsResp);
+            if (!taishen::ipc::WritePipeFrameTimed(
+                    hPipe, taishen::ipc::EncodeClassifyResponse(clsResp, connVersion),
+                    kServerWriteTimeoutMs)) {
                 break;
             }
             continue;
@@ -279,9 +321,30 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 resp.seq = req.seq;
                 resp.sessionId = req.sessionId;
                 resp.eaten = false;
+                if (connVersion >= 4) {
+                    resp.stateB64 = BuildInitialEditStateB64(*st);
+                }
             } else {
                 std::lock_guard<std::mutex> lock(st->engineMutex);
                 ProcessServerKeyInputLocked(*st, req, resp);
+            }
+            if (connVersion >= 4) {
+                uint64_t curGen = 0;
+                {
+                    std::lock_guard<std::mutex> lock(st->classifyMutex);
+                    curGen = st->classifyGraphGen;
+                }
+                if (curGen > 0 && req.graphGen != curGen) {
+                    uint16_t dummyServerIsa = 0;
+                    SelectGraphForClient(
+                        *st,
+                        connClientIsa,
+                        dummyServerIsa,
+                        resp.graphIsa,
+                        resp.graphGen,
+                        resp.graphHash,
+                        resp.graphB64);
+                }
             }
             if (!taishen::ipc::WritePipeFrameTimed(
                     hPipe, taishen::ipc::EncodeCandidateList(resp, connVersion),
@@ -466,7 +529,23 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                               std::to_string(clientPid));
             break;
         }
-        if (cmd->op == taishen::ipc::RenderOp::Show) {
+        if (cmd->op == taishen::ipc::RenderOp::ReloadConfig) {
+            // 同步重编 classify.bin 与引擎配置，保证紧随其后的 ping / key_input 立刻拿到新图代数
+            const taishen::ImeConfig reloadedCfg = taishen::LoadConfig(st->configDir);
+            {
+                std::lock_guard<std::mutex> lock(st->engineMutex);
+                st->cfg = reloadedCfg;
+                st->curAsciiPunct.store(reloadedCfg.ascii_punct);
+                st->curToolbarEnabled.store(reloadedCfg.toolbar_enabled);
+                if (st->engineReady.load() || engine_get_ascii_mode() >= 0) {
+                    ApplyServerEngineConfig(*st, reloadedCfg);
+                } else {
+                    st->curTraditional.store(reloadedCfg.traditional_enabled);
+                    st->curShuangpin.store(reloadedCfg.shuangpin_mode);
+                }
+            }
+            RebuildServerClassifyGraph(*st, reloadedCfg);
+        } else if (cmd->op == taishen::ipc::RenderOp::Show) {
             if (cmd->hostPid == 0 || cmd->hostPid != clientPid) {
                 taishen::ForceLog("taishen_server: hostPid mismatch on show claimed=" +
                                   std::to_string(cmd->hostPid) +
@@ -506,7 +585,7 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
     CloseHandle(hPipe);
 }
 
-HANDLE CreateAppContainerPipeInstance(const std::wstring& sddl)
+HANDLE CreateAppContainerPipeInstance(const std::wstring& pipeName, const std::wstring& sddl)
 {
     PSECURITY_DESCRIPTOR pSd = nullptr;
     SECURITY_ATTRIBUTES sa{};
@@ -521,8 +600,10 @@ HANDLE CreateAppContainerPipeInstance(const std::wstring& sddl)
                           std::to_string(GetLastError()));
     }
 
+    const std::wstring& targetPipe =
+        pipeName.empty() ? std::wstring(taishen::ipc::kRenderPipeName) : pipeName;
     HANDLE hPipe = CreateNamedPipeW(
-        taishen::ipc::kRenderPipeName,
+        targetPipe.c_str(),
         PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
         static_cast<DWORD>(kMaxPipeConnections),
@@ -549,7 +630,7 @@ void PipeAcceptorLoop(ServerState* st)
             continue;
         }
 
-        HANDLE hPipe = CreateAppContainerPipeInstance(pipeSddl);
+        HANDLE hPipe = CreateAppContainerPipeInstance(st->pipeName, pipeSddl);
         if (hPipe == INVALID_HANDLE_VALUE) {
             taishen::ForceLog("taishen_server: CreateNamedPipe failed err=" +
                               std::to_string(GetLastError()));

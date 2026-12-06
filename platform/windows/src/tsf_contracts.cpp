@@ -444,20 +444,21 @@ void CTextService::InitCompartments()
     const bool holdingFocus = IsThreadHoldingFocus();
     if (!IsSecureMode()) {
         if (m_hasOpenCloseSnapshot) {
-            m_remoteState.asciiMode = (m_openCloseSnapshot == 0);
+            m_editState.SetAscii(m_openCloseSnapshot == 0);
             if (holdingFocus) {
-                taishen::AppStateSetAsciiRemote(m_remoteState.asciiMode);
+                taishen::AppStateSetAsciiRemote(m_editState.IsAscii());
             }
         }
         if (m_hasConvModeSnapshot) {
             taishen::ConversionState st{};
-            st.asciiMode = m_remoteState.asciiMode;
+            st.asciiMode = m_editState.IsAscii();
             st.fullWidth = taishen::IsFullWidthMode();
-            st.asciiPunct = m_remoteState.asciiPunct;
+            st.asciiPunct = m_editState.IsAsciiPunct();
             st = taishen::ApplyExternalConversionMode(m_convModeSnapshot, st);
-            m_remoteState.asciiMode = st.asciiMode;
+            m_editState.SetAscii(st.asciiMode);
             taishen::SetFullWidthMode(st.fullWidth);
-            m_remoteState.asciiPunct = st.asciiPunct;
+            m_editState.SetFullWidth(st.fullWidth);
+            m_editState.SetAsciiPunct(st.asciiPunct);
             if (holdingFocus) {
                 taishen::AppStateSetAsciiRemote(st.asciiMode);
             }
@@ -465,9 +466,9 @@ void CTextService::InitCompartments()
     }
 
     taishen::ConversionState syncSt{};
-    syncSt.asciiMode = m_remoteState.asciiMode || IsSecureMode();
+    syncSt.asciiMode = m_editState.IsAscii() || IsSecureMode();
     syncSt.fullWidth = taishen::IsFullWidthMode();
-    syncSt.asciiPunct = m_remoteState.asciiPunct;
+    syncSt.asciiPunct = m_editState.IsAsciiPunct();
     WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
                         syncSt.asciiMode ? 0 : 1, "InitCompartments");
     WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
@@ -545,9 +546,9 @@ void CTextService::SyncCompartmentsFromState(const char* source)
     }
     ScopedBoolFlag guard(m_updatingCompartments);
     taishen::ConversionState st{};
-    st.asciiMode = m_remoteState.asciiMode || IsSecureMode();
+    st.asciiMode = m_editState.IsAscii() || IsSecureMode();
     st.fullWidth = taishen::IsFullWidthMode();
-    st.asciiPunct = m_remoteState.asciiPunct;
+    st.asciiPunct = m_editState.IsAsciiPunct();
     WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
                         st.asciiMode ? 0 : 1, source);
     WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
@@ -559,7 +560,7 @@ void CTextService::ApplyExternalAsciiMode(bool wantAscii,
                                           bool syncOpenClose,
                                           bool syncConv)
 {
-    if (wantAscii && (!m_remoteState.rawPinyin.empty() || m_remoteState.inCompose)) {
+    if (wantAscii && (m_editState.HasBuffer() || m_editState.inCompose)) {
         if (m_pFocusContext != nullptr && m_composition.IsActive()) {
             RunCompositionOp(m_pFocusContext, CEditSessionComposition::Op::Commit, "");
         }
@@ -567,7 +568,7 @@ void CTextService::ApplyExternalAsciiMode(bool wantAscii,
         ClearRemoteState();
         HideCandidateUi();
     }
-    m_remoteState.asciiMode = wantAscii;
+    m_editState.SetAscii(wantAscii);
     if (IsThreadHoldingFocus()) {
         taishen::AppStateSetAsciiRemote(wantAscii);
     }
@@ -579,9 +580,9 @@ void CTextService::ApplyExternalAsciiMode(bool wantAscii,
             pMgr != nullptr) {
             ScopedBoolFlag guard(m_updatingCompartments);
             taishen::ConversionState st{};
-            st.asciiMode = m_remoteState.asciiMode || IsSecureMode();
+            st.asciiMode = m_editState.IsAscii() || IsSecureMode();
             st.fullWidth = taishen::IsFullWidthMode();
-            st.asciiPunct = m_remoteState.asciiPunct;
+            st.asciiPunct = m_editState.IsAsciiPunct();
             if (syncOpenClose) {
                 WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
                                     st.asciiMode ? 0 : 1, "OnChangeSync");
@@ -636,13 +637,14 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
     } else if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
         if (hasVal) {
             taishen::ConversionState cur{};
-            cur.asciiMode = m_remoteState.asciiMode;
+            cur.asciiMode = m_editState.IsAscii();
             cur.fullWidth = taishen::IsFullWidthMode();
-            cur.asciiPunct = m_remoteState.asciiPunct;
+            cur.asciiPunct = m_editState.IsAsciiPunct();
             const taishen::ConversionState next =
                 taishen::ApplyExternalConversionMode(incomingVal, cur);
             taishen::SetFullWidthMode(next.fullWidth);
-            m_remoteState.asciiPunct = next.asciiPunct;
+            m_editState.SetFullWidth(next.fullWidth);
+            m_editState.SetAsciiPunct(next.asciiPunct);
             m_appCfg.ascii_punct = next.asciiPunct;
             ApplyExternalAsciiMode(next.asciiMode, true, false);
         }
@@ -704,7 +706,7 @@ void CTextService::OnInputScopeResolved(ITfContext* pic, bool asciiRequired)
     m_lastInputScopeContext = pic;
     const bool prev = m_inputScopeAscii;
     m_inputScopeAscii = asciiRequired;
-    if (asciiRequired && (!m_remoteState.rawPinyin.empty() || m_remoteState.inCompose)) {
+    if (asciiRequired && (m_editState.HasBuffer() || m_editState.inCompose)) {
         if (m_pFocusContext != nullptr && m_composition.IsActive()) {
             RunCompositionOp(m_pFocusContext, CEditSessionComposition::Op::Commit, "");
         }
@@ -721,5 +723,5 @@ void CTextService::OnInputScopeResolved(ITfContext* pic, bool asciiRequired)
 
 bool CTextService::IsEffectiveAsciiMode() const
 {
-    return m_remoteState.asciiMode || m_inputScopeAscii || IsSecureMode();
+    return m_editState.IsAscii() || m_inputScopeAscii || IsSecureMode();
 }

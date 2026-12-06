@@ -19,9 +19,11 @@
 
 #include <windows.h>
 #include <sddl.h>
+#include <shellapi.h>
 #include <uiautomationclient.h>
 
 #include <atomic>
+#include <cwctype>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -207,6 +209,7 @@ void ApplyServerConfigAll(ServerState& st)
             st.curShuangpin.store(cfg.shuangpin_mode);
         }
     }
+    RebuildServerClassifyGraph(st, cfg);
 }
 
 void InitConfigWatch(ServerState& st)
@@ -599,12 +602,62 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         }
     }
 
+    // 解析隔离测试模式参数（仅当显式传入 --test-pipe 时生效，避免触碰用户真实桌面的常驻服务端）
+    struct TestCliOpts {
+        bool isolated = false;
+        std::wstring pipeName;
+        std::wstring configDir;
+        uint16_t serverMaxIsa = 1;
+        bool noV1Fallback = false;
+        bool corruptGraph = false;
+        bool noGraph = false;
+        DWORD classifyDelayMs = 0;
+    } testOpts;
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv != nullptr) {
+            for (int i = 1; i < argc; ++i) {
+                const std::wstring arg(argv[i]);
+                if (arg == L"--test-pipe" && i + 1 < argc) {
+                    testOpts.isolated = true;
+                    testOpts.pipeName = argv[++i];
+                } else if (arg == L"--test-config-dir" && i + 1 < argc) {
+                    testOpts.configDir = argv[++i];
+                } else if (arg == L"--test-isa" && i + 1 < argc) {
+                    const unsigned long v = wcstoul(argv[++i], nullptr, 10);
+                    if (v >= 1 && v <= 65535) {
+                        testOpts.serverMaxIsa = static_cast<uint16_t>(v);
+                    }
+                } else if (arg == L"--test-no-v1-fallback") {
+                    testOpts.noV1Fallback = true;
+                } else if (arg == L"--test-corrupt-graph") {
+                    testOpts.corruptGraph = true;
+                } else if (arg == L"--test-no-graph") {
+                    testOpts.noGraph = true;
+                } else if (arg == L"--test-classify-delay-ms" && i + 1 < argc) {
+                    testOpts.classifyDelayMs = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
+                }
+            }
+            LocalFree(argv);
+        }
+    }
+
     // F3：安装目录的普通 server 启动前主动让位给 %ProgramFiles%\TaishenIME\taishen_server.exe（uiAccess 版）
-    if (TryDeferToProgramFilesServer()) {
+    if (!testOpts.isolated && TryDeferToProgramFilesServer()) {
         return 0;
     }
 
     // 单实例保护（仅授权当前用户 SID 与 SY/BA，确保普通中完整性宿主可 OpenMutexW(SYNCHRONIZE)）
+    std::wstring mutexName = taishen::ipc::kServerMutexName;
+    if (testOpts.isolated) {
+        std::wstring sanitized;
+        sanitized.reserve(testOpts.pipeName.size());
+        for (wchar_t ch : testOpts.pipeName) {
+            sanitized.push_back(std::iswalnum(ch) ? ch : L'_');
+        }
+        mutexName = L"Local\\TaishenIMEServerTest_" + sanitized;
+    }
     PSECURITY_DESCRIPTOR pMutexSd = nullptr;
     SECURITY_ATTRIBUTES mutexSa{};
     mutexSa.nLength = sizeof(mutexSa);
@@ -615,7 +668,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         mutexSa.lpSecurityDescriptor = pMutexSd;
     }
     HANDLE hMutex = CreateMutexW(
-        pMutexSd != nullptr ? &mutexSa : nullptr, TRUE, taishen::ipc::kServerMutexName);
+        pMutexSd != nullptr ? &mutexSa : nullptr, TRUE, mutexName.c_str());
     if (pMutexSd != nullptr) {
         LocalFree(pMutexSd);
     }
@@ -633,7 +686,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
     ServerState state;
     state.exeDir = GetExeDirectory();
     state.dictDir = ResolveServerDictDir(state.exeDir);
-    state.configDir = ResolveServerConfigDir(state.exeDir, state.dictDir);
+    if (testOpts.isolated) {
+        state.testIsolatedMode = true;
+        state.pipeName = testOpts.pipeName;
+        state.serverMaxIsa = testOpts.serverMaxIsa;
+        state.testNoV1Fallback = testOpts.noV1Fallback;
+        state.testCorruptGraph = testOpts.corruptGraph;
+        state.testNoGraph = testOpts.noGraph;
+        state.testClassifyDelayMs = testOpts.classifyDelayMs;
+    }
+    if (testOpts.isolated && !testOpts.configDir.empty()) {
+        state.configDir = testOpts.configDir;
+        if (state.configDir.back() != L'\\' && state.configDir.back() != L'/') {
+            state.configDir.push_back(L'\\');
+        }
+    } else {
+        state.configDir = ResolveServerConfigDir(state.exeDir, state.dictDir);
+    }
     InitConfigWatch(state);
     g_state = &state;
     taishen::SetConfigChangedHook([]() {
@@ -681,6 +750,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
                     state.curShuangpin.store(newCfg.shuangpin_mode);
                 }
             }
+            RebuildServerClassifyGraph(state, newCfg);
         },
         [&state](int tabIndex) {
             const std::wstring cfgDir = state.configDir;

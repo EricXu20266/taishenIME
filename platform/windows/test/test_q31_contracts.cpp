@@ -903,12 +903,21 @@ void WriteCompInt(MockCompartment* comp, LONG val)
     VariantClear(&v);
 }
 
-bool WaitForServerDictReady(DWORD maxWaitMs)
+std::wstring GetCurrentExeDir()
+{
+    wchar_t path[MAX_PATH] = {0};
+    const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring s(path, len);
+    const size_t slash = s.find_last_of(L"\\/");
+    return (slash != std::wstring::npos) ? s.substr(0, slash + 1) : L"";
+}
+
+bool WaitForServerDictReady(const std::wstring& pipeName, DWORD maxWaitMs)
 {
     const ULONGLONG deadline = GetTickCount64() + maxWaitMs;
     while (GetTickCount64() <= deadline) {
         HANDLE hPipe = CreateFileW(
-            taishen::ipc::kRenderPipeName,
+            pipeName.c_str(),
             GENERIC_READ | GENERIC_WRITE,
             0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (hPipe != INVALID_HANDLE_VALUE) {
@@ -924,7 +933,7 @@ bool WaitForServerDictReady(DWORD maxWaitMs)
                 return true;
             }
         } else if (GetLastError() == ERROR_PIPE_BUSY) {
-            WaitNamedPipeW(taishen::ipc::kRenderPipeName, 50);
+            WaitNamedPipeW(pipeName.c_str(), 50);
         }
         Sleep(25);
     }
@@ -960,6 +969,41 @@ void TestStep1PureHelpers()
 
 void TestStep2And3ComContracts()
 {
+    const std::wstring dir = GetCurrentExeDir();
+    const std::wstring serverExe = dir + L"taishen_server.exe";
+    const std::wstring testPipe =
+        L"\\\\.\\pipe\\taishen-ime-test-q31-" + std::to_wstring(GetCurrentProcessId());
+    SetEnvironmentVariableW(L"TAISHEN_TEST_PIPE_NAME", testPipe.c_str());
+
+    HANDLE spawnedServer = nullptr;
+    if (GetFileAttributesW(serverExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        std::wstring cmd = L"\"" + serverExe + L"\" --test-pipe \"" + testPipe + L"\"";
+        if (CreateProcessW(serverExe.c_str(), &cmd[0], nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            spawnedServer = pi.hProcess;
+            Sleep(120);
+        }
+    }
+    struct ServerGuard {
+        HANDLE& proc;
+        ~ServerGuard()
+        {
+            if (proc != nullptr) {
+                TerminateProcess(proc, 0);
+                WaitForSingleObject(proc, 2000);
+                CloseHandle(proc);
+                proc = nullptr;
+            }
+            SetEnvironmentVariableW(L"TAISHEN_TEST_PIPE_NAME", nullptr);
+        }
+    } serverGuard{spawnedServer};
+
     HMODULE hDll = LoadLibraryW(L"taishen_ime.dll");
     Check(hDll != nullptr, "LoadLibraryW(taishen_ime.dll)");
     if (!hDll) return;
@@ -1135,7 +1179,7 @@ void TestStep2And3ComContracts()
 
         Check(SUCCEEDED(pTip->ActivateEx(tm, 9, TF_TMAE_UIELEMENTENABLEDONLY)),
               "ActivateEx(TF_TMAE_UIELEMENTENABLEDONLY)");
-        Check(WaitForServerDictReady(4000),
+        Check(WaitForServerDictReady(testPipe, 6000),
               "Server pipe dictReady before UILess key regression");
 
         MockCompartment* conv = tm->Compartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION);

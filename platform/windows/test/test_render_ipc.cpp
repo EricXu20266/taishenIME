@@ -16,9 +16,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "interp_host.h"
 #include "ipc_render_client.h"
 #include "render_ipc.h"
 
@@ -93,8 +96,8 @@ int main()
         const std::string encoded = taishen::ipc::EncodeShowCommand(src);
         taishen::ipc::RenderCommand dst;
         const bool ok = taishen::ipc::DecodeCommand(encoded, dst);
-        Check(ok, "V3 EncodeShowCommand -> DecodeCommand round-trip ok");
-        Check(dst.version == taishen::ipc::kRenderIpcVersion, "version == 3");
+        Check(ok, "V4 EncodeShowCommand -> DecodeCommand round-trip ok");
+        Check(dst.version == taishen::ipc::kRenderIpcVersion, "version == 4");
         Check(dst.op == taishen::ipc::RenderOp::Show, "op == Show");
         Check(dst.sessionId == src.sessionId, "sessionId exact match");
         Check(dst.hostPid == src.hostPid, "hostPid exact match");
@@ -317,6 +320,46 @@ int main()
                   ackDst.version == taishen::ipc::kRenderIpcVersion &&
                   ackDst.ok && ackDst.listening,
                   "EncodeAckReply -> DecodeAck round-trip ok");
+
+            // IPC v4 ClassifyRequest / ClassifyResponse / Base64 往返
+            const uint8_t sampleRaw[] = {0x54, 0x53, 0x43, 0x47, 0x01, 0x00, 0xFF, 0xAB};
+            const std::string b64 = taishen::Base64Encode(sampleRaw, sizeof(sampleRaw));
+            std::vector<uint8_t> decodedRaw;
+            Check(taishen::Base64Decode(b64, decodedRaw) &&
+                  decodedRaw.size() == sizeof(sampleRaw) &&
+                  memcmp(decodedRaw.data(), sampleRaw, sizeof(sampleRaw)) == 0,
+                  "Base64Encode -> Base64Decode exact round-trip ok");
+
+            taishen::ipc::ClassifyRequest clsReq;
+            clsReq.sessionId = 0x11223344ULL;
+            clsReq.hostPid = 9527;
+            clsReq.code = 'A';
+            clsReq.mods = taishen::kInterpModShift;
+            clsReq.caps = taishen::kInterpCapsShiftUpper;
+            clsReq.stateB64 = b64;
+            taishen::ipc::ClassifyRequest clsReqDst;
+            Check(taishen::ipc::DecodeClassifyRequest(
+                      taishen::ipc::EncodeClassifyRequest(clsReq), clsReqDst) &&
+                  clsReqDst.version == taishen::ipc::kRenderIpcVersion &&
+                  clsReqDst.sessionId == clsReq.sessionId &&
+                  clsReqDst.hostPid == 9527 &&
+                  clsReqDst.code == 'A' &&
+                  clsReqDst.mods == taishen::kInterpModShift &&
+                  clsReqDst.caps == taishen::kInterpCapsShiftUpper &&
+                  clsReqDst.stateB64 == b64,
+                  "V4 ClassifyRequest encode/decode round-trip ok");
+
+            taishen::ipc::ClassifyResponse clsResp;
+            clsResp.ok = true;
+            clsResp.verdict = taishen::kKeyVerdictEatAndStep;
+            clsResp.intentB64 = b64;
+            taishen::ipc::ClassifyResponse clsRespDst;
+            Check(taishen::ipc::DecodeClassifyResponse(
+                      taishen::ipc::EncodeClassifyResponse(clsResp), clsRespDst) &&
+                  clsRespDst.ok &&
+                  clsRespDst.verdict == taishen::kKeyVerdictEatAndStep &&
+                  clsRespDst.intentB64 == b64,
+                  "V4 ClassifyResponse encode/decode round-trip ok");
         }
     }
 
@@ -334,33 +377,66 @@ int main()
         }
     }
 
-    // 3. 端到端管道测试（拉起同目录 taishen_server.exe，如未运行则临时启动并在结束时关闭）
+    // 3. 端到端管道测试（在隔离测试管道与临时配置目录拉起同目录 taishen_server.exe，绝不触碰用户真实桌面常驻服务）
     const std::wstring dir = GetExeDir();
     const std::wstring serverExe = dir + L"taishen_server.exe";
-    HANDLE spawnedProc = nullptr;
-    HANDLE existingMutex = OpenMutexW(SYNCHRONIZE, FALSE, taishen::ipc::kServerMutexName);
-    if (existingMutex != nullptr) {
-        CloseHandle(existingMutex);
-        std::printf("[INFO] taishen_server.exe already running, reusing instance\n");
-    } else if (GetFileAttributesW(serverExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    const std::wstring isoPipe =
+        L"\\\\.\\pipe\\taishen-ime-test-e2e-" + std::to_wstring(GetCurrentProcessId());
+    wchar_t tempBase[MAX_PATH] = {0};
+    GetTempPathW(MAX_PATH, tempBase);
+    const std::wstring testCfgDir =
+        std::wstring(tempBase) + L"taishen_ipc_cfg_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(testCfgDir.c_str(), nullptr);
+    const std::wstring testCfgPath = testCfgDir + L"\\config.ini";
+    auto writeTestConfig = [&](bool pageCommaPeriod) {
+        std::ofstream ofs(testCfgPath, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs << "key_page_extra="
+                << (pageCommaPeriod ? "comma_period,minus_equal" : "minus_equal") << "\n";
+            ofs << "pair_punct=1\n";
+        }
+    };
+    writeTestConfig(false);
+
+    auto spawnTestServer = [&](const std::wstring& pipe, const std::wstring& extraArgs) -> HANDLE {
+        if (GetFileAttributesW(serverExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return nullptr;
+        }
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
-        std::wstring cmd = L"\"" + serverExe + L"\"";
+        std::wstring cmd = L"\"" + serverExe + L"\" --test-pipe \"" + pipe + L"\"";
+        if (!extraArgs.empty()) {
+            cmd += L" ";
+            cmd += extraArgs;
+        }
         if (CreateProcessW(serverExe.c_str(), &cmd[0], nullptr, nullptr, FALSE,
                            CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
             CloseHandle(pi.hThread);
-            spawnedProc = pi.hProcess;
-            Sleep(150);
+            Sleep(120);
+            return pi.hProcess;
         }
-    }
+        return nullptr;
+    };
 
-    taishen::CRenderIpcClient client;
+    auto killTestServer = [](HANDLE& hProc) {
+        if (hProc != nullptr) {
+            TerminateProcess(hProc, 0);
+            WaitForSingleObject(hProc, 2000);
+            CloseHandle(hProc);
+            hProc = nullptr;
+        }
+    };
+
+    HANDLE spawnedProc = spawnTestServer(
+        isoPipe, L"--test-config-dir \"" + testCfgDir + L"\"");
+
+    taishen::CRenderIpcClient client(isoPipe);
     bool pingOk = false;
     bool dictReady = false;
-    for (int i = 0; i < 80; ++i) {
+    for (int i = 0; i < 120; ++i) {
         if (client.Ping()) {
             pingOk = true;
             if (client.LastPongInfo().dictReady) {
@@ -370,9 +446,10 @@ int main()
         }
         Sleep(50);
     }
-    Check(pingOk, "Named pipe V3 Ping -> Pong with taishen_server.exe");
+    Check(pingOk, "Named pipe V4 Ping -> Pong with taishen_server.exe");
     Check(dictReady, "Server dictionary ready");
-    std::printf("[INFO] Server pong: v=%u dictReady=%d entries=%d uiAccess=%d band=%u trad=%d sp=%d build=%s\n",
+    std::printf("[INFO] Server pong: v=%u dictReady=%d entries=%d uiAccess=%d band=%u trad=%d sp=%d "
+                "serverIsa=%u graphIsa=%u graphGen=%llu hash=%s build=%s\n",
                 client.LastPongInfo().version,
                 client.LastPongInfo().dictReady ? 1 : 0,
                 client.LastPongInfo().entries,
@@ -380,11 +457,15 @@ int main()
                 client.LastPongInfo().windowBand,
                 client.LastPongInfo().traditional ? 1 : 0,
                 client.LastPongInfo().shuangpin ? 1 : 0,
+                client.LastPongInfo().serverIsa,
+                client.LastPongInfo().graphIsa,
+                static_cast<unsigned long long>(client.LastPongInfo().graphGen),
+                client.ClassifyGraphHash().c_str(),
                 client.LastPongInfo().build.c_str());
 
     if (pingOk) {
         // 3a. 协议版本不一致校验（发 V1 ping/show 帧必须被拒绝并返回 error）
-        HANDLE rawPipe = OpenRawPipeWithWait(taishen::ipc::kRenderPipeName);
+        HANDLE rawPipe = OpenRawPipeWithWait(isoPipe.c_str());
         Check(rawPipe != INVALID_HANDLE_VALUE, "Raw pipe connect for version-mismatch test");
         if (rawPipe != INVALID_HANDLE_VALUE) {
             const bool wrote = taishen::ipc::WritePipeFrame(rawPipe, "{\"v\":1,\"op\":\"ping\"}");
@@ -401,7 +482,7 @@ int main()
 
         // F4 #4: 非 ping 操作（show）版本不匹配也返回 version_mismatch error 帧
         {
-            HANDLE showVerPipe = OpenRawPipeWithWait(taishen::ipc::kRenderPipeName);
+            HANDLE showVerPipe = OpenRawPipeWithWait(isoPipe.c_str());
             if (showVerPipe != INVALID_HANDLE_VALUE) {
                 const bool wrote = taishen::ipc::WritePipeFrame(
                     showVerPipe, "{\"v\":1,\"op\":\"show\",\"sid\":1}");
@@ -421,7 +502,7 @@ int main()
 
         // F5: 伪造 hostPid 必须被服务端直接拒绝断开
         {
-            HANDLE spoofPipe = OpenRawPipeWithWait(taishen::ipc::kRenderPipeName);
+            HANDLE spoofPipe = OpenRawPipeWithWait(isoPipe.c_str());
             Check(spoofPipe != INVALID_HANDLE_VALUE, "Raw pipe connect for spoofed pid test");
             if (spoofPipe != INVALID_HANDLE_VALUE) {
                 taishen::ipc::KeyInputRequest spoofReq;
@@ -613,94 +694,195 @@ int main()
             client.SendCommit(commit);
         }
 
-        // 3g. 终端用户免重启升级：V3 server 必须按连接向下兼容旧 V2 客户端
-        {
-            HANDLE v2Pipe = OpenRawPipeWithWait(taishen::ipc::kRenderPipeName);
-            Check(v2Pipe != INVALID_HANDLE_VALUE, "Raw pipe connect for V2 compat test");
-            if (v2Pipe != INVALID_HANDLE_VALUE) {
+        // 3g. §7 兼容矩阵：V4 server 必须按连接向下兼容旧 V2 与 V3 客户端
+        for (uint32_t legacyVer : {2u, 3u}) {
+            HANDLE legacyPipe = OpenRawPipeWithWait(isoPipe.c_str());
+            Check(legacyPipe != INVALID_HANDLE_VALUE,
+                  legacyVer == 2u ? "Raw pipe connect for V2 compat test"
+                                  : "Raw pipe connect for V3 compat test");
+            if (legacyPipe != INVALID_HANDLE_VALUE) {
                 const DWORD curPid = GetCurrentProcessId();
-                const uint64_t v2Sid = (static_cast<uint64_t>(curPid) << 32) | 2002ULL;
+                const uint64_t legacySid =
+                    (static_cast<uint64_t>(curPid) << 32) | (2000ULL + legacyVer);
 
-                const std::string v2Ping =
-                    "{\"v\":2,\"op\":\"ping\",\"sid\":0,\"pid\":" +
-                    std::to_string(curPid) + "}";
-                std::string v2PongStr;
-                taishen::ipc::PongInfo v2Pong;
-                const bool pingOkV2 =
-                    taishen::ipc::WritePipeFrame(v2Pipe, v2Ping) &&
-                    taishen::ipc::ReadPipeFrame(v2Pipe, v2PongStr) &&
-                    taishen::ipc::DecodePong(v2PongStr, v2Pong);
-                Check(pingOkV2 && v2Pong.ok && v2Pong.version == 2 && v2Pong.dictReady,
-                      "V3 server accepts V2 ping and replies with v=2 pong");
+                const std::string legacyPing =
+                    "{\"v\":" + std::to_string(legacyVer) +
+                    ",\"op\":\"ping\",\"sid\":0,\"pid\":" + std::to_string(curPid) + "}";
+                std::string legacyPongStr;
+                taishen::ipc::PongInfo legacyPong;
+                const bool pingOkLegacy =
+                    taishen::ipc::WritePipeFrame(legacyPipe, legacyPing) &&
+                    taishen::ipc::ReadPipeFrame(legacyPipe, legacyPongStr) &&
+                    taishen::ipc::DecodePong(legacyPongStr, legacyPong);
+                Check(pingOkLegacy && legacyPong.ok && legacyPong.version == legacyVer &&
+                      legacyPong.dictReady && legacyPong.graphB64.empty() &&
+                      legacyPong.stateB64.empty(),
+                      legacyVer == 2u
+                          ? "V4 server accepts V2 ping and replies v=2 pong without v4 fields"
+                          : "V4 server accepts V3 ping and replies v=3 pong without v4 fields");
 
-                auto sendV2Key = [&](uint64_t keySeq, uint32_t vkCode, bool fresh,
-                                     taishen::ipc::CandidateListResponse& outCand) -> bool {
+                auto sendLegacyKey = [&](uint64_t keySeq, uint32_t vkCode, bool fresh,
+                                         taishen::ipc::CandidateListResponse& outCand) -> bool {
                     const std::string reqJson =
-                        "{\"v\":2,\"op\":\"key_input\",\"seq\":" + std::to_string(keySeq) +
-                        ",\"sid\":" + std::to_string(v2Sid) +
+                        "{\"v\":" + std::to_string(legacyVer) +
+                        ",\"op\":\"key_input\",\"seq\":" + std::to_string(keySeq) +
+                        ",\"sid\":" + std::to_string(legacySid) +
                         ",\"pid\":" + std::to_string(curPid) +
                         ",\"vk\":" + std::to_string(vkCode) +
                         ",\"rawVk\":" + std::to_string(vkCode) +
                         ",\"modifiers\":0,\"asciiMode\":0,\"fresh\":" +
                         (fresh ? "1" : "0") + "}";
                     std::string replyJson;
-                    return taishen::ipc::WritePipeFrame(v2Pipe, reqJson) &&
-                           taishen::ipc::ReadPipeFrame(v2Pipe, replyJson) &&
+                    return taishen::ipc::WritePipeFrame(legacyPipe, reqJson) &&
+                           taishen::ipc::ReadPipeFrame(legacyPipe, replyJson) &&
                            taishen::ipc::DecodeCandidateList(replyJson, outCand);
                 };
 
-                taishen::ipc::CandidateListResponse v2Resp1, v2Resp2;
-                const bool k1 = sendV2Key(1, 'N', true, v2Resp1);
-                const bool k2 = k1 && sendV2Key(2, 'I', false, v2Resp2);
-                Check(k2 && v2Resp2.version == 2 && v2Resp2.eaten &&
-                      v2Resp2.pinyin == "ni" && !v2Resp2.candidates.empty(),
-                      "V2 legacy key_input without flags receives v=2 candidates");
+                taishen::ipc::CandidateListResponse lResp1, lResp2;
+                const bool k1 = sendLegacyKey(1, 'N', true, lResp1);
+                const bool k2 = k1 && sendLegacyKey(2, 'I', false, lResp2);
+                Check(k2 && lResp2.version == legacyVer && lResp2.eaten &&
+                      lResp2.pinyin == "ni" && !lResp2.candidates.empty() &&
+                      lResp2.stateB64.empty() && lResp2.graphB64.empty(),
+                      legacyVer == 2u
+                          ? "V2 legacy key_input receives v=2 candidates without v4 fields"
+                          : "V3 legacy key_input receives v=3 candidates without v4 fields");
 
-                const std::string v2Show =
-                    "{\"v\":2,\"op\":\"show\",\"sid\":" + std::to_string(v2Sid) +
-                    ",\"pid\":" + std::to_string(curPid) +
+                const std::string lShow =
+                    "{\"v\":" + std::to_string(legacyVer) + ",\"op\":\"show\",\"sid\":" +
+                    std::to_string(legacySid) + ",\"pid\":" + std::to_string(curPid) +
                     ",\"pinyin\":\"ni\",\"cands\":[\"你\"],\"caret\":[300,300,302,320],"
                     "\"page\":0,\"total\":1,\"sel\":0,\"inline\":1,\"multi\":0}";
-                const std::string v2Move =
-                    "{\"v\":2,\"op\":\"move\",\"sid\":" + std::to_string(v2Sid) +
-                    ",\"caret\":[310,310,312,330]}";
-                const std::string v2Hide =
-                    "{\"v\":2,\"op\":\"hide\",\"sid\":" + std::to_string(v2Sid) + "}";
-                const std::string v2Commit =
-                    "{\"v\":2,\"op\":\"commit\",\"sid\":" + std::to_string(v2Sid) +
-                    ",\"pid\":" + std::to_string(curPid) +
+                const std::string lMove =
+                    "{\"v\":" + std::to_string(legacyVer) + ",\"op\":\"move\",\"sid\":" +
+                    std::to_string(legacySid) + ",\"caret\":[310,310,312,330]}";
+                const std::string lHide =
+                    "{\"v\":" + std::to_string(legacyVer) + ",\"op\":\"hide\",\"sid\":" +
+                    std::to_string(legacySid) + "}";
+                const std::string lCommit =
+                    "{\"v\":" + std::to_string(legacyVer) + ",\"op\":\"commit\",\"sid\":" +
+                    std::to_string(legacySid) + ",\"pid\":" + std::to_string(curPid) +
                     ",\"pinyin\":\"\",\"word\":\"\",\"index\":-1}";
                 const bool renderWritesOk =
-                    taishen::ipc::WritePipeFrame(v2Pipe, v2Show) &&
-                    taishen::ipc::WritePipeFrame(v2Pipe, v2Move) &&
-                    taishen::ipc::WritePipeFrame(v2Pipe, v2Hide) &&
-                    taishen::ipc::WritePipeFrame(v2Pipe, v2Commit);
-                Check(renderWritesOk, "V2 show/move/hide/commit writes succeed on V3 server");
+                    taishen::ipc::WritePipeFrame(legacyPipe, lShow) &&
+                    taishen::ipc::WritePipeFrame(legacyPipe, lMove) &&
+                    taishen::ipc::WritePipeFrame(legacyPipe, lHide) &&
+                    taishen::ipc::WritePipeFrame(legacyPipe, lCommit);
+                Check(renderWritesOk,
+                      legacyVer == 2u ? "V2 show/move/hide/commit writes succeed on V4 server"
+                                      : "V3 show/move/hide/commit writes succeed on V4 server");
 
-                const std::string v3SwitchPing =
-                    "{\"v\":3,\"op\":\"ping\",\"sid\":0,\"pid\":" +
+                const std::string switchPing =
+                    "{\"v\":4,\"op\":\"ping\",\"sid\":0,\"pid\":" +
                     std::to_string(curPid) + "}";
                 std::string switchReply;
                 taishen::ipc::PongInfo switchErr;
                 const bool switchRejected =
-                    taishen::ipc::WritePipeFrame(v2Pipe, v3SwitchPing) &&
-                    taishen::ipc::ReadPipeFrame(v2Pipe, switchReply) &&
+                    taishen::ipc::WritePipeFrame(legacyPipe, switchPing) &&
+                    taishen::ipc::ReadPipeFrame(legacyPipe, switchReply) &&
                     taishen::ipc::DecodePong(switchReply, switchErr) &&
                     !switchErr.ok && switchErr.errorCode == "version_mismatch";
                 Check(switchRejected,
-                      "Server rejects mid-connection version switch on V2 connection");
+                      legacyVer == 2u
+                          ? "Server rejects mid-connection version switch on V2 connection"
+                          : "Server rejects mid-connection version switch on V3 connection");
 
-                CloseHandle(v2Pipe);
+                CloseHandle(legacyPipe);
             }
+        }
+
+        // 3h. S0.5-5：ISA v1 分类图装载、零 IPC 本地吞键判定、配置变更重推与 key_input 附带推图
+        {
+            Check(client.HasClassifyGraph() && !client.NeedsSyncClassifyFallback(),
+                  "S0.5-5: V4 client loaded ISA v1 classify.bin on handshake");
+            Check(client.ClassifyGraphIsa() == taishen::kSupportedInterpIsa &&
+                  client.ClassifyGraphGen() >= 1 &&
+                  client.ClassifyGraphHash().size() == 32 &&
+                  !client.LastServerStatePostcard().empty(),
+                  "S0.5-5: classify.bin metadata (isa=1, gen>=1, hash32) & EditState postcard present");
+
+            taishen::EditStateCache cnState;
+            std::vector<uint8_t> intent;
+            Check(client.ClassifyKey(cnState, 'A', 0, taishen::kInterpCapsLower, sid, &intent) ==
+                      taishen::kKeyVerdictEatAndStep && !intent.empty(),
+                  "S0.5-5: local interp eats CN 'A' with intent");
+
+            taishen::EditStateCache enState;
+            enState.SetAscii(true);
+            Check(client.ClassifyKey(enState, 'A', 0, taishen::kInterpCapsLower, sid) ==
+                      taishen::kKeyVerdictPass,
+                  "S0.5-5: local interp passes ASCII 'A'");
+
+            taishen::EditStateCache secState;
+            secState.bufferUtf8 = "ni";
+            secState.cursor = 2;
+            secState.pageLen = 5;
+            secState.SetSecure(true);
+            Check(client.ClassifyKey(secState, VK_SPACE, taishen::kInterpModCtrl, 0, sid) ==
+                      taishen::kKeyVerdictPass &&
+                  client.ClassifyKey(secState, 'A', 0, 0, sid) == taishen::kKeyVerdictPass,
+                  "S0.5-5: N11 SECURE always passes even Ctrl+Space & 'A'");
+
+            taishen::EditStateCache vimState;
+            vimState.SetVimApp(true);
+            Check(client.ClassifyKey(vimState, VK_ESCAPE, 0, 0, sid) == taishen::kKeyVerdictPass &&
+                  client.ClassifyKey(vimState, 'C', taishen::kInterpModCtrl, 0, sid) ==
+                      taishen::kKeyVerdictPass,
+                  "S0.5-5: Vim app passes Esc & Ctrl+C");
+
+            // 修改临时 config.ini 开启 page_comma_period=1，校验 reload 推新图且行为立即切换
+            const uint64_t genBefore = client.ClassifyGraphGen();
+            const std::string hashBefore = client.ClassifyGraphHash();
+            taishen::EditStateCache pageSt;
+            pageSt.bufferUtf8 = "ni";
+            pageSt.cursor = 2;
+            pageSt.pageLen = 5;
+            pageSt.SetAsciiPunct(true); // 英文标点态下关闭 page_comma_period 时 ',' 应 Pass
+            Check(client.ClassifyKey(pageSt, VK_OEM_COMMA, 0, 0, sid) == taishen::kKeyVerdictPass,
+                  "S0.5-5: before config reload, ',' passes in asciiPunct with page_comma_period=0");
+
+            writeTestConfig(true);
+            Check(client.SendReloadConfig() && client.RefreshClassifyGraph(100),
+                  "S0.5-5: SendReloadConfig + RefreshClassifyGraph ok");
+            Check(client.ClassifyGraphGen() > genBefore &&
+                  client.ClassifyGraphHash() != hashBefore &&
+                  client.HasClassifyGraph(),
+                  "S0.5-5: config reload incremented graphGen & updated graphHash");
+            Check(client.ClassifyKey(pageSt, VK_OEM_COMMA, 0, 0, sid) ==
+                      taishen::kKeyVerdictEatAndStep,
+                  "S0.5-5: after config reload, ',' eats (PagePrev) in updated classify.bin");
+
+            // 校验 key_input 附带推图（陈旧 graphGen 触发服务端自动回传最新 classify.bin）
+            taishen::CRenderIpcClient staleClient(isoPipe);
+            Check(staleClient.Ping() && staleClient.ClassifyGraphGen() == client.ClassifyGraphGen(),
+                  "S0.5-5: second client syncs latest graphGen on handshake");
+            writeTestConfig(false);
+            Check(client.SendReloadConfig(), "S0.5-5: restore page_comma_period=0 via reload");
+            Sleep(50);
+            taishen::ipc::KeyInputRequest piggyReq;
+            piggyReq.seq = 1;
+            piggyReq.sessionId = sid + 7;
+            piggyReq.hostPid = GetCurrentProcessId();
+            piggyReq.vk = 'N';
+            piggyReq.rawVk = 'N';
+            piggyReq.fresh = true;
+            taishen::ipc::CandidateListResponse piggyResp;
+            const uint64_t staleGenBefore = staleClient.ClassifyGraphGen();
+            Check(staleClient.SendKeyInput(piggyReq, piggyResp, 200) &&
+                  !piggyResp.stateB64.empty() &&
+                  !piggyResp.graphB64.empty() &&
+                  staleClient.ClassifyGraphGen() > staleGenBefore &&
+                  staleClient.ClassifyKey(pageSt, VK_OEM_COMMA, 0, 0, sid) ==
+                      taishen::kKeyVerdictPass,
+                  "S0.5-5: key_input piggybacks updated classify.bin & EditState on graphGen drift");
+            staleClient.Disconnect();
         }
     }
 
     client.Disconnect();
-    if (spawnedProc != nullptr) {
-        TerminateProcess(spawnedProc, 0);
-        WaitForSingleObject(spawnedProc, 2000);
-        CloseHandle(spawnedProc);
-    }
+    killTestServer(spawnedProc);
+    DeleteFileW(testCfgPath.c_str());
+    RemoveDirectoryW(testCfgDir.c_str());
 
     // 4. 客户端协议失配持久化标记、30s 限频重连与成功自清验证（独立模拟管道）
     {
@@ -776,8 +958,8 @@ int main()
                     if (taishen::ipc::ReadPipeFrameTimed(hPipe, reqFrame, 500)) {
                         taishen::ipc::WritePipeFrameTimed(
                             hPipe,
-                            "{\"v\":4,\"op\":\"error\",\"ok\":0,\"code\":\"version_mismatch\","
-                            "\"expected\":4,\"got\":3}",
+                            "{\"v\":5,\"op\":\"error\",\"ok\":0,\"code\":\"version_mismatch\","
+                            "\"expected\":5,\"got\":4}",
                             500);
                         FlushFileBuffers(hPipe);
                     }
@@ -1036,6 +1218,159 @@ int main()
         recoverClient.Disconnect();
         stopRecover.store(true);
         delayedServer.join();
+    }
+
+    // 6. S0.5-6 回退路径、故障注入与 §7 兼容矩阵（x64 + x86 均执行）
+    {
+        auto waitServerReady = [](taishen::CRenderIpcClient& c) -> bool {
+            for (int i = 0; i < 120; ++i) {
+                if (c.Ping() && c.LastPongInfo().dictReady) {
+                    return true;
+                }
+                Sleep(50);
+            }
+            return false;
+        };
+
+        const DWORD pid = GetCurrentProcessId();
+        taishen::EditStateCache cnState;
+        taishen::EditStateCache enState;
+        enState.SetAscii(true);
+        taishen::EditStateCache secState;
+        secState.SetSecure(true);
+
+        // 6a. ISA v2 服务端 + N-1 降级：自动协商并下发 ISA v1 图，宿主零 IPC 本地判定
+        {
+            const std::wstring pipe6a =
+                L"\\\\.\\pipe\\taishen-ime-test-isa2-downgrade-" + std::to_wstring(pid);
+            HANDLE proc = spawnTestServer(pipe6a, L"--test-isa 2");
+            taishen::CRenderIpcClient c(pipe6a);
+            const bool ready = waitServerReady(c);
+            Check(ready &&
+                  c.LastPongInfo().serverIsa == 2 &&
+                  c.ClassifyGraphIsa() == 1 &&
+                  c.HasClassifyGraph() &&
+                  !c.NeedsSyncClassifyFallback() &&
+                  c.ClassifyKey(cnState, 'A', 0, 0) == taishen::kKeyVerdictEatAndStep &&
+                  c.ClassifyKey(enState, 'A', 0, 0) == taishen::kKeyVerdictPass,
+                  "S0.5-6 / §7 (6a): ISA v2 server N-1 downgrades to ISA v1 local graph");
+            c.Disconnect();
+            killTestServer(proc);
+        }
+
+        // 6b. 不支持 ISA v2 且无 N-1 降级图 → 回退 50ms 同步 IPC classify
+        {
+            const std::wstring pipe6b =
+                L"\\\\.\\pipe\\taishen-ime-test-isa2-sync-" + std::to_wstring(pid);
+            HANDLE proc = spawnTestServer(pipe6b, L"--test-isa 2 --test-no-v1-fallback");
+            taishen::CRenderIpcClient c(pipe6b);
+            const bool ready = waitServerReady(c);
+            std::vector<uint8_t> syncIntent;
+            Check(ready &&
+                  !c.HasClassifyGraph() &&
+                  c.NeedsSyncClassifyFallback() &&
+                  c.ClassifyKey(cnState, 'A', 0, 0, 100, &syncIntent, 50) ==
+                      taishen::kKeyVerdictEatAndStep &&
+                  !syncIntent.empty() &&
+                  c.ClassifyKey(enState, 'A', 0, 0, 100, nullptr, 50) ==
+                      taishen::kKeyVerdictPass &&
+                  c.ClassifyKey(secState, VK_SPACE, taishen::kInterpModCtrl, 0, 100, nullptr, 50) ==
+                      taishen::kKeyVerdictPass,
+                  "S0.5-6 / §7 (6b): unsupported ISA v2 falls back to 50ms sync IPC classify");
+            c.Disconnect();
+            killTestServer(proc);
+        }
+
+        // 6c. 同步 IPC classify 超时（服务端阻塞 200ms > 50ms 预算）→ 超时恒 Pass、绝不卡死
+        {
+            const std::wstring pipe6c =
+                L"\\\\.\\pipe\\taishen-ime-test-isa2-timeout-" + std::to_wstring(pid);
+            HANDLE proc = spawnTestServer(
+                pipe6c, L"--test-isa 2 --test-no-v1-fallback --test-classify-delay-ms 200");
+            taishen::CRenderIpcClient c(pipe6c);
+            const bool ready = waitServerReady(c);
+            LARGE_INTEGER freq{}, t1{}, t2{};
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&t1);
+            const uint8_t verdict = c.ClassifyKey(cnState, 'A', 0, 0, 101, nullptr, 50);
+            QueryPerformanceCounter(&t2);
+            const double elapsedMs = QpcToMs(t1, t2, freq);
+            std::printf("[INFO] S0.5-6 (6c) sync classify timeout elapsed=%.2fms verdict=%u\n",
+                        elapsedMs, static_cast<unsigned>(verdict));
+            Check(ready &&
+                  verdict == taishen::kKeyVerdictPass &&
+                  elapsedMs < 180.0,
+                  "S0.5-6 (6c): stalled sync classify times out within 50ms budget -> Pass");
+            c.Disconnect();
+            killTestServer(proc);
+        }
+
+        // 6d. 服务端推送畸形 classify.bin → taishen_interp_load 拒载，宿主恒 Pass、绝不吞键
+        {
+            const std::wstring pipe6d =
+                L"\\\\.\\pipe\\taishen-ime-test-corrupt-" + std::to_wstring(pid);
+            HANDLE proc = spawnTestServer(pipe6d, L"--test-corrupt-graph");
+            taishen::CRenderIpcClient c(pipe6d);
+            const bool ready = waitServerReady(c);
+            const uint32_t probeKeys[] = {'A', VK_SPACE, VK_RETURN, VK_OEM_COMMA, VK_SHIFT};
+            bool allPass = true;
+            for (uint32_t vk : probeKeys) {
+                if (c.ClassifyKey(cnState, vk, 0, 0) != taishen::kKeyVerdictPass) {
+                    allPass = false;
+                }
+            }
+            Check(ready && !c.HasClassifyGraph() && !c.NeedsSyncClassifyFallback() && allPass,
+                  "S0.5-6 (6d): corrupt classify.bin rejected -> host always Pass");
+            c.Disconnect();
+            killTestServer(proc);
+        }
+
+        // 6e. 服务端未下发分类图 → 宿主恒 Pass、绝不吞键
+        {
+            const std::wstring pipe6e =
+                L"\\\\.\\pipe\\taishen-ime-test-nograph-" + std::to_wstring(pid);
+            HANDLE proc = spawnTestServer(pipe6e, L"--test-no-graph");
+            taishen::CRenderIpcClient c(pipe6e);
+            const bool ready = waitServerReady(c);
+            Check(ready &&
+                  !c.HasClassifyGraph() &&
+                  !c.NeedsSyncClassifyFallback() &&
+                  c.ClassifyKey(cnState, 'A', 0, 0) == taishen::kKeyVerdictPass &&
+                  c.ClassifyKey(cnState, VK_OEM_COMMA, 0, 0) == taishen::kKeyVerdictPass,
+                  "S0.5-6 (6e): server pushes no graph -> host always Pass");
+            c.Disconnect();
+            killTestServer(proc);
+        }
+
+        // 6f. 运行中强杀 server → 首键即立刻感知断管并 Pass，绝不吞键、绝不卡死
+        {
+            const std::wstring pipe6f =
+                L"\\\\.\\pipe\\taishen-ime-test-kill-" + std::to_wstring(pid);
+            HANDLE proc = spawnTestServer(pipe6f, L"");
+            taishen::CRenderIpcClient c(pipe6f);
+            const bool ready = waitServerReady(c);
+            const bool ateBeforeKill =
+                ready && c.HasClassifyGraph() &&
+                (c.ClassifyKey(cnState, 'A', 0, 0) == taishen::kKeyVerdictEatAndStep);
+            killTestServer(proc);
+
+            LARGE_INTEGER freq{}, t1{}, t2{};
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&t1);
+            const uint8_t v1 = c.ClassifyKey(cnState, 'A', 0, 0);
+            const uint8_t v2 = c.ClassifyKey(cnState, VK_SPACE, 0, 0);
+            QueryPerformanceCounter(&t2);
+            const double elapsedMs = QpcToMs(t1, t2, freq);
+            std::printf("[INFO] S0.5-6 (6f) post-kill ClassifyKey elapsed=%.2fms v1=%u v2=%u\n",
+                        elapsedMs, static_cast<unsigned>(v1), static_cast<unsigned>(v2));
+            Check(ateBeforeKill &&
+                  v1 == taishen::kKeyVerdictPass &&
+                  v2 == taishen::kKeyVerdictPass &&
+                  !c.HasClassifyGraph() &&
+                  elapsedMs < 50.0,
+                  "S0.5-6 (6f): killed server -> immediate Pass on first key, never eats or hangs");
+            c.Disconnect();
+        }
     }
 
     std::printf("\nResult: %s (fails=%d)\n", g_fails == 0 ? "ALL PASS" : "FAILED", g_fails);

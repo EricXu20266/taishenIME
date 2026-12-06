@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "config_reader.h"
+#include "interp_host.h"
 #include "render_ipc.h"
 #include "tsf_keyevent.h"
 
@@ -49,7 +50,8 @@ extern uint64_t g_renderSessionId;
 extern uint64_t g_keySeq;
 extern ULONGLONG g_configStamp;
 extern taishen::ImeConfig g_appCfg;
-extern taishen::RemoteEngineMirror g_remote;
+extern taishen::EditStateCache g_editState;
+extern taishen::PresentationViewCache g_viewCache;
 extern bool g_inlinePreedit;
 extern bool g_multiRowExpanded;
 extern bool g_quoteOpen;

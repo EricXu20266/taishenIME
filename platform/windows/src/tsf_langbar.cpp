@@ -143,7 +143,7 @@ bool CTextService::IsAsciiMode() const
 
 bool CTextService::IsTraditionalMode() const
 {
-    return m_remoteState.traditional;
+    return m_editState.IsTraditional();
 }
 
 bool CTextService::IsShuangpinMode() const
@@ -153,7 +153,7 @@ bool CTextService::IsShuangpinMode() const
 
 bool CTextService::IsAsciiPunctMode() const
 {
-    return m_remoteState.asciiPunct;
+    return m_editState.IsAsciiPunct();
 }
 
 bool CTextService::IsToolbarEnabled() const
@@ -180,8 +180,8 @@ void CTextService::OnLangBarToggleShuangpin()
 
 void CTextService::OnLangBarToggleAsciiPunct()
 {
-    const bool next = !m_remoteState.asciiPunct;
-    m_remoteState.asciiPunct = next;
+    const bool next = !m_editState.IsAsciiPunct();
+    m_editState.SetAsciiPunct(next);
     m_appCfg.ascii_punct = next;
     SyncCompartmentsFromState("LangBarPunct");
     if (!taishen::IsAppContainerProcess()) {
@@ -190,7 +190,9 @@ void CTextService::OnLangBarToggleAsciiPunct()
             taishen::ImeConfig cfg = taishen::LoadConfig(dllDir);
             cfg.ascii_punct = next;
             taishen::SaveConfig(dllDir, cfg);
-            m_renderClient.SendReloadConfig();
+            if (m_renderClient.SendReloadConfig()) {
+                m_renderClient.RefreshClassifyGraph(50);
+            }
         }
     }
     taishen::DebugLog("LangBar: ascii_punct -> " + std::to_string(next ? 1 : 0));
@@ -321,6 +323,7 @@ void CTextService::OnServerHostCommand(uint32_t cmd)
                 const taishen::ImeConfig cfg = taishen::LoadConfig(dllDir);
                 ApplyConfig(cfg, dllDir);
                 StartConfigWatch();
+                m_renderClient.RefreshClassifyGraph(50);
             }
         } else {
             m_remoteTradOverride = false;
@@ -355,7 +358,7 @@ void CTextService::NotifyServerFocusState(bool active, bool focused, bool allowC
     msg.active = active;
     msg.focused = focused;
     msg.asciiMode = IsEffectiveAsciiMode();
-    msg.traditional = m_remoteState.traditional;
+    msg.traditional = m_editState.IsTraditional();
     msg.shuangpin = m_appCfg.shuangpin_mode;
     m_renderClient.SendFocusState(msg, allowConnect);
 }
@@ -375,9 +378,9 @@ bool CTextService::OnLangBarShowQuickMenu(POINT /*pt*/)
     req.notifyHwnd = NotifyHwndValue();
     req.hasAnchor = false;
     req.asciiMode = IsEffectiveAsciiMode();
-    req.traditional = m_remoteState.traditional;
+    req.traditional = m_editState.IsTraditional();
     req.shuangpin = m_appCfg.shuangpin_mode;
-    req.asciiPunct = m_remoteState.asciiPunct;
+    req.asciiPunct = m_editState.IsAsciiPunct();
     req.toolbarEnabled = m_appCfg.toolbar_enabled;
 
     if (m_renderClient.SendShowLangBarMenu(req, 250)) {
@@ -400,15 +403,15 @@ bool CTextService::OnLangBarShowQuickMenu(POINT /*pt*/)
 
 void CTextService::ToggleAsciiMode()
 {
-    const bool next = !m_remoteState.asciiMode;
-    if (!m_remoteState.rawPinyin.empty() || m_remoteState.inCompose) {
+    const bool next = !m_editState.IsAscii();
+    if (m_editState.HasBuffer() || m_editState.inCompose) {
         if (m_pFocusContext != nullptr && m_composition.IsActive()) {
             RunCompositionOp(m_pFocusContext, CEditSessionComposition::Op::Commit, "");
         }
         SendRemoteResetCommit();
         ClearRemoteState();
     }
-    m_remoteState.asciiMode = next;
+    m_editState.SetAscii(next);
     if (IsThreadHoldingFocus()) {
         taishen::AppStateSetAsciiRemote(next);
     }
@@ -421,8 +424,8 @@ void CTextService::ToggleTraditional()
 {
     const bool isContainer = taishen::IsAppContainerProcess();
     SyncRemoteModesFromPong();
-    const bool next = !m_remoteState.traditional;
-    m_remoteState.traditional = next;
+    const bool next = !m_editState.IsTraditional();
+    m_editState.SetTraditional(next);
     m_appCfg.traditional_enabled = next;
     m_remoteTradOverride = true;
     if (!isContainer) {
@@ -430,7 +433,9 @@ void CTextService::ToggleTraditional()
         taishen::ImeConfig cfg = taishen::LoadConfig(dllDir);
         cfg.traditional_enabled = next;
         taishen::SaveConfig(dllDir, cfg);
-        m_renderClient.SendReloadConfig();
+        if (m_renderClient.SendReloadConfig()) {
+            m_renderClient.RefreshClassifyGraph(50);
+        }
     }
     taishen::DebugLog("ToggleTraditional(remote) -> " + std::to_string(next ? 1 : 0));
 }
@@ -450,7 +455,9 @@ void CTextService::ToggleShuangpin()
         taishen::ImeConfig cfg = taishen::LoadConfig(dllDir);
         cfg.shuangpin_mode = next;
         taishen::SaveConfig(dllDir, cfg);
-        m_renderClient.SendReloadConfig();
+        if (m_renderClient.SendReloadConfig()) {
+            m_renderClient.RefreshClassifyGraph(50);
+        }
     }
     taishen::DebugLog("ToggleShuangpin(remote) -> " + std::to_string(next ? 1 : 0));
 }

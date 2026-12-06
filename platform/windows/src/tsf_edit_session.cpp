@@ -221,7 +221,7 @@ STDMETHODIMP CTextService::CEditSessionGetCaret::DoEditSession(TfEditCookie ec)
 
 std::string CTextService::BuildCompositionText(const std::string& pending) const
 {
-    return m_remoteState.inCompose ? (m_remoteState.composePrefix + pending) : pending;
+    return m_editState.inCompose ? (m_viewCache.composePrefix + pending) : pending;
 }
 
 void CTextService::SyncComposition(ITfContext* pic, const std::string& pending,
@@ -230,10 +230,10 @@ void CTextService::SyncComposition(ITfContext* pic, const std::string& pending,
     if (pic == nullptr) {
         return;
     }
-    const bool inCompose = m_remoteState.inCompose;
+    const bool inCompose = m_editState.inCompose;
     std::string tail = pending;
     if (tail.empty()) {
-        tail = m_remoteState.syllableDisplay;
+        tail = m_viewCache.syllableDisplay;
     }
     const std::string text = BuildCompositionText(tail);
     const CEditSessionComposition::Op op =
@@ -243,15 +243,15 @@ void CTextService::SyncComposition(ITfContext* pic, const std::string& pending,
     LONG convertedChars = 0;
     int cursorChars = -1;
     if (inCompose) {
-        const std::string& prefix = m_remoteState.composePrefix;
+        const std::string& prefix = m_viewCache.composePrefix;
         if (!prefix.empty()) {
             convertedChars = static_cast<LONG>(MultiByteToWideChar(
                 CP_UTF8, 0, prefix.c_str(), static_cast<int>(prefix.size()),
                 nullptr, 0));
         }
     } else {
-        const int rawCursor = m_remoteState.cursor;
-        const int rawLen = static_cast<int>(m_remoteState.rawPinyin.size());
+        const int rawCursor = m_viewCache.rawCursor;
+        const int rawLen = static_cast<int>(m_editState.bufferUtf8.size());
         if (rawCursor >= 0 && rawCursor < rawLen) {
             cursorChars = MapRawCursorToDisplayChars(text, rawCursor);
         }

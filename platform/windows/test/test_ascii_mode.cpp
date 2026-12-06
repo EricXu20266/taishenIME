@@ -13,6 +13,7 @@
 
 #include "tsf_keyevent.h"
 #include "engine_bridge.h"
+#include "interp_host.h"
 #include "config_reader.h"
 #include "app_state.h"
 
@@ -38,39 +39,137 @@ static void SetShiftState(bool down)
 
 static int TestRemoteKeyPolicy()
 {
-    // STEP13：协议不兼容（version_mismatch）时无条件透传，不吞键（即使镜像有残留拼音/组词态）
-    taishen::RemoteEngineMirror emptyMirror;
-    taishen::RemoteEngineMirror activeMirror;
-    activeMirror.asciiMode = false;
-    activeMirror.rawPinyin = "ni";
-    activeMirror.preedit = "ni";
-    activeMirror.syllableDisplay = "ni";
-    activeMirror.inCompose = true;
-    activeMirror.composePrefix = "你";
-    activeMirror.candidates.push_back({"你", 1, 0, 0, false});
+    // STEP13（S0.5-5）：校验 C++ EncodeEditStatePostcard 与 Rust taishen_server_encode_edit_state
+    // 逐字节等价，并校验 Rust classify_ref（taishen_server_classify_sync）的核心策略（N11/Vim/中英文）。
+    auto verifyPostcardParity = [](const taishen::EditStateCache& st, const char* label) -> bool {
+        uint8_t cppBuf[taishen::kEditStateMaxBytes] = {0};
+        const size_t cppLen = taishen::EncodeEditStatePostcard(st, cppBuf, sizeof(cppBuf));
+        if (cppLen == 0) {
+            printf("STEP13 FAIL(%s): EncodeEditStatePostcard returned 0\n", label);
+            return false;
+        }
+        ServerEditStateC cSt{};
+        cSt.buffer_utf8 = st.bufferUtf8.empty()
+                              ? nullptr
+                              : reinterpret_cast<const uint8_t*>(st.bufferUtf8.data());
+        cSt.buffer_utf8_len = st.bufferUtf8.size();
+        cSt.cursor = st.cursor;
+        cSt.mode_bits = st.modeBits;
+        cSt.special = st.special;
+        cSt.semicolon_active = st.semicolonActive ? 1u : 0u;
+        cSt.in_compose = st.inCompose ? 1u : 0u;
+        cSt.page_len = st.pageLen;
+        cSt.double_quote_open = st.doubleQuoteOpen ? 1u : 0u;
+        cSt.single_quote_open = st.singleQuoteOpen ? 1u : 0u;
+        cSt.after_digit = st.afterDigit ? 1u : 0u;
+        cSt.page_cursor = st.pageCursor;
+        cSt.memory_epoch = st.memoryEpoch;
+        cSt.view_rev = st.viewRev;
+        cSt.last_ts_ms = st.lastTsMs;
 
-    if (!taishen::ShouldEatKeyRemote('A', false, 'A', activeMirror, false, false)) {
-        printf("STEP13 FAIL: active remote mirror without mismatch should eat 'A'\n");
+        uint8_t* rustPtr = nullptr;
+        size_t rustLen = 0;
+        if (taishen_server_encode_edit_state(&cSt, &rustPtr, &rustLen) != 0 || rustPtr == nullptr) {
+            printf("STEP13 FAIL(%s): taishen_server_encode_edit_state failed\n", label);
+            return false;
+        }
+        const bool same = (cppLen == rustLen) && (memcmp(cppBuf, rustPtr, cppLen) == 0);
+        taishen_server_free_bytes(rustPtr, rustLen);
+        if (!same) {
+            printf("STEP13 FAIL(%s): postcard mismatch cppLen=%zu rustLen=%zu\n",
+                   label, cppLen, rustLen);
+            return false;
+        }
+        return true;
+    };
+
+    taishen::EditStateCache emptySt;
+    if (!verifyPostcardParity(emptySt, "empty")) {
         return 1;
     }
-    if (taishen::ShouldEatKeyRemote('A', false, 'A', emptyMirror, true, false)) {
-        printf("STEP13 FAIL: empty mirror during hard backoff should pass through\n");
+
+    taishen::EditStateCache richSt;
+    richSt.bufferUtf8 = "ni'hao";
+    richSt.cursor = 4;
+    richSt.SetAscii(false);
+    richSt.SetAsciiPunct(false);
+    richSt.SetFullWidth(true);
+    richSt.SetTraditional(true);
+    richSt.SetVimApp(true);
+    richSt.special = taishen::kSpecialModeCalculator;
+    richSt.semicolonActive = true;
+    richSt.inCompose = true;
+    richSt.pageLen = 7;
+    richSt.doubleQuoteOpen = true;
+    richSt.singleQuoteOpen = true;
+    richSt.afterDigit = true;
+    richSt.pageCursor = 300;
+    richSt.memoryEpoch = 123456789ULL;
+    richSt.viewRev = 9876543210ULL;
+    richSt.lastTsMs = 42424242ULL;
+    if (!verifyPostcardParity(richSt, "rich")) {
         return 1;
     }
-    if (!taishen::ShouldEatKeyRemote('A', false, 'A', activeMirror, true, false)) {
-        printf("STEP13 FAIL: active mirror during transient hard backoff should still eat 'A'\n");
+
+    ServerClassifyConfigC cfg{};
+    cfg.key_toggle_ascii_ctrl_space = 1;
+    cfg.key_toggle_ascii_shift = 1;
+    cfg.key_toggle_fullwidth = 1;
+    cfg.key_toggle_punct = 1;
+    cfg.key_toggle_traditional = 'F';
+    cfg.page_minus_equal = 1;
+    cfg.pair_punct = 1;
+
+    auto evalSync = [&](const taishen::EditStateCache& st, uint32_t code,
+                        uint32_t mods, uint32_t caps) -> uint8_t {
+        uint8_t buf[taishen::kEditStateMaxBytes] = {0};
+        const size_t n = taishen::EncodeEditStatePostcard(st, buf, sizeof(buf));
+        return taishen_server_classify_sync(&cfg, buf, n, code, mods, caps, nullptr, 0, nullptr);
+    };
+
+    // 1) 中文模式下字母 'A' 应 EatAndStep(2)，英文模式下 'A' 应 Pass(0)
+    taishen::EditStateCache cnSt;
+    if (evalSync(cnSt, 'A', 0, taishen::kInterpCapsLower) != taishen::kKeyVerdictEatAndStep) {
+        printf("STEP13 FAIL: CN mode 'A' expected EatAndStep(2)\n");
         return 1;
     }
-    const int probeVks[] = {
+    taishen::EditStateCache enSt;
+    enSt.SetAscii(true);
+    if (evalSync(enSt, 'A', 0, taishen::kInterpCapsLower) != taishen::kKeyVerdictPass) {
+        printf("STEP13 FAIL: ASCII mode 'A' expected Pass(0)\n");
+        return 1;
+    }
+
+    // 2) N11 安全/密码框：即便存在未完成拼音或按下 Ctrl+Space 也绝不吞键
+    taishen::EditStateCache secSt;
+    secSt.bufferUtf8 = "ni";
+    secSt.cursor = 2;
+    secSt.inCompose = true;
+    secSt.pageLen = 5;
+    secSt.SetSecure(true);
+    const uint32_t probeVks[] = {
         'A', VK_SPACE, VK_RETURN, VK_BACK, '1', VK_OEM_COMMA, VK_SHIFT
     };
-    for (const int vk : probeVks) {
-        if (taishen::ShouldEatKeyRemote(vk, false, vk, activeMirror, true, true)) {
-            printf("STEP13 FAIL: protocolIncompatible must never eat vk=%d\n", vk);
+    for (const uint32_t vk : probeVks) {
+        if (evalSync(secSt, vk, 0, taishen::kInterpCapsLower) != taishen::kKeyVerdictPass ||
+            evalSync(secSt, vk, taishen::kInterpModCtrl, taishen::kInterpCapsLower) !=
+                taishen::kKeyVerdictPass) {
+            printf("STEP13 FAIL: N11 SECURE must never eat vk=%u\n", vk);
             return 1;
         }
     }
-    printf("STEP13 OK protocolIncompatible passes all keys even with residual compose/pinyin\n");
+
+    // 3) Vim 透传：Esc / Ctrl+C / Ctrl+[ 一律 Pass(0)
+    taishen::EditStateCache vimSt;
+    vimSt.SetVimApp(true);
+    if (evalSync(vimSt, VK_ESCAPE, 0, 0) != taishen::kKeyVerdictPass ||
+        evalSync(vimSt, 'C', taishen::kInterpModCtrl, 0) != taishen::kKeyVerdictPass ||
+        evalSync(vimSt, VK_OEM_4, taishen::kInterpModCtrl, 0) != taishen::kKeyVerdictPass) {
+        printf("STEP13 FAIL: Vim passthrough keys must return Pass(0)\n");
+        return 1;
+    }
+
+    printf("STEP13 OK EditState postcard byte-parity & Rust classify_ref policy (CN/EN/N11/Vim)\n");
     return 0;
 }
 

@@ -40,14 +40,18 @@ static constexpr const wchar_t* kImm32DllNameW = L"taishen_ime_imm32_x86.ime";
 static constexpr const char* kImm32LoadLabel = "LoadLibrary taishen_ime_imm32_x86.ime";
 #endif
 
-static HMODULE LoadIme()
+static std::wstring GetExeDir()
 {
     wchar_t dllPath[MAX_PATH] = {0};
     GetModuleFileNameW(nullptr, dllPath, MAX_PATH);
     std::wstring dir(dllPath);
     const size_t slash = dir.find_last_of(L"\\/");
-    dir = dir.substr(0, slash + 1);
-    const std::wstring full = dir + kImm32DllNameW;
+    return (slash != std::wstring::npos) ? dir.substr(0, slash + 1) : L"";
+}
+
+static HMODULE LoadIme()
+{
+    const std::wstring full = GetExeDir() + kImm32DllNameW;
     return LoadLibraryW(full.c_str());
 }
 
@@ -57,10 +61,38 @@ int main()
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
 
+    // 启动隔离管道上的临时 taishen_server.exe，避免干扰用户桌面常驻服务端
+    const std::wstring dir = GetExeDir();
+    const std::wstring serverExe = dir + L"taishen_server.exe";
+    const std::wstring testPipe =
+        L"\\\\.\\pipe\\taishen-ime-test-imm32-" + std::to_wstring(GetCurrentProcessId());
+    SetEnvironmentVariableW(L"TAISHEN_TEST_PIPE_NAME", testPipe.c_str());
+
+    HANDLE spawnedServer = nullptr;
+    if (GetFileAttributesW(serverExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        std::wstring cmd = L"\"" + serverExe + L"\" --test-pipe \"" + testPipe + L"\"";
+        if (CreateProcessW(serverExe.c_str(), &cmd[0], nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            spawnedServer = pi.hProcess;
+            Sleep(150);
+        }
+    }
+
     const HMODULE h = LoadIme();
     Check(h != nullptr, kImm32LoadLabel);
     if (h == nullptr) {
         printf("GetLastError=%lu\n", GetLastError());
+        if (spawnedServer != nullptr) {
+            TerminateProcess(spawnedServer, 0);
+            WaitForSingleObject(spawnedServer, 2000);
+            CloseHandle(spawnedServer);
+        }
         return 1;
     }
 
@@ -256,6 +288,12 @@ int main()
     pImeSetActiveContext(himc, FALSE);
     pImeSelect(himc, FALSE);
     ImmDestroyContext(himc);
+
+    if (spawnedServer != nullptr) {
+        TerminateProcess(spawnedServer, 0);
+        WaitForSingleObject(spawnedServer, 2000);
+        CloseHandle(spawnedServer);
+    }
 
     printf("\n%s\n", g_fail == 0 ? "全部通过" : "存在失败项");
     return g_fail == 0 ? 0 : 1;

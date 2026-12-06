@@ -132,6 +132,40 @@ if (-not $SkipBuild) {
     Write-Host "[SKIP] -SkipBuild (32 位引擎)"
 }
 
+# ---- 2c. 冻结解释器 standalone no_std 静态库（64 + 32 位，S0.5-5）----
+# 宿主 DLL（taishen_ime.dll / taishen_ime_imm32.ime 及 _x86 版）只链接纯 no_std interp.lib，
+# 严禁带入 Rust std 符号（零依赖门控）。
+if (-not $SkipBuild) {
+    $prevRustFlags = $env:RUSTFLAGS
+    $hadRustFlags = Test-Path Env:RUSTFLAGS
+    Push-Location $repoRoot
+    try {
+        $env:RUSTFLAGS = '-C panic=abort -C target-feature=+crt-static'
+        foreach ($triple in @('x86_64-pc-windows-msvc', 'i686-pc-windows-msvc')) {
+            & cargo build -p interp --release --features standalone-nostd --target $triple 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "cargo build -p interp ($triple) failed" }
+            $interpLib = Join-Path $repoRoot "target\$triple\release\interp.lib"
+            if (-not (Test-Path $interpLib)) {
+                throw "interp standalone 静态库缺失: $interpLib"
+            }
+            $rawText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($interpLib))
+            if ($rawText.Contains('3std')) {
+                throw "interp standalone 静态库不纯（含 std 符号）: $interpLib"
+            }
+            Write-Host "[OK] 冻结解释器静态库就绪且零 std: $triple" -ForegroundColor Green
+        }
+    } finally {
+        if ($hadRustFlags) {
+            $env:RUSTFLAGS = $prevRustFlags
+        } else {
+            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+        }
+        Pop-Location
+    }
+} else {
+    Write-Host "[SKIP] -SkipBuild (interp standalone)"
+}
+
 # ---- 3. CMake Release 编译 DLL ----
 Write-Host ""
 Write-Host "── 3/5 CMake Release 编译 ──" -ForegroundColor Yellow
