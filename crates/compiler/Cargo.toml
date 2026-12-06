@@ -2,9 +2,11 @@
 name = "compiler"
 version = "0.1.0"
 edition = "2024"
-description = "离线图编译器（schema + config -> classify.bin，含翻译验证器）"
+description = "离线图编译器（schema + config -> classify.bin，含 α 空间穷举翻译验证器）"
 
 [dependencies]
 protocol = { path = "../protocol" }
 core_engine = { path = "../core" }
 interp = { path = "../interp" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
