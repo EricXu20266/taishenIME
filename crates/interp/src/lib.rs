@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+mod eval;
 mod format;
 mod sha256;
 
@@ -16,16 +17,15 @@ pub fn load(bytes: &[u8]) -> Option<ClassifyGraph> {
     format::parse_and_validate(bytes)
 }
 
-/// [UNIMPLEMENTED: S0.5-2] 吞键判定 + 意图翻译（key 路径零分配）。
+/// 吞键判定 + 意图翻译（按无回跳 DAG 求值并按需查 Mealy 标点表，`key` 路径严格零堆分配）。
 pub fn key(
-    _graph: &ClassifyGraph,
-    _state: &EditState,
-    _code: u32,
-    _mods: Mods,
-    _caps: CapsMode,
+    graph: &ClassifyGraph,
+    state: &EditState,
+    code: u32,
+    mods: Mods,
+    caps: CapsMode,
 ) -> (KeyVerdict, Option<KeyIntent>) {
-    // UNIMPLEMENTED: S0.5-2
-    unimplemented!("S0.5-2: interp::key DAG 求值与 Mealy 标点转移尚未实现")
+    eval::eval_key(graph, state, code, mods, caps)
 }
 
 /// 投机帧匹配入口（S4-2 落地；当前阶段未启用投机执行，固定返回 `-1` 表示未命中）。
@@ -408,6 +408,505 @@ mod tests {
         assert_eq!(
             spec_match(b"arbitrary", 0x1234, 7, &KeyIntent::Char('a')),
             -1
+        );
+    }
+
+    #[test]
+    fn eval_minimal_graph_and_terminal_intents() {
+        let g_pass = load(&minimal_valid_bytes()).unwrap();
+        assert_eq!(
+            key(
+                &g_pass,
+                &EditState::default(),
+                0x41,
+                Mods::NONE,
+                CapsMode::Lower
+            ),
+            (KeyVerdict::Pass, None)
+        );
+
+        let mut b_eat = RawGraphBuilder::new();
+        b_eat.dag.push(ret_eat(encode_intent(KeyIntent::VimEscape)));
+        let g_eat = load(&b_eat.build()).unwrap();
+        assert_eq!(
+            key(
+                &g_eat,
+                &EditState::default(),
+                0x1B,
+                Mods::NONE,
+                CapsMode::Lower
+            ),
+            (KeyVerdict::Eat, Some(KeyIntent::VimEscape))
+        );
+
+        let mut b_step = RawGraphBuilder::new();
+        b_step
+            .dag
+            .push(ret_eat_step(encode_intent(KeyIntent::SelectDigit(3))));
+        let g_step = load(&b_step.build()).unwrap();
+        assert_eq!(
+            key(
+                &g_step,
+                &EditState::default(),
+                b'3' as u32,
+                Mods::NONE,
+                CapsMode::Lower
+            ),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(3)))
+        );
+    }
+
+    #[test]
+    fn eval_all_opcodes_and_state_vars() {
+        use crate::format::{
+            OP_BIT_ALL, OP_BIT_NONE, OP_GT, OP_IN_RANGE, OP_NE, VAR_BUFFER_EMPTY, VAR_CAPS,
+            VAR_CURSOR_AT_END, VAR_IN_COMPOSE, VAR_KEYPAD, VAR_MAPPED_INTENT, VAR_MODE_ASCII_PUNCT,
+            VAR_MODE_FULL_WIDTH, VAR_MODE_SECURE, VAR_MODE_TRADITIONAL, VAR_MODE_VIM_APP, VAR_MODS,
+            VAR_PAGE_LEN, VAR_PUNCT_AFTER_DIGIT, VAR_PUNCT_DOUBLE_QUOTE_OPEN,
+            VAR_PUNCT_SINGLE_QUOTE_OPEN, VAR_SEMICOLON_ACTIVE, VAR_SPECIAL,
+        };
+        use protocol::{ModeBits, PunctState, SpecialMode};
+
+        // 逐个验证 20 个状态变量 + 全部 6 个分支指令（EQ / NE / GT / BIT_ALL / BIT_NONE / IN_RANGE）
+        let mut st = EditState {
+            cursor: 2,
+            mode: ModeBits(
+                ModeBits::ASCII
+                    | ModeBits::ASCII_PUNCT
+                    | ModeBits::FULL_WIDTH
+                    | ModeBits::TRADITIONAL
+                    | ModeBits::VIM_APP
+                    | ModeBits::SECURE,
+            ),
+            special: SpecialMode::Unicode,
+            semicolon_active: true,
+            in_compose: true,
+            page_len: 5,
+            punct: PunctState {
+                double_quote_open: true,
+                single_quote_open: true,
+                after_digit: true,
+            },
+            ..EditState::default()
+        };
+        st.buffer.push('n').unwrap();
+        st.buffer.push('i').unwrap();
+
+        let checks: &[(u8, u8, u32)] = &[
+            (OP_EQ, VAR_MODE_ASCII, 1),
+            (OP_EQ, VAR_MODE_ASCII_PUNCT, 1),
+            (OP_EQ, VAR_MODE_FULL_WIDTH, 1),
+            (OP_EQ, VAR_MODE_TRADITIONAL, 1),
+            (OP_EQ, VAR_MODE_VIM_APP, 1),
+            (OP_EQ, VAR_MODE_SECURE, 1),
+            (OP_EQ, VAR_SPECIAL, 3), // Unicode == 3
+            (OP_EQ, VAR_SEMICOLON_ACTIVE, 1),
+            (OP_EQ, VAR_IN_COMPOSE, 1),
+            (OP_EQ, VAR_BUFFER_EMPTY, 0),
+            (OP_EQ, VAR_CURSOR_AT_END, 1), // cursor(2) == buffer.len()(2)
+            (OP_GT, VAR_PAGE_LEN, 4),      // 5 > 4
+            (OP_NE, VAR_PAGE_LEN, 0),      // 5 != 0
+            (OP_EQ, VAR_PUNCT_DOUBLE_QUOTE_OPEN, 1),
+            (OP_EQ, VAR_PUNCT_SINGLE_QUOTE_OPEN, 1),
+            (OP_EQ, VAR_PUNCT_AFTER_DIGIT, 1),
+            (OP_IN_RANGE, VAR_CODE, (0x5A << 16) | 0x41), // 'A'..='Z'
+            (OP_BIT_ALL, VAR_MODS, u32::from(Mods::CTRL | Mods::SHIFT)),
+            (OP_BIT_NONE, VAR_MODS, u32::from(Mods::ALT | Mods::SUPER)),
+            (OP_EQ, VAR_KEYPAD, 1),
+            (OP_EQ, VAR_CAPS, 2), // CapsLock == 2
+            (
+                OP_EQ,
+                VAR_MAPPED_INTENT,
+                encode_intent(KeyIntent::ToggleTraditional),
+            ),
+        ];
+
+        let mut b = RawGraphBuilder::new();
+        b.feature_bits = FEATURE_KEYMAP | FEATURE_MODE_DAG;
+        b.keymap.push(KeymapEntry {
+            code: 0x46, // 'F'
+            mods: Mods::CTRL | Mods::SHIFT,
+            keypad: 1,
+            intent: encode_intent(KeyIntent::ToggleTraditional),
+        });
+        let n = checks.len();
+        let pass_idx = n as u16;
+        let ok_idx = (n + 1) as u16;
+        for (i, &(op, var_id, imm)) in checks.iter().enumerate() {
+            let true_next = if i + 1 < n { (i + 1) as u16 } else { ok_idx };
+            b.dag.push(branch(op, var_id, imm, true_next, pass_idx));
+        }
+        b.dag.push(ret_pass());
+        b.dag.push(ret_eat_step(0)); // imm=0 => 沿用 keymap 映射意图
+
+        let g = load(&b.build()).unwrap();
+        let mods = Mods(Mods::CTRL | Mods::SHIFT | Mods::KEYPAD);
+        assert_eq!(
+            key(&g, &st, 0x46, mods, CapsMode::CapsLock),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::ToggleTraditional))
+        );
+
+        // 任一条件不满足（如 CapsMode 改为 Lower）则落入 Pass
+        assert_eq!(
+            key(&g, &st, 0x46, mods, CapsMode::Lower),
+            (KeyVerdict::Pass, None)
+        );
+        // cursor 不在末尾则落入 Pass
+        st.cursor = 1;
+        assert_eq!(
+            key(&g, &st, 0x46, mods, CapsMode::CapsLock),
+            (KeyVerdict::Pass, None)
+        );
+    }
+
+    #[test]
+    fn eval_keymap_keypad_triple_and_classify_rules() {
+        use crate::format::{
+            OP_BIT_NONE, OP_GT, OP_IN_RANGE, VAR_KEYPAD, VAR_MAPPED_INTENT, VAR_MODE_SECURE,
+            VAR_MODS, VAR_PAGE_LEN,
+        };
+        use protocol::ModeBits;
+
+        // 模拟 classify.toml + keymaps/win.toml 核心规则链：
+        // 0: mode.secure == 1 ? -> Pass(8) : 1
+        // 1: mapped_intent == ToggleAscii ? -> EatAndStep(0)(9) : 2
+        // 2: mapped_intent == Confirm ? -> (3: page_len > 0 ? EatAndStep(0)(9) : Pass(8)) : 4
+        // 4: mapped_intent == PageNext ? -> (5: page_len > 0 ? EatAndStep(0)(9) : Pass(8)) : 6
+        // 6: code in 'A'..='Z' ? -> (7: !mode.ascii && !(ctrl|alt) ... 简化测 !ctrl&!alt) : Pass(8)
+        let mut b = RawGraphBuilder::new();
+        b.feature_bits = FEATURE_KEYMAP | FEATURE_MODE_DAG;
+        // 严格按 (code, keypad, mods) 升序排列
+        b.keymap.push(KeymapEntry {
+            code: 0x20, // VK_SPACE
+            mods: 0,
+            keypad: 0,
+            intent: encode_intent(KeyIntent::Confirm),
+        });
+        b.keymap.push(KeymapEntry {
+            code: 0x20, // VK_SPACE + Ctrl
+            mods: Mods::CTRL,
+            keypad: 0,
+            intent: encode_intent(KeyIntent::ToggleAscii),
+        });
+        b.keymap.push(KeymapEntry {
+            code: 0x6B, // VK_ADD (keypad=1) -> PageNext（小键盘独立三元组）
+            mods: 0,
+            keypad: 1,
+            intent: encode_intent(KeyIntent::PageNext),
+        });
+        b.keymap.push(KeymapEntry {
+            code: 0xBB, // VK_OEM_PLUS (keypad=0) -> PageNext
+            mods: 0,
+            keypad: 0,
+            intent: encode_intent(KeyIntent::PageNext),
+        });
+
+        b.dag.push(branch(OP_EQ, VAR_MODE_SECURE, 1, 9, 1)); // 0
+        b.dag.push(branch(
+            OP_EQ,
+            VAR_MAPPED_INTENT,
+            encode_intent(KeyIntent::ToggleAscii),
+            10,
+            2,
+        )); // 1
+        b.dag.push(branch(
+            OP_EQ,
+            VAR_MAPPED_INTENT,
+            encode_intent(KeyIntent::Confirm),
+            3,
+            4,
+        )); // 2
+        b.dag.push(branch(OP_GT, VAR_PAGE_LEN, 0, 10, 9)); // 3
+        b.dag.push(branch(
+            OP_EQ,
+            VAR_MAPPED_INTENT,
+            encode_intent(KeyIntent::PageNext),
+            5,
+            6,
+        )); // 4
+        b.dag.push(branch(OP_GT, VAR_PAGE_LEN, 0, 10, 9)); // 5
+        b.dag
+            .push(branch(OP_IN_RANGE, VAR_CODE, (0x5A << 16) | 0x41, 7, 9)); // 6
+        b.dag.push(branch(OP_EQ, VAR_MODE_ASCII, 1, 9, 8)); // 7
+        b.dag.push(branch(
+            OP_BIT_NONE,
+            VAR_MODS,
+            u32::from(Mods::CTRL | Mods::ALT),
+            11,
+            9,
+        )); // 8
+        b.dag.push(ret_pass()); // 9
+        b.dag.push(ret_eat_step(0)); // 10: 继承 mapped_intent
+        b.dag
+            .push(ret_eat_step(encode_intent(KeyIntent::Char('a')))); // 11: 显式覆盖 intent
+
+        let g = load(&b.build()).unwrap();
+        let mut st = EditState::default();
+
+        // N11 安全密码框：任何键直通
+        st.mode.set(ModeBits::SECURE, true);
+        assert_eq!(
+            key(&g, &st, 0x20, Mods(Mods::CTRL), CapsMode::Lower),
+            (KeyVerdict::Pass, None)
+        );
+        st.mode.set(ModeBits::SECURE, false);
+
+        // Ctrl+Space 始终触发 ToggleAscii
+        assert_eq!(
+            key(&g, &st, 0x20, Mods(Mods::CTRL), CapsMode::Lower),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::ToggleAscii))
+        );
+
+        // 无候选时 Space 放行；有候选（page_len=3）时 Space 吞键确认
+        assert_eq!(
+            key(&g, &st, 0x20, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::Pass, None)
+        );
+        st.page_len = 3;
+        assert_eq!(
+            key(&g, &st, 0x20, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Confirm))
+        );
+
+        // 小键盘 VK_ADD 必须带 Mods::KEYPAD 才能命中 PageNext，不带则未映射放行
+        assert_eq!(
+            key(&g, &st, 0x6B, Mods(Mods::KEYPAD), CapsMode::Lower),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::PageNext))
+        );
+        assert_eq!(
+            key(&g, &st, 0x6B, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::Pass, None)
+        );
+
+        // 中文模式字母吞键；带 Ctrl 放行；英文模式字母放行
+        assert_eq!(
+            key(&g, &st, b'A' as u32, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('a')))
+        );
+        assert_eq!(
+            key(&g, &st, b'A' as u32, Mods(Mods::CTRL), CapsMode::Lower),
+            (KeyVerdict::Pass, None)
+        );
+        st.mode.set(ModeBits::ASCII, true);
+        assert_eq!(
+            key(&g, &st, b'A' as u32, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::Pass, None)
+        );
+
+        // 确认 VAR_KEYPAD 单独判定也能工作
+        let mut b_kp = RawGraphBuilder::new();
+        b_kp.dag.push(branch(OP_EQ, VAR_KEYPAD, 1, 1, 2));
+        b_kp.dag
+            .push(ret_eat_step(encode_intent(KeyIntent::PageNext)));
+        b_kp.dag.push(ret_pass());
+        let g_kp = load(&b_kp.build()).unwrap();
+        assert_eq!(
+            key(
+                &g_kp,
+                &EditState::default(),
+                0x6B,
+                Mods(Mods::KEYPAD),
+                CapsMode::Lower
+            ),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::PageNext))
+        );
+        assert_eq!(
+            key(
+                &g_kp,
+                &EditState::default(),
+                0x6B,
+                Mods::NONE,
+                CapsMode::Lower
+            ),
+            (KeyVerdict::Pass, None)
+        );
+    }
+
+    #[test]
+    fn eval_mealy_punctuation_fsm_rules() {
+        use crate::eval::lookup_mealy;
+        use crate::format::{MEALY_GUARD_DOUBLE_QUOTE_OPEN, VAR_MODE_ASCII_PUNCT};
+        use protocol::ModeBits;
+
+        const KEY_PERIOD: u16 = 1;
+        const KEY_QUOTE: u16 = 2;
+        const KEY_DIGIT9: u16 = 3;
+        const KEY_MINUS: u16 = 4;
+
+        let mut b = RawGraphBuilder::new();
+        b.feature_bits = FEATURE_MODE_DAG | FEATURE_PUNCT_MEALY;
+
+        let (off_dot, len_dot) = b.push_str(".");
+        let (off_cn_dot, len_cn_dot) = b.push_str("。");
+        let (off_dq_open, len_dq_open) = b.push_str("“");
+        let (off_dq_close, len_dq_close) = b.push_str("”");
+        let (off_paren_pair, len_paren_pair) = b.push_str("（）");
+        let (off_dash, len_dash) = b.push_str("——");
+
+        // Period 无 Shift：after_digit=1 -> '.'，after_digit=0 -> '。'
+        b.mealy.push(MealyEntry {
+            key_code: KEY_PERIOD,
+            guard_mask: MEALY_GUARD_SHIFT | MEALY_GUARD_AFTER_DIGIT,
+            guard_val: MEALY_GUARD_AFTER_DIGIT,
+            str_off: off_dot,
+            str_len: len_dot,
+            caret_delta: 0,
+            state_xor: 0,
+            state_clear: MEALY_GUARD_AFTER_DIGIT,
+        });
+        b.mealy.push(MealyEntry {
+            key_code: KEY_PERIOD,
+            guard_mask: MEALY_GUARD_SHIFT | MEALY_GUARD_AFTER_DIGIT,
+            guard_val: 0,
+            str_off: off_cn_dot,
+            str_len: len_cn_dot,
+            caret_delta: 0,
+            state_xor: 0,
+            state_clear: MEALY_GUARD_AFTER_DIGIT,
+        });
+
+        // Quote + Shift（pair_punct=false）：双引号开闭奇偶翻转
+        b.mealy.push(MealyEntry {
+            key_code: KEY_QUOTE,
+            guard_mask: MEALY_GUARD_SHIFT | MEALY_GUARD_DOUBLE_QUOTE_OPEN,
+            guard_val: MEALY_GUARD_SHIFT,
+            str_off: off_dq_open,
+            str_len: len_dq_open,
+            caret_delta: 0,
+            state_xor: MEALY_GUARD_DOUBLE_QUOTE_OPEN,
+            state_clear: MEALY_GUARD_AFTER_DIGIT,
+        });
+        b.mealy.push(MealyEntry {
+            key_code: KEY_QUOTE,
+            guard_mask: MEALY_GUARD_SHIFT | MEALY_GUARD_DOUBLE_QUOTE_OPEN,
+            guard_val: MEALY_GUARD_SHIFT | MEALY_GUARD_DOUBLE_QUOTE_OPEN,
+            str_off: off_dq_close,
+            str_len: len_dq_close,
+            caret_delta: 0,
+            state_xor: MEALY_GUARD_DOUBLE_QUOTE_OPEN,
+            state_clear: MEALY_GUARD_AFTER_DIGIT,
+        });
+
+        // Digit9 + Shift（pair_punct=true）：全角配对括号 "（）"，caret_delta = -1
+        b.mealy.push(MealyEntry {
+            key_code: KEY_DIGIT9,
+            guard_mask: MEALY_GUARD_SHIFT,
+            guard_val: MEALY_GUARD_SHIFT,
+            str_off: off_paren_pair,
+            str_len: len_paren_pair,
+            caret_delta: -1,
+            state_xor: 0,
+            state_clear: MEALY_GUARD_AFTER_DIGIT,
+        });
+
+        // Minus + Shift：双字符全角破折号 "——"，caret_delta = 0
+        b.mealy.push(MealyEntry {
+            key_code: KEY_MINUS,
+            guard_mask: MEALY_GUARD_SHIFT,
+            guard_val: MEALY_GUARD_SHIFT,
+            str_off: off_dash,
+            str_len: len_dash,
+            caret_delta: 0,
+            state_xor: 0,
+            state_clear: MEALY_GUARD_AFTER_DIGIT,
+        });
+
+        // DAG:
+        // 0: mode.ascii == 1 ? Pass(6) : 1
+        // 1: mode.ascii_punct == 1 ? Pass(6) : 2
+        // 2: code == 0xBE (Period) ? EXEC_MEALY(1)(7) : 3
+        // 3: code == 0xDE (Quote)  ? EXEC_MEALY(2)(8) : 4
+        // 4: code == '9'           ? EXEC_MEALY(3)(9) : 5
+        // 5: code == 0xBD (Minus)  ? EXEC_MEALY(4)(10) : Pass(6)
+        b.dag.push(branch(OP_EQ, VAR_MODE_ASCII, 1, 6, 1)); // 0
+        b.dag.push(branch(OP_EQ, VAR_MODE_ASCII_PUNCT, 1, 6, 2)); // 1
+        b.dag.push(branch(OP_EQ, VAR_CODE, 0xBE, 7, 3)); // 2
+        b.dag.push(branch(OP_EQ, VAR_CODE, 0xDE, 8, 4)); // 3
+        b.dag.push(branch(OP_EQ, VAR_CODE, b'9' as u32, 9, 5)); // 4
+        b.dag.push(branch(OP_EQ, VAR_CODE, 0xBD, 10, 6)); // 5
+        b.dag.push(ret_pass()); // 6
+        b.dag.push(exec_mealy(KEY_PERIOD)); // 7
+        b.dag.push(exec_mealy(KEY_QUOTE)); // 8
+        b.dag.push(exec_mealy(KEY_DIGIT9)); // 9
+        b.dag.push(exec_mealy(KEY_MINUS)); // 10
+
+        let g = load(&b.build()).unwrap();
+        let mut st = EditState::default();
+
+        // 1. 数字后小数点保半角 vs 常规句号
+        st.punct.after_digit = true;
+        assert_eq!(
+            key(&g, &st, 0xBE, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('.')))
+        );
+        st.punct.after_digit = false;
+        assert_eq!(
+            key(&g, &st, 0xBE, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。')))
+        );
+
+        // 2. 引号奇偶翻转
+        st.punct.double_quote_open = false;
+        assert_eq!(
+            key(&g, &st, 0xDE, Mods(Mods::SHIFT), CapsMode::Lower),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('“')))
+        );
+        let m_open = lookup_mealy(&g, &st, Mods(Mods::SHIFT), KEY_QUOTE).unwrap();
+        assert_eq!(m_open.text, "“");
+        assert_eq!(m_open.state_xor, MEALY_GUARD_DOUBLE_QUOTE_OPEN);
+
+        st.punct.double_quote_open = true;
+        assert_eq!(
+            key(&g, &st, 0xDE, Mods(Mods::SHIFT), CapsMode::Lower),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('”')))
+        );
+
+        // 3. 配对括号 "（）"（caret_delta=-1）与多字符 "——"：
+        // lookup_mealy 零拷贝返回完整切片与 caret_delta；
+        // key() 返回 EatAndStep 且 intent=None（不静默截断为单字符）。
+        let m_pair = lookup_mealy(&g, &st, Mods(Mods::SHIFT), KEY_DIGIT9).unwrap();
+        assert_eq!(m_pair.text, "（）");
+        assert_eq!(m_pair.caret_delta, -1);
+        assert_eq!(
+            key(&g, &st, b'9' as u32, Mods(Mods::SHIFT), CapsMode::Lower),
+            (KeyVerdict::EatAndStep, None)
+        );
+        // 无 Shift 按 '9' 不命中 Mealy 守卫，安全降级为 Pass
+        assert_eq!(
+            key(&g, &st, b'9' as u32, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::Pass, None)
+        );
+
+        let m_dash = lookup_mealy(&g, &st, Mods(Mods::SHIFT), KEY_MINUS).unwrap();
+        assert_eq!(m_dash.text, "——");
+        assert_eq!(m_dash.caret_delta, 0);
+        assert_eq!(
+            key(&g, &st, 0xBD, Mods(Mods::SHIFT), CapsMode::Lower),
+            (KeyVerdict::EatAndStep, None)
+        );
+
+        // 4. 英文标点态直接 Pass
+        st.mode.set(ModeBits::ASCII_PUNCT, true);
+        assert_eq!(
+            key(&g, &st, 0xBE, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::Pass, None)
+        );
+    }
+
+    #[test]
+    fn eval_max_4096_node_dag_chain_without_oob() {
+        let mut b = RawGraphBuilder::new();
+        for i in 0..(MAX_DAG_NODES - 1) {
+            let next = (i + 1) as u16;
+            b.dag.push(branch(OP_EQ, VAR_CODE, i as u32, next, next));
+        }
+        b.dag.push(ret_eat_step(encode_intent(KeyIntent::Confirm)));
+        assert_eq!(b.dag.len(), MAX_DAG_NODES);
+
+        let g = load(&b.build()).expect("4096-node DAG must load");
+        assert_eq!(
+            key(&g, &EditState::default(), 0x20, Mods::NONE, CapsMode::Lower),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Confirm))
         );
     }
 }
