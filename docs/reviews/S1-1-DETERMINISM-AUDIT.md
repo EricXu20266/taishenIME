@@ -143,6 +143,15 @@
 
 ---
 
-## 六、阶段 2 · 加固判据基线实测（待阶段 2 补填）
+## 六、阶段 2 · 加固判据基线实测（修改 `engine/src` 前）
 
-> 将在阶段 2 完成 `tools/baseline/collect_baseline.py` 扩展（覆盖全部 307 条 exam 用例的完整前 N 候选列表 + `--determinism-runs 20`）并在修改 `engine/` 代码前实跑一次 20 进程比对后，把原始实测结果如实补记于此。
+裁判加固：`engine/examples/exam.rs` 新增 `--dump-cases` 输出全部 307 条考题用例（296 条计分 + 11 条已知缺陷）的前 N 完整候选列表与候选总数；`tools/baseline/collect_baseline.py` 的 `run_determinism()` 改为启动 `--determinism-runs N` 个独立进程比对完整输出 SHA-256。
+
+在**未修改任何 `engine/src/**` 代码**的基线状态（HEAD `51ab32d`）下实跑 20 进程比对：
+
+1. **原始输出（未归一化墙钟前）**：20 进程产出 20 个不同哈希，**全部 3 处差异均集中在第 156–158 条 `sj` 用例的 `Source::Datetime` 墙钟秒数**（如 `21:15:36(Datetime)` vs `21:15:41(Datetime)`，来自 `engine/src/datetime.rs:12` `SystemTime::now()`）。旧裁判因 `sj` 用例断言通过而不打印 `实际:` 行，从未暴露此 N9 墙钟依赖。
+2. **仅归一化 6 个 `Source::Datetime` 槽位文本后**（保留槽位顺序、数量、`Datetime` 来源标签及同行其余全部候选）：
+   - 命令：`python tools/baseline/collect_baseline.py --determinism-only --determinism-runs 20`
+   - 覆盖：`307` 条用例 × 前 `9` 个候选（归一化 `6` 个 `Datetime` 槽位）
+   - 结果：**20/20 次独立进程全一致**，`unique_hashes = 1`（`35bb37cc83e2c1da`），`identical = true`，`first_diff = null`。
+3. **结论**：该实测结果与阶段 1 源码审计完全吻合——**当前无用户词库的默认 `exam` 代码路径尚未暴露 `HashMap` 随机种子非确定性**（288 行 B/C 类确实不泄漏迭代序）；3 处 A 类 `HashMap` 位于用户词库自愈/写回及 LM 词表构建路径，10 处 A 类 `partial_cmp` 为浮点偏序与 N5 规范违例隐患。阶段 3 将定向修复这 3 + 10 处 A 类问题，绝不误伤 B/C 类。

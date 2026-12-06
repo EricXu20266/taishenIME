@@ -276,13 +276,99 @@ def run_lat_and_mem():
     }
 
 
-def run_determinism():
-    e1 = run_exam("r1")
-    e2 = run_exam("r2")
-    if "error" in e1 or "error" in e2:
-        return {"error": "exam 不可用"}
-    return {"run1": e1["candidate_lines_sha"], "run2": e2["candidate_lines_sha"],
-            "identical": e1["candidate_lines_sha"] == e2["candidate_lines_sha"]}
+def _normalize_case_line_for_determinism(line):
+    """对单条 `CASE\\t...` 行做最小必要归一化：
+    仅把 `Source::Datetime` 候选的墙钟文本（如 `21:15:36(Datetime)`）归一为 `<DATETIME>(Datetime)`，
+    保留其槽位顺序、数量与来源标签，以及同行的全部非 Datetime 候选。
+    （墙钟输入将在 S1-5 改为 `InputEvent::Tick` 注入，此处避免秒级跳变掩盖真正的非确定性。）
+    """
+    parts = line.split("\t")
+    if len(parts) < 6 or not parts[5]:
+        return line, 0
+    cands = parts[5].split(" | ")
+    norm_count = 0
+    out_cands = []
+    for c in cands:
+        if c.endswith("(Datetime)"):
+            out_cands.append("<DATETIME>(Datetime)")
+            norm_count += 1
+        else:
+            out_cands.append(c)
+    parts[5] = " | ".join(out_cands)
+    return "\t".join(parts), norm_count
+
+
+def run_determinism(runs=2, top_n=9):
+    """跨进程确定性裁判：启动 `runs` 个独立 `exam.exe --dump-cases` 进程，
+    覆盖全部考题用例的前 `top_n` 个完整候选列表，逐进程比对完整输出哈希。
+    """
+    if runs < 2:
+        return {"error": f"determinism_runs 必须 >= 2（实得 {runs}）"}
+    exe = os.path.join(ROOT, "target/release/examples/exam.exe")
+    if not os.path.exists(exe):
+        return {"error": "exam.exe 未构建（先跑 cargo build --release --manifest-path engine/Cargo.toml --example exam）"}
+
+    hashes = []
+    baseline_lines = None
+    first_diff = None
+    cases_covered = 0
+    datetime_slots_normalized = 0
+
+    for idx in range(1, runs + 1):
+        r = run([exe, "--dump-cases", "--top", str(top_n)], timeout=600)
+        if r["rc"] != 0:
+            return {
+                "error": f"exam --dump-cases 第 {idx}/{runs} 次退出码 {r['rc']}: {(r['err'] or r['out']).strip()[:200]}"
+            }
+        raw_lines = [l.rstrip("\r\n") for l in r["out"].splitlines() if l.startswith("CASE\t")]
+        if not raw_lines:
+            return {
+                "error": f"exam --dump-cases 第 {idx}/{runs} 次未输出任何 CASE 候选行（检查 exam.exe 是否需要重编）"
+            }
+        case_lines = []
+        run_dt_norm = 0
+        for raw_line in raw_lines:
+            norm_line, dt_n = _normalize_case_line_for_determinism(raw_line)
+            case_lines.append(norm_line)
+            run_dt_norm += dt_n
+        payload = "\n".join(case_lines)
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        hashes.append(digest)
+        if baseline_lines is None:
+            baseline_lines = case_lines
+            cases_covered = len(case_lines)
+            datetime_slots_normalized = run_dt_norm
+        elif case_lines != baseline_lines and first_diff is None:
+            diff_samples = []
+            max_len = max(len(baseline_lines), len(case_lines))
+            diff_count = 0
+            for i in range(max_len):
+                l1 = baseline_lines[i] if i < len(baseline_lines) else "<EOF>"
+                lk = case_lines[i] if i < len(case_lines) else "<EOF>"
+                if l1 != lk:
+                    diff_count += 1
+                    if len(diff_samples) < 5:
+                        diff_samples.append({"line": i + 1, "run1": l1, f"run{idx}": lk})
+            first_diff = {
+                "run": idx,
+                "diff_count": diff_count,
+                "samples": diff_samples,
+            }
+
+    unique_hashes = len(set(hashes))
+    return {
+        "mode": "full_candidate_list",
+        "runs": runs,
+        "top_n": top_n,
+        "cases_covered": cases_covered,
+        "datetime_slots_normalized": datetime_slots_normalized,
+        "run1": hashes[0][:16],
+        "run2": hashes[1][:16],
+        "unique_hashes": unique_hashes,
+        "hashes": [h[:16] for h in hashes],
+        "identical": unique_hashes == 1,
+        "first_diff": first_diff,
+    }
 
 
 def run_cargo_test():
@@ -393,6 +479,12 @@ def to_md(d):
     det = d["determinism"]
     if "error" in det:
         L.append(f"未采集：{det['error']}")
+    elif det.get("mode") == "full_candidate_list":
+        L.append(
+            f"{det['runs']} 次独立进程完整候选列表比对（覆盖 {det['cases_covered']} 条用例 × 前 {det['top_n']} 候选）："
+            f"唯一哈希数 {det['unique_hashes']}（首哈希 `{det['run1']}`） → "
+            f"**{'一致' if det['identical'] else '不一致（存在非确定性）'}**"
+        )
     else:
         L.append(f"两次独立进程候选输出哈希：`{det['run1']}` / `{det['run2']}` → "
                  f"**{'一致' if det['identical'] else '不一致（存在非确定性）'}**")
@@ -529,10 +621,16 @@ def diff_baselines(old, cur, old_label, cur_label):
     cur_det = cur.get("determinism") or {}
     if "error" in cur_det or cur_det.get("identical") is not True:
         print(f"  [FAIL] determinism: identical={cur_det.get('identical')} "
-              f"({cur_det.get('run1')} / {cur_det.get('run2')}, err={cur_det.get('error')})")
+              f"(runs={cur_det.get('runs', 2)}, unique={cur_det.get('unique_hashes')}, "
+              f"{cur_det.get('run1')} / {cur_det.get('run2')}, err={cur_det.get('error')})")
         failed += 1
     else:
-        print(f"  [PASS] determinism: identical=True ({cur_det.get('run1')})")
+        detail = (
+            f"runs={cur_det['runs']}, cases={cur_det['cases_covered']}, top={cur_det['top_n']}, hash={cur_det.get('run1')}"
+            if cur_det.get("mode") == "full_candidate_list"
+            else cur_det.get("run1")
+        )
+        print(f"  [PASS] determinism: identical=True ({detail})")
 
     # 4. latency.peak_private_mb (<= 42.0 and <= old + 3.0)
     old_mem = (old.get("latency") or {}).get("peak_private_mb")
@@ -565,7 +663,20 @@ def main():
     ap.add_argument("--with-tests", action="store_true")
     ap.add_argument("--diff", help="与旧 baseline.json 对比")
     ap.add_argument("--cur", help="diff 模式下的当前 baseline.json（默认 <out>/baseline.json）")
+    ap.add_argument("--determinism-runs", type=int, default=2,
+                    help="确定性独立进程比对次数（默认 2，CI 用 2，本地审计用 20）")
+    ap.add_argument("--determinism-top", type=int, default=9,
+                    help="确定性比对每条用例覆盖的前 N 个候选（默认 9）")
+    ap.add_argument("--determinism-only", action="store_true",
+                    help="仅执行确定性比对并输出 JSON 结果（不写基线目录）")
     args = ap.parse_args()
+
+    if args.determinism_only:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        det = run_determinism(runs=args.determinism_runs, top_n=args.determinism_top)
+        print(json.dumps(det, ensure_ascii=False, indent=2))
+        sys.exit(0 if det.get("identical") is True else 1)
 
     if args.diff:
         old_path = resolve_input_path(args.diff)
@@ -591,7 +702,7 @@ def main():
         "dicts": collect_dicts(),
         "exam": run_exam("main"),
         "latency": run_lat_and_mem(),
-        "determinism": run_determinism(),
+        "determinism": run_determinism(runs=args.determinism_runs, top_n=args.determinism_top),
     }
     if args.with_tests:
         data["cargo_test"] = run_cargo_test()

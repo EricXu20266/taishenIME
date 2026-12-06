@@ -9,6 +9,7 @@
 //!   cargo run --release --example exam -- --cases engine/tests/exam-cases.tsv
 //!   cargo run --release --example exam -- --dict <词库绝对路径> --top 9
 //!   cargo run --release --example exam -- --dump zei ji nihao     # 打印候选+来源，写用例时校准
+//!   cargo run --release --example exam -- --dump-cases --top 9    # 遍历全部用例输出前 N 候选（确定性比对用）
 //!   cargo run --release --example exam -- --explain nihao searc    # 逐候选输出判分元数据（TSV）
 //!   cargo run --release --example exam -- --no-completion         # 全局关闭前缀补全
 //!   cargo run --release --example exam -- --user-db <user_dict.db> --dump ces shi
@@ -117,6 +118,8 @@ struct Outcome {
     max_rank: usize,
     note: String,
     ok: bool,
+    /// 候选总数（engine.candidate_count）
+    total: usize,
     /// 全部取到的候选（文本, 来源名）
     top: Vec<(String, String)>,
     /// 断言的实测结论（失败时用）
@@ -531,6 +534,7 @@ fn run_case(
         max_rank: case.max_rank,
         note: case.note.clone(),
         ok,
+        total,
         top,
         reason,
     }
@@ -582,6 +586,48 @@ fn dump_inputs(inputs: &[String], top_n: usize, completion: bool, traditional: b
             }
         }
         println!("{input}\tcount={total}\t{}", row.join("  "));
+    }
+}
+
+/// 遍历全部考题用例，按稳定机读格式输出每条用例的前 `top_n` 个完整候选列表，
+/// 供跨进程确定性裁判（`tools/baseline/collect_baseline.py`）逐用例逐位比对。
+fn dump_cases(
+    cases: &[Case],
+    top_n: usize,
+    completion_default: bool,
+    traditional_default: bool,
+    ranking_v2: bool,
+) {
+    let escape = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('\t', "\\t")
+            .replace('\r', "\\r")
+            .replace('\n', "\\n")
+    };
+    for (idx, case) in cases.iter().enumerate() {
+        let outcome = run_case(
+            case,
+            top_n,
+            completion_default,
+            traditional_default,
+            ranking_v2,
+        );
+        let eff_comp = usize::from(completion_default && case.completion);
+        let eff_trad = usize::from(traditional_default || case.traditional);
+        let cands: Vec<String> = outcome
+            .top
+            .iter()
+            .map(|(text, src)| format!("{}({})", escape(text), escape(src)))
+            .collect();
+        println!(
+            "CASE\t{:03}\tc={},t={}\t{}\tcount={}\t{}",
+            idx + 1,
+            eff_comp,
+            eff_trad,
+            escape(&case.input),
+            outcome.total,
+            cands.join(" | ")
+        );
     }
 }
 
@@ -682,6 +728,7 @@ fn main() {
     let mut traditional = false;
     let mut ranking_v2 = true;
     let mut dump: Vec<String> = Vec::new();
+    let mut dump_cases_mode = false;
     let mut explain: Vec<String> = Vec::new();
     let mut user_db: Option<PathBuf> = None;
 
@@ -716,6 +763,7 @@ fn main() {
                     i += 1;
                 }
             }
+            "--dump-cases" => dump_cases_mode = true,
             "--dump" => {
                 i += 1;
                 while i < args.len() && !args[i].starts_with("--") {
@@ -739,7 +787,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "用法: exam [--cases <tsv>] [--dict <db>] [--user-db <user_dict.db>] [--top <n>] [--no-completion] [--traditional] [--dump 输入...] [--explain 拼音...]"
+                    "用法: exam [--cases <tsv>] [--dict <db>] [--user-db <user_dict.db>] [--top <n>] [--no-completion] [--traditional] [--dump 输入...] [--dump-cases] [--explain 拼音...]"
                 );
                 return;
             }
@@ -803,6 +851,11 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    if dump_cases_mode {
+        dump_cases(&cases, top_n, completion, traditional, ranking_v2);
+        return;
+    }
 
     println!("词库: {}", dict.display());
     if let Some(ref udb) = user_db {
