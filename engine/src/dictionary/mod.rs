@@ -586,12 +586,16 @@ fn is_hot_domain(name: &str) -> bool {
     )
 }
 
-/// 用户词前缀排序（V0.2.30，4 元组版）：精确拼音优先 + 词频降序
+/// 用户词前缀排序（V0.2.30，4 元组版）：精确拼音优先 + 词频降序 + 最近使用降序 + 词文本全序决胜
 fn sort_by_exact_then_freq_user(entries: &mut [(String, u32, i64, usize)], key_len: usize) {
     entries.sort_by(|a, b| {
         let a_exact = (a.3 == key_len) as u8;
         let b_exact = (b.3 == key_len) as u8;
-        b_exact.cmp(&a_exact).then(b.1.cmp(&a.1))
+        b_exact
+            .cmp(&a_exact)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
     });
 }
 
@@ -2538,9 +2542,9 @@ impl Dictionary {
                     );
                     CREATE INDEX IF NOT EXISTS idx_user_pinyin ON user_dict(pinyin);",
                 );
-                let mut stmt = match conn
-                    .prepare("SELECT pinyin, word, frequency, last_used FROM user_dict")
-                {
+                let mut stmt = match conn.prepare(
+                    "SELECT pinyin, word, frequency, last_used FROM user_dict ORDER BY pinyin, word",
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         crate::log::error(&format!("用户词库查询失败: {e}"));
@@ -2766,8 +2770,9 @@ impl Dictionary {
             }
         }
 
-        // 第三遍：按 (target_py, word) 归并，并记录需删除/更新的 DB 变更
-        let mut merged: HashMap<(String, String), (u32, i64)> = HashMap::with_capacity(rows.len());
+        // 第三遍：按 (target_py, word) 归并，并记录需删除/更新的 DB 变更。
+        // 使用 BTreeMap 保证落盘写回与返回的 final_rows 顺序跨进程确定（S1-1 A 类）。
+        let mut merged: BTreeMap<(String, String), (u32, i64)> = BTreeMap::new();
         let mut delete_keys: Vec<(String, String)> = Vec::new();
         let mut merged_count = 0usize;
         let mut dropped_count = 0usize;

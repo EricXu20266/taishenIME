@@ -236,6 +236,127 @@ pub struct SentenceEntry {
     pub spans: Vec<SentenceWordSpan>,
 }
 
+/// 1/1024 nat 的定点对数概率；排序空间唯一数值类型（对齐 `protocol::LogProb` / 架构 §3.7 / N5）。
+pub type LogProb = i32;
+
+const LOG_PROB_SCALE: f64 = 1024.0;
+const LOG_PROB_MIN_F64: f64 = (i32::MIN as f64) / LOG_PROB_SCALE;
+const LOG_PROB_MAX_F64: f64 = (i32::MAX as f64) / LOG_PROB_SCALE;
+
+/// 将浮点对数概率分饱和量化为 1/1024 nat 定点整数 `LogProb`（N5）。
+/// `NaN` 与 `-∞` 统一落到 `i32::MIN`，杜绝浮点偏序进入排序空间。
+#[inline]
+pub fn score_to_log_prob(score: f64) -> LogProb {
+    if score.is_nan() || score <= LOG_PROB_MIN_F64 {
+        i32::MIN
+    } else if score >= LOG_PROB_MAX_F64 {
+        i32::MAX
+    } else {
+        (score * LOG_PROB_SCALE).round() as i32
+    }
+}
+
+/// 完整确定性决胜键（与 `protocol::RankKey` 字段与顺序完全一致，N5）：
+/// `score` 降序 → `len` 升序 → `entry_id` 升序。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RankKey {
+    pub score: LogProb,
+    pub len: u8,
+    pub entry_id: u32,
+}
+
+impl RankKey {
+    #[inline]
+    pub const fn new(score: LogProb, len: u8, entry_id: u32) -> Self {
+        Self {
+            score,
+            len,
+            entry_id,
+        }
+    }
+
+    /// 全序排序元组：`score` 降序（`Reverse`）→ `len` 升序 → `entry_id` 升序。
+    #[inline]
+    pub const fn order_key(self) -> (std::cmp::Reverse<LogProb>, u8, u32) {
+        (std::cmp::Reverse(self.score), self.len, self.entry_id)
+    }
+
+    #[inline]
+    pub fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
+        self.order_key().cmp(&other.order_key())
+    }
+}
+
+/// 确定性 32 位 FNV-1a 标识哈希（无随机种子，跨进程逐位一致）。
+#[inline]
+fn deterministic_entry_id(text: &str, start: usize, back: usize) -> u32 {
+    let mut h: u32 = 0x811C_9DC5;
+    for &b in text.as_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    for v in [start as u64, back as u64] {
+        for b in v.to_le_bytes() {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+    }
+    h
+}
+
+#[inline]
+pub fn sentence_rank_key(entry: &SentenceEntry) -> RankKey {
+    RankKey::new(
+        score_to_log_prob(entry.score),
+        entry.text.chars().count().min(u8::MAX as usize) as u8,
+        deterministic_entry_id(&entry.text, 0, 0),
+    )
+}
+
+/// 整句候选全序比较（N5）：按 `RankKey { score, len, entry_id }` 裁决，末尾以 `text` 字典序兜底防 32 位哈希碰撞。
+#[inline]
+pub fn cmp_sentence_entry(a: &SentenceEntry, b: &SentenceEntry) -> std::cmp::Ordering {
+    sentence_rank_key(a)
+        .cmp_total(&sentence_rank_key(b))
+        .then_with(|| a.text.cmp(&b.text))
+}
+
+#[inline]
+fn node_rank_key(node: &Node) -> RankKey {
+    RankKey::new(
+        score_to_log_prob(node.score),
+        node.text.chars().count().min(u8::MAX as usize) as u8,
+        deterministic_entry_id(&node.text, node.start, node.back),
+    )
+}
+
+#[inline]
+fn cmp_node(a: &Node, b: &Node) -> std::cmp::Ordering {
+    node_rank_key(a)
+        .cmp_total(&node_rank_key(b))
+        .then_with(|| a.text.cmp(&b.text))
+        .then_with(|| a.start.cmp(&b.start))
+        .then_with(|| a.back.cmp(&b.back))
+}
+
+#[inline]
+fn cmp_tagged_node(a: &(String, Node), b: &(String, Node)) -> std::cmp::Ordering {
+    let ka = RankKey::new(
+        score_to_log_prob(a.1.score),
+        a.0.chars().count().min(u8::MAX as usize) as u8,
+        deterministic_entry_id(&a.0, a.1.start, a.1.back),
+    );
+    let kb = RankKey::new(
+        score_to_log_prob(b.1.score),
+        b.0.chars().count().min(u8::MAX as usize) as u8,
+        deterministic_entry_id(&b.0, b.1.start, b.1.back),
+    );
+    ka.cmp_total(&kb)
+        .then_with(|| a.0.cmp(&b.0))
+        .then_with(|| a.1.start.cmp(&b.1.start))
+        .then_with(|| a.1.back.cmp(&b.1.back))
+}
+
 /// 整句解码入口：返回得分最高的前 `limit` 条整句（文本去重）。
 ///
 /// `prev` 是前文已上屏的最后一个词，参与句首搭配打分。
@@ -385,12 +506,7 @@ fn finalize_sentence_pool(
     if scored.is_empty() {
         return Vec::new();
     }
-    scored.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.text.cmp(&b.text))
-    });
+    scored.sort_by(cmp_sentence_entry);
     let mut out: Vec<SentenceEntry> = Vec::new();
     for entry in &scored {
         if out.len() >= pool_limit {
@@ -458,12 +574,7 @@ pub fn decode_syllable_lattice(
                 all.extend(decode_two_syllables(&joined, prev_word, limit, &[s1.len()]));
             }
         }
-        all.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.text.cmp(&b.text))
-        });
+        all.sort_by(cmp_sentence_entry);
         let mut out: Vec<SentenceEntry> = Vec::new();
         for e in all {
             if out.len() >= limit {
@@ -619,14 +730,7 @@ pub fn decode_syllable_lattice(
             }
         }
     }
-    nodes[n].sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.text.cmp(&b.text))
-            .then_with(|| a.start.cmp(&b.start))
-            .then_with(|| a.back.cmp(&b.back))
-    });
+    nodes[n].sort_by(cmp_node);
     let mut scored: Vec<SentenceEntry> = Vec::new();
     let mut skipped_refs: Vec<(String, f64)> = Vec::new();
     let best_all_score = nodes[n]
@@ -732,12 +836,7 @@ where
         e.ref_score = best_all.max(e.score);
     }
 
-    entries[..rerank_n].sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.text.cmp(&b.text))
-    });
+    entries[..rerank_n].sort_by(cmp_sentence_entry);
     true
 }
 
@@ -910,12 +1009,7 @@ pub fn decode_two_syllables(
     if scored.is_empty() {
         return Vec::new();
     }
-    scored.sort_by(|a, b| {
-        b.0.score
-            .partial_cmp(&a.0.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.text.cmp(&b.0.text))
-    });
+    scored.sort_by(|a, b| cmp_sentence_entry(&a.0, &b.0));
     let mut out: Vec<SentenceEntry> = Vec::new();
     let mut out_direct: Vec<bool> = Vec::new();
     for (entry, direct_hit) in scored {
@@ -1302,14 +1396,7 @@ fn viterbi(
             }
         }
     }
-    nodes[n].sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.text.cmp(&b.text))
-            .then_with(|| a.start.cmp(&b.start))
-            .then_with(|| a.back.cmp(&b.back))
-    });
+    nodes[n].sort_by(cmp_node);
     if std::env::var("TS_SENTENCE_DEBUG").is_ok() {
         eprintln!("[sentence] n={n}");
         for (index, node) in nodes[n].iter().take(8).enumerate() {
@@ -1892,14 +1979,7 @@ fn char_graph(
             }
         }
     }
-    nodes[n].sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.text.cmp(&b.text))
-            .then_with(|| a.start.cmp(&b.start))
-            .then_with(|| a.back.cmp(&b.back))
-    });
+    nodes[n].sort_by(cmp_node);
     if std::env::var("TS_SENTENCE_DEBUG").is_ok() {
         eprintln!("[graph] n={n} 节点 {}", nodes[n].len());
         for (index, node) in nodes[n].iter().take(6).enumerate() {
@@ -2045,12 +2125,7 @@ fn prune_at(nodes: &mut [Vec<Node>], pos: usize) {
         .collect();
     let cur = std::mem::take(&mut nodes[pos]);
     let mut tagged: Vec<(String, Node)> = texts.into_iter().zip(cur).collect();
-    tagged.sort_by(|a, b| {
-        b.1.score
-            .partial_cmp(&a.1.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    tagged.sort_by(cmp_tagged_node);
     let width = beam_width();
     let mut seen: HashSet<String> = HashSet::with_capacity(tagged.len().min(width * 3));
     let mut unique: Vec<(String, Node)> = Vec::with_capacity(tagged.len().min(width * 3));
@@ -2154,14 +2229,7 @@ fn prune_at(nodes: &mut [Vec<Node>], pos: usize) {
         }
         out
     };
-    kept.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.text.cmp(&b.text))
-            .then_with(|| a.start.cmp(&b.start))
-            .then_with(|| a.back.cmp(&b.back))
-    });
+    kept.sort_by(cmp_node);
     nodes[pos] = kept;
     PROF_PRUNE_US.fetch_add(
         u64::try_from(prof_t.elapsed().as_micros()).unwrap_or(u64::MAX),
@@ -2924,5 +2992,42 @@ mod tests {
         });
         assert!(!ok_capped, "节点超上限应触发熔断回退");
         assert!((entries[0].score - before).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rank_key_total_order_and_nan_safety() {
+        assert_eq!(score_to_log_prob(f64::NAN), i32::MIN);
+        assert_eq!(score_to_log_prob(f64::NEG_INFINITY), i32::MIN);
+        assert_eq!(score_to_log_prob(f64::INFINITY), i32::MAX);
+        assert_eq!(score_to_log_prob(-10.0), -10_240);
+        assert_eq!(score_to_log_prob(0.0), 0);
+
+        let a = RankKey::new(-1000, 2, 10);
+        let b = RankKey::new(-1000, 2, 20);
+        let c = RankKey::new(-1000, 3, 1);
+        let d = RankKey::new(-1001, 1, 0);
+        assert_eq!(a.cmp_total(&b), std::cmp::Ordering::Less);
+        assert_eq!(b.cmp_total(&c), std::cmp::Ordering::Less);
+        assert_eq!(c.cmp_total(&d), std::cmp::Ordering::Less);
+
+        // 含 NaN、-inf 与同分项时，正反输入排列排序后结果必须逐条一致（满足全序）
+        let mut fwd = vec![
+            make_entry("今天天气", -12.0, -10.0),
+            make_entry("今天天晴", -12.0, -10.0),
+            make_entry("短词", -12.0, -10.0),
+            make_entry("异常分A", f64::NAN, -10.0),
+            make_entry("异常分B", f64::NEG_INFINITY, -10.0),
+            make_entry("高分句", -5.5, -5.5),
+        ];
+        let mut rev = fwd.clone();
+        rev.reverse();
+        fwd.sort_by(cmp_sentence_entry);
+        rev.sort_by(cmp_sentence_entry);
+
+        let fwd_texts: Vec<&str> = fwd.iter().map(|e| e.text.as_str()).collect();
+        let rev_texts: Vec<&str> = rev.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(fwd_texts, rev_texts, "RankKey 全序排序必须与输入排列无关");
+        assert_eq!(fwd_texts[0], "高分句");
+        assert_eq!(fwd_texts[1], "短词", "同分时更短 len 胜出（RankKey N5）");
     }
 }

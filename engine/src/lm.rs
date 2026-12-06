@@ -9,7 +9,7 @@
 //! 结构依据：`reference/lm-format.md`（本机格式笔记，不入库）。
 //! 单位：文件内是 log10 概率；对外统一返回 log10，调用方按需换算。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -201,7 +201,8 @@ impl SourceLm {
         };
         let data_len = raw.len() as u64;
         let words_len = json.len() as u64;
-        let map: HashMap<String, u32> = match serde_json::from_str(&json) {
+        // BTreeMap 保证同 ID 冲突时 orig_i2w 的首次写入结果跨进程确定（S1-1 A 类）。
+        let map: BTreeMap<String, u32> = match serde_json::from_str(&json) {
             Ok(v) => v,
             Err(e) => {
                 crate::log::error(&format!("[lm] 解析 lm_words.json 失败: {e}"));

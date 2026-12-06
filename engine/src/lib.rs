@@ -2935,12 +2935,7 @@ impl Engine {
                     }
                 }
                 if adjusted {
-                    sentences.sort_by(|a, b| {
-                        b.score
-                            .partial_cmp(&a.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| a.text.cmp(&b.text))
-                    });
+                    sentences.sort_by(sentence::cmp_sentence_entry);
                 }
             }
         }

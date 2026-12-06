@@ -9,7 +9,7 @@
 //! 代价是进程被杀时最多丢队列内未落盘的条目（上限 20 条）。退出、
 //! 切换或禁用用户词库时强制落盘，日常使用不会丢已上屏的词。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -276,8 +276,8 @@ fn apply_pending(
             );",
     )?;
 
-    // 同批次相同词合并，一次 UPSERT 累加
-    let mut word_agg: HashMap<(&str, &str), (i64, i64)> = HashMap::new();
+    // 同批次相同词合并，一次 UPSERT 累加；BTreeMap 保证新词插入 user_dict 的 rowid 顺序跨进程确定（S1-1 A 类）。
+    let mut word_agg: BTreeMap<(&str, &str), (i64, i64)> = BTreeMap::new();
     for (pinyin, word, ts) in words {
         let slot = word_agg
             .entry((pinyin.as_str(), word.as_str()))
