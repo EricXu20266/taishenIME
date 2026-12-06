@@ -128,7 +128,7 @@ S2 和 S3 都只依赖 S1，**可以并行推进**。
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
 | **S0.5-1** ISA v1 规格 `[静态推演完成]` | M | `docs/modules/interp/ISA-v1.md`。**设计方案**：图 = 状态变量表（位域和小计数器）+ 无回跳判定 DAG（结构上保证终止）+ Mealy 转移表；预留操作码空间和特性位；版本协商取 `max(共同 ISA)`；用 S2 的完整 `punct_fst` 草案试编一遍以验证表达力 | S2 `punct_fst` 草案试编通过；规格文档冻结（默认按 §10 方案推进，可由负责人复核） |
-| **S0.5-2** `crates/interp` | M | `no_std` + `alloc`（`key` 路径零分配）；为 `x86_64-pc-windows-msvc` 和 `i686-pc-windows-msvc` 构建 staticlib；实现架构 §4.1 的 3 个入口；对畸形图做 fuzz（`cargo fuzz`） | fuzz 跑满 1 小时零 panic；链接进 DLL 后体积增量 ≤ 100KB |
+| **S0.5-2** `crates/interp` `[主体完成，待补夜间 1h fuzz]` | M | `no_std` + `alloc`（`key` 路径零分配）；为 `x86_64-pc-windows-msvc` 和 `i686-pc-windows-msvc` 构建 staticlib；实现架构 §4.1 的 3 个入口；对畸形图做 fuzz（`cargo fuzz`） | fuzz 跑满 1 小时零 panic（已完成 60s ASan 冒烟，1h 夜间任务待入 CI）；链接进 DLL 后体积增量 ≤ 100KB（纯 `no_std` 测试 DLL 实测 x64 +19.5KB / x86 +17.5KB，真实 DLL 接入待 S0.5-5 复核） |
 | **S0.5-3** `classify_ref` 与 `compiler classify` | L | 用 Rust 在 `crates/core` 中写参考实现 `classify_ref`（对应原有 C++ 规则）；`compiler` 根据 `keymaps` + `classify.toml` + 设置生成 `classify.bin`；**翻译验证**：在 α 空间 × 全部按键上，穷举比对 `interp` 和 `classify_ref` | 穷举等价 100%；耗时 ≤ 10 秒 |
 | **S0.5-4** 临时差分预言机 | S | 测试代码中，把 `classify_ref` 和现有 C++ `EvalEngineKeyEat` 放在同一个 α 空间上比对，确认行为保持不变；凡是有意改变的行为，逐条记录在 WP 文档中 | 差异只出现在登记过的条目上；**本 WP 结束时删除该测试** |
 | **S0.5-5** DLL 与 server 接入 | L | server 在连接建立和设置变更时推送 `classify.bin` 和 `EditState`；TSF 和 IMM32 改为调用 `interp`；`RemoteEngineMirror` 缩减为只缓存 `EditState`；删除 `EvalEngineKeyEat` 和 `EvalPreEngineEat`；新增 IPC 帧 v4 子集，并保留 runtime 端对 v2/v3 的翻译。**修改公共头文件时，x64 和 x86 都必须 `--clean-first`** | C1 检查：DLL 中没有吞键规则；`taishen_ime.dll` 和 `_x86` 都能构建 |
@@ -136,7 +136,14 @@ S2 和 S3 都只依赖 S1，**可以并行推进**。
 
 **S0.5 完成判据**：§7 的兼容矩阵全部通过；Kani 轨道（V4 第③项：解释器不 panic 且终止）启动。
 
-> **S0.5 实际交付状态**：`docs/modules/interp/ISA-v1.md` 完成静态推演（二进制容器格式、状态变量表、无回跳 DAG 指令集、Mealy 转移表，以及 `punct_fst.toml` 的表达力推演），但**真实 `compiler` 试编尚未发生**——`crates/compiler` 目前 `compiler_ready()` 返回 `false`，`crates/interp` 的 `load()` 恒返回 `None`、`key()` 触发 `unimplemented!`。S0.5-2 与 S0.5-3 是下一步的必做项。
+> **S0.5 实际交付状态（2026-12-06，分支 `feature/omniplatform-p0-s0-s05`）**：
+>
+> - **已落地（S0.5-1 静态推演 + S0.5-2 解释器主体）**：`crates/interp` 已完整落地 TSCG 容器加载校验（魔数、ISA 版本、保留位/特性位、纯 Rust `#![no_std]` SHA-256 截断 128 位 `content_hash`、各段边界/不重叠、有序 Keymap、4096 节点上限与严格前向无回跳 DAG、操作码/`var_id` 白名单、Mealy UTF-8 字符串池边界）、零堆分配 `key()` 求值与 Mealy 标点查找（`tests/zero_alloc.rs` 计数分配器实证 0 次堆分配）、`spec_match` 生产安全 `-1` 占位（`// UNIMPLEMENTED: S4-2`）、§4.1 三个 C FFI 入口（`taishen_interp_load` / `taishen_interp_key` / `taishen_interp_spec_match`）与 `x86_64`/`i686` 双目标 `staticlib` 构建，以及 `fuzz/fuzz_targets/load_and_key.rs` 60 秒 ASan+libFuzzer 冒烟（304,983 次执行零 crash）。
+> - **尚未满足的门禁与待办**：
+>   - **S0.5-2 夜间 1 小时 fuzz 任务（待办）**：当前仅跑通 60 秒冒烟，需在 CI 夜间流水线接入 `cargo +nightly fuzz run load_and_key -- -max_total_time=3600` 并沉淀持续语料库。
+>   - **S0.5-2 静态库体积口径与 S0.5-5 链接方式**：Rust stable 构建的 `.lib` 归档默认原样携带 `libcompiler_builtins`/`libcore`/`liballoc` 未裁剪对象（纯 `no_std` 归档约 6.2–6.5 MB；空 3 行 `no_std` crate 亦约 3.0 MB），无法使裸 `.lib` 文件本身 ≤ 100KB；按本计划门禁“链接进 DLL 后体积增量 ≤ 100KB”，使用 `--features standalone-nostd` + `-C panic=abort`（零 `std`、零 `ws2_32`）在 MSVC `/OPT:REF /OPT:ICF` 测试 DLL 上实测增量为 **x64 +19.5 KB / x86 +17.5 KB**；S0.5-5 正式接入 `taishen_ime.dll` 时须以该纯 `no_std` 模式链接并复核真实 DLL 体积增量（或拆出独立 `interp-ffi` crate 彻底消除默认 workspace 桥接）。
+>   - **契约/规格缺口（未擅自扩改 `protocol` / ISA）**：`protocol::KeyIntent` 仅有单字符 `Char(char)`，尚无法无损表达 `punct_fst.toml` 的双字符配对符（`caret_delta = -1`）及 `——`/`……`（当前 `EXEC_MEALY` 对多字符/非零偏移返回 `(EatAndStep, None)` 避免静默截断，待 S2 前由 contract 泳道扩展）；`classify.toml` 的 `Shift` 轻触、`Tab`、`Ctrl+Shift+1..9` 序号删词缺专用变体；§4.1 缺少 `taishen_interp_free` 句柄释放入口；`ISA-v1.md` 待在 S0.5-3 冻结前补写 `KeymapEntry` 12B 布局、`KeyIntent` u32 线编码与固定 SHA-256 截断 128 位哈希算法。
+>   - **S0.5-3 未开始**：`crates/compiler` 当前 `compiler_ready()` 仍返回 `false`，真实 `classify_ref`、`compiler classify` 自动试编与 α 空间穷举翻译验证是下一步必做项。
 
 > **真机验证的约束**：AI 终端可能运行在隔离桌面里，看不到真实宿主中的候选窗（`AGENTS.md`）。凡是需要在 AppContainer 宿主（例如任务栏搜索）中实际操作的验证，要么交给用户在 `Default` 桌面执行，要么使用 `Default` 桌面上的自动化工具。验证脚本由 AI 写好，用户只需要运行。
 
