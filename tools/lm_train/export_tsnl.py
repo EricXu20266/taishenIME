@@ -45,6 +45,7 @@ QUANT_FP32 = 0
 QUANT_INT8_PER_ROW_SYM = 1
 QUANT_HYBRID_FP16_I8G32 = 2  # emb.weight=FP16 + 骨干 2D 权重=group-32 对称 INT8（G3-2 实测最优：5.47 MB 且零退化）
 QUANT_INT8_G32_SYM = 3       # 全部 2D 权重（除 pos_emb）=group-32 对称 INT8
+QUANT_W8A8_G32_FIXED = 4     # S1-2 全链路零浮点定点 W8A8：全部 2D 权重 group-32 对称 INT8 + 运行时组 32 动态 INT8 激活
 
 DTYPE_F32 = 0
 DTYPE_I8_PER_ROW_SYM = 1
@@ -67,7 +68,7 @@ def tensor_target_dtype(name: str, arr: np.ndarray, quant_scheme: int) -> int:
         if name == "emb.weight":
             return DTYPE_F16
         return DTYPE_I8_G32_SYM if (arr.shape[1] % GROUP_SIZE_G32 == 0) else DTYPE_I8_PER_ROW_SYM
-    if quant_scheme == QUANT_INT8_G32_SYM:
+    if quant_scheme in (QUANT_INT8_G32_SYM, QUANT_W8A8_G32_FIXED):
         return DTYPE_I8_G32_SYM if (arr.shape[1] % GROUP_SIZE_G32 == 0) else DTYPE_I8_PER_ROW_SYM
     raise ValueError(f"未知 quant_scheme={quant_scheme}")
 
@@ -212,6 +213,7 @@ def export_tsnl(
         "int8": QUANT_INT8_PER_ROW_SYM,
         "hybrid": QUANT_HYBRID_FP16_I8G32,
         "int8_g32": QUANT_INT8_G32_SYM,
+        "w8a8": QUANT_W8A8_G32_FIXED,
     }
     if quant_mode not in quant_map:
         raise ValueError(f"不支持的量化模式: {quant_mode!r}（支持 {', '.join(quant_map)}）")
@@ -728,8 +730,10 @@ def export_tiny_ci_fixture(out_dir: Path, seed: int = 20261130) -> dict[str, Any
 
     fp32_bin = out_dir / "tiny_tf_fp32.tsnl"
     hybrid_bin = out_dir / "tiny_tf_hybrid.tsnl"
+    w8a8_bin = out_dir / "tiny_tf_w8a8.tsnl"
     m_fp32 = export_tsnl(ckpt, vocab, fp32_bin, quant_mode="fp32", default_w_nn=3.0)
     m_hybrid = export_tsnl(ckpt, vocab, hybrid_bin, quant_mode="hybrid", default_w_nn=3.0)
+    m_w8a8 = export_tsnl(ckpt, vocab, w8a8_bin, quant_mode="w8a8", default_w_nn=3.0)
 
     # 严格从落盘后的容器重新加载计算黄金值
     mod_fp32, voc_fp32, _ = build_model_from_tsnl(fp32_bin)
@@ -749,15 +753,75 @@ def export_tiny_ci_fixture(out_dir: Path, seed: int = 20261130) -> dict[str, Any
         "hybrid_golden": golden_hybrid,
     }
     golden_path.write_text(json.dumps(bundle, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    total_kb = (fp32_bin.stat().st_size + hybrid_bin.stat().st_size + golden_path.stat().st_size) / 1024.0
+
+    # S1-2 B-2: 导出与 Rust `crates/rescore` 逐位对拍的全定点中间值与最终 LogProb 黄金 JSON
+    import sim_fixed_point
+
+    fixed_golden = sim_fixed_point.trace_w8a8_tsnl_golden(w8a8_bin, GOLDEN_SEQUENCES)
+    fixed_golden["description"] = (
+        "合成小型 CharTransformer (d=32, L=2, H=4) W8A8 全定点逐层中间值与最终 LogProb 黄金对拍锚点（N5）"
+    )
+    fixed_golden["w8a8_model"] = w8a8_bin.name
+    fixed_golden["w8a8_sha256"] = m_w8a8["sha256"]
+    fixed_golden_path = out_dir / "rescore_fixed_golden.json"
+    fixed_golden_path.write_text(
+        json.dumps(fixed_golden, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
+    )
+
+    total_kb = (
+        fp32_bin.stat().st_size
+        + hybrid_bin.stat().st_size
+        + w8a8_bin.stat().st_size
+        + golden_path.stat().st_size
+        + fixed_golden_path.stat().st_size
+    ) / 1024.0
     return {
         "out_dir": str(out_dir.name),
         "vocab_size": vocab.vocab_size,
         "fp32_bytes": fp32_bin.stat().st_size,
         "hybrid_bytes": hybrid_bin.stat().st_size,
+        "w8a8_bytes": w8a8_bin.stat().st_size,
         "golden_bytes": golden_path.stat().st_size,
+        "fixed_golden_bytes": fixed_golden_path.stat().st_size,
         "total_kb": round(total_kb, 2),
     }
+
+
+def requantize_tsnl(
+    in_path: Path,
+    out_path: Path,
+    *,
+    quant_mode: str = "w8a8",
+    default_w_nn: float | None = None,
+) -> dict[str, Any]:
+    """从已有 TSNL0001 容器反量化回 FP32 state_dict 后按目标方案重新量化导出（保留全部元信息）。"""
+    meta, vocab, sd = read_tsnl(in_path)
+    cfg = {
+        "arch": meta["arch"],
+        "vocab_size": meta["vocab_size"],
+        "d_model": meta["d_model"],
+        "num_layers": meta["num_layers"],
+        "n_heads": meta["n_heads"],
+        "max_len": meta["max_len"],
+        "dropout": 0.0,
+    }
+    ckpt = {
+        "config": cfg,
+        "vocab_sha256": meta["vocab_sha256"],
+        "git_commit": meta["train_commit_hex"],
+        "tokens_seen": meta["train_tokens"],
+        "step": meta["train_step"],
+        "model_state_dict": sd,
+    }
+    w_nn = float(meta["default_w_nn"]) if default_w_nn is None else float(default_w_nn)
+    return export_tsnl(
+        ckpt,
+        vocab,
+        out_path,
+        quant_mode=quant_mode,
+        default_w_nn=w_nn,
+        ln_eps=float(meta["ln_eps"]),
+    )
 
 
 def evaluate_quant_parity(
@@ -893,9 +957,9 @@ def main() -> int:
     p_exp.add_argument("--out", type=Path, required=True, help="输出 .bin/.tsnl 容器路径")
     p_exp.add_argument(
         "--quant",
-        choices=["hybrid", "int8_g32", "int8", "fp32"],
+        choices=["hybrid", "int8_g32", "int8", "fp32", "w8a8"],
         default="hybrid",
-        help="导出精度模式：hybrid(emb FP16 + 骨干 INT8-g32, 默认) / int8_g32 / int8 / fp32",
+        help="导出精度模式：hybrid(emb FP16 + 骨干 INT8-g32, 默认) / w8a8(全链路零浮点定点) / int8_g32 / int8 / fp32",
     )
     p_exp.add_argument("--default-w-nn", type=float, default=3.0, help="写入容器 META 的标定融合权重")
     p_exp.add_argument("--golden-out", type=Path, default=None, help="可选输出该导出模型的黄金向量 JSON")
@@ -913,11 +977,39 @@ def main() -> int:
     p_ver = sub.add_parser("verify", help="独立校验 TSNL0001 容器格式、对齐与 vocab_sha256")
     p_ver.add_argument("--file", type=Path, required=True)
 
+    p_req = sub.add_parser("requantize", help="从已有 TSNL0001 容器反量化后按目标方案重新量化导出")
+    p_req.add_argument("--in", dest="in_file", type=Path, required=True, help="输入 .bin/.tsnl 容器路径")
+    p_req.add_argument("--out", type=Path, required=True, help="输出 .bin/.tsnl 容器路径")
+    p_req.add_argument(
+        "--quant",
+        choices=["w8a8", "int8_g32", "hybrid", "int8", "fp32"],
+        default="w8a8",
+        help="目标量化模式（默认 w8a8）",
+    )
+    p_req.add_argument("--default-w-nn", type=float, default=None, help="可选覆盖 default_w_nn（默认保留原值）")
+    p_req.add_argument("--report-out", type=Path, default=None, help="可选输出导出报告 JSON")
+
     args = parser.parse_args()
 
     if args.cmd == "export-ci-fixture":
         rep = export_tiny_ci_fixture(args.out_dir, seed=args.seed)
         print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "requantize":
+        exp_rep = requantize_tsnl(
+            args.in_file,
+            args.out,
+            quant_mode=args.quant,
+            default_w_nn=args.default_w_nn,
+        )
+        # 立即回读校验容器字节、64B 对齐与 vocab_sha256
+        meta, _, _ = read_tsnl(args.out)
+        full_rep = {"requantize": exp_rep, "roundtrip_meta": meta}
+        if args.report_out is not None:
+            args.report_out.parent.mkdir(parents=True, exist_ok=True)
+            args.report_out.write_text(json.dumps(full_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(full_rep, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "verify":

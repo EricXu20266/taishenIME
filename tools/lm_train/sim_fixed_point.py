@@ -118,6 +118,335 @@ def quantize_multiplier(real_scale: float) -> QuantizedMultiplier:
     return QuantizedMultiplier(q_fixed, shift)
 
 
+def quantize_multiplier_from_f32_bits(bits: int) -> QuantizedMultiplier:
+    """严格对齐 Rust `rescore::quantize_multiplier_from_bits` 的纯整数位级解码。"""
+    bits &= 0xFFFF_FFFF
+    sign = (bits >> 31) != 0
+    exp = (bits >> 23) & 0xFF
+    mant = bits & 0x007F_FFFF
+    if sign or exp == 255 or (exp == 0 and mant == 0):
+        return QuantizedMultiplier(0, 0)
+    if exp > 0:
+        mult = (0x0080_0000 | mant) << 7
+        shift = exp - 126
+        if shift < -126:
+            return QuantizedMultiplier(0, 0)
+        return QuantizedMultiplier(mult, min(shift, 127))
+    lz = 32 - mant.bit_length()
+    shift_left = lz - 1
+    mult = mant << shift_left
+    shift = 31 - shift_left - 149
+    if shift < -126:
+        return QuantizedMultiplier(0, 0)
+    return QuantizedMultiplier(mult, shift)
+
+
+def quantize_multiplier_div127_from_f32_bits(bits: int) -> QuantizedMultiplier:
+    """严格对齐 Rust `rescore::quantize_multiplier_div127_from_bits`。"""
+    raw = quantize_multiplier_from_f32_bits(bits)
+    if raw.mult == 0:
+        return QuantizedMultiplier(0, 0)
+    q = ((raw.mult << 7) + 63) // 127
+    if q >= (1 << 31):
+        mult = (q + 1) >> 1
+        shift = raw.shift - 6
+    else:
+        mult = q
+        shift = raw.shift - 7
+    if shift < -126:
+        return QuantizedMultiplier(0, 0)
+    return QuantizedMultiplier(mult, shift)
+
+
+def f32_bits_to_q16(bits: int) -> int:
+    """严格对齐 Rust `rescore::f32_bits_to_q16`（纯整数 IEEE-754 位解码）。"""
+    bits &= 0xFFFF_FFFF
+    sign = (bits >> 31) != 0
+    exp = (bits >> 23) & 0xFF
+    mant = bits & 0x007F_FFFF
+    if exp == 255:
+        return I32_MIN if (mant != 0 or sign) else I32_MAX
+    if exp == 0:
+        return 0
+    sig = 0x0080_0000 | mant
+    e = exp - 134
+    if e >= 8:
+        mag = 0x8000_0000
+    elif e >= 0:
+        mag = sig << e
+    elif e >= -24:
+        rs = -e
+        mag = (sig + (1 << (rs - 1))) >> rs
+    else:
+        mag = 0
+    if sign:
+        return I32_MIN if mag >= 0x8000_0000 else -mag
+    return I32_MAX if mag >= 0x7FFF_FFFF else mag
+
+
+def f32_bits_to_q32_u32(bits: int) -> int:
+    """严格对齐 Rust `rescore::f32_bits_to_q32_u32`。"""
+    bits &= 0xFFFF_FFFF
+    sign = (bits >> 31) != 0
+    exp = (bits >> 23) & 0xFF
+    mant = bits & 0x007F_FFFF
+    if sign or exp == 255 or exp == 0:
+        return 0
+    sig = 0x0080_0000 | mant
+    e = exp - 118
+    if e >= 9:
+        return 0xFFFF_FFFF
+    if e >= 0:
+        mag = sig << e
+    elif e >= -24:
+        rs = -e
+        mag = (sig + (1 << (rs - 1))) >> rs
+    else:
+        mag = 0
+    return min(mag, 0xFFFF_FFFF)
+
+
+def quantize_ratio_u64_pow2(num: int, den: int, exp2: int) -> QuantizedMultiplier:
+    """严格对齐 Rust `rescore::quantize_ratio_u64_pow2`。"""
+    if num == 0 or den == 0:
+        return QuantizedMultiplier(0, 0)
+    k = num.bit_length() - den.bit_length()
+    n128 = num
+    d128 = den
+    if k > 0:
+        d128 <<= k
+    elif k < 0:
+        n128 <<= -k
+    while n128 >= d128:
+        d128 <<= 1
+        k += 1
+    while (n128 << 1) < d128:
+        n128 <<= 1
+        k -= 1
+    q = ((n128 << 31) + (d128 >> 1)) // d128
+    if q >= (1 << 31):
+        mult = (q + 1) >> 1
+        shift = exp2 + k + 1
+    else:
+        mult = q
+        shift = exp2 + k
+    if shift < -126:
+        return QuantizedMultiplier(0, 0)
+    return QuantizedMultiplier(mult, min(shift, 127))
+
+
+def attn_scale_qm_exact(head_dim: int) -> QuantizedMultiplier:
+    """严格对齐 Rust `rescore::attn_scale_qm(head_dim)`。"""
+    if head_dim == 0:
+        return QuantizedMultiplier(0, 0)
+    sqrt_q32 = math.isqrt(head_dim << 64)
+    return quantize_ratio_u64_pow2(1, sqrt_q32, 16)
+
+
+def logsumexp_merge_q16_scalar(acc_max: int, acc_sum: int, blk_max: int, blk_sum: int) -> tuple[int, int]:
+    """严格对齐 Rust `rescore::logsumexp_merge_q16`。"""
+    if acc_sum == 0:
+        return blk_max, blk_sum
+    if blk_sum == 0:
+        return acc_max, acc_sum
+    if blk_max > acc_max:
+        diff = max(I32_MIN, min(I32_MAX, acc_max - blk_max))
+        sc = int(exp_neg_q16_to_q30(np.array([diff], dtype=np.int64))[0])
+        scaled = (acc_sum * sc + (1 << 29)) >> 30
+        return blk_max, scaled + blk_sum
+    diff = max(I32_MIN, min(I32_MAX, blk_max - acc_max))
+    sc = int(exp_neg_q16_to_q30(np.array([diff], dtype=np.int64))[0])
+    scaled = (blk_sum * sc + (1 << 29)) >> 30
+    return acc_max, acc_sum + scaled
+
+
+def logsumexp_tiled_q16_row(logits_q16_row: np.ndarray, tile_size: int = 256) -> int:
+    """严格对齐 Rust `rescore::logsumexp_tiled_q16(..., 256)`。"""
+    v = logits_q16_row.shape[0]
+    acc_max = I32_MIN
+    acc_sum = 0
+    off = 0
+    while off < v:
+        end = min(v, off + tile_size)
+        blk = logits_q16_row[off:end]
+        bm = int(blk.max())
+        dx = blk.astype(np.int64) - bm
+        bs = int(exp_neg_q16_to_q30(dx).sum(dtype=np.uint64))
+        acc_max, acc_sum = logsumexp_merge_q16_scalar(acc_max, acc_sum, bm, bs)
+        off = end
+    return max(I32_MIN, min(I32_MAX, acc_max + ln_sum_q30_to_q16_scalar(acc_sum)))
+
+
+def trace_w8a8_tsnl_golden(tsnl_path: Path, sequences: list[tuple[str, str, str]]) -> dict[str, Any]:
+    """直接从落盘的 W8A8 TSNL0001 容器解析原始 INT8/scale 字节并跑全定点追踪，产出与 Rust 逐位一致的黄金 JSON。"""
+    import struct as _st
+
+    raw = Path(tsnl_path).read_bytes()
+    version, sec_count, _, _ = _st.unpack_from("<IIQQ", raw, 8)
+    assert raw[:8] == export_tsnl.TSNL_MAGIC and version == export_tsnl.TSNL_VERSION
+    secs: dict[int, bytes] = {}
+    for i in range(sec_count):
+        kind, _, off, ln = _st.unpack_from("<IIQQ", raw, 32 + i * 24)
+        secs[kind] = raw[off : off + ln]
+
+    sm = secs[export_tsnl.SEC_NL_META]
+    (
+        arch_id, d_model, n_layers, n_heads, max_seq_len, vocab_size,
+        quant_scheme, tensor_count, _w_nn_bits, flags, vocab_sha_bytes,
+        _c20, _tt, _ts, ln_eps_bits, _pad,
+    ) = _st.unpack("<IIIIIIIIII32s20sQII20s", sm)
+    assert arch_id == export_tsnl.ARCH_TRANSFORMER
+    vocab = export_tsnl._decode_vocab_section(secs[export_tsnl.SEC_NL_VOCAB])
+    sw = secs[export_tsnl.SEC_NL_WEIGHTS]
+    w_count, _ = _st.unpack_from("<II", sw, 0)
+    assert w_count == tensor_count
+
+    raw_f32_q16: dict[str, np.ndarray] = {}
+    raw_w8g32: dict[str, QuantWeight2D] = {}
+    for idx in range(w_count):
+        p = 8 + idx * export_tsnl.TENSOR_DESC_LEN
+        nlen, nraw, dt, rows, cols, doff, dbytes, soff, sbytes = _st.unpack_from("<I32sIIIIIII", sw, p)
+        name = nraw[:nlen].decode("ascii")
+        if dt == export_tsnl.DTYPE_F32:
+            u32s = np.frombuffer(sw, dtype="<u4", count=rows * cols, offset=doff)
+            q16 = np.array([f32_bits_to_q16(int(b)) for b in u32s], dtype=np.int32)
+            raw_f32_q16[name] = q16.reshape((rows,) if cols == 1 else (rows, cols))
+        elif dt == export_tsnl.DTYPE_I8_G32_SYM:
+            ng = cols // 32
+            q_w = np.frombuffer(sw, dtype=np.int8, count=rows * cols, offset=doff).reshape(rows, cols).copy()
+            s_u32 = np.frombuffer(sw, dtype="<u4", count=rows * ng, offset=soff)
+            mults = np.empty(rows * ng, dtype=np.int64)
+            shifts = np.empty(rows * ng, dtype=np.int32)
+            for i_s, b in enumerate(s_u32):
+                qm = quantize_multiplier_div127_from_f32_bits(int(b))
+                mults[i_s] = qm.mult
+                shifts[i_s] = qm.shift
+            raw_w8g32[name] = QuantWeight2D(
+                q_w=q_w,
+                w_mult=mults.reshape(rows, ng),
+                w_shift=shifts.reshape(rows, ng),
+                group_size=32,
+                fp32_ref=None,
+            )
+        else:
+            raise ValueError(f"trace_w8a8_tsnl_golden 仅支持 F32 / I8_G32_SYM 张量，实际 {name} dtype={dt}")
+
+    eps_q32 = f32_bits_to_q32_u32(ln_eps_bits)
+    use_tanh = (flags & 1) != 0
+    head_dim = d_model // n_heads
+    scale_qm = attn_scale_qm_exact(head_dim)
+    sc_m = np.array(scale_qm.mult, dtype=np.int64)
+    sc_s = np.array(scale_qm.shift, dtype=np.int64)
+
+    emb_w = raw_w8g32["emb.weight"]
+    pos_emb = raw_f32_q16["pos_emb.weight"]
+    ln_f_w = raw_f32_q16["ln_f.weight"]
+    ln_f_b = raw_f32_q16["ln_f.bias"]
+    out_bias = raw_f32_q16["out_bias"]
+
+    seq_records: list[dict[str, Any]] = []
+    for cid, ctx, text in sequences:
+        ctx_ids = vocab.encode(ctx) if ctx else []
+        cand_ids = vocab.encode(text)
+        inp = [BOS_ID] + ctx_ids + cand_ids[:-1]
+        offset = len(ctx_ids)
+        if len(inp) > max_seq_len:
+            trim = len(inp) - max_seq_len
+            inp = inp[trim:]
+            offset -= trim
+
+        seq_len = len(inp)
+        tok_arr = np.array(inp, dtype=np.intp)
+        pos_arr = np.arange(seq_len, dtype=np.intp)
+
+        x = emb_lookup_q16(tok_arr, pos_arr, emb_w, pos_emb)
+        x0_flat = x.reshape(-1).tolist()
+        layer_outs: list[list[int]] = []
+
+        for l in range(n_layers):
+            norm = layernorm_q16(x, raw_f32_q16[f"blocks.{l}.ln1.weight"], raw_f32_q16[f"blocks.{l}.ln1.bias"], eps_q32)
+            qkv = linear_w8a8_q16(norm, raw_w8g32[f"blocks.{l}.attn.qkv.weight"], raw_f32_q16[f"blocks.{l}.attn.qkv.bias"], "per_group32", use_exact_blas_dot=False)
+            q_all = qkv[:, :d_model].reshape(seq_len, n_heads, head_dim).astype(np.int64)
+            k_all = qkv[:, d_model : 2 * d_model].reshape(seq_len, n_heads, head_dim).astype(np.int64)
+            v_all = qkv[:, 2 * d_model :].reshape(seq_len, n_heads, head_dim).astype(np.int64)
+            attn_out = np.zeros((seq_len, n_heads, head_dim), dtype=np.int32)
+            for i in range(seq_len):
+                qi = q_all[i]
+                ka = k_all[: i + 1]
+                va = v_all[: i + 1]
+                dots = np.einsum("hd,thd->ht", qi, ka)
+                scores_q16 = apply_multiplier_i64_vec(dots, sc_m, sc_s)
+                max_s = scores_q16.max(axis=-1, keepdims=True)
+                exps = exp_neg_q16_to_q30(scores_q16 - max_s)
+                sum_e = exps.sum(axis=-1, dtype=np.uint64)
+                w_q30 = np.empty_like(exps, dtype=np.int64)
+                for hh in range(n_heads):
+                    se = int(sum_e[hh])
+                    half_se = se >> 1
+                    for tt in range(i + 1):
+                        w_q30[hh, tt] = ((int(exps[hh, tt]) << 30) + half_se) // se
+                weighted = np.einsum("ht,thd->hd", w_q30, va)
+                attn_out[i] = sat_i32(round_shift_right_i64(weighted, 30))
+            attn_out2 = attn_out.reshape(seq_len, d_model)
+            proj = linear_w8a8_q16(attn_out2, raw_w8g32[f"blocks.{l}.attn.proj.weight"], raw_f32_q16[f"blocks.{l}.attn.proj.bias"], "per_group32", use_exact_blas_dot=False)
+            x = sat_i32(x.astype(np.int64) + proj.astype(np.int64))
+
+            norm2 = layernorm_q16(x, raw_f32_q16[f"blocks.{l}.ln2.weight"], raw_f32_q16[f"blocks.{l}.ln2.bias"], eps_q32)
+            fc_in = linear_w8a8_q16(norm2, raw_w8g32[f"blocks.{l}.fc_in.weight"], raw_f32_q16[f"blocks.{l}.fc_in.bias"], "per_group32", use_exact_blas_dot=False)
+            g_out = gelu_q16(fc_in, use_tanh=use_tanh)
+            fc_out = linear_w8a8_q16(g_out, raw_w8g32[f"blocks.{l}.fc_out.weight"], raw_f32_q16[f"blocks.{l}.fc_out.bias"], "per_group32", use_exact_blas_dot=False)
+            x = sat_i32(x.astype(np.int64) + fc_out.astype(np.int64))
+            layer_outs.append(x.reshape(-1).tolist())
+
+        h_norm = layernorm_q16(x, ln_f_w, ln_f_b, eps_q32)
+        h_norm_flat = h_norm.reshape(-1).tolist()
+
+        logits_all = linear_w8a8_q16(h_norm, emb_w, out_bias, "per_group32", use_exact_blas_dot=False)
+        step_lzs: list[int] = []
+        step_logits: list[int] = []
+        step_lps: list[int] = []
+        tot_q16 = 0
+        for t, tok in enumerate(cand_ids):
+            pos = offset + t
+            if 0 <= pos < seq_len:
+                lz = logsumexp_tiled_q16_row(logits_all[pos], tile_size=256)
+                tl = int(logits_all[pos, tok])
+                lp = max(I32_MIN, min(I32_MAX, tl - lz))
+                step_lzs.append(lz)
+                step_logits.append(tl)
+                step_lps.append(lp)
+                tot_q16 += lp
+
+        tot_lp = int(round_shift_right_i64(np.array([tot_q16], dtype=np.int64), 6)[0])
+        tot_lp = max(I32_MIN, min(I32_MAX, tot_lp))
+
+        seq_records.append(
+            {
+                "id": cid,
+                "context": ctx,
+                "text": text,
+                "input_ids": inp,
+                "target_ids": cand_ids,
+                "offset": offset,
+                "x0_q16": x0_flat,
+                "layer_out_q16": layer_outs,
+                "h_norm_q16": h_norm_flat,
+                "step_log_z_q16": step_lzs,
+                "step_target_logit_q16": step_logits,
+                "step_logprob_q16": step_lps,
+                "total_logprob": tot_lp,
+            }
+        )
+
+    return {
+        "spec_version": 1,
+        "quant_scheme": quant_scheme,
+        "vocab_size": vocab_size,
+        "vocab_sha256": vocab_sha_bytes.hex(),
+        "sequences": seq_records,
+    }
+
+
 def quantize_multipliers_array(scales: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """批量加载期转换：返回 (mults: int64, shifts: int32)。"""
     flat = np.asarray(scales, dtype=np.float64).ravel()
