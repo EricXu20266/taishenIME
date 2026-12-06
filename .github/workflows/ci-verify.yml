@@ -135,12 +135,34 @@ jobs:
 
       # 纯 no_std 静态库必须独立构建：启用 standalone-nostd 后本 crate 不再桥接 std，
       # 与 workspace 内 std crate（engine/compiler/runtime）不可同次混编（见 crates/interp/src/lib.rs）。
+      # 注意：RUSTFLAGS 会整体覆盖 .cargo/config.toml 的 [target.*].rustflags，
+      # 必须显式带上 +crt-static，否则产物退化为动态 CRT、与 DLL 侧 /MT 不匹配。
       - name: interp standalone no_std build (S0.5-2)
         shell: pwsh
         run: |
-          $env:RUSTFLAGS = '-C panic=abort'
+          $env:RUSTFLAGS = '-C panic=abort -C target-feature=+crt-static'
           cargo build -p interp --release --features standalone-nostd --target x86_64-pc-windows-msvc
           cargo build -p interp --release --features standalone-nostd --target i686-pc-windows-msvc
+
+      # P1-3：真正链进 DLL 的 standalone 产物必须不含 std。
+      # 默认模式靠 `extern crate std as _` 桥接，产物含 std（体积 12.5MB）；
+      # standalone 产物一旦出现 std 符号，说明 RUSTFLAGS 覆盖或 feature 未生效，会破坏 V4 零依赖。
+      - name: interp standalone lib purity gate (S0.5-2 P1-3)
+        shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($t in @('x86_64-pc-windows-msvc', 'i686-pc-windows-msvc')) {
+            $lib = "target\$t\release\interp.lib"
+            if (-not (Test-Path $lib)) { throw "缺少 standalone 产物: $lib" }
+            $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($lib))
+            if ($text.Contains('3std')) {
+              Write-Host "[FAIL] $lib 含 std 符号（standalone 产物不纯）" -ForegroundColor Red
+              $failed++
+            } else {
+              Write-Host "[OK]   $lib 无 std 符号" -ForegroundColor Green
+            }
+          }
+          if ($failed -gt 0) { exit 1 }
 
       - name: Rust unit and integration tests
         shell: pwsh

@@ -286,6 +286,36 @@ def check_c1_registered_red_list():
     return 0
 
 
+def check_interp_standalone_gate():
+    """P1-3：interp 的 std 桥接必须被 standalone-nostd 门控。
+
+    真正链进 DLL 的是 standalone-nostd 产物（零 std）；默认模式的 `extern crate std as _`
+    仅用于 workspace 内 rlib/staticlib 桥接，不得出现在 standalone 分支。
+    二进制层面的纯度由 CI 的 `interp standalone lib purity gate` 扫描，此处做源码级防退化。
+    """
+    src = ROOT / "crates/interp/src/lib.rs"
+    if not src.exists():
+        return 0
+    lines = src.read_text(encoding="utf-8", errors="ignore").splitlines()
+    failed = 0
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if "extern crate std" not in s:
+            continue
+        window = "\n".join(lines[max(0, idx - 3) : idx + 1])
+        if 'cfg(not(feature = "standalone-nostd"))' not in window:
+            print(
+                f"[FAIL] P1-3: {src.relative_to(ROOT).as_posix()}:{idx + 1} "
+                "的 `extern crate std` 未被 standalone-nostd 门控"
+            )
+            failed += 1
+    if failed == 0:
+        print("[OK]   P1-3: interp 的 std 桥接受 standalone-nostd 门控")
+    return failed
+
+
 def main():
     failed = 0
     failed += check_cargo_metadata()
@@ -293,6 +323,7 @@ def main():
     failed += check_n12_source_scan()
     failed += check_protocol_ipc_sync()
     failed += check_c1_registered_red_list()
+    failed += check_interp_standalone_gate()
     if failed > 0:
         print(f"\n[FAIL] 全平台架构不变量检查共失败 {failed} 项")
         sys.exit(1)
