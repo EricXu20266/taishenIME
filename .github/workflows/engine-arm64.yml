@@ -81,6 +81,12 @@ jobs:
           cargo test --release -p rescore \
             --target aarch64-unknown-linux-gnu -- --nocapture
 
+      - name: Verify rescore aarch64 release artifact has zero float instructions/symbols
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          python3 tools/check_rescore_no_float.py --target aarch64-unknown-linux-gnu
+
       - name: Check engine for aarch64 (default fixed-point + legacy feature gate)
         env:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
