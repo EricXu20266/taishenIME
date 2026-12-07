@@ -3,6 +3,7 @@
 //! S1-6 落地完整 `SessionMap`、`taishen_step` 导出与 N12 语音回环校验）。
 
 mod classify_builder;
+pub mod event_recorder;
 mod generated_classify_tables;
 pub mod log_sink;
 pub mod user_io;
@@ -14,7 +15,12 @@ pub use classify_builder::{
     classify_windows_key_sync, compile_windows_classify_bin, decode_edit_state, encode_edit_state,
     encode_key_intent, windows_vk_to_logical_key,
 };
-pub use core_engine::{ClassifyConfig, EmptyMemoryView, MemoryView, genesis_memory_hash};
+pub use core_engine;
+pub use core_engine::{
+    ClassifyConfig, ClassifyKeyEvent, EmptyMemoryView, LogicalKey, MemoryView, classify_ref,
+    edit_state_hash, genesis_memory_hash, step, step_key,
+};
+pub use event_recorder::{EventRecord, EventStreamRecorder, outcome_from_step};
 pub use log_sink::{LogLevel, set_log_sink};
 pub use protocol;
 pub use user_memory::{
