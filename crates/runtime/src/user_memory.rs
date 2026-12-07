@@ -19,7 +19,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use core_engine::{MemoryView, genesis_memory_hash};
+use core_engine::{MemoryFullEntry, MemoryView, MemoryWordEntry, genesis_memory_hash};
 use dict::Sha256;
 use protocol::{EditState, Hash128, MemoryDelta};
 
@@ -1179,6 +1179,76 @@ impl MemoryView for UserMemoryView {
             .get(domain_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    fn has_active_domain_heat(&self) -> bool {
+        UserMemoryView::has_active_domain_heat(self)
+    }
+
+    fn user_prefix_entries(&self, prefix: &str, out: &mut Vec<MemoryWordEntry>) {
+        let entries = UserMemoryView::user_prefix_entries(self, prefix);
+        out.extend(entries.iter().map(|(w, f, ts, py_len)| MemoryWordEntry {
+            word: w.clone(),
+            freq: *f,
+            last_used: *ts,
+            pinyin_len: *py_len,
+        }));
+    }
+
+    fn user_short_entries(&self, initials: &str, out: &mut Vec<MemoryWordEntry>) {
+        let entries = UserMemoryView::user_short_entries(self, initials);
+        out.extend(entries.iter().map(|(w, f, ts, py_len)| MemoryWordEntry {
+            word: w.clone(),
+            freq: *f,
+            last_used: *ts,
+            pinyin_len: *py_len,
+        }));
+    }
+
+    fn user_short_full_entries(&self, initials: &str, out: &mut Vec<MemoryWordEntry>) {
+        let entries = UserMemoryView::user_short_full_entries(self, initials);
+        out.extend(entries.iter().map(|(w, f, ts, py_len)| MemoryWordEntry {
+            word: w.clone(),
+            freq: *f,
+            last_used: *ts,
+            pinyin_len: *py_len,
+        }));
+    }
+
+    fn user_full_entries(&self, pinyin: &str, out: &mut Vec<MemoryFullEntry>) {
+        let entries = UserMemoryView::user_full_entries(self, pinyin);
+        out.extend(entries.iter().cloned());
+    }
+
+    fn user_word_readings(&self, word: &str, out: &mut Vec<(String, u32, i64)>) {
+        let readings = UserMemoryView::user_word_readings(self, word);
+        out.extend(readings.iter().cloned());
+    }
+
+    fn has_user_word_readings(&self, word: &str) -> bool {
+        UserMemoryView::has_user_word_readings(self, word)
+    }
+
+    fn for_each_user_full(&self, f: &mut dyn FnMut(&str, &[MemoryFullEntry]) -> bool) {
+        UserMemoryView::for_each_user_full(self, f);
+    }
+
+    fn for_each_user_full_range(
+        &self,
+        lo: &str,
+        hi: Option<&str>,
+        f: &mut dyn FnMut(&str, &[MemoryFullEntry]) -> bool,
+    ) {
+        UserMemoryView::for_each_user_full_range(self, lo, hi, f);
+    }
+
+    fn user_decay_eval(&self, raw_freq: u32, last_used: i64, now_secs: i64) -> (bool, u32) {
+        if raw_freq == 0 {
+            return (false, 0);
+        }
+        let (decayed, score) = effective_user_decay(raw_freq, last_used, now_secs);
+        let active = last_used <= 0 || is_recent(last_used, now_secs) || decayed >= 1.0;
+        (active, score)
     }
 }
 

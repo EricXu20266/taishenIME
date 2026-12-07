@@ -3,30 +3,50 @@
 //! 所有方法均仅接受 `&self`（严格 H2 只读，无任何写方法或可变运行态）。
 
 use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
-use protocol::Hash128;
+use protocol::{Hash128, LogProb};
 
 use crate::bigram::BigramLexicon;
 use crate::common::CommonLexicon;
 use crate::domain::DomainLexicon;
+use crate::english;
 use crate::hash::combine_lexicon_provenance;
+use crate::lm::NgramLm;
 use crate::mapped::MappedIndex;
 use crate::polyphone::PolyphoneMisreadTable;
 use crate::snapshot::{
-    LexiconEntry, LexiconSnapshot, PolyphoneEntry, SuffixLexiconEntry, WordEntry,
+    LexiconEntry, LexiconSnapshot, LmContextKey, LmEdgeQ20, LmWordKey, NeuralScorer,
+    PolyphoneEntry, RangeAction, SuffixLexiconEntry, WordEntry,
 };
 use crate::system::{FullMapRef, SystemLexicon};
 
-/// 进程级不可变只读词库快照（聚合系统 / 常用 / 领域 / Bigram / 多音字误读五类知识）。
-#[derive(Debug, Clone)]
+/// 进程级不可变只读词库快照（聚合系统 / 常用 / 领域 / Bigram / 多音字误读 / 可选只读 LM 与神经重排钩子）。
+#[derive(Clone)]
 pub struct ReadOnlyLexicon {
     system: Arc<SystemLexicon>,
     common: Arc<CommonLexicon>,
     domain: Arc<DomainLexicon>,
     bigram: Arc<BigramLexicon>,
     polyphone: Arc<PolyphoneMisreadTable>,
+    lm: Option<Arc<NgramLm>>,
+    neural: Option<Arc<dyn NeuralScorer>>,
     hash: OnceLock<Hash128>,
+}
+
+impl std::fmt::Debug for ReadOnlyLexicon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadOnlyLexicon")
+            .field("system_full_entries", &self.system.full_entry_count())
+            .field("common_entries", &self.common.entry_count())
+            .field("domain_count", &self.domain.domain_names_slice().len())
+            .field("bigram_available", &self.bigram.is_available())
+            .field("polyphone_non_empty", &!self.polyphone.is_empty())
+            .field("lm_loaded", &self.lm.is_some())
+            .field("neural_loaded", &self.neural.is_some())
+            .finish()
+    }
 }
 
 impl Default for ReadOnlyLexicon {
@@ -61,8 +81,32 @@ impl ReadOnlyLexicon {
             domain,
             bigram,
             polyphone,
+            lm: None,
+            neural: None,
             hash: OnceLock::new(),
         }
+    }
+
+    /// 挂载只读 n-gram 语言模型快照（值语义消耗构造，严格遵守 H2 零 `&mut self`）。
+    pub fn with_lm(mut self, lm: Option<Arc<NgramLm>>) -> Self {
+        self.lm = lm;
+        self
+    }
+
+    /// 挂载只读神经语言模型打分钩子（值语义消耗构造，严格遵守 H2 零 `&mut self`）。
+    pub fn with_neural_scorer(mut self, neural: Option<Arc<dyn NeuralScorer>>) -> Self {
+        self.neural = neural;
+        self
+    }
+
+    #[inline]
+    pub fn lm(&self) -> Option<&Arc<NgramLm>> {
+        self.lm.as_ref()
+    }
+
+    #[inline]
+    pub fn has_neural_scorer(&self) -> bool {
+        self.neural.as_ref().is_some_and(|n| n.is_available())
     }
 
     #[inline]
@@ -471,6 +515,200 @@ impl LexiconSnapshot for ReadOnlyLexicon {
 
     fn for_each_bigram_entry(&self, f: &mut dyn FnMut(&str, &str, u32) -> bool) {
         self.bigram.for_each_pair(f);
+    }
+
+    fn full_key_count(&self) -> usize {
+        self.system.full_index().len()
+    }
+
+    fn prefix_word_freq(&self, prefix: &str, word: &str) -> Option<u32> {
+        self.system
+            .index()
+            .get(prefix)
+            .and_then(|es| es.find_word_freq(word))
+    }
+
+    fn short_word_freq(&self, initials: &str, word: &str) -> Option<u32> {
+        self.system
+            .short_index()
+            .get(initials)
+            .and_then(|es| es.find_word_freq(word))
+    }
+
+    fn short_full_word_freq(&self, initials: &str, word: &str) -> Option<u32> {
+        self.system
+            .short_index_full()
+            .get(initials)
+            .and_then(|es| es.find_word_freq(word))
+    }
+
+    fn domain_full_word_freq(&self, pinyin: &str, word: &str) -> Option<u32> {
+        self.domain
+            .full_index()
+            .get(pinyin)
+            .and_then(|es| es.find_word_freq(word))
+    }
+
+    fn common_full_rank(&self, pinyin: &str, word: &str) -> Option<u32> {
+        self.common
+            .full_index()
+            .get(pinyin)
+            .and_then(|es| es.iter().find(|(w, _)| w == word).map(|(_, r)| *r))
+    }
+
+    fn common_prefix_has_word(&self, prefix: &str, word: &str) -> bool {
+        self.common
+            .index()
+            .get(prefix)
+            .is_some_and(|es| es.iter().any(|(w, _, _)| w == word))
+    }
+
+    fn lookup_trad_meta(&self, key: &str, out: &mut Vec<WordEntry>) {
+        out.extend(self.query_trad_meta_norm(key));
+    }
+
+    fn lookup_polyphone_misread_with_freq(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> Vec<(String, String, u32)> {
+        ReadOnlyLexicon::lookup_polyphone_misread_with_freq(self, key, limit)
+    }
+
+    fn scan_common_full_from(
+        &self,
+        from: &str,
+        filter: &mut dyn FnMut(&str) -> RangeAction,
+        on_entry: &mut dyn FnMut(&str, &str, u32) -> bool,
+    ) {
+        for (py, words) in self
+            .common
+            .full_index()
+            .range::<str, _>((Bound::Included(from), Bound::Unbounded))
+        {
+            match filter(py.as_str()) {
+                RangeAction::Visit => {
+                    for (w, rank) in words {
+                        if !on_entry(py.as_str(), w.as_str(), *rank) {
+                            return;
+                        }
+                    }
+                }
+                RangeAction::Skip => {}
+                RangeAction::Stop => break,
+            }
+        }
+    }
+
+    fn scan_system_full_from(
+        &self,
+        from: &str,
+        filter: &mut dyn FnMut(&str) -> RangeAction,
+        on_entry: &mut dyn FnMut(&str, &str, u32) -> bool,
+    ) {
+        for (py, lazy) in self.system.full_index().range_from_lazy(from) {
+            match filter(py) {
+                RangeAction::Visit => {
+                    for e in lazy.entries().iter() {
+                        if !on_entry(py, e.word, e.freq) {
+                            return;
+                        }
+                    }
+                }
+                RangeAction::Skip => {}
+                RangeAction::Stop => break,
+            }
+        }
+    }
+
+    fn scan_domain_full_from(
+        &self,
+        from: &str,
+        filter: &mut dyn FnMut(&str) -> RangeAction,
+        on_entry: &mut dyn FnMut(&str, &str, u32) -> bool,
+    ) {
+        for (py, lazy) in self.domain.full_index().range_from_lazy(from) {
+            match filter(py) {
+                RangeAction::Visit => {
+                    for e in lazy.entries().iter() {
+                        if !on_entry(py, e.word, e.freq) {
+                            return;
+                        }
+                    }
+                }
+                RangeAction::Skip => {}
+                RangeAction::Stop => break,
+            }
+        }
+    }
+
+    fn lookup_english(&self, prefix: &str) -> Vec<String> {
+        english::query(prefix)
+    }
+
+    fn is_strong_english_prefix(
+        &self,
+        input: &str,
+        min_num: usize,
+        min_den: usize,
+        max_rank: u32,
+    ) -> bool {
+        english::is_strong_prefix_ratio(input, min_num, min_den, max_rank)
+    }
+
+    fn lm_available(&self) -> bool {
+        self.lm.is_some()
+    }
+
+    fn lm_unigram_log10_q20(&self, word: &str) -> Option<i32> {
+        self.lm.as_ref()?.unigram_log10_q20(word)
+    }
+
+    fn lm_unigram_nats_q20(&self, word: &str) -> Option<i32> {
+        self.lm.as_ref()?.unigram_nats_q20(word)
+    }
+
+    fn lm_prepare_word(&self, word: &str) -> Option<LmWordKey> {
+        Some(self.lm.as_ref()?.prepare_word(word))
+    }
+
+    fn lm_prepare_context(&self, prev: &str) -> Option<LmContextKey> {
+        Some(self.lm.as_ref()?.prepare_context(prev))
+    }
+
+    fn lm_lookup_edge_q20(&self, ctx: &LmContextKey, wk: &LmWordKey) -> Option<LmEdgeQ20> {
+        Some(self.lm.as_ref()?.lookup_edge_q20(ctx, wk))
+    }
+
+    fn lm_lookup_bos_nats_q20(&self, wk: &LmWordKey) -> Option<i32> {
+        self.lm.as_ref()?.lookup_bos_nats_q20(wk)
+    }
+
+    fn lm_backoff_bos_nats_q20(&self) -> Option<i32> {
+        Some(self.lm.as_ref()?.backoff_bos_nats_q20())
+    }
+
+    fn lm_direct_bigram_lift_nats_q20(&self, prev: Option<&str>, curr: &str) -> Option<i32> {
+        self.lm.as_ref()?.direct_bigram_lift_nats_q20(prev, curr)
+    }
+
+    fn lm_bigram_lift_nats_q20(&self, prev: Option<&str>, curr: &str) -> Option<i32> {
+        self.lm.as_ref()?.bigram_lift_nats_q20(prev, curr)
+    }
+
+    fn neural_lm_available(&self) -> bool {
+        self.neural.as_ref().is_some_and(|n| n.is_available())
+    }
+
+    fn score_neural_candidates(
+        &self,
+        context: &str,
+        candidates: &[&str],
+        max_trie_nodes: usize,
+    ) -> Option<Vec<LogProb>> {
+        self.neural
+            .as_ref()?
+            .score_candidates(context, candidates, max_trie_nodes)
     }
 }
 

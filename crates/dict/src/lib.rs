@@ -22,7 +22,11 @@ pub mod common;
 #[cfg(feature = "std")]
 pub mod domain;
 #[cfg(feature = "std")]
+pub mod english;
+#[cfg(feature = "std")]
 pub mod lexicon;
+#[cfg(feature = "std")]
+pub mod lm;
 #[cfg(feature = "std")]
 pub mod mapped;
 #[cfg(feature = "std")]
@@ -32,8 +36,9 @@ pub mod system;
 
 pub use hash::{Sha256, combine_lexicon_provenance, sha256_trunc128};
 pub use snapshot::{
-    ComboMetaEntry, EmptyLexicon, LexiconEntry, LexiconSnapshot, PolyphoneEntry,
-    SuffixLexiconEntry, WordEntry,
+    ComboMetaEntry, EmptyLexicon, LM_Q_ONE, LM_Q_SHIFT, LexiconEntry, LexiconSnapshot,
+    LmContextKey, LmEdgeQ20, LmSmallIds, LmWordKey, NeuralScorer, PolyphoneEntry, RangeAction,
+    SuffixLexiconEntry, WordEntry, is_hot_domain,
 };
 
 #[cfg(feature = "std")]
@@ -44,6 +49,8 @@ pub use common::CommonLexicon;
 pub use domain::DomainLexicon;
 #[cfg(feature = "std")]
 pub use lexicon::ReadOnlyLexicon;
+#[cfg(feature = "std")]
+pub use lm::NgramLm;
 #[cfg(feature = "std")]
 pub use polyphone::PolyphoneMisreadTable;
 #[cfg(feature = "std")]

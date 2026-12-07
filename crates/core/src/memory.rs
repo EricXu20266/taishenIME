@@ -8,8 +8,21 @@
 //! - **N10**：置顶/降权判定优先尊重用户显式操作，自动策略不得覆写。
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use dict::Sha256;
 use protocol::Hash128;
+
+/// 完整拼音用户词单条记录 `(word, freq)`。
+pub type MemoryFullEntry = (String, u32);
+
+/// 用户词库只读词条快照（与 `runtime::UserWordEntry` 同构，严格 `#![no_std]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryWordEntry {
+    pub word: String,
+    pub freq: u32,
+    pub last_used: i64,
+    pub pinyin_len: usize,
+}
 
 /// 空用户记忆（epoch = 0）的创世 128 位哈希链头（域分离 SHA-256 截断 128 位）。
 pub fn genesis_memory_hash() -> Hash128 {
@@ -77,6 +90,66 @@ pub trait MemoryView: Send + Sync {
     fn domain_heat(&self, domain_id: usize) -> i64 {
         let _ = domain_id;
         0
+    }
+
+    /// 是否存在超出默认基准热度的活跃领域。
+    fn has_active_domain_heat(&self) -> bool {
+        false
+    }
+
+    /// 全拼前缀用户词列表（追加写入 `out`）。
+    fn user_prefix_entries(&self, prefix: &str, out: &mut Vec<MemoryWordEntry>) {
+        let _ = (prefix, out);
+    }
+
+    /// 紧凑声母简拼用户词列表（追加写入 `out`）。
+    fn user_short_entries(&self, initials: &str, out: &mut Vec<MemoryWordEntry>) {
+        let _ = (initials, out);
+    }
+
+    /// 完整声母简拼（保留 `zh/ch/sh`）用户词列表（追加写入 `out`）。
+    fn user_short_full_entries(&self, initials: &str, out: &mut Vec<MemoryWordEntry>) {
+        let _ = (initials, out);
+    }
+
+    /// 完整拼音精确用户词列表（追加写入 `out`）。
+    fn user_full_entries(&self, pinyin: &str, out: &mut Vec<MemoryFullEntry>) {
+        let _ = (pinyin, out);
+    }
+
+    /// 按词反查用户词规范读音列表：`[(pinyin, freq, last_used)]`（追加写入 `out`）。
+    fn user_word_readings(&self, word: &str, out: &mut Vec<(String, u32, i64)>) {
+        let _ = (word, out);
+    }
+
+    /// 判断 `word` 在用户词读音反查表中是否有记录。
+    fn has_user_word_readings(&self, word: &str) -> bool {
+        let _ = word;
+        false
+    }
+
+    /// 完整拼音用户词全量有序遍历（回调返回 `false` 提前终止）。
+    fn for_each_user_full(&self, f: &mut dyn FnMut(&str, &[MemoryFullEntry]) -> bool) {
+        let _ = f;
+    }
+
+    /// 完整拼音用户词闭开区间 `[lo, hi)` 有序遍历（回调返回 `false` 提前终止）。
+    fn for_each_user_full_range(
+        &self,
+        lo: &str,
+        hi: Option<&str>,
+        f: &mut dyn FnMut(&str, &[MemoryFullEntry]) -> bool,
+    ) {
+        let _ = (lo, hi, f);
+    }
+
+    /// 纯函数计算用户词在逻辑时刻 `now_secs` 下的 `(is_active, decay_score_x100)`（零墙钟，N9）。
+    fn user_decay_eval(&self, raw_freq: u32, last_used: i64, now_secs: i64) -> (bool, u32) {
+        if raw_freq == 0 {
+            return (false, 0);
+        }
+        let active = last_used <= 0 || now_secs.saturating_sub(last_used) <= 7 * 24 * 3600;
+        (active, raw_freq.saturating_mul(100))
     }
 }
 

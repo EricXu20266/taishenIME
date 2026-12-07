@@ -14,25 +14,8 @@ use crate::hash::Sha256;
 use crate::mapped::{self, Backing, ContainerView, MappedIndex, MappedU32Map, WordPoolBuilder};
 use crate::system::{collect_mapped_pairs, collect_mapped_triples};
 
-/// 热门领域名单：冷启动初始热度为 1（用于静态构建 `TSDOM003` 与离线排序）。
-pub fn is_hot_domain(name: &str) -> bool {
-    matches!(
-        name,
-        "network_slang"
-            | "conversation"
-            | "modern"
-            | "computer"
-            | "computer_extra"
-            | "sci_extra"
-            | "idiom"
-            | "food"
-            | "economics"
-            | "sport"
-            | "thuocl_chengyu"
-            | "thuocl_it"
-            | "game"
-    )
-}
+/// 热门领域名单：冷启动初始热度为 1（权威定义位于 `crate::snapshot::is_hot_domain`）。
+pub use crate::snapshot::is_hot_domain;
 
 /// 编码 `SEC_DOM_META` 领域元信息段（纯内存序列化）。
 pub fn encode_domain_meta(names: &[String], heat: &[i64]) -> Result<Vec<u8>, String> {

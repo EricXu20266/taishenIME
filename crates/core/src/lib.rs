@@ -13,7 +13,9 @@ use dict::LexiconSnapshot;
 use protocol::{EditState, InputEvent, KeyIntent, KeyVerdict, StepOutput};
 
 pub use classify::{ClassifyConfig, ClassifyKeyEvent, LogicalKey};
-pub use memory::{EmptyMemoryView, MemoryView, genesis_memory_hash};
+pub use memory::{
+    EmptyMemoryView, MemoryFullEntry, MemoryView, MemoryWordEntry, genesis_memory_hash,
+};
 pub use step::{edit_state_hash, step_key};
 
 /// 吞键裁决与标点 Mealy 参考实现（仅用于 `compiler` 翻译验证与 Kani 证明，不进入宿主 DLL，C4）。

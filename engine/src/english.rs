@@ -1,81 +1,15 @@
-/// 英文词模块 — 中英混输的英文候选。
-///
-/// 词表：google-10000-english（1 万高频英文词，按频次降序）；
-/// 显示形式沿用原静态表（AI / GitHub 等保持原文写法）。
-/// 编译期 `include_str!` 进二进制，首次查询惰性解析并缓存。
-use std::sync::OnceLock;
-
-/// 每行格式：`code<TAB>display<TAB>rank`（rank 越小越常用）
-static WORDS_RAW: &str = include_str!("../../resources/english_words.txt");
-
-static WORDS: OnceLock<Vec<(String, String, u32)>> = OnceLock::new();
-
-fn words() -> &'static Vec<(String, String, u32)> {
-    WORDS.get_or_init(|| {
-        WORDS_RAW
-            .lines()
-            .filter_map(|line| {
-                let mut it = line.split('\t');
-                let code = it.next()?.trim();
-                if code.is_empty() {
-                    return None;
-                }
-                let display = it.next().unwrap_or(code).trim();
-                let rank: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(99_999);
-                Some((code.to_string(), display.to_string(), rank))
-            })
-            .collect()
-    })
-}
+//! 英文词模块 — 中英混输的英文候选（只读词表权威实现已下沉至 `crates/dict::english`）。
 
 /// 英文前缀查询：精确匹配置首，其余按频次降序，最多 8 个。
 /// 空前缀 / 无匹配返回空。
 pub fn query(prefix: &str) -> Vec<String> {
-    let p = prefix.to_lowercase();
-    if p.is_empty() {
-        return Vec::new();
-    }
-    // 精确匹配优先：输入 app 要的是 app，不是 application
-    let mut exact: Option<&str> = None;
-    let mut hits: Vec<(&str, u32)> = Vec::new();
-    for (code, display, rank) in words() {
-        if code == &p {
-            exact = Some(display.as_str());
-        } else if code.starts_with(&p) {
-            hits.push((display.as_str(), *rank));
-        }
-    }
-    hits.sort_by_key(|(_, rank)| *rank);
-    let mut out: Vec<String> = Vec::with_capacity(8);
-    if let Some(e) = exact {
-        out.push(e.to_string());
-    }
-    for (d, _) in hits {
-        if out.len() >= 8 {
-            break;
-        }
-        out.push(d.to_string());
-    }
-    out
+    dict::english::query(prefix)
 }
 
 /// 英文强前缀判定：输入是否为某常用英文词（`rank <= max_rank`）的严格前缀，
 /// 且覆盖率 `len(input) / len(word) >= min_ratio`。
-///
-/// 供整句解码准入层过滤拉丁前缀（如 `releas`→release、`funct`→function、
-/// `succe`→success、`pyth`→Python），避免把正在输入的英文词硬拼成中文垃圾短语。
 pub fn is_strong_prefix(input: &str, min_ratio: f64, max_rank: u32) -> bool {
-    if input.is_empty() || !input.is_ascii() {
-        return false;
-    }
-    let p = input.to_ascii_lowercase();
-    let p_len = p.len();
-    words().iter().any(|(code, _, rank)| {
-        *rank <= max_rank
-            && code.len() > p_len
-            && code.starts_with(&p)
-            && (p_len as f64 / code.len() as f64) >= min_ratio
-    })
+    dict::english::is_strong_prefix(input, min_ratio, max_rank)
 }
 
 #[cfg(test)]

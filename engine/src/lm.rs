@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::dictionary::mapped::{
-    self, Backing, ContainerView, LM_CONTAINER_MAGIC, LM_CONTAINER_VERSION, MappedU32ListMap,
-    SEC_LM_META, SEC_LM_SEG_A, SEC_LM_SEG_B, SEC_LM_W2I,
+    self, Backing, ContainerView, LM_CONTAINER_MAGIC, LM_CONTAINER_VERSION, SEC_LM_META,
+    SEC_LM_SEG_A, SEC_LM_SEG_B, SEC_LM_W2I,
 };
 
 /// 全局单例：`None` = 未加载或加载失败。
@@ -396,16 +396,7 @@ fn out_degree(seg_a: &[u8], node_count: usize, idx: usize) -> u32 {
 }
 
 struct Lm {
-    backing: Arc<Backing>,
-    seg_a_range: (usize, usize),
-    seg_b_range: (usize, usize),
-    node_count: usize,
-    w2i: MappedU32ListMap,
-    uni_tab: [f32; 256],
-    bg_tab: [f32; 16],
-    bo_tab: [f32; 256],
-    /// 惰性计算的容器完整内容 128 位哈希（供 `Provenance.models` 溯源，零启动耗时开销）。
-    content_hash: OnceLock<[u8; 16]>,
+    inner: Arc<dict::NgramLm>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,86 +425,15 @@ impl Lm {
         view: ContainerView,
         expected_src_lens: Option<(u64, u64)>,
     ) -> Result<Self, String> {
-        let meta_range = view
-            .section_range(SEC_LM_META)
-            .ok_or_else(|| "LM 缓存缺少元数据段".to_string())?;
-        let seg_a_range = view
-            .section_range(SEC_LM_SEG_A)
-            .ok_or_else(|| "LM 缓存缺少段A".to_string())?;
-        let seg_b_range = view
-            .section_range(SEC_LM_SEG_B)
-            .ok_or_else(|| "LM 缓存缺少段B".to_string())?;
-        let w2i_range = view
-            .section_range(SEC_LM_W2I)
-            .ok_or_else(|| "LM 缓存缺少词表段".to_string())?;
-
-        if meta_range.1 != LM_META_LEN {
-            return Err(format!("LM 元数据长度异常: {}", meta_range.1));
-        }
-
-        let backing = Arc::clone(view.backing());
-        let meta = &backing[meta_range.0..meta_range.0 + meta_range.1];
-        let node_count = u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]) as usize;
-        if node_count == 0 {
-            return Err("LM 节点数为 0".to_string());
-        }
-        let expected_seg_a_len = node_count
-            .checked_mul(5)
-            .ok_or_else(|| "LM 段A长度溢出".to_string())?;
-        if seg_a_range.1 != expected_seg_a_len {
-            return Err(format!(
-                "LM 段A长度不匹配: {} vs {}",
-                seg_a_range.1, expected_seg_a_len
-            ));
-        }
-
-        let src_data_len = u64::from_le_bytes([
-            meta[4], meta[5], meta[6], meta[7], meta[8], meta[9], meta[10], meta[11],
-        ]);
-        let src_words_len = u64::from_le_bytes([
-            meta[12], meta[13], meta[14], meta[15], meta[16], meta[17], meta[18], meta[19],
-        ]);
-        if let Some((dl, wl)) = expected_src_lens
-            && (src_data_len != dl || src_words_len != wl)
-        {
-            return Err("LM 源文件大小变更，需重建缓存".to_string());
-        }
-
-        let mut uni_tab = [0f32; 256];
-        for (i, slot) in uni_tab.iter_mut().enumerate() {
-            let o = 20 + i * 4;
-            *slot = f32::from_le_bytes([meta[o], meta[o + 1], meta[o + 2], meta[o + 3]]);
-        }
-        let mut bg_tab = [0f32; 16];
-        for (i, slot) in bg_tab.iter_mut().enumerate() {
-            let o = 1044 + i * 4;
-            *slot = f32::from_le_bytes([meta[o], meta[o + 1], meta[o + 2], meta[o + 3]]);
-        }
-        let mut bo_tab = [0f32; 256];
-        for (i, slot) in bo_tab.iter_mut().enumerate() {
-            let o = 1108 + i * 4;
-            *slot = f32::from_le_bytes([meta[o], meta[o + 1], meta[o + 2], meta[o + 3]]);
-        }
-
-        let w2i = MappedU32ListMap::from_container(Arc::clone(&backing), w2i_range)?;
+        let inner = dict::NgramLm::from_container(view, expected_src_lens)?;
         Ok(Self {
-            backing,
-            seg_a_range,
-            seg_b_range,
-            node_count,
-            w2i,
-            uni_tab,
-            bg_tab,
-            bo_tab,
-            content_hash: OnceLock::new(),
+            inner: Arc::new(inner),
         })
     }
 
     /// 返回当前已加载 n-gram 语言模型容器完整字节流的 128 位内容哈希（SHA-256 截断，惰性缓存）。
     fn content_hash128(&self) -> [u8; 16] {
-        *self
-            .content_hash
-            .get_or_init(|| crate::neural_lm::sha256_trunc128(&self.backing))
+        self.inner.content_hash128()
     }
 
     fn load_from_cache(cache_path: &Path, data_len: u64, words_len: u64) -> Result<Self, String> {
@@ -658,74 +578,36 @@ impl Lm {
     }
 
     #[inline]
-    fn seg_a(&self) -> &[u8] {
-        &self.backing[self.seg_a_range.0..self.seg_a_range.0 + self.seg_a_range.1]
-    }
-
-    #[inline]
-    fn seg_b(&self) -> &[u8] {
-        &self.backing[self.seg_b_range.0..self.seg_b_range.0 + self.seg_b_range.1]
-    }
-
-    #[inline]
     fn unigram(&self, id: u32) -> f32 {
-        lookup_unigram(self.seg_a(), self.node_count, &self.uni_tab, id)
+        self.inner.unigram_f32_by_id(id)
     }
 
     #[inline]
     fn backoff(&self, id: u32) -> f32 {
-        lookup_backoff(self.seg_a(), self.node_count, &self.bo_tab, id)
+        self.inner.backoff_f32_by_id(id)
     }
 
     fn bigram(&self, prev: u32, curr: u32) -> (f32, bool) {
-        lookup_bigram(
-            LmTables {
-                seg_a: self.seg_a(),
-                seg_b: self.seg_b(),
-                node_count: self.node_count,
-                uni_tab: &self.uni_tab,
-                bg_tab: &self.bg_tab,
-                bo_tab: &self.bo_tab,
-            },
-            prev,
-            curr,
-        )
+        self.inner.bigram_f32_by_id(prev, curr)
     }
 
     #[inline]
     fn ids_of(&self, word: &str) -> SmallIds {
-        match self.w2i.get(word) {
-            Some(view) => {
-                let (buf, count) = view.to_small_array::<MAX_WORD_IDS>();
-                SmallIds {
-                    buf,
-                    len: count as u8,
-                }
-            }
-            None => SmallIds::EMPTY,
+        let ids = self.inner.ids_of(word);
+        SmallIds {
+            buf: ids.buf,
+            len: ids.len,
         }
     }
 
     #[inline]
     fn id_of(&self, word: &str) -> Option<u32> {
-        self.w2i.get_first(word)
+        self.inner.id_of(word)
     }
 
     #[inline]
     fn lookup_direct_by_ids(&self, pids: &[u32], cids: &[u32]) -> Option<f32> {
-        if pids.is_empty() || cids.is_empty() {
-            return None;
-        }
-        let mut best_bg: Option<f32> = None;
-        for &p in pids {
-            for &c in cids {
-                let (bg, hit) = self.bigram(p, c);
-                if hit {
-                    best_bg = Some(best_bg.map_or(bg, |cur| cur.max(bg)));
-                }
-            }
-        }
-        best_bg
+        self.inner.lookup_direct_by_ids_f32(pids, cids)
     }
 
     fn lookup_direct_bigram_raw(&self, prev: Option<&str>, curr: &str) -> Option<(f32, f32)> {
@@ -915,10 +797,14 @@ pub fn init(dir: &Path) {
     let lm = LM.get_or_init(|| Lm::load(dir));
     ONCE.call_once(|| match lm {
         Some(l) => {
-            crate::log::info(&format!("[lm] 载入 {} 词：{}", l.w2i.len(), dir.display()));
+            crate::log::info(&format!(
+                "[lm] 载入 {} 词：{}",
+                l.inner.vocab_len(),
+                dir.display()
+            ));
             if std::env::var_os("TS_MEM_REPORT").is_some() {
-                let is_mmap = l.backing.is_mmap();
-                let mb = l.backing.len() / 1024 / 1024;
+                let is_mmap = l.inner.is_mmap();
+                let mb = l.inner.backing_len() / 1024 / 1024;
                 let extra = if is_mmap {
                     format!(" (mmap={mb} MB)")
                 } else {
@@ -927,7 +813,7 @@ pub fn init(dir: &Path) {
                 crate::log::info(&format!(
                     "[mem] {:<12} keys={:<8} est={} MB{extra}",
                     "lm",
-                    l.w2i.len(),
+                    l.inner.vocab_len(),
                     if is_mmap { 0 } else { mb }
                 ));
             }
@@ -938,6 +824,15 @@ pub fn init(dir: &Path) {
 
 pub fn available() -> bool {
     enabled() && matches!(LM.get(), Some(Some(_)))
+}
+
+/// 返回进程级共享的只读 `dict::NgramLm` 快照（O(1) `Arc` 克隆，供 `ReadOnlyLexicon` 挂载）。
+pub fn global_ngram_lm() -> Option<Arc<dict::NgramLm>> {
+    if !enabled() {
+        return None;
+    }
+    let lm = LM.get()?.as_ref()?;
+    Some(Arc::clone(&lm.inner))
 }
 
 /// 返回全局已加载 n-gram 语言模型容器的 128 位内容哈希（供 `Provenance.models` 使用）。
@@ -1141,7 +1036,7 @@ pub fn verify_cache_consistency(dir: &Path) -> Result<(usize, usize), String> {
 
     let res = (|| -> Result<(usize, usize), String> {
         let lm = Lm::load_from_cache(&tmp_path, src.data_len, src.words_len)?;
-        if !lm.backing.is_mmap() {
+        if !lm.inner.is_mmap() {
             return Err("校验句柄未启用 mmap".to_string());
         }
         verify_lm_against_source(&src, &lm)
@@ -1152,10 +1047,10 @@ pub fn verify_cache_consistency(dir: &Path) -> Result<(usize, usize), String> {
 }
 
 fn verify_lm_against_source(src: &SourceLm, lm: &Lm) -> Result<(usize, usize), String> {
-    if lm.w2i.len() != src.w2i.len() {
+    if lm.inner.vocab_len() != src.w2i.len() {
         return Err(format!(
             "LM 词表大小不一致: mmap {} vs 源 {}",
-            lm.w2i.len(),
+            lm.inner.vocab_len(),
             src.w2i.len()
         ));
     }
@@ -1394,7 +1289,7 @@ mod tests {
         // 1. 首次加载：自动生成 lm_cache.bin 并转为 mmap
         let lm1 = Lm::load(&dir).expect("first load builds cache");
         assert!(cache_path.exists());
-        assert!(lm1.backing.is_mmap());
+        assert!(lm1.inner.is_mmap());
         assert_eq!(lm1.id_of("的"), Some(1));
         assert_eq!(lm1.ids_of("多").as_slice(), &[7, 8, 6, 5]);
         assert!(lm1.ids_of("非词").is_empty());
@@ -1415,14 +1310,14 @@ mod tests {
 
         // 2. 二次加载：直接走缓存 mmap
         let lm2 = Lm::load(&dir).expect("second load hits mmap cache");
-        assert!(lm2.backing.is_mmap());
+        assert!(lm2.inner.is_mmap());
         assert_eq!(lm2.ids_of("多").as_slice(), &[7, 8, 6, 5]);
         drop(lm2);
 
         // 3. 篡改损坏 lm_cache.bin 后自动回退源构建并覆盖修复
         std::fs::write(&cache_path, b"CORRUPTED_LM_CACHE").expect("corrupt cache");
         let lm3 = Lm::load(&dir).expect("corrupted cache rebuilds cleanly");
-        assert!(lm3.backing.is_mmap());
+        assert!(lm3.inner.is_mmap());
         assert_eq!(lm3.id_of("的"), Some(1));
         assert_eq!(lm3.id_of("中国"), Some(9));
         drop(lm3);

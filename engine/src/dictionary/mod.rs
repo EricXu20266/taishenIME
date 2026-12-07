@@ -7624,14 +7624,34 @@ fn current_polyphone_snapshot() -> Arc<PolyphoneMisreadTable> {
     }
 }
 
+struct GlobalNeuralScorer;
+
+impl dict::NeuralScorer for GlobalNeuralScorer {
+    fn is_available(&self) -> bool {
+        crate::neural_lm::available()
+    }
+
+    fn score_candidates(
+        &self,
+        context: &str,
+        candidates: &[&str],
+        max_trie_nodes: usize,
+    ) -> Option<Vec<runtime::protocol::LogProb>> {
+        crate::neural_lm::score_candidates_global(context, candidates, max_trie_nodes)
+            .map(|r| r.scores_fixed)
+    }
+}
+
 /// 返回当前进程级的不可变 [`dict::ReadOnlyLexicon`] 快照（实现 [`dict::LexiconSnapshot`]）。
 ///
 /// 该快照仅持 `Arc` 引用，构造开销为 O(1) 原子计数递增，可供 `core`、V1 WFST 与 `Provenance.lexicon` 直接消费。
 pub fn current_lexicon_snapshot() -> ReadOnlyLexicon {
     let bigram = current_bigram_snapshot();
     let polyphone = current_polyphone_snapshot();
+    let lm = crate::lm::global_ngram_lm();
+    let neural: Arc<dyn dict::NeuralScorer> = Arc::new(GlobalNeuralScorer);
     let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
-    match dict.as_ref() {
+    let base = match dict.as_ref() {
         Some(d) => d.lexicon_snapshot(bigram, polyphone),
         None => ReadOnlyLexicon::new(
             Arc::new(SystemLexicon::empty()),
@@ -7640,7 +7660,8 @@ pub fn current_lexicon_snapshot() -> ReadOnlyLexicon {
             bigram,
             polyphone,
         ),
-    }
+    };
+    base.with_lm(lm).with_neural_scorer(Some(neural))
 }
 
 /// 返回当前进程级只读词库快照的 128 位内容溯源哈希（填入 `Provenance.lexicon`）。
