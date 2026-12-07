@@ -4,16 +4,17 @@
 //! 与生产引擎的语义分歧。本文件用同一只读词库与同一 `MemoryView` 驱动两条路径，
 //! 逐键比对 `Outcome`（上屏文本 + 候选序列 + 组词态），输出差异清单供 S1-6 切换前收敛。
 //!
-//! 当前为探针（`#[ignore]`），不阻塞 CI；收敛后再提升为硬门禁。
+//! 当前已升级为硬门禁（0/60 上屏差异、0/60 候选序列差异），直接阻塞回归。
 
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 
 use runtime::protocol::{EditState, InputEvent, KeyIntent};
 use runtime::{outcome_from_step, step as core_step};
 use taishen_engine::{Engine, dictionary};
 
 static INIT: Once = Once::new();
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn resources_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -76,8 +77,8 @@ fn exam_ascii_cases(limit: usize) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "探针：只比对上屏文本（A1 的文本层），不阻塞 CI"]
 fn probe_core_step_commit_text_only() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if !ensure_resources_loaded() {
         eprintln!("skip: resources/system_dict.db 缺失");
         return;
@@ -147,11 +148,17 @@ fn probe_core_step_commit_text_only() {
     for s in &samples {
         eprintln!("- {s}");
     }
+    assert_eq!(
+        diff_cases,
+        0,
+        "core::step 与 Engine::step 上屏文本存在 {diff_cases}/{} 条用例差异: {samples:?}",
+        cases.len()
+    );
 }
 
 #[test]
-#[ignore = "探针：输出 core::step 与 Engine::step 的差异清单，不阻塞 CI"]
 fn probe_core_step_vs_engine_step() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if !ensure_resources_loaded() {
         eprintln!("skip: resources/system_dict.db 缺失");
         return;
@@ -203,4 +210,11 @@ fn probe_core_step_vs_engine_step() {
     for d in diffs.iter().take(20) {
         eprintln!("- {d}");
     }
+    assert!(
+        diffs.is_empty(),
+        "core::step 与 Engine::step 候选序列/状态存在 {}/{} 条用例差异: {:?}",
+        diffs.len(),
+        cases.len(),
+        &diffs[..diffs.len().min(10)]
+    );
 }
