@@ -353,6 +353,8 @@ dependencies = [
  "interp",
  "postcard",
  "protocol",
+ "rusqlite",
+ "serde",
 ]
 
 [[package]]

@@ -1,15 +1,31 @@
-//! 宿主运行时骨架（S0.5-5 落地 classify.bin 推送、EditState 编解码与同步 classify 回退；
-//! S1-4 / S1-6 落地完整 UserMemory、EventLog 与 N12 回环校验）。
+//! 宿主运行时（S0.5-5 落地 classify.bin 推送、EditState 编解码与同步 classify 回退；
+//! S1-4 落地多版本 `UserMemory`、异步 WAL、128 位增量哈希链与 SQLite `write_back`/`user_io`；
+//! S1-6 落地完整 `SessionMap`、`taishen_step` 导出与 N12 语音回环校验）。
 
 mod classify_builder;
 mod generated_classify_tables;
+pub mod log_sink;
+pub mod user_io;
+pub mod user_memory;
+pub mod wal;
+pub mod write_back;
 
 pub use classify_builder::{
     classify_windows_key_sync, compile_windows_classify_bin, decode_edit_state, encode_edit_state,
     encode_key_intent, windows_vk_to_logical_key,
 };
-pub use core_engine::ClassifyConfig;
+pub use core_engine::{ClassifyConfig, EmptyMemoryView, MemoryView, genesis_memory_hash};
+pub use log_sink::{LogLevel, set_log_sink};
 pub use protocol;
+pub use user_memory::{
+    CompositionEpochGuard, HOT_WINDOW_SECS, InitialExtractors, PinnedMemoryView, UserMemory,
+    UserMemoryView, UserWordEntry, effective_user_decay, is_recent, is_user_active,
+    memory_delta_to_op, sort_by_exact_then_freq_user,
+};
+pub use wal::{
+    AsyncWalWriter, AutoPolicyKind, MemoryOp, WAL_HEADER_LEN, WAL_MAGIC, WAL_VERSION, WalEntry,
+    WalReplayReport, advance_memory_hash, crc32_ieee, replay_wal, wal_path_for_db,
+};
 
 fn is_valid_port(port: &str) -> bool {
     !port.is_empty()

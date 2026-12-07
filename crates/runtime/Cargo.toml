@@ -10,3 +10,5 @@ core_engine = { path = "../core" }
 dict = { path = "../dict" }
 interp = { path = "../interp" }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+rusqlite = { version = "0.31", features = ["bundled"] }

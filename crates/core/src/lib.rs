@@ -4,11 +4,13 @@
 extern crate alloc;
 
 mod classify;
+mod memory;
 
 use dict::LexiconSnapshot;
 use protocol::{EditState, InputEvent, KeyIntent, KeyVerdict, StepOutput};
 
 pub use classify::{ClassifyConfig, ClassifyKeyEvent, LogicalKey};
+pub use memory::{EmptyMemoryView, MemoryView, genesis_memory_hash};
 
 /// 吞键裁决与标点 Mealy 参考实现（仅用于 `compiler` 翻译验证与 Kani 证明，不进入宿主 DLL，C4）。
 ///
@@ -23,7 +25,12 @@ pub fn classify_ref(
 }
 
 /// [UNIMPLEMENTED: S1-5] 唯一状态转移入口（C4）。
-pub fn step(_dict: &dyn LexiconSnapshot, _state: &EditState, _event: InputEvent) -> StepOutput {
+pub fn step(
+    _dict: &dyn LexiconSnapshot,
+    _memory: &dyn MemoryView,
+    _state: &EditState,
+    _event: InputEvent,
+) -> StepOutput {
     // UNIMPLEMENTED: S1-5
     unimplemented!("S1-5: core::step 状态转移尚未落地")
 }
@@ -355,6 +362,6 @@ mod tests {
         let ev = InputEvent::Key {
             intent: protocol::KeyIntent::Confirm,
         };
-        let _ = step(&EmptyLexicon, &st, ev);
+        let _ = step(&EmptyLexicon, &EmptyMemoryView, &st, ev);
     }
 }
