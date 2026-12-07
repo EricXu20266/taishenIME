@@ -16,6 +16,8 @@ name: engine-arm64
     paths:
       - 'crates/rescore/**'
       - 'crates/dict/**'
+      - 'crates/core/**'
+      - 'crates/runtime/**'
       - 'crates/protocol/**'
       - 'engine/**'
       - 'tools/check_rescore_no_float.py'
@@ -31,6 +33,8 @@ name: engine-arm64
     paths:
       - 'crates/rescore/**'
       - 'crates/dict/**'
+      - 'crates/core/**'
+      - 'crates/runtime/**'
       - 'crates/protocol/**'
       - 'engine/**'
       - 'tools/check_rescore_no_float.py'

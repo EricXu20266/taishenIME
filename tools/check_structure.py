@@ -470,12 +470,59 @@ def check_h2_dict():
     return failed
 
 
+def check_s1_4_user_memory():
+    """S1-4 硬门禁：
+    1. engine/src/dictionary/{write_back,user_io}.rs 必须已迁出并删除（K7 / 架构 §4.2）；
+    2. crates/core/src/memory.rs 的 MemoryView 契约严格只读（零 &mut self）；
+    3. crates/runtime/src/user_memory.rs 生产代码零墙钟调用（SystemTime::now / Instant::now，N9）。
+    """
+    failed = 0
+    for stale in ("engine/src/dictionary/write_back.rs", "engine/src/dictionary/user_io.rs"):
+        if (ROOT / stale).exists():
+            print(f"[FAIL] S1-4 违规: 旧实现 `{stale}` 仍存在，必须迁入 crates/runtime 后删除")
+            failed += 1
+
+    mem_trait = ROOT / "crates/core/src/memory.rs"
+    if not mem_trait.exists():
+        print("[FAIL] S1-4 违规: 缺少 crates/core/src/memory.rs（MemoryView 契约）")
+        failed += 1
+    else:
+        prod = _strip_rust_comments(_prod_portion(mem_trait.read_text(encoding="utf-8", errors="ignore")))
+        if "pub trait MemoryView" not in prod:
+            print("[FAIL] S1-4 违规: crates/core/src/memory.rs 未定义 `pub trait MemoryView`")
+            failed += 1
+        elif re.search(r"&\s*mut\s+self\b", prod):
+            print("[FAIL] S1-4 违规: MemoryView 契约禁止出现 `&mut self`")
+            failed += 1
+
+    um_src = ROOT / "crates/runtime/src/user_memory.rs"
+    if not um_src.exists():
+        print("[FAIL] S1-4 违规: 缺少 crates/runtime/src/user_memory.rs")
+        failed += 1
+    else:
+        prod = _strip_rust_comments(_prod_portion(um_src.read_text(encoding="utf-8", errors="ignore")))
+        for pat, desc in (
+            (re.compile(r"\bSystemTime::now\b"), "禁止在 UserMemory 生产路径读取 SystemTime::now（N9）"),
+            (re.compile(r"\bInstant::now\b"), "禁止在 UserMemory 生产路径读取 Instant::now（N9）"),
+        ):
+            for lineno, line in enumerate(prod.splitlines(), 1):
+                m = pat.search(line)
+                if m:
+                    print(f"[FAIL] S1-4 N9 违规: crates/runtime/src/user_memory.rs:{lineno} 命中 `{m.group(0)}` — {desc}")
+                    failed += 1
+
+    if failed == 0:
+        print("[OK]   S1-4: write_back/user_io 已迁入 runtime、MemoryView 零 &mut self、UserMemory 生产路径零墙钟依赖（N9）")
+    return failed
+
+
 def main():
     failed = 0
     failed += check_cargo_metadata()
     failed += check_n2_protocol()
     failed += check_n12_source_scan()
     failed += check_h2_dict()
+    failed += check_s1_4_user_memory()
     failed += check_protocol_ipc_sync()
     failed += check_c1_registered_red_list()
     failed += check_interp_standalone_gate()
