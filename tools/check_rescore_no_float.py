@@ -25,6 +25,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Windows CI 默认 cp1252：中文输出会抛 UnicodeEncodeError（曾导致 S1-2 门禁在 CI 恒红）
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # x87 浮点算术/访存/比较/超越函数助记符
