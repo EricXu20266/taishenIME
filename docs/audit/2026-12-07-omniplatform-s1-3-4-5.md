@@ -154,3 +154,20 @@ cargo fmt --all -- --check
 cargo clippy -p protocol -p core_engine -p rescore -p interp -p dict -p runtime -p compiler -p trace -p xtask -p corpus_invert -- -D warnings
 python tools/check_structure.py
 ```
+
+---
+
+## 七、推送后 CI 实测（2026-12-07 补充）
+
+首次推送暴露一个长期存在的 CI 缺陷：`tools/check_rescore_no_float.py` 在 GitHub Windows runner（默认 cp1252）上打印中文时抛 `UnicodeEncodeError`，进程 exit 1。该门禁自 S1-2 引入以来在 CI 上**从未真正通过**（本地 chcp 65001 掩盖了问题）。
+
+已修复：脚本启动时强制 `stdout/stderr` 为 UTF-8（与 `check_structure.py` 等其它脚本一致），提交 `6b44d78`。
+
+修复后 CI 结果（`6b44d78`）：
+
+| Workflow | 结果 | 说明 |
+|---|---|---|
+| `ci-verify` `47817335940` | ✅ success | 全量测试 + rescore 零浮点 + exam + corpus + structure 全过 |
+| `engine-arm64` `47817335941` | ✅ success | aarch64 / qemu NEON 逐位一致 |
+
+V4 Kani #1/#2 仍未实跑：`kani-verify.yml` 只由 `schedule` / `pull_request` / `workflow_dispatch` 触发，而 workflow 尚未进入默认分支，`gh workflow run` 返回 404。需开 PR 或等次日 03:30 UTC 定时任务。
