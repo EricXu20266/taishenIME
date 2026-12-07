@@ -380,8 +380,31 @@ pub fn user_dict_max_entries() -> usize {
 /// 计算用户词的连续指数衰减有效频次与排序分（权威实现位于 `crates/runtime`）。
 pub use runtime::effective_user_decay;
 
-/// 当前 Unix 时间戳（秒；仅在尚未迁移至 `InputEvent::Tick` 的旧 FFI 入口边界注入）
+thread_local! {
+    /// S1-5 N9 确定性时钟注入槽：`Engine::step` 在 `EditState.last_ts_ms > 0` 时通过
+    /// [`with_tick_secs`] 注入 `InputEvent::Tick` 提供的逻辑时间戳（秒），
+    /// 彻底消除组合与用户词衰减路径的墙钟抖动。
+    static TICK_NOW_SECS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// 在作用域内将 `dictionary::unix_now()` 绑定到显式逻辑时间戳（异常退出自动还原，N9）。
+pub(crate) fn with_tick_secs<R>(secs: Option<i64>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<i64>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TICK_NOW_SECS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TICK_NOW_SECS.with(|c| c.replace(secs));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// 当前 Unix 时间戳（秒；优先读取 `InputEvent::Tick` 注入的逻辑时钟，仅旧 FFI 入口回退墙钟）
 fn unix_now() -> i64 {
+    if let Some(ts) = TICK_NOW_SECS.with(|c| c.get()) {
+        return ts;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

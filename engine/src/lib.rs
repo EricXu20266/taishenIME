@@ -18,6 +18,7 @@ pub mod ranking;
 pub mod runtime_bridge;
 pub mod sentence;
 pub mod shuangpin;
+mod step_bridge;
 pub mod symbol;
 pub mod trad;
 pub mod trad_full;
@@ -725,6 +726,24 @@ pub struct Engine {
     ranking_v2: bool,
     /// Phase A 影子模式最新一轮归约快照（供 `shadow_diff_current` 零开销出对比报告）
     shadow_snapshot: Option<(ranking::InputShape, Vec<Candidate>)>,
+    /// S1-5 权威会话瞬时态（K1/K2/K4 字段、≤ 2KB，随状态变更实时同步）
+    edit_state: runtime::protocol::EditState,
+    /// S1-5 N9 逻辑时钟记录的最近中文上屏时间（ms，由 `InputEvent::Tick` 驱动）
+    last_commit_ts_ms: Option<u64>,
+    /// S1-5 会话纪元（自发事件 `Tick` / `Focus` / `ContextUpdate` 递增，§3.8）
+    session_epoch: u32,
+    /// S1-5 当前页高亮候选索引
+    highlight: usize,
+    /// S1-5 K4 缓冲区溢出自动上屏暂存（原子并入 `HostTransaction.commit_text`）
+    pending_overflow_commit: Option<String>,
+    /// S1-5 全角模式位（对应 `ModeBits::FULL_WIDTH`）
+    full_width_mode: bool,
+    /// S1-5 Vim 宿主模式位（对应 `ModeBits::VIM_APP`）
+    vim_app_mode: bool,
+    /// S1-5 N11 安全输入框模式位（对应 `ModeBits::SECURE`）
+    secure_mode: bool,
+    /// S1-5 单步 `step` 收集的用户记忆增量（`secure_mode` 下恒为空）
+    pending_memory_deltas: Vec<runtime::protocol::MemoryDelta>,
 }
 
 /// V0.4.5 纠错候选补入限量：每个纠错变体最多取前 N 个词。
@@ -985,6 +1004,15 @@ impl Engine {
             page_advances: 0,
             ranking_v2: true,
             shadow_snapshot: None,
+            edit_state: runtime::protocol::EditState::default(),
+            last_commit_ts_ms: None,
+            session_epoch: 0,
+            highlight: 0,
+            pending_overflow_commit: None,
+            full_width_mode: false,
+            vim_app_mode: false,
+            secure_mode: false,
+            pending_memory_deltas: Vec::new(),
         }
     }
 
@@ -1331,6 +1359,8 @@ impl Engine {
             self.traditional_mode = enabled;
             if !self.pinyin_buf.is_empty() {
                 self.query_all(); // 开关变化时重查
+            } else {
+                self.sync_edit_state();
             }
         }
     }
@@ -1525,9 +1555,11 @@ impl Engine {
             // 切入英文/密码框模式时清空神经 LM 上下文 KV 缓存与滚动上文（手册 §4.5 隐私边界）
             self.rolling_cjk_context.clear();
             self.last_commit_instant = None;
+            self.last_commit_ts_ms = None;
             crate::neural_lm::clear_global_cache();
         }
         self.ascii_mode = enabled;
+        self.sync_edit_state();
         // 注意：不再 reset()——保留拼音串与候选（问题 9 修复）
     }
 
@@ -1539,6 +1571,7 @@ impl Engine {
     /// 设置中英标点开关（P0-2）：false=中文标点全角化，true=标点透传英文
     pub fn set_ascii_punct(&mut self, enabled: bool) {
         self.ascii_punct = enabled;
+        self.sync_edit_state();
     }
 
     /// 查询中英标点开关
@@ -1555,8 +1588,14 @@ impl Engine {
         self.repage();
     }
 
-    /// 在当前光标位置插入一对 `pinyin_buf` / `raw_input` 字符并前移光标
+    /// 在当前光标位置插入一对 `pinyin_buf` / `raw_input` 字符并前移光标。
+    /// S1-5 K4：达到 `BUFFER_CAPACITY (128)` 时先确定性自动上屏已确定最前段，腾出空间后再插入，永不丢键。
     fn insert_at_cursor(&mut self, py_ch: char, raw_ch: char) {
+        if self.pinyin_buf.chars().count() >= runtime::protocol::BUFFER_CAPACITY
+            || self.raw_input.chars().count() >= runtime::protocol::BUFFER_CAPACITY
+        {
+            self.commit_leading_overflow_segment();
+        }
         self.cursor = self
             .cursor
             .min(self.pinyin_buf.len())
@@ -1976,33 +2015,59 @@ impl Engine {
         self.src_at(index) == Some(Source::Sentence)
     }
 
-    /// 日期/时间/星期/农历简码候选（V0.2.19）。非简码返回 None。
-    /// P1-3 增强（对标 rime date_translator）：dt ISO8601 / ts 时间戳 /
-    /// rqzh 中文日期 / rqen 英文日期
-    fn datetime_candidates(code: &str) -> Option<Vec<String>> {
-        match code {
-            "rq" => Some(datetime::date_candidates()),
-            "sj" => Some(datetime::time_candidates()),
-            "xq" => Some(datetime::weekday_candidates()),
-            "nl" => Some(datetime::lunar_candidates()),
-            "dt" => Some(datetime::iso_candidates()),
-            "ts" => Some(datetime::timestamp_candidates()),
-            "rqzh" => Some(datetime::datezh_candidates()),
-            "rqen" => Some(datetime::dateen_candidates()),
+    /// 按显式 `Tick` 时间戳（`Some(unix_secs)`）或旧墙钟回退（`None`）生成日期/时间简码候选（N9）。
+    fn datetime_candidates_at(code: &str, unix_secs: Option<i64>) -> Option<Vec<String>> {
+        match (code, unix_secs) {
+            ("rq", Some(ts)) => Some(datetime::date_candidates_at(ts)),
+            ("sj", Some(ts)) => Some(datetime::time_candidates_at(ts)),
+            ("xq", Some(ts)) => Some(datetime::weekday_candidates_at(ts)),
+            ("nl", Some(ts)) => Some(datetime::lunar_candidates_at(ts)),
+            ("dt", Some(ts)) => Some(datetime::iso_candidates_at(ts)),
+            ("ts", Some(ts)) => Some(datetime::timestamp_candidates_at(ts)),
+            ("rqzh", Some(ts)) => Some(datetime::datezh_candidates_at(ts)),
+            ("rqen", Some(ts)) => Some(datetime::dateen_candidates_at(ts)),
+            ("rq", None) => Some(datetime::date_candidates()),
+            ("sj", None) => Some(datetime::time_candidates()),
+            ("xq", None) => Some(datetime::weekday_candidates()),
+            ("nl", None) => Some(datetime::lunar_candidates()),
+            ("dt", None) => Some(datetime::iso_candidates()),
+            ("ts", None) => Some(datetime::timestamp_candidates()),
+            ("rqzh", None) => Some(datetime::datezh_candidates()),
+            ("rqen", None) => Some(datetime::dateen_candidates()),
             _ => None,
         }
+    }
+
+    fn datetime_candidates_for(&self, code: &str) -> Option<Vec<String>> {
+        let ts =
+            (self.edit_state.last_ts_ms > 0).then_some((self.edit_state.last_ts_ms / 1000) as i64);
+        Self::datetime_candidates_at(code, ts)
     }
 
     /// 拼音词触发日期候选（V0.5+，对标主流输入法）：
     /// 输入"日期/时间/年份/年/今天/现在" → 候选追加当前日期/时间/年份。
     /// 与 datetime_candidates（精确简码）互补——自然语言也能触发。
+    #[cfg(test)]
     fn datetime_pinyin_candidates(code: &str) -> Option<Vec<String>> {
-        match code {
-            "riqi" | "jintian" | "mingtian" => Some(datetime::date_candidates()),
-            "shijian" | "xianzai" => Some(datetime::time_candidates()),
-            "nianfen" | "nian" => Some(datetime::year_candidates()),
+        Self::datetime_pinyin_candidates_at(code, None)
+    }
+
+    fn datetime_pinyin_candidates_at(code: &str, unix_secs: Option<i64>) -> Option<Vec<String>> {
+        match (code, unix_secs) {
+            ("riqi" | "jintian" | "mingtian", Some(ts)) => Some(datetime::date_candidates_at(ts)),
+            ("shijian" | "xianzai", Some(ts)) => Some(datetime::time_candidates_at(ts)),
+            ("nianfen" | "nian", Some(ts)) => Some(datetime::year_candidates_at(ts)),
+            ("riqi" | "jintian" | "mingtian", None) => Some(datetime::date_candidates()),
+            ("shijian" | "xianzai", None) => Some(datetime::time_candidates()),
+            ("nianfen" | "nian", None) => Some(datetime::year_candidates()),
             _ => None,
         }
+    }
+
+    fn datetime_pinyin_candidates_for(&self, code: &str) -> Option<Vec<String>> {
+        let ts =
+            (self.edit_state.last_ts_ms > 0).then_some((self.edit_state.last_ts_ms / 1000) as i64);
+        Self::datetime_pinyin_candidates_at(code, ts)
     }
 
     /// 清空增量组词冻结状态（不触碰拼音缓冲）。
@@ -2332,6 +2397,7 @@ impl Engine {
         if !enabled {
             self.rolling_cjk_context.clear();
             self.last_commit_instant = None;
+            self.last_commit_ts_ms = None;
             crate::neural_lm::clear_global_cache();
         }
         self.context_enabled = enabled;
@@ -2361,6 +2427,7 @@ impl Engine {
         self.rolling_cjk_context.clear();
         self.last_committed.clear();
         self.last_commit_instant = None;
+        self.last_commit_ts_ms = None;
         crate::neural_lm::clear_global_cache();
     }
 
@@ -2388,10 +2455,16 @@ impl Engine {
 
     #[inline]
     fn is_context_timed_out(&self) -> bool {
-        self.context_timeout_secs > 0
-            && self
-                .last_commit_instant
-                .is_some_and(|t| t.elapsed().as_secs() >= self.context_timeout_secs)
+        if self.context_timeout_secs == 0 {
+            return false;
+        }
+        // S1-5 N9：若已通过 InputEvent::Tick 注入逻辑时钟，则严格使用逻辑时间差判断超时（零 Instant::now）
+        if let Some(commit_ms) = self.last_commit_ts_ms {
+            return self.edit_state.last_ts_ms.saturating_sub(commit_ms)
+                >= self.context_timeout_secs.saturating_mul(1000);
+        }
+        self.last_commit_instant
+            .is_some_and(|t| t.elapsed().as_secs() >= self.context_timeout_secs)
     }
 
     /// 供词级 bigram / `context_map` 使用的有效前词（自动尊重上下文开关与闲置超时）。
@@ -2460,11 +2533,15 @@ impl Engine {
                 self.rolling_cjk_context.drain(..byte_idx);
             }
         }
-        self.last_commit_instant = if saw_sentence_end && self.rolling_cjk_context.is_empty() {
-            None
+        if saw_sentence_end && self.rolling_cjk_context.is_empty() {
+            self.last_commit_instant = None;
+            self.last_commit_ts_ms = None;
+        } else if self.edit_state.last_ts_ms > 0 {
+            self.last_commit_ts_ms = Some(self.edit_state.last_ts_ms);
+            self.last_commit_instant = None;
         } else {
-            Some(std::time::Instant::now())
-        };
+            self.last_commit_instant = Some(std::time::Instant::now());
+        }
     }
 
     /// 整句上屏收尾（P1-A2）：
@@ -2913,8 +2990,9 @@ impl Engine {
         }
         // 短混拼（!is_complete && len<=8，如 shurus 的 输入是/输入时）保留只读共识破平，
         // 绝不向候选池注入任何 phrase_group_guess 拼凑词。
+        // S1-5 N9：仅使用确定性 400 节点预算，移除非确定性 10ms 墙钟截止（杜绝 CPU 负载抖动引起结果漂移）。
         if !is_two_syl_fallback && !is_complete && pinyin_str.len() <= 8 {
-            dictionary::set_group_limits(400, Some(10));
+            dictionary::set_group_limits(400, None);
             let pg_top2: Vec<String> = dictionary::phrase_group_guess(pinyin_str)
                 .into_iter()
                 .take(2)
@@ -3437,6 +3515,7 @@ impl Engine {
         self.page = 0;
         self.clear_compose_state();
         self.page_advances = 0;
+        self.sync_edit_state();
     }
 
     /// 退格（删除最后一个拼音字符；P2-1：光标不在末尾时删光标前字符；Phase 2：有已冻结组词段时先回退上一段）
@@ -3474,6 +3553,7 @@ impl Engine {
             self.shadow_snapshot = None;
             self.page = 0;
             self.cursor = 0;
+            self.sync_edit_state();
         } else {
             self.query_all();
         }
@@ -3535,6 +3615,7 @@ impl Engine {
             d if d >= 3 => len,
             _ => 0,
         };
+        self.sync_edit_state();
         self.cursor
     }
 
@@ -3572,6 +3653,7 @@ impl Engine {
             self.shadow_snapshot = None;
             self.page = 0;
             self.cursor = 0;
+            self.sync_edit_state();
         } else {
             self.query_all();
         }
@@ -3824,7 +3906,7 @@ impl Engine {
         let datetime_seed: Vec<String> = if in_compose || has_delims {
             Vec::new()
         } else {
-            match Self::datetime_candidates(&pinyin_str) {
+            match self.datetime_candidates_for(&pinyin_str) {
                 Some(cands) if !crate::dictionary::user_short_hit(&pinyin_str) => cands,
                 _ => Vec::new(),
             }
@@ -4446,7 +4528,7 @@ impl Engine {
             cand_seen = candidates.iter().map(|c| c.text.clone()).collect();
         }
         // V0.5+ 自然语言触发日期候选（增量组词态不触发）
-        if !in_compose && let Some(dt) = Self::datetime_pinyin_candidates(&pinyin_str) {
+        if !in_compose && let Some(dt) = self.datetime_pinyin_candidates_for(&pinyin_str) {
             for w in dt {
                 if cand_seen.insert(w.clone()) {
                     candidates.push(Candidate::new(w, Source::Datetime));
@@ -6518,6 +6600,7 @@ impl Engine {
             self.candidates
                 .extend_from_slice(&self.all_candidates[start..end]);
         }
+        self.sync_edit_state();
     }
 
     /// 测试辅助：走统一 v2 排序管线（归约 + 单次全序裁决），不截断。

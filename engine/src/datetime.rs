@@ -4,17 +4,19 @@
 /// 农历采用 1900-2100 年数据表查表算法（公历 → 农历月日）。
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 当前本地时间（年/月/日/时/分/秒/星期）
-fn now() -> (i32, u32, u32, u32, u32, u32, u32) {
-    // 使用本地时间近似：Windows 下用系统时间 + 时区偏移由平台提供。
-    // 这里通过 chrono 逻辑手工换算：先拿 UTC，再按本地偏移。
-    // 简化：Rust std 无时区 API，用 1900-01-01 秒数 + 本地偏移估算。
-    let secs = SystemTime::now()
+/// 当前系统 Unix 时间戳（秒；仅旧非 `Tick` 入口兜底使用，N9 新路径统一走 `*_at(unix_secs)`）。
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// 将显式 Unix 时间戳（秒）换算为东八区（UTC+8）本地时间（年/月/日/时/分/秒/星期）。
+/// 纯函数，零墙钟依赖（N9）。
+fn breakdown_unix_secs(secs: i64) -> (i32, u32, u32, u32, u32, u32, u32) {
     // 东八区（UTC+8）固定偏移——泰深输入法面向中国用户
-    let local = secs + 8 * 3600;
+    let local = secs.max(0).saturating_add(8 * 3600);
     let days = local.div_euclid(86400);
     let rem = local.rem_euclid(86400);
     let hour = (rem / 3600) as u32;
@@ -25,6 +27,11 @@ fn now() -> (i32, u32, u32, u32, u32, u32, u32) {
     // 公历日期：从 1970-01-01 递增
     let (year, month, day) = days_to_date(days);
     (year, month, day, hour, minute, second, weekday)
+}
+
+/// 当前本地时间（年/月/日/时/分/秒/星期）
+fn now() -> (i32, u32, u32, u32, u32, u32, u32) {
+    breakdown_unix_secs(current_unix_secs())
 }
 
 /// 天数 → 公历年月日（1970-01-01 起）
@@ -75,9 +82,9 @@ pub(crate) fn compact_timestamp() -> String {
     format!("{y:04}{m:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
-/// 日期候选（3 格式）：ISO / 中文 / 短
-pub fn date_candidates() -> Vec<String> {
-    let (y, m, d, _, _, _, _) = now();
+/// 日期候选（3 格式）：ISO / 中文 / 短（显式 Unix 秒，N9 纯确定性）
+pub fn date_candidates_at(unix_secs: i64) -> Vec<String> {
+    let (y, m, d, _, _, _, _) = breakdown_unix_secs(unix_secs);
     vec![
         format!("{y:04}-{m:02}-{d:02}"),
         format!("{y}年{m}月{d}日"),
@@ -85,25 +92,41 @@ pub fn date_candidates() -> Vec<String> {
     ]
 }
 
+/// 日期候选（3 格式）：ISO / 中文 / 短
+pub fn date_candidates() -> Vec<String> {
+    date_candidates_at(current_unix_secs())
+}
+
+/// ISO 8601 候选（显式 Unix 秒，N9 纯确定性）：2026-08-03T18:13:11+08:00
+pub fn iso_candidates_at(unix_secs: i64) -> Vec<String> {
+    let (y, m, d, h, mi, s, _) = breakdown_unix_secs(unix_secs);
+    vec![format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}+08:00")]
+}
+
 /// ISO 8601 候选（P1-3，对标 rime dt）：2026-08-03T18:13:11+08:00
 pub fn iso_candidates() -> Vec<String> {
-    let (y, m, d, h, mi, s, _) = now();
-    vec![format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}+08:00")]
+    iso_candidates_at(current_unix_secs())
+}
+
+/// 时间戳候选（显式 Unix 秒，N9 纯确定性）
+pub fn timestamp_candidates_at(unix_secs: i64) -> Vec<String> {
+    vec![format!("{}", unix_secs.max(0))]
 }
 
 /// 时间戳候选（P1-3，对标 rime ts）：Unix 秒
 pub fn timestamp_candidates() -> Vec<String> {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    vec![format!("{secs}")]
+    timestamp_candidates_at(current_unix_secs())
+}
+
+/// 年份候选（显式 Unix 秒，N9 纯确定性）
+pub fn year_candidates_at(unix_secs: i64) -> Vec<String> {
+    let (y, _, _, _, _, _, _) = breakdown_unix_secs(unix_secs);
+    vec![format!("{y}"), format!("{y}年")]
 }
 
 /// 年份候选（V0.5+，对标主流输入法：输入"年/年份"出当前年份）
 pub fn year_candidates() -> Vec<String> {
-    let (y, _, _, _, _, _, _) = now();
-    vec![format!("{y}"), format!("{y}年")]
+    year_candidates_at(current_unix_secs())
 }
 
 /// 中文数字：0-9 → 〇一二三四五六七八九
@@ -140,10 +163,9 @@ fn cn_num(n: u32) -> String {
     format!("{}十{}", C[(n / 10) as usize], C[(n % 10) as usize])
 }
 
-/// 中文日期候选（P1-3，对标 rime rqzh）：
-/// 二〇二六年八月三日（年份按位〇） / 二零二六年八月三日（年份用零）
-pub fn datezh_candidates() -> Vec<String> {
-    let (y, m, d, _, _, _, _) = now();
+/// 中文日期候选（显式 Unix 秒，N9 纯确定性）
+pub fn datezh_candidates_at(unix_secs: i64) -> Vec<String> {
+    let (y, m, d, _, _, _, _) = breakdown_unix_secs(unix_secs);
     let y1: String = y.to_string().chars().map(cn_digit).collect();
     let y2: String = y
         .to_string()
@@ -156,10 +178,15 @@ pub fn datezh_candidates() -> Vec<String> {
     ]
 }
 
-/// 英文日期候选（P1-3，对标 rime rqen）：
-/// 英式 8 March 2026 / 美式 March 8, 2026
-pub fn dateen_candidates() -> Vec<String> {
-    let (y, m, d, _, _, _, _) = now();
+/// 中文日期候选（P1-3，对标 rime rqzh）：
+/// 二〇二六年八月三日（年份按位〇） / 二零二六年八月三日（年份用零）
+pub fn datezh_candidates() -> Vec<String> {
+    datezh_candidates_at(current_unix_secs())
+}
+
+/// 英文日期候选（显式 Unix 秒，N9 纯确定性）
+pub fn dateen_candidates_at(unix_secs: i64) -> Vec<String> {
+    let (y, m, d, _, _, _, _) = breakdown_unix_secs(unix_secs);
     const EN_M: [&str; 13] = [
         "",
         "January",
@@ -181,15 +208,26 @@ pub fn dateen_candidates() -> Vec<String> {
     ]
 }
 
-/// 时间候选（2 格式）：HH:MM / HH:MM:SS
-pub fn time_candidates() -> Vec<String> {
-    let (_, _, _, h, m, s, _) = now();
+/// 英文日期候选（P1-3，对标 rime rqen）：
+/// 英式 8 March 2026 / 美式 March 8, 2026
+pub fn dateen_candidates() -> Vec<String> {
+    dateen_candidates_at(current_unix_secs())
+}
+
+/// 时间候选（显式 Unix 秒，N9 纯确定性）：HH:MM / HH:MM:SS
+pub fn time_candidates_at(unix_secs: i64) -> Vec<String> {
+    let (_, _, _, h, m, s, _) = breakdown_unix_secs(unix_secs);
     vec![format!("{h:02}:{m:02}"), format!("{h:02}:{m:02}:{s:02}")]
 }
 
-/// 星期候选（3 格式）：星期一 / 周一 / Monday
-pub fn weekday_candidates() -> Vec<String> {
-    let (_, _, _, _, _, _, w) = now();
+/// 时间候选（2 格式）：HH:MM / HH:MM:SS
+pub fn time_candidates() -> Vec<String> {
+    time_candidates_at(current_unix_secs())
+}
+
+/// 星期候选（显式 Unix 秒，N9 纯确定性）：星期一 / 周一 / Monday
+pub fn weekday_candidates_at(unix_secs: i64) -> Vec<String> {
+    let (_, _, _, _, _, _, w) = breakdown_unix_secs(unix_secs);
     let cn_full = [
         "星期日",
         "星期一",
@@ -216,9 +254,14 @@ pub fn weekday_candidates() -> Vec<String> {
     ]
 }
 
-/// 农历候选：月日（含闰月标记）。闰月格式"闰六月"
-pub fn lunar_candidates() -> Vec<String> {
-    let (y, m, d, _, _, _, _) = now();
+/// 星期候选（3 格式）：星期一 / 周一 / Monday
+pub fn weekday_candidates() -> Vec<String> {
+    weekday_candidates_at(current_unix_secs())
+}
+
+/// 农历候选（显式 Unix 秒，N9 纯确定性）：月日（含闰月标记）
+pub fn lunar_candidates_at(unix_secs: i64) -> Vec<String> {
+    let (y, m, d, _, _, _, _) = breakdown_unix_secs(unix_secs);
     match solar_to_lunar(y, m, d) {
         Some((lm, ld, leap)) => {
             let mut text = String::new();
@@ -231,6 +274,11 @@ pub fn lunar_candidates() -> Vec<String> {
         }
         None => Vec::new(),
     }
+}
+
+/// 农历候选：月日（含闰月标记）。闰月格式"闰六月"
+pub fn lunar_candidates() -> Vec<String> {
+    lunar_candidates_at(current_unix_secs())
 }
 fn cn_lunar_month(m: u8) -> &'static str {
     match m {
