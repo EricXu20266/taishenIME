@@ -8,3 +8,9 @@ description = "泰深输入法唯一确定性内核（#![no_std] + alloc，仅�
 protocol = { path = "../protocol" }
 dict = { path = "../dict", default-features = false }
 rescore = { path = "../rescore" }
+
+[dev-dependencies]
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -118,7 +118,7 @@ pub struct ClassifyKeyEvent {
 
 /// `EditState` 的 α 抽象投影（严格对应 `ISA-v1.md` §三 15 项状态变量）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AlphaView {
+pub(crate) struct AlphaView {
     ascii: bool,
     ascii_punct: bool,
     full_width: bool,
@@ -137,7 +137,7 @@ struct AlphaView {
 }
 
 impl AlphaView {
-    fn from_state(state: &EditState) -> Self {
+    pub(crate) fn from_state(state: &EditState) -> Self {
         Self {
             ascii: state.mode.contains(ModeBits::ASCII),
             ascii_punct: state.mode.contains(ModeBits::ASCII_PUNCT),

@@ -86,6 +86,7 @@ name = "core_engine"
 version = "0.1.0"
 dependencies = [
  "dict",
+ "postcard",
  "protocol",
  "rescore",
 ]
@@ -355,6 +356,7 @@ dependencies = [
  "protocol",
  "rusqlite",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
