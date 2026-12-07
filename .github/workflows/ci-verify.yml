@@ -131,11 +131,12 @@ jobs:
         shell: pwsh
         run: cargo check --manifest-path engine/Cargo.toml --target i686-pc-windows-msvc
 
-      - name: Omniplatform contract & invariant tests (S0-2 / S1-3 / S1-4 N9)
+      - name: Omniplatform contract & invariant tests (S0-2 / S1-3 / S1-4 N9 / S1-5)
         shell: pwsh
         run: |
           cargo check -p dict --no-default-features
           cargo test -p protocol -p dict -p core_engine -p rescore -p interp -p runtime
+          cargo test --release -p core_engine
           cargo test --release -p dict --all-features
           cargo test --release -p runtime
 

@@ -516,6 +516,83 @@ def check_s1_4_user_memory():
     return failed
 
 
+def check_s1_5_core_step():
+    """S1-5 硬门禁：
+    1. crates/core/src/lib.rs 保持 #![no_std] + #![forbid(unsafe_code)]，移除 unimplemented!(\"S1-5\") 占位；
+    2. crates/core/src 生产代码零墙钟（SystemTime::now / Instant::now）与零 HashMap/HashSet；
+    3. crates/core/src/kani_proofs.rs 落地 V4 #1（α 抽象）与 V4 #2（verdict 与词库无关）证明框架；
+    4. crates/runtime/src/event_recorder.rs 落地 S0-4 ③ 事件流录制器；
+    5. engine/src/lib.rs 移除非确定性 set_group_limits(..., Some(...)) 墙钟截止（N9）。
+    """
+    failed = 0
+    core_lib = ROOT / "crates/core/src/lib.rs"
+    if not core_lib.exists():
+        print("[FAIL] S1-5 违规: 缺少 crates/core/src/lib.rs")
+        return 1
+    core_lib_text = core_lib.read_text(encoding="utf-8", errors="ignore")
+    core_lib_prod = _strip_rust_comments(_prod_portion(core_lib_text))
+    if "#![no_std]" not in core_lib_prod:
+        print("[FAIL] S1-5 N3 违规: crates/core/src/lib.rs 缺少 `#![no_std]`")
+        failed += 1
+    if "#![forbid(unsafe_code)]" not in core_lib_prod:
+        print("[FAIL] S1-5 违规: crates/core/src/lib.rs 缺少 `#![forbid(unsafe_code)]`")
+        failed += 1
+    if 'unimplemented!("S1-5' in core_lib_prod:
+        print("[FAIL] S1-5 违规: crates/core/src/lib.rs 仍保留 S1-5 unimplemented! 占位")
+        failed += 1
+
+    banned_core_pats = (
+        (re.compile(r"\bSystemTime::now\b"), "禁止 core 读取 SystemTime::now（N9）"),
+        (re.compile(r"\bInstant::now\b"), "禁止 core 读取 Instant::now（N9）"),
+        (re.compile(r"\bHashMap\b"), "禁止 core 使用 HashMap（N5）"),
+        (re.compile(r"\bHashSet\b"), "禁止 core 使用 HashSet（N5）"),
+    )
+    for p in sorted((ROOT / "crates/core/src").rglob("*.rs")):
+        raw = p.read_text(encoding="utf-8", errors="ignore")
+        rel = p.relative_to(ROOT).as_posix()
+        prod = _strip_rust_comments(_prod_portion(raw))
+        for lineno, line in enumerate(prod.splitlines(), 1):
+            for pat, reason in banned_core_pats:
+                m = pat.search(line)
+                if m:
+                    print(f"[FAIL] S1-5 违规: {rel}:{lineno} 命中 `{m.group(0)}` — {reason}")
+                    failed += 1
+
+    kani_src = ROOT / "crates/core/src/kani_proofs.rs"
+    if not kani_src.exists():
+        print("[FAIL] S1-5 V4 违规: 缺少 crates/core/src/kani_proofs.rs")
+        failed += 1
+    else:
+        kt = kani_src.read_text(encoding="utf-8", errors="ignore")
+        for harness in (
+            "prove_alpha_abstraction_soundness",
+            "prove_step_verdict_independent_of_lexicon",
+        ):
+            if harness not in kt:
+                print(f"[FAIL] S1-5 V4 违规: crates/core/src/kani_proofs.rs 缺少证明 `{harness}`")
+                failed += 1
+
+    if not (ROOT / "crates/runtime/src/event_recorder.rs").exists():
+        print("[FAIL] S1-5 S0-4 违规: 缺少 crates/runtime/src/event_recorder.rs")
+        failed += 1
+
+    eng_lib = ROOT / "engine/src/lib.rs"
+    if eng_lib.exists():
+        eng_prod = _strip_rust_comments(_prod_portion(eng_lib.read_text(encoding="utf-8", errors="ignore")))
+        for lineno, line in enumerate(eng_prod.splitlines(), 1):
+            if re.search(r"\bset_group_limits\s*\([^)]*,\s*Some\(", line):
+                print(
+                    f"[FAIL] S1-5 N9 违规: engine/src/lib.rs:{lineno} 仍向 set_group_limits 传入非确定性墙钟截止 Some(...)"
+                )
+                failed += 1
+
+    if failed == 0:
+        print(
+            "[OK]   S1-5: core::step 已落地且保持 no_std/零墙钟/零 HashMap、V4 #1/#2 Kani 证明与 S0-4 事件录制器就绪"
+        )
+    return failed
+
+
 def main():
     failed = 0
     failed += check_cargo_metadata()
@@ -523,6 +600,7 @@ def main():
     failed += check_n12_source_scan()
     failed += check_h2_dict()
     failed += check_s1_4_user_memory()
+    failed += check_s1_5_core_step()
     failed += check_protocol_ipc_sync()
     failed += check_c1_registered_red_list()
     failed += check_interp_standalone_gate()
