@@ -2765,6 +2765,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         engine_destroy();
+        crate::dictionary::close_user_memory();
         crate::dictionary::write_back::close();
 
         let dir = std::env::temp_dir();
@@ -2805,6 +2806,7 @@ mod tests {
         assert_eq!((words, pairs), (0, 0));
 
         engine_destroy();
+        crate::dictionary::close_user_memory();
         crate::dictionary::write_back::close();
         for p in [&db, &in_txt, &out_txt] {
             let _ = std::fs::remove_file(p);

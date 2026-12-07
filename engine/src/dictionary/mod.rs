@@ -23,17 +23,67 @@ use dict::{
     BigramLexicon, CommonLexicon, DomainLexicon, FullMapRef, PolyphoneMisreadTable,
     ReadOnlyLexicon, SystemLexicon,
 };
+#[cfg(test)]
+use runtime::HOT_WINDOW_SECS;
+use runtime::{
+    InitialExtractors, MemoryOp, MemoryView, UserMemory, UserWordEntry, is_recent, is_user_active,
+};
 
 use crate::pinyin;
 
 /// `.bin` 缓存原子写盘工具（留在 `engine` 侧，保证 `crates/dict` 严格遵守 H2 零写盘约束）
 mod cache_io;
 
-/// 用户数据写入缓冲（批量落盘，避免每次选词都走一遍磁盘事务）
-pub mod write_back;
+/// 用户数据写入缓冲（S1-4 权威实现已迁入 `crates/runtime::write_back`）
+pub use runtime::write_back;
 
-/// 用户词库统计、导出、导入与清空（Q2.2）
-pub mod user_io;
+/// 用户词库统计、导出、导入与清空（S1-4 核心 SQLite/TSV 实现已迁入 `crates/runtime::user_io`，此处仅留路径解析与内存联动桥接）
+pub mod user_io {
+    use std::path::{Path, PathBuf};
+
+    /// 解析目标 `user_dict.db` 路径：优先显式路径，否则回退当前配置/默认 `%APPDATA%` 路径。
+    pub fn resolve_target_path(explicit: Option<&Path>) -> Option<PathBuf> {
+        if let Some(p) = explicit
+            && !p.as_os_str().is_empty()
+        {
+            return Some(p.to_path_buf());
+        }
+        super::user_dict_db_path()
+    }
+
+    pub fn user_dict_stats(explicit_db: Option<&Path>) -> Result<(usize, usize), String> {
+        let Some(path) = resolve_target_path(explicit_db) else {
+            return Err("用户词库路径未配置".to_string());
+        };
+        runtime::user_io::user_dict_stats(&path)
+    }
+
+    pub fn export_user_dict(explicit_db: Option<&Path>, out_path: &Path) -> Result<usize, String> {
+        let Some(path) = resolve_target_path(explicit_db) else {
+            return Err("用户词库路径未配置".to_string());
+        };
+        runtime::user_io::export_user_dict(&path, out_path)
+    }
+
+    pub fn import_user_dict(explicit_db: Option<&Path>, in_path: &Path) -> Result<usize, String> {
+        let Some(path) = resolve_target_path(explicit_db) else {
+            return Err("用户词库路径未配置".to_string());
+        };
+        let imported = runtime::user_io::import_user_dict(&path, in_path)?;
+        super::reload_user_dict_if_loaded(&path);
+        Ok(imported)
+    }
+
+    pub fn clear_user_dict(explicit_db: Option<&Path>) -> Result<(), String> {
+        let Some(path) = resolve_target_path(explicit_db) else {
+            return Err("用户词库路径未配置".to_string());
+        };
+        super::close_user_memory();
+        runtime::user_io::clear_user_dict(&path)?;
+        super::clear_user_words();
+        Ok(())
+    }
+}
 
 /// 词库主索引的零拷贝容器与读取端（权威实现位于 `crates/dict::mapped`，`write_bin_atomic` 经 `cache_io` 过渡重导出）。
 pub mod mapped {
@@ -41,7 +91,7 @@ pub mod mapped {
     pub use dict::mapped::*;
 }
 
-/// 词库 — 聚合只读知识快照（`crates/dict`）与运行期可变用户态（S1-4 迁入 `runtime::UserMemory`）。
+/// 词库 — 聚合只读知识快照（`crates/dict`）与多版本用户记忆（`crates/runtime::UserMemory`，S1-4）。
 pub struct Dictionary {
     /// 系统词库只读六表快照（`TSDICT06`，权威实现位于 `crates/dict`）。
     system: Arc<SystemLexicon>,
@@ -49,32 +99,13 @@ pub struct Dictionary {
     common: Arc<CommonLexicon>,
     /// 专业领域词库只读六表快照（`TSDOM003`，不含可变运行期热度；权威实现位于 `crates/dict`）。
     domain: Arc<DomainLexicon>,
-    /// 用户词库索引（V0.2.2）：prefix → [(word, frequency, last_used, pinyin_len)]。
-    /// V0.2.30 热度学习：查询时按 热词(7天内≥3次) > 温词 分档插队系统词。
-    user_index: HashMap<String, Vec<(String, u32, i64, usize)>>,
-    /// 用户词声母索引（V0.5+）：简拼前缀 → [(word, frequency, last_used, pinyin_len)]。
-    /// 组词学习进化：学过 taishen→泰深 后打 ts（声母串）也能命中。
-    user_short_index: HashMap<String, Vec<(String, u32, i64, usize)>>,
-    /// 用户词完整声母索引（镜像 `common_short_full_index`）：保留 `zh/ch/sh` 两字符声母
-    /// （如 `shihou→shh`、`zhongguo→zhg`），使双声母简拼与紧凑简拼一样命中用户词频与活跃度。
-    user_short_full_index: HashMap<String, Vec<(String, u32, i64, usize)>>,
-    /// 用户词完整拼音索引（V0.5.13 混拼覆盖）：pinyin → [(word, frequency)]。
-    /// 混拼查询用户词最优先（对标 query/query_short 的热用户词优先语义）。
-    user_full_index: BTreeMap<String, Vec<(String, u32)>>,
-    /// 用户词按词反查读音表：word → [(canonical_pinyin, frequency, last_used)]。
-    /// 供混拼（shurf / dshi / shhou）及多读音隔离统一取真实用户频次与时间戳。
-    user_word_readings: HashMap<String, Vec<(String, u32, i64)>>,
-    /// 用户词集合（候选来源反查用）：只存词本身
-    user_words: HashSet<String>,
-    /// 领域热度（热词探测 v2，索引 = domain_id）：选词命中 +1，查询加权（运行期可变，S1-4 迁入 UserMemory）
-    domain_heat: Vec<i64>,
-    /// 领域命中累计次数（P1-A4 跨领域缓慢衰减用，防止单领域长期锁死）
-    domain_hit_counter: u64,
+    /// 多版本用户记忆（用户词六索引 + 领域热度 + 置顶/降权 + 上下文搭配 + WAL + 128 位哈希链；权威实现位于 `crates/runtime`）。
+    memory: Arc<UserMemory>,
     /// 前台宿主应用名（P1-A4，如 `Code.exe`/`excel.exe`/`steam.exe`），不参与持久化
     foreground_app: String,
     /// 前台应用对应的领域偏好档位（P1-A4）
     foreground_profile: AppDomainProfile,
-    /// 用户词库文件路径（learn 写回用）
+    /// 用户词库文件路径（learn 回退写回与自愈判定用）
     user_dict_path: Option<PathBuf>,
 }
 
@@ -333,20 +364,7 @@ fn dict_syllables(raw: &str, clean: &str) -> Vec<String> {
     }
 }
 
-/// 用户词前缀排序（V0.2.30，4 元组版）：精确拼音优先 + 词频降序 + 最近使用降序 + 词文本全序决胜
-fn sort_by_exact_then_freq_user(entries: &mut [(String, u32, i64, usize)], key_len: usize) {
-    entries.sort_by(|a, b| {
-        let a_exact = (a.3 == key_len) as u8;
-        let b_exact = (b.3 == key_len) as u8;
-        b_exact
-            .cmp(&a_exact)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-}
-
-// ─── V0.2.30 常用词层 + 用户词热度学习 ───
+// ─── V0.2.30 常用词层 + 用户词热度学习（连续衰减与活跃度算法已迁入 `crates/runtime`） ───
 
 /// 用户词库默认最大词条数（V0.8.2–0.8.3：超限时按连续衰减分 + LRU 裁剪）。
 pub const DEFAULT_USER_DICT_MAX_ENTRIES: usize = 10_000;
@@ -359,66 +377,33 @@ pub fn user_dict_max_entries() -> usize {
     USER_DICT_MAX_ENTRIES.load(Ordering::Relaxed)
 }
 
-/// 热词/温词默认近窗（秒）：7 天（单次偶发词 7 天内保持活跃，超期后由连续指数衰减决定）。
-const HOT_WINDOW_SECS: i64 = 7 * 24 * 3600;
-/// 用户词衰减半衰期（14 天）：高频习惯词超过 7 天平滑降温，不再断崖清零。
-const USER_DECAY_HALF_LIFE_SECS: f64 = 14.0 * 86400.0;
-/// 短期热身半衰期（6 小时）：近期连续选用的新热词更快升位。
-const USER_WARMUP_HALF_LIFE_SECS: f64 = 6.0 * 3600.0;
-/// 极短期连选冲刺半衰期（30 分钟）：连续选择同词能快速追平历史高计数老词。
-const USER_RECENT_HALF_LIFE_SECS: f64 = 30.0 * 60.0;
+/// 计算用户词的连续指数衰减有效频次与排序分（权威实现位于 `crates/runtime`）。
+pub use runtime::effective_user_decay;
 
-/// 计算用户词的连续指数衰减有效频次与排序分（×100 定点整数）。
-pub fn effective_user_decay(raw_freq: u32, last_used: i64, now: i64) -> (f64, u32) {
-    if raw_freq == 0 {
-        return (0.0, 0);
-    }
-    if last_used <= 0 {
-        let score = (10.0 * (1.0 + raw_freq as f64).ln() * 100.0)
-            .round()
-            .clamp(0.0, u32::MAX as f64) as u32;
-        return (raw_freq as f64, score);
-    }
-    let age = (now - last_used).max(0) as f64;
-    let decayed = (raw_freq as f64) * 0.5_f64.powf(age / USER_DECAY_HALF_LIFE_SECS);
-    let hist = 10.0 * (1.0 + decayed).ln();
-    let recent = 15.0
-        * (1.0 + raw_freq.min(10) as f64).ln()
-        * 0.5_f64.powf(age / USER_RECENT_HALF_LIFE_SECS);
-    let warmup =
-        6.0 * (1.0 + raw_freq.min(5) as f64).ln() * 0.5_f64.powf(age / USER_WARMUP_HALF_LIFE_SECS);
-    let score = ((hist + recent + warmup) * 100.0)
-        .round()
-        .clamp(0.0, u32::MAX as f64) as u32;
-    (decayed, score)
-}
-
-/// 用户词活跃态判定（连续指数衰减，消除 7 天断崖失忆）：
-/// - 7 天内使用过（含 1 次温词）：活跃；
-/// - 超过 7 天但 14 天半衰期衰减后的有效频次 ≥ 1.0（如高频习惯词）：持续保持活跃；
-/// - 偶发单次词（freq=1）超 7 天后衰减 < 1.0，自动退入休眠层（`layer = 2`）。
-fn is_user_active(frequency: u32, last_used: i64, now: i64) -> bool {
-    if frequency == 0 {
-        return false;
-    }
-    if last_used <= 0 || is_recent(last_used, now) {
-        return true;
-    }
-    effective_user_decay(frequency, last_used, now).0 >= 1.0
-}
-
-/// 最近使用判定（V0.4）：7 天窗口内用过。
-/// 用途：偶发 1 次词在 7 天内保持活跃（选一次即生效），超 7 天后由连续衰减曲线决定退入休眠层。
-fn is_recent(last_used: i64, now: i64) -> bool {
-    now - last_used <= HOT_WINDOW_SECS
-}
-
-/// 当前 Unix 时间戳（秒）
+/// 当前 Unix 时间戳（秒；仅在尚未迁移至 `InputEvent::Tick` 的旧 FFI 入口边界注入）
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn ensure_runtime_log_sink() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        runtime::set_log_sink(|level, msg| match level {
+            runtime::LogLevel::Info => crate::log::info(msg),
+            runtime::LogLevel::Warn => crate::log::warn(msg),
+            runtime::LogLevel::Error => crate::log::error(msg),
+        });
+    });
+}
+
+fn pinyin_initial_extractors() -> InitialExtractors {
+    InitialExtractors {
+        compact: crate::pinyin::to_initial_string,
+        full: crate::pinyin::to_initial_full,
+    }
 }
 
 #[cfg(test)]
@@ -663,20 +648,14 @@ impl Dictionary {
         self.system.to_container_bytes()
     }
 
-    /// 空字典骨架：只读知识子快照为空，运行时用户态留空。
+    /// 空字典骨架：只读知识子快照为空，运行时用户记忆为纯内存多版本实例。
     fn shell() -> Self {
+        ensure_runtime_log_sink();
         Self {
             system: Arc::new(SystemLexicon::empty()),
             common: Arc::new(CommonLexicon::empty()),
             domain: Arc::new(DomainLexicon::empty()),
-            user_index: HashMap::new(),
-            user_short_index: HashMap::new(),
-            user_short_full_index: HashMap::new(),
-            user_full_index: BTreeMap::new(),
-            user_word_readings: HashMap::new(),
-            user_words: HashSet::new(),
-            domain_heat: Vec::new(),
-            domain_hit_counter: 0,
+            memory: Arc::new(UserMemory::with_extractors(pinyin_initial_extractors())),
             foreground_app: String::new(),
             foreground_profile: AppDomainProfile::None,
             user_dict_path: None,
@@ -889,7 +868,7 @@ impl Dictionary {
             .unwrap_or_else(|| format!("domain{domain_id}"));
         let init_heat = if is_hot_domain(&name) { 1 } else { 0 };
         domain_names.push(name);
-        let mut heat_vec = self.domain_heat.clone();
+        let mut heat_vec = self.memory.latest_view().domain_heats().to_vec();
         while heat_vec.len() < domain_id {
             heat_vec.push(0);
         }
@@ -1193,9 +1172,9 @@ impl Dictionary {
         mapped::MappedIndex::from_map(&map).unwrap_or_else(|_| mapped::MappedIndex::empty())
     }
 
-    /// V0.5.11 锁内合并领域索引：O(1) 移交只读句柄并初始化运行期热度数组。
+    /// V0.5.11 锁内合并领域索引：O(1) 移交只读句柄并在 `UserMemory` 中重置运行期热度基准。
     fn merge_domains(&mut self, data: DomainLexicon) {
-        self.domain_heat = data.initial_heat().to_vec();
+        self.memory.reset_domain_heat(data.initial_heat().to_vec());
         self.domain = Arc::new(data);
     }
 
@@ -1249,11 +1228,10 @@ impl Dictionary {
     /// 清空专业词库索引（停用分类时调用），热度同步重置
     pub fn clear_domain(&mut self) {
         self.domain = Arc::new(DomainLexicon::empty());
-        self.domain_heat.clear();
-        self.domain_hit_counter = 0;
+        self.memory.reset_domain_heat(Vec::new());
     }
 
-    /// 加载用户词库（V0.2.2）：从独立 SQLite 文件读入 user_index。
+    /// 加载用户词库（V0.2.2 + S1-4）：从 SQLite 读取并在需要时执行幂等自愈，随后交由 `runtime::UserMemory` 接管多版本叠加层与 WAL。
     /// 文件不存在/损坏时静默置空（首次运行正常路径）。
     pub fn load_user_dict(&mut self, path: &Path) {
         self.user_dict_path = Some(path.to_path_buf());
@@ -1270,34 +1248,50 @@ impl Dictionary {
                     );
                     CREATE INDEX IF NOT EXISTS idx_user_pinyin ON user_dict(pinyin);",
                 );
-                let mut stmt = match conn.prepare(
-                    "SELECT pinyin, word, frequency, last_used FROM user_dict ORDER BY pinyin, word",
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        crate::log::error(&format!("用户词库查询失败: {e}"));
-                        return;
-                    }
+                let maybe_rows: Option<Vec<(String, String, u32, i64)>> = {
+                    let mut stmt = match conn.prepare(
+                        "SELECT pinyin, word, frequency, last_used FROM user_dict ORDER BY pinyin, word",
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            crate::log::error(&format!("用户词库查询失败: {e}"));
+                            return;
+                        }
+                    };
+                    stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, u32>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
                 };
-                let rows = stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, u32>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                });
-                if let Ok(rows) = rows {
-                    let raw_rows: Vec<(String, String, u32, i64)> = rows.flatten().collect();
-                    let final_rows = if self.system.full_index().len() >= 1000 {
+                if let Some(raw_rows) = maybe_rows {
+                    let (final_rows, healed_changed) = if self.system.full_index().len() >= 1000 {
                         self.heal_user_dict_once(path, &conn, raw_rows)
                     } else {
-                        raw_rows
+                        (raw_rows, false)
                     };
-                    for (py, word, freq, last_used) in final_rows {
-                        self.add_user_entry_inner(py, word, freq, last_used, false);
-                    }
-                    self.sort_all_user_prefixes();
+                    drop(conn);
+
+                    let (pins, demotes) = write_back::load_pin_demote_state(path);
+                    let (scoped_pins, scoped_demotes) =
+                        write_back::load_scoped_pin_demote_state(path);
+                    let pairs = write_back::load_context_pairs(path, 1, 16);
+                    self.memory.attach_sqlite_snapshot(
+                        path,
+                        final_rows,
+                        pins,
+                        demotes,
+                        scoped_pins,
+                        scoped_demotes,
+                        pairs,
+                        !healed_changed,
+                    );
+
                     let max_entries = user_dict_max_entries();
                     if max_entries > 0 && self.user_entry_count() > max_entries {
                         // V0.8.3：启动时检测超限即执行一次 LRU + 衰减整理
@@ -1310,8 +1304,9 @@ impl Dictionary {
                         }
                     }
                     crate::log::info(&format!(
-                        "用户词库加载成功: {} 条",
-                        self.user_index.values().map(|v| v.len()).sum::<usize>()
+                        "用户词库加载成功: {} 条（memory_epoch={}）",
+                        self.user_entry_count(),
+                        self.memory.current_epoch()
                     ));
                 }
             }
@@ -1324,7 +1319,7 @@ impl Dictionary {
     /// 反查词的来源：1=用户词 2=专业词库 3=系统词。
     /// 用于候选来源标注（用户词可视化、按来源调频的基础）。
     pub fn word_source(&self, word: &str) -> i32 {
-        if self.user_words.contains(word) {
+        if self.memory.latest_view().is_user_word(word) {
             return 1;
         }
         if self.domain.word_domain_map().contains_key(word) {
@@ -1400,7 +1395,7 @@ impl Dictionary {
         path: &Path,
         conn: &Connection,
         rows: Vec<(String, String, u32, i64)>,
-    ) -> Vec<(String, String, u32, i64)> {
+    ) -> (Vec<(String, String, u32, i64)>, bool) {
         let _ = conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
@@ -1417,14 +1412,14 @@ impl Dictionary {
             .as_deref()
             == Some("1");
         if already_healed {
-            return rows;
+            return (rows, false);
         }
         if rows.is_empty() {
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('user_dict_heal_v1', '1')",
                 [],
             );
-            return rows;
+            return (rows, false);
         }
 
         // 第一遍（O(1) 快路径）：筛出不满足「完整规范全拼且读音一致」的待检词
@@ -1451,7 +1446,7 @@ impl Dictionary {
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('user_dict_heal_v1', '1')",
                 [],
             );
-            return rows;
+            return (rows, false);
         }
 
         // 第二遍：单遍遍历三层只读词库，一次性收集全部待检词的规范读音候选
@@ -1577,6 +1572,7 @@ impl Dictionary {
             }
         }
 
+        let mut healed_changed = false;
         if merged_count > 0 || dropped_count > 0 {
             let backup_path = match Self::backup_user_dict_before_heal(path, conn) {
                 Ok(p) => p,
@@ -1584,7 +1580,7 @@ impl Dictionary {
                     crate::log::error(&format!(
                         "用户词库自愈前备份失败，中止本次自愈（原库未改动）: {e}"
                     ));
-                    return rows;
+                    return (rows, false);
                 }
             };
             if conn.execute_batch("BEGIN IMMEDIATE;").is_ok() {
@@ -1607,13 +1603,14 @@ impl Dictionary {
                     [],
                 );
                 let _ = conn.execute_batch("COMMIT;");
+                healed_changed = true;
                 crate::log::info(&format!(
                     "用户词库自愈完成: 合并 {merged_count} 条、清理 {dropped_count} 条错音残留（备份: {}）",
                     backup_path.display()
                 ));
             } else {
                 crate::log::error("用户词库自愈开启事务失败，原库未改动");
-                return rows;
+                return (rows, false);
             }
         } else {
             let _ = conn.execute(
@@ -1622,15 +1619,19 @@ impl Dictionary {
             );
         }
 
-        merged
-            .into_iter()
-            .map(|((py, word), (freq, last_used))| (py, word, freq, last_used))
-            .collect()
+        (
+            merged
+                .into_iter()
+                .map(|((py, word), (freq, last_used))| (py, word, freq, last_used))
+                .collect(),
+            healed_changed,
+        )
     }
 
     /// 候选来源反查 / 读音校验辅助：按规范全拼查词语是否存在（兼容繁体字）。
     fn pinyin_matches_word(&self, pinyin_str: &str, word: &str) -> bool {
         let key = crate::pinyin::normalize_v(&pinyin_str.to_lowercase());
+        let mem = self.memory.latest_view();
         let hit_for = |w: &str| -> bool {
             let hit_in = |idx: FullMapRef<'_>| -> bool {
                 idx.get(&key)
@@ -1639,7 +1640,7 @@ impl Dictionary {
             hit_in(FullMapRef::Mapped(self.system.full_index()))
                 || hit_in(FullMapRef::BTree(self.common.full_index()))
                 || hit_in(FullMapRef::Mapped(self.domain.full_index()))
-                || hit_in(FullMapRef::BTree(&self.user_full_index))
+                || mem.user_full_entries(&key).iter().any(|(cw, _)| cw == w)
         };
         if hit_for(word) {
             return true;
@@ -1696,11 +1697,20 @@ impl Dictionary {
                 fallback
             }
         };
-        // 内存：频率 +1（V0.2.30 记录 last_used 供热度判定）
         let now = unix_now();
-        self.add_user_entry(pinyin_str.to_string(), word.to_string(), 1, now);
-        // 磁盘：进写入队列，按 20 条 / 2 秒批量合并落盘（见 write_back 模块）
-        write_back::enqueue_user_word(&path, pinyin_str, word, now);
+        let has_attached_db = self.memory.db_path().is_some();
+        // 同步写入多版本叠加层 + 推进 memory_epoch 与 128 位哈希链 + 异步投递 WAL；
+        // 若已绑定 SQLite 路径，UserMemory 内部会自动镜像到 write_back（带检查点元数据）；
+        // 未绑定路径（历史 fallback 场景）则补写回 write_back。
+        self.memory.apply_op(MemoryOp::LearnWord {
+            pinyin: pinyin_str.to_string(),
+            word: word.to_string(),
+            weight: 1,
+            ts_secs: now,
+        });
+        if !has_attached_db {
+            write_back::enqueue_user_word(&path, pinyin_str, word, now);
+        }
         // V0.8.2：在线容量上限守卫（超 max_entries 按衰减分 + LRU 淘汰最不常用词条，
         // 同时保护本次刚学入的新词，防止新词首次入库即因同秒/低频并列被当场淘汰）。
         let max_entries = user_dict_max_entries();
@@ -1712,13 +1722,7 @@ impl Dictionary {
 
     /// 当前内存中唯一 `(pinyin, word)` 用户词条总数。
     pub fn user_entry_count(&self) -> usize {
-        self.user_word_readings.values().map(Vec::len).sum()
-    }
-
-    fn sort_all_user_prefixes(&mut self) {
-        for (prefix, entries) in self.user_index.iter_mut() {
-            sort_by_exact_then_freq_user(entries, prefix.len());
-        }
+        self.memory.latest_view().user_entry_count()
     }
 
     /// 按连续衰减分 + LRU（`effective_user_decay` 优先，再 `last_used` / `frequency`）
@@ -1735,202 +1739,69 @@ impl Dictionary {
         if max_entries == 0 {
             return 0;
         }
-        let mut all: Vec<(String, String, u32, i64)> = Vec::new();
-        for (word, readings) in &self.user_word_readings {
-            for (py, freq, last_used) in readings {
-                all.push((py.clone(), word.clone(), *freq, *last_used));
-            }
-        }
-        if all.len() <= max_entries {
-            return 0;
-        }
         let now = unix_now();
-        all.sort_by(|a, b| {
-            let a_prot = protect.is_some_and(|(p, w)| a.0 == p && a.1 == w);
-            let b_prot = protect.is_some_and(|(p, w)| b.0 == p && b.1 == w);
-            let sa = effective_user_decay(a.2, a.3, now).1;
-            let sb = effective_user_decay(b.2, b.3, now).1;
-            b_prot
-                .cmp(&a_prot)
-                .then_with(|| sb.cmp(&sa))
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.0.cmp(&b.0))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        let evicted = all.split_off(max_entries);
-        let evicted_count = evicted.len();
-
-        self.user_index.clear();
-        self.user_short_index.clear();
-        self.user_short_full_index.clear();
-        self.user_full_index.clear();
-        self.user_word_readings.clear();
-        self.user_words.clear();
-        for (py, word, freq, last_used) in all {
-            self.add_user_entry_inner(py, word, freq, last_used, false);
-        }
-        self.sort_all_user_prefixes();
-
-        if let Some(path) = self.user_dict_path.clone() {
-            let pairs: Vec<(String, String)> = evicted
+        let has_attached_db = self.memory.db_path().is_some();
+        let before = if !has_attached_db && self.user_dict_path.is_some() {
+            Some(self.memory.latest_view().all_user_entries())
+        } else {
+            None
+        };
+        let evicted_count = self.memory.prune_user_words_lru(max_entries, now, protect);
+        if evicted_count > 0
+            && !has_attached_db
+            && let (Some(path), Some(prev_entries)) = (self.user_dict_path.clone(), before)
+        {
+            let kept: HashSet<(String, String)> = self
+                .memory
+                .latest_view()
+                .all_user_entries()
                 .into_iter()
-                .map(|(py, word, _, _)| (py, word))
+                .map(|(py, w, _, _)| (py, w))
+                .collect();
+            let pairs: Vec<(String, String)> = prev_entries
+                .into_iter()
+                .map(|(py, w, _, _)| (py, w))
+                .filter(|k| !kept.contains(k))
                 .collect();
             write_back::delete_user_words(&path, &pairs, now);
         }
         evicted_count
     }
 
-    /// 向内存 user_index 添加词条（前缀展开，与系统词库同构）
-    /// V0.2.30：记录 last_used（热度判定用），重复学习时频率累加 + last_used 取最新
-    /// V0.5+：同步建声母索引（user_short_index）——组词学习进化：ts → 泰深
+    /// 向内存用户记忆添加词条（单元测试与合成数据注入用；生产路径走 `learn_user_word`）。
+    #[cfg(test)]
     fn add_user_entry(&mut self, pinyin_str: String, word: String, frequency: u32, last_used: i64) {
-        self.add_user_entry_inner(pinyin_str, word, frequency, last_used, true);
+        self.memory.apply_op(MemoryOp::LearnWord {
+            pinyin: pinyin_str,
+            word,
+            weight: frequency.min(u32::from(u16::MAX)) as u16,
+            ts_secs: last_used,
+        });
     }
 
-    fn add_user_entry_inner(
-        &mut self,
-        pinyin_str: String,
-        word: String,
-        frequency: u32,
-        last_used: i64,
-        sort_now: bool,
-    ) {
-        self.user_words.insert(word.clone());
-        for i in 1..=pinyin_str.len() {
-            let prefix = &pinyin_str[..i];
-            let entries = self.user_index.entry(prefix.to_string()).or_default();
-            if let Some(existing) = entries.iter_mut().find(|(w, _, _, _)| *w == word) {
-                existing.1 = existing.1.saturating_add(frequency);
-                existing.2 = existing.2.max(last_used);
-                // 0.1.67 fix（Eric 反馈「用户热词不工作」）：同一词可能既学过规范
-                // 全拼（huihua→会话），又学过简拼别名（huih→会话）。两者在前缀键
-                // huih 下会合并成一条，但「完整拼音长度」此前保留首次插入值（6），
-                // 使 query 的精确层判定 e.3 == key_len 失效 → 热用户词掉到前缀扩展
-                // 层，被精确层里更旧的同前缀词压住（会话 134 次被绘画 22 次压到第 2）。
-                // 取更短长度：别名本身就是用户打过的完整拼音串，应视为精确。
-                existing.3 = existing.3.min(pinyin_str.len());
-            } else {
-                entries.push((word.clone(), frequency, last_used, pinyin_str.len()));
-            }
-        }
-        // 声母索引（V0.5+）：taishen → "ts"（tai→t, shen→s 归一）
-        // 打 ts（简拼）时 query_short 命中用户词
-        let short = crate::pinyin::to_initial_string(&pinyin_str);
-        if !short.is_empty() {
-            for i in 1..=short.len() {
-                let sprefix = &short[..i];
-                let sentries = self
-                    .user_short_index
-                    .entry(sprefix.to_string())
-                    .or_default();
-                if let Some(existing) = sentries.iter_mut().find(|(w, _, _, _)| *w == word) {
-                    existing.1 = existing.1.saturating_add(frequency);
-                    existing.2 = existing.2.max(last_used);
-                } else {
-                    sentries.push((word.clone(), frequency, last_used, pinyin_str.len()));
-                }
-            }
-        }
-        // 完整声母索引（镜像 common_short_full_index）：zh/ch/sh 保留两字符（shihou → "shh"）
-        let short_full = crate::pinyin::to_initial_full(&pinyin_str);
-        if !short_full.is_empty() && short_full != short {
-            for i in 1..=short_full.len() {
-                let sprefix = &short_full[..i];
-                let sentries = self
-                    .user_short_full_index
-                    .entry(sprefix.to_string())
-                    .or_default();
-                if let Some(existing) = sentries.iter_mut().find(|(w, _, _, _)| *w == word) {
-                    existing.1 = existing.1.saturating_add(frequency);
-                    existing.2 = existing.2.max(last_used);
-                } else {
-                    sentries.push((word.clone(), frequency, last_used, short_full.len()));
-                }
-            }
-        }
-        // 完整拼音索引（V0.5.13 混拼覆盖）
-        let uentries = self.user_full_index.entry(pinyin_str.clone()).or_default();
-        if let Some(existing) = uentries.iter_mut().find(|(w, _)| *w == word) {
-            existing.1 = existing.1.saturating_add(frequency);
-        } else {
-            uentries.push((word.clone(), frequency));
-        }
-        // 按词反查规范读音列表（混拼与多读音隔离统一取真实频次与时间戳）
-        let readings = self.user_word_readings.entry(word.clone()).or_default();
-        if let Some(existing) = readings.iter_mut().find(|(py, _, _)| *py == pinyin_str) {
-            existing.1 = existing.1.saturating_add(frequency);
-            existing.2 = existing.2.max(last_used);
-        } else {
-            readings.push((pinyin_str.clone(), frequency, last_used));
-        }
-        // 每前缀按"精确拼音优先 + 词频降序"排序
-        if sort_now {
-            self.sort_all_user_prefixes();
-        }
-    }
-
-    /// 删除用户词条（V0.5.7 重构，按词删除）：从 user_index 与 user_short_index
-    /// **所有前缀**移除该词（不再依赖调用方传入的拼音键——简拼场景 ts→泰深
-    /// 也能删干净，组词组错的热词一次删除即消失）。磁盘按词同步删除。
-    /// 与 add_user_entry 完全对称（全拼前缀展开 + 声母简拼索引双清理）。
+    /// 删除用户词条（V0.5.7 + S1-4，按词删除）：经 `UserMemory` 从全部全拼/简拼/读音索引移除并写入墓碑与磁盘删除。
     pub fn remove_user_entry(&mut self, _pinyin_str: &str, word: &str) {
-        self.user_words.remove(word);
-        // 内存：全拼索引（user_index）所有前缀移除该词
-        for entries in self.user_index.values_mut() {
-            entries.retain(|(w, _, _, _)| w != word);
-        }
-        // 内存：声母简拼索引（user_short_index / user_short_full_index）所有前缀移除该词
-        // V0.5.7：此前缺失——简拼打出的用户词（如 ts→泰深）删除后仍会
-        // 从简拼索引冒出，用户以为没删掉。
-        for entries in self.user_short_index.values_mut() {
-            entries.retain(|(w, _, _, _)| w != word);
-        }
-        for entries in self.user_short_full_index.values_mut() {
-            entries.retain(|(w, _, _, _)| w != word);
-        }
-        // 完整拼音索引（user_full_index）与读音反查表移除该词
-        for entries in self.user_full_index.values_mut() {
-            entries.retain(|(w, _)| w != word);
-        }
-        self.user_word_readings.remove(word);
-        // 磁盘同步删除（静默失败——不阻塞输入）
-        if let Some(path) = self.user_dict_path.clone()
-            && let Ok(conn) = write_back::open_user_db(&path)
-        {
-            let _ = conn.execute(
-                "DELETE FROM user_dict WHERE word=?",
-                rusqlite::params![word],
-            );
+        let has_attached_db = self.memory.db_path().is_some();
+        self.memory.apply_op(MemoryOp::DeleteUserWord {
+            word: word.to_string(),
+        });
+        if !has_attached_db && let Some(path) = self.user_dict_path.clone() {
+            write_back::delete_user_word_by_word(&path, word);
         }
         crate::log::info(&format!("用户词删除: {word}"));
     }
 
     // 用户词条合并进系统候选：用户词插队（去重，位置提前）
-    // 由 query() 内部调用——user_index 的 key 是拼音前缀（add_user_entry 已展开），
-    // 与查询前缀同构，直接按 key 匹配即可。
+    // 由 query() 内部调用——UserMemory 叠加层已维护同构前缀索引。
 
-    /// 全拼前缀查询候选词（系统词 + 用户词插队 + 常用词层）
-    /// 排序（V0.2.30 升级）：精确匹配优先是**全局**规则，
-    /// 层内再按「热用户词 > 常用词 > 温用户词 > 系统词」——
-    /// 热用户词（7 天内 ≥3 次）压过常用词，温用户词（打过但不够热）只在常用词后插队。
-    /// 按领域热度排序追加 domain 词（热词探测 v2）：
-    /// 热度 > 0 的领域词先出（按热度降序），热度 0 领域词最后（冷启动不抢位）。
-    /// 组内保持原顺序（稳定），去重追加。
-    ///
-    /// V0.5.2：精确匹配优先（词字符数 == key_len，如简拼 wb → 微博）
-    /// + 词长短优先（截断窗口内短词先出）。
-    ///
-    /// ⚠️ 性能（V0.5.1 修复）：专业词库全量加载后，短拼音（如 "yi"）可命中
-    /// 5000+ 条 domain 词——全量排序 + contains 去重是 O(n²)（实测 25ms/键，
-    /// 打字卡顿 + 候选窗刷新滞后）。先截断到每查询上限再排序。
     fn sort_domain_entries<'a>(
         &self,
         entries: Vec<mapped::EntryRef<'a>>,
         key_len: usize,
     ) -> Vec<mapped::EntryRef<'a>> {
         const MAX_DOMAIN_PER_QUERY: usize = 60;
+        let mem = self.memory.latest_view();
+        let heats = mem.domain_heats();
         let slice = &entries[..entries.len().min(MAX_DOMAIN_PER_QUERY)];
         let mut indexed: Vec<(usize, mapped::EntryRef<'a>)> =
             slice.iter().copied().enumerate().collect();
@@ -1941,8 +1812,8 @@ impl Dictionary {
             let cb = eb.word.chars().count();
             let a_exact = ca == key_len;
             let b_exact = cb == key_len;
-            let ha = self.domain_heat.get(ea.freq as usize).copied().unwrap_or(0);
-            let hb = self.domain_heat.get(eb.freq as usize).copied().unwrap_or(0);
+            let ha = heats.get(ea.freq as usize).copied().unwrap_or(0);
+            let hb = heats.get(eb.freq as usize).copied().unwrap_or(0);
             b_exact
                 .cmp(&a_exact)
                 .then(ca.cmp(&cb))
@@ -1992,7 +1863,7 @@ impl Dictionary {
         }
     }
 
-    /// 记录领域命中（热词探测 v2 + P1-A4 有界平滑与跨领域衰减）：
+    /// 记录领域命中（热词探测 v2 + P1-A4 有界平滑与跨领域衰减，S1-4 委托 `runtime::UserMemory`）：
     /// word 属于某领域 → 该领域热度 +1（上限 64）；每累计 8 次命中对其他超出基准热度的领域各衰减 1，
     /// 防止单领域长期锁死。返回热度是否发生变化。
     pub fn record_domain_hit(&mut self, word: &str) {
@@ -2000,38 +1871,22 @@ impl Dictionary {
     }
 
     fn record_domain_hit_changed(&mut self, word: &str) -> bool {
-        const DOMAIN_HEAT_CAP: i64 = 64;
-        const DOMAIN_DECAY_INTERVAL: u64 = 8;
         let Some(id) = self.domain.word_domain_map().get(word).map(|x| x as usize) else {
             return false;
         };
-        if id >= self.domain_heat.len() {
+        let before = self.memory.latest_view().domain_heats().to_vec();
+        if id >= before.len() {
             return false;
         }
-        let prev = self.domain_heat[id];
-        self.domain_heat[id] = (prev + 1).min(DOMAIN_HEAT_CAP);
-        let mut changed = self.domain_heat[id] != prev;
-        self.domain_hit_counter = self.domain_hit_counter.saturating_add(1);
-        if self
-            .domain_hit_counter
-            .is_multiple_of(DOMAIN_DECAY_INTERVAL)
-        {
-            for (idx, heat) in self.domain_heat.iter_mut().enumerate() {
-                if idx == id {
-                    continue;
-                }
-                let base = self
-                    .domain
-                    .domain_name(idx)
-                    .map(|name| if is_hot_domain(name) { 1i64 } else { 0i64 })
-                    .unwrap_or(0);
-                if *heat > base {
-                    *heat -= 1;
-                    changed = true;
-                }
-            }
-        }
-        changed
+        let Ok(domain_id) = u16::try_from(id) else {
+            return false;
+        };
+        self.memory.apply_op(MemoryOp::RecordDomainHit {
+            domain_id,
+            word: word.to_string(),
+        });
+        let after = self.memory.latest_view();
+        after.domain_heats() != before.as_slice()
     }
 
     /// 设置前台宿主应用名（P1-A4），返回领域偏好档位是否发生变化。
@@ -2058,14 +1913,7 @@ impl Dictionary {
         if self.foreground_profile != AppDomainProfile::None {
             return true;
         }
-        self.domain
-            .domain_names_slice()
-            .iter()
-            .zip(self.domain_heat.iter())
-            .any(|(name, &heat)| {
-                let base = if is_hot_domain(name) { 1i64 } else { 0i64 };
-                heat > base
-            })
+        self.memory.latest_view().has_active_domain_heat()
     }
 
     /// 计算领域热度 + 前台应用上下文对多字词的先验加分（P1-A4，单位 nats，上限 1.5）。
@@ -2077,9 +1925,10 @@ impl Dictionary {
         let Some(id) = self.domain.word_domain_map().get(word).map(|x| x as usize) else {
             return 0.0;
         };
+        let mem = self.memory.latest_view();
         let (Some(domain_name), Some(&heat)) = (
             self.domain.domain_names_slice().get(id),
-            self.domain_heat.get(id),
+            mem.domain_heats().get(id),
         ) else {
             return 0.0;
         };
@@ -2099,8 +1948,8 @@ impl Dictionary {
     }
 
     /// 查询领域热度（供调试/测试）
-    pub fn domain_heat(&self) -> &[i64] {
-        &self.domain_heat
+    pub fn domain_heat(&self) -> Vec<i64> {
+        self.memory.latest_view().domain_heats().to_vec()
     }
 
     /// 全拼前缀查询候选词（"zhong" → 中国等）
@@ -2110,13 +1959,7 @@ impl Dictionary {
     pub fn user_word_count(&self, prefix: &str) -> usize {
         let key = crate::pinyin::normalize_v(&prefix.to_lowercase());
         let now = unix_now();
-        match self.user_index.get(&key) {
-            Some(entries) => entries
-                .iter()
-                .filter(|e| e.3 == key.len() && is_user_active(e.1, e.2, now))
-                .count(),
-            None => 0,
-        }
+        self.memory.latest_view().active_user_word_count(&key, now)
     }
 
     /// 校验候选词前 `syls.len()` 个汉字是否逐字满足显式隔音边界切分出的音节序列。
@@ -2185,8 +2028,11 @@ impl Dictionary {
     /// 按候选词反查规范全拼，用于简拼/混拼学习迁移。
     /// 该路径只在选词时调用，不进入按键热路径。
     pub fn canonical_pinyin_for_word(&self, word: &str) -> Option<String> {
+        let mem = self.memory.latest_view();
+        if let Some((py, _, _)) = mem.user_word_readings(word).first() {
+            return Some(py.clone());
+        }
         let layers = [
-            FullMapRef::BTree(&self.user_full_index),
             FullMapRef::BTree(self.common.full_index()),
             FullMapRef::Mapped(self.domain.full_index()),
             FullMapRef::Mapped(self.system.full_index()),
@@ -2301,20 +2147,25 @@ impl Dictionary {
         if let Some((_, py)) = best_sys {
             return Some(py);
         }
-        for idx in [
-            FullMapRef::Mapped(self.domain.full_index()),
-            FullMapRef::BTree(&self.user_full_index),
-        ] {
-            for (py, words) in idx.iter() {
-                if words.into_iter().any(|(w, _)| w == word) {
-                    if !crate::pinyin::is_complete_pinyin(py) {
-                        continue;
-                    }
-                    has_any_reading = true;
-                    if Self::input_matches_reading(&key, py) {
-                        return Some(py.to_string());
-                    }
+        for (py, words) in FullMapRef::Mapped(self.domain.full_index()).iter() {
+            if words.into_iter().any(|(w, _)| w == word) {
+                if !crate::pinyin::is_complete_pinyin(py) {
+                    continue;
                 }
+                has_any_reading = true;
+                if Self::input_matches_reading(&key, py) {
+                    return Some(py.to_string());
+                }
+            }
+        }
+        let mem = self.memory.latest_view();
+        for (py, _, _) in mem.user_word_readings(word).iter() {
+            if !crate::pinyin::is_complete_pinyin(py) {
+                continue;
+            }
+            has_any_reading = true;
+            if Self::input_matches_reading(&key, py) {
+                return Some(py.clone());
             }
         }
         if !has_any_reading { Some(key) } else { None }
@@ -2615,8 +2466,41 @@ impl Dictionary {
         let dom_full_entries = self.domain.full_index().get(&key);
         let domain_freq =
             |word: &str| -> Option<u32> { dom_full_entries.and_then(|e| e.find_word_freq(word)) };
-        let layers: [(FullMapRef<'_>, u8); 4] = [
-            (FullMapRef::BTree(&self.user_full_index), 2),
+        let mem = self.memory.latest_view();
+        for (word, freq) in mem.user_full_entries(&key).iter() {
+            let sf = system_freq(word);
+            let df = domain_freq(word).map(|f| {
+                if f == 0 {
+                    if crate::lm::unigram(word).is_some() {
+                        2200
+                    } else {
+                        1200
+                    }
+                } else {
+                    f
+                }
+            });
+            if sf.is_none()
+                && !common_has(word)
+                && df.is_none()
+                && !self.user_word_matches_span_key(&key, word)
+            {
+                continue;
+            }
+            if !seen.insert(word.to_string()) {
+                continue;
+            }
+            let scoring_freq = sf
+                .or(df)
+                .unwrap_or(if common_has(word) {
+                    COMMON_UNKNOWN_FREQ
+                } else {
+                    USER_LAYER_FREQ
+                })
+                .max(*freq);
+            out.push((word.to_string(), scoring_freq, 2));
+        }
+        let layers: [(FullMapRef<'_>, u8); 3] = [
             (FullMapRef::BTree(self.common.full_index()), 1),
             (FullMapRef::Mapped(self.system.full_index()), 0),
             (FullMapRef::Mapped(self.domain.full_index()), 3),
@@ -2626,40 +2510,6 @@ impl Dictionary {
                 continue;
             };
             for (word, freq) in entries {
-                if layer == 2 {
-                    let sf = system_freq(word);
-                    let df = domain_freq(word).map(|f| {
-                        if f == 0 {
-                            if crate::lm::unigram(word).is_some() {
-                                2200
-                            } else {
-                                1200
-                            }
-                        } else {
-                            f
-                        }
-                    });
-                    if sf.is_none()
-                        && !common_has(word)
-                        && df.is_none()
-                        && !self.user_word_matches_span_key(&key, word)
-                    {
-                        continue;
-                    }
-                    if !seen.insert(word.to_string()) {
-                        continue;
-                    }
-                    let scoring_freq = sf
-                        .or(df)
-                        .unwrap_or(if common_has(word) {
-                            COMMON_UNKNOWN_FREQ
-                        } else {
-                            USER_LAYER_FREQ
-                        })
-                        .max(freq);
-                    out.push((word.to_string(), scoring_freq, layer));
-                    continue;
-                }
                 if layer == 3 && self.is_glue_domain_fragment(word) {
                     continue;
                 }
@@ -2787,14 +2637,11 @@ impl Dictionary {
         }
 
         // 单字母声母快捷路（d→的/到、l→了、m→吗/没）：仅取单字词
+        let mem = self.memory.latest_view();
         if key.len() == 1 {
-            for list in [
-                self.user_short_index.get(key),
-                self.user_short_full_index.get(key),
-            ]
-            .into_iter()
-            .flatten()
-            {
+            let u_short = mem.user_short_entries(key);
+            let u_short_full = mem.user_short_full_entries(key);
+            for list in [u_short.as_ref(), u_short_full.as_ref()] {
                 for (word, freq, _, _) in list {
                     if word.chars().count() == 1 {
                         note!(word, (*freq).max(USER_LAYER_FREQ), 2);
@@ -2838,18 +2685,14 @@ impl Dictionary {
         }
 
         // 简拼精确键：`wm` → 我们、`jt` → 今天、`zgrmyh` → 中国人民银行、`zhrmghg` → 中华人民共和国。
-        if let Some(entries) = self.user_short_index.get(key) {
-            for (word, freq, _, _) in entries {
-                if word.chars().count() == key.len() {
-                    note!(word, (*freq).max(USER_LAYER_FREQ), 2);
-                }
+        for (word, freq, _, _) in mem.user_short_entries(key).iter() {
+            if word.chars().count() == key.len() {
+                note!(word, (*freq).max(USER_LAYER_FREQ), 2);
             }
         }
-        if let Some(entries) = self.user_short_full_index.get(key) {
-            for (word, freq, _, short_full_len) in entries {
-                if *short_full_len == key.len() {
-                    note!(word, (*freq).max(USER_LAYER_FREQ), 2);
-                }
+        for (word, freq, _, short_full_len) in mem.user_short_full_entries(key).iter() {
+            if *short_full_len == key.len() {
+                note!(word, (*freq).max(USER_LAYER_FREQ), 2);
             }
         }
         let sys_short = self.system.short_index().get(key);
@@ -3051,18 +2894,20 @@ impl Dictionary {
                         note!(word, freq, 1, forbidden_mask);
                     }
                 }
-                for (pinyin, words) in btree_str_range(&self.user_full_index, &lo, &hi) {
+                let mem = self.memory.latest_view();
+                mem.for_each_user_full_range(&lo, Some(&hi), |pinyin, words| {
                     visited += 1;
                     if visited > ABBREV_TABLE_SCAN_LIMIT * 2 {
-                        break;
+                        return false;
                     }
                     let Some(forbidden_mask) = combo_match_forbidden_next(&key, pinyin) else {
-                        continue;
+                        return true;
                     };
                     for (word, freq) in words {
                         note!(word, (*freq).max(USER_LAYER_FREQ), 2, forbidden_mask);
                     }
-                }
+                    true
+                });
             }
         }
         let plain: HashMap<String, (u32, u8, u32)> = best
@@ -3121,9 +2966,11 @@ impl Dictionary {
         };
 
         // 第一层：精确匹配（pinyin == key）
-        let user_entries = self.user_index.get(&key);
+        let mem = self.memory.latest_view();
+        let user_entries_cow = mem.user_prefix_entries(&key);
+        let user_entries = (!user_entries_cow.is_empty()).then_some(user_entries_cow.as_ref());
         if let Some(entries) = user_entries {
-            let mut active: Vec<&(String, u32, i64, usize)> = entries
+            let mut active: Vec<&UserWordEntry> = entries
                 .iter()
                 .filter(|e| e.3 == key_len && is_user_active(e.1, e.2, now))
                 .collect();
@@ -3272,9 +3119,12 @@ impl Dictionary {
         // 每层先精确匹配（pinyin == key）再前缀扩展；词长匹配作为层内排序。
 
         // 第一层：精确匹配（pinyin == key）
+        let mem = self.memory.latest_view();
+        let user_entries_cow = mem.user_prefix_entries(&key);
+        let user_entries_opt = (!user_entries_cow.is_empty()).then_some(user_entries_cow.as_ref());
         // P1 用户词：按连续指数衰减分排序（休眠词退回 common 后，不压常用词）
-        if let Some(user_entries) = self.user_index.get(&key) {
-            let mut active: Vec<&(String, u32, i64, usize)> = user_entries
+        if let Some(user_entries) = user_entries_opt {
+            let mut active: Vec<&UserWordEntry> = user_entries
                 .iter()
                 .filter(|e| e.3 == key_len && is_user_active(e.1, e.2, now))
                 .collect();
@@ -3293,8 +3143,8 @@ impl Dictionary {
             push_entries3(&mut result, &mut seen, &exact);
         }
         // 休眠用户词（连续衰减 < 1.0 且超 7 天未用）→ 回 common 后 system 前，不压常用词
-        if let Some(user_entries) = self.user_index.get(&key) {
-            let stale: Vec<&(String, u32, i64, usize)> = user_entries
+        if let Some(user_entries) = user_entries_opt {
+            let stale: Vec<&UserWordEntry> = user_entries
                 .iter()
                 .filter(|e| e.3 == key_len && !is_user_active(e.1, e.2, now))
                 .collect();
@@ -3323,8 +3173,8 @@ impl Dictionary {
         // 分段标记：此前的 result 全是精确命中（拼音 == key），此后都是前缀扩展。
         let exact_len = result.len();
         // P1 用户词：活跃词按衰减分排序（休眠词退回 common 后）
-        if let Some(user_entries) = self.user_index.get(&key) {
-            let mut active: Vec<&(String, u32, i64, usize)> = user_entries
+        if let Some(user_entries) = user_entries_opt {
+            let mut active: Vec<&UserWordEntry> = user_entries
                 .iter()
                 .filter(|e| e.3 != key_len && is_user_active(e.1, e.2, now))
                 .collect();
@@ -3343,8 +3193,8 @@ impl Dictionary {
             push_entries3(&mut result, &mut seen, &rest);
         }
         // 休眠用户词 → 回 common 后 system 前
-        if let Some(user_entries) = self.user_index.get(&key) {
-            let stale: Vec<&(String, u32, i64, usize)> = user_entries
+        if let Some(user_entries) = user_entries_opt {
+            let stale: Vec<&UserWordEntry> = user_entries
                 .iter()
                 .filter(|e| e.3 != key_len && !is_user_active(e.1, e.2, now))
                 .collect();
@@ -3415,8 +3265,11 @@ impl Dictionary {
         };
 
         // 第一层：精确匹配（pinyin == key）
-        if let Some(user_entries) = self.user_index.get(&key) {
-            let mut active: Vec<&(String, u32, i64, usize)> = user_entries
+        let mem = self.memory.latest_view();
+        let user_entries_cow = mem.user_prefix_entries(&key);
+        let user_entries_opt = (!user_entries_cow.is_empty()).then_some(user_entries_cow.as_ref());
+        if let Some(user_entries) = user_entries_opt {
+            let mut active: Vec<&UserWordEntry> = user_entries
                 .iter()
                 .filter(|e| e.3 == key_len && is_user_active(e.1, e.2, now))
                 .collect();
@@ -3433,8 +3286,8 @@ impl Dictionary {
                 common_entries.iter().filter(|e| e.2 == key_len).collect();
             push_entries3(&mut result, &mut seen, &exact, 1, Some(&key_arc));
         }
-        if let Some(user_entries) = self.user_index.get(&key) {
-            let stale: Vec<&(String, u32, i64, usize)> = user_entries
+        if let Some(user_entries) = user_entries_opt {
+            let stale: Vec<&UserWordEntry> = user_entries
                 .iter()
                 .filter(|e| e.3 == key_len && !is_user_active(e.1, e.2, now))
                 .collect();
@@ -3465,8 +3318,8 @@ impl Dictionary {
 
         let exact_len = result.len();
         // 第二层：前缀扩展（pinyin 长于 key）
-        if let Some(user_entries) = self.user_index.get(&key) {
-            let mut active: Vec<&(String, u32, i64, usize)> = user_entries
+        if let Some(user_entries) = user_entries_opt {
+            let mut active: Vec<&UserWordEntry> = user_entries
                 .iter()
                 .filter(|e| e.3 != key_len && is_user_active(e.1, e.2, now))
                 .collect();
@@ -3483,8 +3336,8 @@ impl Dictionary {
                 common_entries.iter().filter(|e| e.2 != key_len).collect();
             push_entries3(&mut result, &mut seen, &rest, 1, None);
         }
-        if let Some(user_entries) = self.user_index.get(&key) {
-            let stale: Vec<&(String, u32, i64, usize)> = user_entries
+        if let Some(user_entries) = user_entries_opt {
+            let stale: Vec<&UserWordEntry> = user_entries
                 .iter()
                 .filter(|e| e.3 != key_len && !is_user_active(e.1, e.2, now))
                 .collect();
@@ -3522,10 +3375,16 @@ impl Dictionary {
         items: &[(&str, Option<&str>)],
     ) -> Vec<WordFact> {
         let now = unix_now();
+        let mem = self.memory.latest_view();
         let input_entries = self.system.full_index().get(norm_input);
-        let input_user = self.user_index.get(norm_input);
-        let input_user_short = self.user_short_index.get(norm_input);
-        let input_user_short_full = self.user_short_full_index.get(norm_input);
+        let input_user_cow = mem.user_prefix_entries(norm_input);
+        let input_user = (!input_user_cow.is_empty()).then_some(input_user_cow.as_ref());
+        let input_user_short_cow = mem.user_short_entries(norm_input);
+        let input_user_short =
+            (!input_user_short_cow.is_empty()).then_some(input_user_short_cow.as_ref());
+        let input_user_short_full_cow = mem.user_short_full_entries(norm_input);
+        let input_user_short_full =
+            (!input_user_short_full_cow.is_empty()).then_some(input_user_short_full_cow.as_ref());
         let input_prefix_sys = self.system.index().get(norm_input);
         let input_prefix_common = self.common.index().get(norm_input);
         let is_complete_input = crate::pinyin::is_complete_pinyin(norm_input);
@@ -3539,9 +3398,11 @@ impl Dictionary {
         items
             .iter()
             .map(|&(word, py_hint)| {
-                let is_user = self.user_words.contains(word);
-                let exact_user_entries =
-                    py_hint.and_then(|p| self.user_index.get(p)).or(input_user);
+                let is_user = mem.is_user_word(word);
+                let hint_user_cow = py_hint
+                    .map(|p| mem.user_prefix_entries(p))
+                    .filter(|c| !c.is_empty());
+                let exact_user_entries = hint_user_cow.as_deref().or(input_user);
                 let mut best_user: Option<(u32, i64, u32)> = None;
                 let consider_user =
                     |best: &mut Option<(u32, i64, u32)>, freq: u32, last_used: i64| {
@@ -3564,12 +3425,9 @@ impl Dictionary {
                     {
                         consider_user(&mut best_user, e.1, e.2);
                     }
-                    if best_user.is_none()
-                        && is_user
-                        && (!is_complete_input || py_hint.is_none())
-                        && let Some(readings) = self.user_word_readings.get(word)
-                    {
-                        for (py, freq, last_used) in readings {
+                    if best_user.is_none() && is_user && (!is_complete_input || py_hint.is_none()) {
+                        let readings = mem.user_word_readings(word);
+                        for (py, freq, last_used) in readings.iter() {
                             if Self::input_matches_reading(norm_input, py) {
                                 consider_user(&mut best_user, *freq, *last_used);
                             }
@@ -3589,7 +3447,7 @@ impl Dictionary {
                 } else if exact_user_entries.is_some()
                     || input_user_short.is_some()
                     || input_user_short_full.is_some()
-                    || self.user_word_readings.contains_key(word)
+                    || mem.has_user_word_readings(word)
                 {
                     false
                 } else {
@@ -3723,9 +3581,27 @@ impl Dictionary {
         // 必须先收集再统一排序：BTreeMap 的 range 按**拼音字典序**遍历，
         // 若边遍历边取，`liana`/`lianb` 段的生僻词会占满名额，`lianxi` 的
         // 「联系」根本轮不到——实测只按 key 顺序取 8 条全是「恋爱/怜爱/连败」。
-        let mut items: Vec<(u8, u32, &str)> = Vec::new();
-        let layers: [(FullMapRef<'_>, u8); 4] = [
-            (FullMapRef::BTree(&self.user_full_index), 0),
+        let mut items: Vec<(u8, u32, String)> = Vec::new();
+        let mem = self.memory.latest_view();
+        mem.for_each_user_full_range(&key, None, |py, words| {
+            if !py.starts_with(key.as_str()) {
+                return false;
+            }
+            if py.len() == key.len() {
+                return true;
+            }
+            match crate::pinyin::split_first_syllable(&py[key.len()..]) {
+                Some((_, "")) => {}
+                _ => return true,
+            }
+            for (w, v) in words {
+                if hanzi_count(w) >= 2 {
+                    items.push((0, *v, w.clone()));
+                }
+            }
+            true
+        });
+        let layers: [(FullMapRef<'_>, u8); 3] = [
             (FullMapRef::BTree(self.common.full_index()), 1),
             (FullMapRef::Mapped(self.system.full_index()), 2),
             (FullMapRef::Mapped(self.domain.full_index()), 3),
@@ -3748,7 +3624,7 @@ impl Dictionary {
                     if hanzi_count(w) < 2 {
                         continue; // 单字由精确段负责
                     }
-                    items.push((layer, v, w));
+                    items.push((layer, v, w.to_string()));
                 }
             }
         }
@@ -3764,8 +3640,8 @@ impl Dictionary {
         let mut out: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for (_, _, w) in items {
-            if seen.insert(w.to_string()) {
-                out.push(w.to_string());
+            if seen.insert(w.clone()) {
+                out.push(w);
                 if out.len() >= limit {
                     break;
                 }
@@ -3789,9 +3665,27 @@ impl Dictionary {
                 .count()
         };
 
-        let mut items: Vec<(u8, u32, &str, &str)> = Vec::new();
-        let layers: [(FullMapRef<'_>, u8); 4] = [
-            (FullMapRef::BTree(&self.user_full_index), 0),
+        let mut items: Vec<(u8, u32, String, String)> = Vec::new();
+        let mem = self.memory.latest_view();
+        mem.for_each_user_full_range(&key, None, |py, words| {
+            if !py.starts_with(key.as_str()) {
+                return false;
+            }
+            if py.len() == key.len() {
+                return true;
+            }
+            match crate::pinyin::split_first_syllable(&py[key.len()..]) {
+                Some((_, "")) => {}
+                _ => return true,
+            }
+            for (w, v) in words {
+                if hanzi_count(w) >= 2 {
+                    items.push((0, *v, w.clone(), py.to_string()));
+                }
+            }
+            true
+        });
+        let layers: [(FullMapRef<'_>, u8); 3] = [
             (FullMapRef::BTree(self.common.full_index()), 1),
             (FullMapRef::Mapped(self.system.full_index()), 2),
             (FullMapRef::Mapped(self.domain.full_index()), 3),
@@ -3812,7 +3706,7 @@ impl Dictionary {
                     if hanzi_count(w) < 2 {
                         continue;
                     }
-                    items.push((layer, v, w, py));
+                    items.push((layer, v, w.to_string(), py.to_string()));
                 }
             }
         }
@@ -3828,17 +3722,18 @@ impl Dictionary {
         let mut out: Vec<WordEntry> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for (layer, v, w, py) in items {
-            if seen.insert(w.to_string()) {
+            if seen.insert(w.clone()) {
                 let mapped_layer = match layer {
                     0 => 0,
                     1 => 1,
                     2 => 3,
                     _ => 4,
                 };
+                let py_len = py.len();
                 out.push(WordEntry {
-                    word: w.to_string(),
+                    word: w,
                     pinyin: Some(Arc::from(py)),
-                    pinyin_len: py.len(),
+                    pinyin_len: py_len,
                     freq: if layer == 1 { 0 } else { v },
                     layer: mapped_layer,
                 });
@@ -3850,22 +3745,14 @@ impl Dictionary {
         out
     }
 
-    /// 简拼声母前缀查询候选词（如 "zg" → 中国）
-    /// V0.2.30：常用词声母命中优先（hd → 好的 在系统简拼候选前）
-    /// V0.3.x：合并完整声母索引（zh/ch/sh 保留，shh→社会/zhz→正在）+ compact
-    /// （zh→z 归一，zg→中国），同组统一按词频降序——
-    /// 避免 full 优先把"资格"(zige=zg) 顶到"中国"(zhongguo→zg) 前。
     /// 合并紧凑声母（user_short_index）与完整声母（user_short_full_index）的用户简拼候选，
     /// 共享前缀上同词取更高活跃度/频次而不累加，按衰减排序分降序排列。
     fn merged_user_short_entries(&self, key: &str) -> Vec<(String, u32)> {
         let mut merged: Vec<(String, u32, i64)> = Vec::new();
-        for list in [
-            self.user_short_index.get(key),
-            self.user_short_full_index.get(key),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        let mem = self.memory.latest_view();
+        let s1 = mem.user_short_entries(key);
+        let s2 = mem.user_short_full_entries(key);
+        for list in [s1.as_ref(), s2.as_ref()] {
             for (w, freq, last_used, _) in list {
                 if let Some(slot) = merged.iter_mut().find(|(mw, _, _)| mw == w) {
                     slot.1 = slot.1.max(*freq);
@@ -4160,10 +4047,11 @@ impl Dictionary {
             if !pinyin::is_valid_pinyin_prefix(suffix) {
                 continue;
             }
-            // 用户词（最优先，V0.5.13）：遍历 user_full_index 做「声母前缀 + 完整拼音后缀」匹配
-            for (pinyin, words) in &self.user_full_index {
+            // 用户词（最优先，V0.5.13）：遍历用户完整拼音索引做「声母前缀 + 完整拼音后缀」匹配
+            let mem = self.memory.latest_view();
+            mem.for_each_user_full(|pinyin, words| {
                 if !pinyin.ends_with(suffix) {
-                    continue;
+                    return true;
                 }
                 if let Some((first_syl, _)) = crate::pinyin::split_first_syllable(pinyin)
                     && crate::pinyin::to_initial_full(first_syl).starts_with(prefix)
@@ -4174,7 +4062,8 @@ impl Dictionary {
                         }
                     }
                 }
-            }
+                true
+            });
             // 常用词（次优先，V0.5.13）：common 词无 suffix_index（serde skip），
             // 遍历 common_full_index 做「声母前缀 + 完整拼音后缀」匹配
             // （zjige = z + jige → zhejige 首音节 zh 声母 starts_with z 且后缀 jige）。
@@ -4219,9 +4108,10 @@ impl Dictionary {
             if !is_valid_initials_prefix(prefix) || !pinyin::is_valid_pinyin_prefix(suffix) {
                 continue;
             }
-            for (pinyin, words) in &self.user_full_index {
+            let mem = self.memory.latest_view();
+            mem.for_each_user_full(|pinyin, words| {
                 if !pinyin.ends_with(suffix) {
-                    continue;
+                    return true;
                 }
                 if let Some((first_syl, _)) = crate::pinyin::split_first_syllable(pinyin)
                     && crate::pinyin::to_initial_full(first_syl).starts_with(prefix)
@@ -4244,7 +4134,8 @@ impl Dictionary {
                         }
                     }
                 }
-            }
+                true
+            });
             for (pinyin, words) in self.common.full_index() {
                 if !pinyin.ends_with(suffix) {
                     continue;
@@ -4317,20 +4208,21 @@ impl Dictionary {
                 continue;
             }
             // 用户词（最优先，V0.5.13）
-            for (pinyin, words) in &self.user_full_index {
+            let mem = self.memory.latest_view();
+            mem.for_each_user_full(|pinyin, words| {
                 scanned += 1;
                 if scanned > MIXED_SCAN_LIMIT {
-                    break;
+                    return false;
                 }
                 if !pinyin.starts_with(prefix) || pinyin.len() == prefix.len() {
-                    continue;
+                    return true;
                 }
                 let rest = &pinyin[prefix.len()..];
                 // 性能剪枝：剩余串的首个声母必须与 suffix 首字母一致，
                 // 否则 to_initial_string（内含音节切分）的计算必然白费。
                 // zhegew 这类中间态在 zhe* 前缀下有上万条完整拼音，剪枝前单键 67ms。
                 if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    continue;
+                    return true;
                 }
                 let rest_initials = crate::pinyin::to_initial_string(rest);
                 if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
@@ -4340,7 +4232,8 @@ impl Dictionary {
                         }
                     }
                 }
-            }
+                true
+            });
             // 常用词（次优先，V0.5.13）：common 词不在 full_index（serde skip），
             // 单独遍历 common_full_index 做同款「前缀完整音节 + 后缀声母」匹配。
             for (pinyin, words) in self.common.full_index() {
@@ -4456,17 +4349,18 @@ impl Dictionary {
             if syllables.is_empty() || syllables.join("") != prefix {
                 continue;
             }
-            for (pinyin, words) in &self.user_full_index {
+            let mem = self.memory.latest_view();
+            mem.for_each_user_full(|pinyin, words| {
                 scanned += 1;
                 if scanned > MIXED_SCAN_LIMIT {
-                    break;
+                    return false;
                 }
                 if !pinyin.starts_with(prefix) || pinyin.len() == prefix.len() {
-                    continue;
+                    return true;
                 }
                 let rest = &pinyin[prefix.len()..];
                 if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    continue;
+                    return true;
                 }
                 let rest_initials = crate::pinyin::to_initial_string(rest);
                 if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
@@ -4488,7 +4382,8 @@ impl Dictionary {
                         }
                     }
                 }
-            }
+                true
+            });
             for (pinyin, words) in self.common.full_index() {
                 scanned += 1;
                 if scanned > MIXED_SCAN_LIMIT {
@@ -4632,21 +4527,28 @@ impl Dictionary {
         // 用户词（最优先，V0.5.13）与常用词（次优先，V0.5.13）：
         // 按首字符窄区间扫描，跳过无关首字母，行为与全表扫描完全一致。
         if let Some((lo, hi)) = first_char_range(&input) {
-            for (pinyin, words) in btree_str_range(&self.user_full_index, &lo, &hi) {
-                if *pinyin == input || !combo_prefilter(&input, pinyin) {
-                    continue;
+            let mem = self.memory.latest_view();
+            let mut hit_limit = false;
+            mem.for_each_user_full_range(&lo, Some(&hi), |pinyin, words| {
+                if pinyin == input || !combo_prefilter(&input, pinyin) {
+                    return true;
                 }
                 if !combo_match(&input, pinyin) {
-                    continue;
+                    return true;
                 }
                 for (w, _) in words {
                     if !result.contains(w) {
                         result.push(w.clone());
                         if result.len() >= COMBO_OUTPUT_LIMIT {
-                            return result;
+                            hit_limit = true;
+                            return false;
                         }
                     }
                 }
+                true
+            });
+            if hit_limit {
+                return result;
             }
             // 常用词不在 full_index（serde skip），单独遍历对应首字母区间做混插匹配
             for (pinyin, words) in btree_str_range(self.common.full_index(), &lo, &hi) {
@@ -5180,14 +5082,16 @@ impl Dictionary {
         if picked.is_empty() && !seg.is_empty() {
             if let Some((lower, upper)) = char_next_range(seg) {
                 let mut user_hits: Vec<(u32, String)> = Vec::new();
-                for (pinyin, words) in btree_str_range(&self.user_full_index, &lower, &upper) {
+                let mem = self.memory.latest_view();
+                mem.for_each_user_full_range(&lower, Some(&upper), |pinyin, words| {
                     if !combo_match(seg, pinyin) {
-                        continue;
+                        return true;
                     }
                     for (w, f) in words {
                         user_hits.push((*f, w.clone()));
                     }
-                }
+                    true
+                });
                 user_hits.sort_by_key(|e| std::cmp::Reverse(e.0));
                 for (_, w) in user_hits {
                     if picked.len() >= take_n {
@@ -5550,10 +5454,11 @@ impl Dictionary {
             return None;
         }
         let key = crate::pinyin::normalize_v(&prefix_seg.to_lowercase());
-        if let Some(words) = self.user_full_index.get(&key)
-            && let Some((w, _)) = words
-                .iter()
-                .find(|(w, _)| w.chars().count() == target_chars)
+        let mem = self.memory.latest_view();
+        if let Some((w, _)) = mem
+            .user_full_entries(&key)
+            .iter()
+            .find(|(w, _)| w.chars().count() == target_chars)
         {
             return Some(w.clone());
         }
@@ -5566,12 +5471,9 @@ impl Dictionary {
         }
         if let Some((lower, upper)) = char_next_range(&key) {
             let mut best_user: Option<(u32, String)> = None;
-            for (pinyin, words) in self.user_full_index.range(lower.clone()..) {
-                if pinyin >= &upper {
-                    break;
-                }
+            mem.for_each_user_full_range(&lower, Some(&upper), |pinyin, words| {
                 if !combo_match(&key, pinyin) {
-                    continue;
+                    return true;
                 }
                 for (w, freq) in words {
                     if w.chars().count() == target_chars
@@ -5580,7 +5482,8 @@ impl Dictionary {
                         best_user = Some((*freq, w.clone()));
                     }
                 }
-            }
+                true
+            });
             if let Some((_, w)) = best_user {
                 return Some(w);
             }
@@ -6395,6 +6298,25 @@ fn load_dict_async(path_str: Option<String>, generation: u64) {
             crate::log::info("系统词库结果已过期，丢弃旧代际");
             return;
         }
+        // 先继承旧词库的多版本 UserMemory（零拷贝 Arc::clone），再合入新加载的领域热度基准，
+        // 避免新加载的领域词库热度被后续迁移覆盖。
+        if let Some(old) = dict.as_ref() {
+            d.foreground_app = old.foreground_app.clone();
+            d.foreground_profile = old.foreground_profile;
+            d.user_dict_path = old.user_dict_path.clone();
+            let need_post_swap_heal = d.system.full_index().len() >= 1000
+                && d.user_dict_path
+                    .as_deref()
+                    .is_some_and(|p| !Dictionary::is_user_dict_healed(p));
+            if !need_post_swap_heal {
+                d.memory = Arc::clone(&old.memory);
+                crate::log::info(&format!(
+                    "用户词迁移: {} 条（swap 前加载的 UserMemory 零拷贝保留，epoch={}）",
+                    d.user_entry_count(),
+                    d.memory.current_epoch()
+                ));
+            }
+        }
         if let Some((dir_str, res)) = domain_result {
             paths().domain = Some(dir_str);
             match res {
@@ -6408,33 +6330,15 @@ fn load_dict_async(path_str: Option<String>, generation: u64) {
                 }
             }
         }
-        // V0.5.14 fix: 大词库换入前迁移用户词状态（user_index/user_words 等是运行时字段
-        // serde skip，新实例为空——直接替换会让用户词从内存消失只剩磁盘，
-        // 表现为每次 DLL 更新/进程重启后历史组词打不出来）。
-        // 若用户库在异步换入前已先行加载（当时 full_index 仍为 34 词内置兜底，未触发自愈），
-        // 此时大词库与领域词库均已就绪，补跑一次带备份的幂等自愈并完整重建内存索引。
         if let Some(old) = dict.as_ref() {
-            d.foreground_app = old.foreground_app.clone();
-            d.foreground_profile = old.foreground_profile;
-            d.user_dict_path = old.user_dict_path.clone();
             let need_post_swap_heal = d.system.full_index().len() >= 1000
-                && d.user_dict_path
+                && old
+                    .user_dict_path
                     .as_deref()
                     .is_some_and(|p| !Dictionary::is_user_dict_healed(p));
-            if need_post_swap_heal && let Some(user_path) = d.user_dict_path.clone() {
+            if need_post_swap_heal && let Some(user_path) = old.user_dict_path.clone() {
                 write_back::flush(true);
                 d.load_user_dict(&user_path);
-            } else {
-                d.user_index = old.user_index.clone();
-                d.user_short_index = old.user_short_index.clone();
-                d.user_short_full_index = old.user_short_full_index.clone();
-                d.user_full_index = old.user_full_index.clone();
-                d.user_word_readings = old.user_word_readings.clone();
-                d.user_words = old.user_words.clone();
-                crate::log::info(&format!(
-                    "用户词迁移: {} 条（swap 前加载的用户词保留）",
-                    old.user_index.values().map(|v| v.len()).sum::<usize>()
-                ));
             }
         }
         // 词库换了一本：整句格子缓存里的旧结果（多半来自内置兜底词库）全部作废，
@@ -6610,7 +6514,16 @@ pub fn set_user_dict_path(path: Option<&Path>) {
         }
     }
 
-    // 先落盘旧路径的待写队列并关闭连接，再切换
+    // 先将旧路径的 UserMemory 检查点落盘并关闭 WAL 与写回连接，再切换
+    {
+        let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = dict.as_ref()
+            && d.memory.db_path().is_some()
+        {
+            let _ = d.memory.checkpoint();
+            d.memory.close();
+        }
+    }
     write_back::close();
     let mut dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
     match dict.as_mut() {
@@ -6618,12 +6531,7 @@ pub fn set_user_dict_path(path: Option<&Path>) {
             Some(p) => d.load_user_dict(p),
             None => {
                 d.user_dict_path = None;
-                d.user_index.clear();
-                d.user_short_index.clear();
-                d.user_short_full_index.clear();
-                d.user_full_index.clear();
-                d.user_word_readings.clear();
-                d.user_words.clear();
+                d.memory.detach_sqlite();
                 crate::log::info("用户词库已禁用");
             }
         },
@@ -6684,21 +6592,24 @@ pub fn prune_user_dict_lru() -> usize {
     evicted
 }
 
-/// 清空内存用户词索引（三个索引全清，保留 user_dict_path）。
+/// 清空内存用户词索引（经 `UserMemory::apply_op(ClearUserWords)`，保留 user_dict_path）。
 /// 测试隔离用（全局 DICT 单例下用户词跨测试残留）；运行时禁用用户词库也可复用。
 pub fn clear_user_words() {
     let mut dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(d) = dict.as_mut() {
-        d.user_index.clear();
-        d.user_short_index.clear();
-        d.user_short_full_index.clear();
-        d.user_full_index.clear();
-        d.user_word_readings.clear();
-        d.user_words.clear();
+        d.memory.apply_op(MemoryOp::ClearUserWords);
         crate::log::info("内存用户词索引已清空");
     }
     // 用户词没了：整句格子里不能继续出现已清掉的词
     clear_span_cache();
+}
+
+/// 关闭全局 `UserMemory` 的异步 WAL 写线程并排空缓冲（进程退出与清空磁盘库前调用）。
+pub fn close_user_memory() {
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(d) = dict.as_ref() {
+        d.memory.close();
+    }
 }
 
 /// 若全局词库已初始化且正在使用 `path`，刷新内存用户词索引并清空整句缓存。
@@ -6717,12 +6628,6 @@ pub(crate) fn reload_user_dict_if_loaded(path: &Path) {
     {
         let mut dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(d) = dict.as_mut() {
-            d.user_index.clear();
-            d.user_short_index.clear();
-            d.user_short_full_index.clear();
-            d.user_full_index.clear();
-            d.user_word_readings.clear();
-            d.user_words.clear();
             d.load_user_dict(path);
         }
     }
@@ -6759,62 +6664,27 @@ pub(crate) fn user_dict_db_path() -> Option<PathBuf> {
     }
 }
 
-/// 建表（pin_words / demoted_words 旧词级 + pin_entries / demoted_entries 编码级，Phase 4）：幂等
-fn ensure_pin_demote_tables(conn: &Connection) {
-    let _ = conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pin_words (
-            word TEXT PRIMARY KEY
-        );
-        CREATE TABLE IF NOT EXISTS demoted_words (
-            word TEXT PRIMARY KEY
-        );
-        CREATE TABLE IF NOT EXISTS pin_entries (
-            pinyin TEXT NOT NULL,
-            word TEXT NOT NULL,
-            PRIMARY KEY (pinyin, word)
-        );
-        CREATE TABLE IF NOT EXISTS demoted_entries (
-            pinyin TEXT NOT NULL,
-            word TEXT NOT NULL,
-            PRIMARY KEY (pinyin, word)
-        );",
-    );
+/// 编码级提降权条目列表：`(pinyin, word)`。
+pub type ScopedWordList = write_back::ScopedWordList;
+
+/// 向全局 `UserMemory` 镜像单条 `MemoryOp`，返回该实例是否已绑定 SQLite 路径（避免双写 SQLite）。
+fn mirror_global_memory_op(op: MemoryOp) -> bool {
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(d) = dict.as_ref() {
+        let attached = d.memory.db_path().is_some();
+        d.memory.apply_op(op);
+        attached
+    } else {
+        false
+    }
 }
 
-/// 编码级提降权条目列表：`(pinyin, word)`。
-pub type ScopedWordList = Vec<(String, String)>;
-
-/// Phase 4 加载编码级置顶/降权集合（user_dict.db pin_entries/demoted_entries 表）。
+/// Phase 4 加载编码级置顶/降权集合（委托 `crates/runtime::write_back`）。
 pub fn load_scoped_pin_demote_state() -> (ScopedWordList, ScopedWordList) {
-    write_back::flush(true);
     let Some(path) = user_dict_db_path() else {
         return (Vec::new(), Vec::new());
     };
-    let Ok(conn) = write_back::open_user_db(&path) else {
-        return (Vec::new(), Vec::new());
-    };
-    ensure_pin_demote_tables(&conn);
-    let mut pins = Vec::new();
-    let mut demotes = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT pinyin, word FROM pin_entries")
-        && let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-    {
-        for pair in rows.flatten() {
-            pins.push(pair);
-        }
-    }
-    if let Ok(mut stmt) = conn.prepare("SELECT pinyin, word FROM demoted_entries")
-        && let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-    {
-        for pair in rows.flatten() {
-            demotes.push(pair);
-        }
-    }
-    (pins, demotes)
+    write_back::load_scoped_pin_demote_state(&path)
 }
 
 /// Phase 4 持久化编码级置顶项（`(pinyin, word)`）。
@@ -6822,20 +6692,12 @@ pub fn save_scoped_pin(pinyin: &str, word: &str) {
     if pinyin.is_empty() || word.is_empty() {
         return;
     }
-    let Some(path) = user_dict_db_path() else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(conn) = write_back::open_user_db(&path) {
-        ensure_pin_demote_tables(&conn);
-        if let Err(e) = conn.execute(
-            "INSERT OR REPLACE INTO pin_entries (pinyin, word) VALUES (?1, ?2)",
-            rusqlite::params![pinyin, word],
-        ) {
-            crate::log::error(&format!("pin_entries 写入失败: {e}"));
-        }
+    let mirrored = mirror_global_memory_op(MemoryOp::ScopedPin {
+        pinyin: pinyin.to_string(),
+        word: word.to_string(),
+    });
+    if !mirrored && let Some(path) = user_dict_db_path() {
+        write_back::save_scoped_pin(&path, pinyin, word);
     }
 }
 
@@ -6844,17 +6706,12 @@ pub fn remove_scoped_pin(pinyin: &str, word: &str) {
     if pinyin.is_empty() || word.is_empty() {
         return;
     }
-    let Some(path) = user_dict_db_path() else {
-        return;
-    };
-    if let Ok(conn) = write_back::open_user_db(&path) {
-        ensure_pin_demote_tables(&conn);
-        if let Err(e) = conn.execute(
-            "DELETE FROM pin_entries WHERE pinyin = ?1 AND word = ?2",
-            rusqlite::params![pinyin, word],
-        ) {
-            crate::log::error(&format!("pin_entries 删除失败: {e}"));
-        }
+    let mirrored = mirror_global_memory_op(MemoryOp::ScopedUnpin {
+        pinyin: pinyin.to_string(),
+        word: word.to_string(),
+    });
+    if !mirrored && let Some(path) = user_dict_db_path() {
+        write_back::remove_scoped_pin(&path, pinyin, word);
     }
 }
 
@@ -6863,20 +6720,12 @@ pub fn save_scoped_demote(pinyin: &str, word: &str) {
     if pinyin.is_empty() || word.is_empty() {
         return;
     }
-    let Some(path) = user_dict_db_path() else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(conn) = write_back::open_user_db(&path) {
-        ensure_pin_demote_tables(&conn);
-        if let Err(e) = conn.execute(
-            "INSERT OR REPLACE INTO demoted_entries (pinyin, word) VALUES (?1, ?2)",
-            rusqlite::params![pinyin, word],
-        ) {
-            crate::log::error(&format!("demoted_entries 写入失败: {e}"));
-        }
+    let mirrored = mirror_global_memory_op(MemoryOp::ScopedDemote {
+        pinyin: pinyin.to_string(),
+        word: word.to_string(),
+    });
+    if !mirrored && let Some(path) = user_dict_db_path() {
+        write_back::save_scoped_demote(&path, pinyin, word);
     }
 }
 
@@ -6885,155 +6734,90 @@ pub fn remove_scoped_demote(pinyin: &str, word: &str) {
     if pinyin.is_empty() || word.is_empty() {
         return;
     }
-    let Some(path) = user_dict_db_path() else {
-        return;
-    };
-    if let Ok(conn) = write_back::open_user_db(&path) {
-        ensure_pin_demote_tables(&conn);
-        if let Err(e) = conn.execute(
-            "DELETE FROM demoted_entries WHERE pinyin = ?1 AND word = ?2",
-            rusqlite::params![pinyin, word],
-        ) {
-            crate::log::error(&format!("demoted_entries 删除失败: {e}"));
-        }
+    let mirrored = mirror_global_memory_op(MemoryOp::ScopedUndemote {
+        pinyin: pinyin.to_string(),
+        word: word.to_string(),
+    });
+    if !mirrored && let Some(path) = user_dict_db_path() {
+        write_back::remove_scoped_demote(&path, pinyin, word);
     }
 }
 
-/// V0.5.7 加载置顶/降权集合（user_dict.db 两张表）。
-/// 返回 (pin_words, demoted_words)。db 缺失/打不开 → 空集合（降级不阻塞）。
+/// V0.5.7 加载置顶/降权集合（委托 `crates/runtime::write_back`）。
 pub fn load_pin_demote_state() -> (Vec<String>, Vec<String>) {
-    // 先落盘待写队列，保证读到最新状态
-    write_back::flush(true);
     let Some(path) = user_dict_db_path() else {
         return (Vec::new(), Vec::new());
     };
-    let Ok(conn) = write_back::open_user_db(&path) else {
-        return (Vec::new(), Vec::new());
-    };
-    ensure_pin_demote_tables(&conn);
-    let mut pins = Vec::new();
-    let mut demotes = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT word FROM pin_words")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-    {
-        for w in rows.flatten() {
-            pins.push(w);
-        }
-    }
-    if let Ok(mut stmt) = conn.prepare("SELECT word FROM demoted_words")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-    {
-        for w in rows.flatten() {
-            demotes.push(w);
-        }
-    }
-    (pins, demotes)
+    write_back::load_pin_demote_state(&path)
 }
 
-/// V0.5.7 持久化置顶词（INSERT OR REPLACE）。磁盘失败静默降级（不阻塞输入）。
+/// V0.5.7 持久化置顶词。
 pub fn save_pin_word(word: &str) {
     if word.is_empty() {
         return;
     }
-    let Some(path) = user_dict_db_path() else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(conn) = write_back::open_user_db(&path) {
-        ensure_pin_demote_tables(&conn);
-        if let Err(e) = conn.execute(
-            "INSERT OR REPLACE INTO pin_words (word) VALUES (?1)",
-            rusqlite::params![word],
-        ) {
-            crate::log::error(&format!("pin_words 写入失败: {e}"));
-        }
+    let mirrored = mirror_global_memory_op(MemoryOp::PinWord {
+        word: word.to_string(),
+    });
+    if !mirrored && let Some(path) = user_dict_db_path() {
+        write_back::save_pin_word(&path, word);
     }
 }
 
-/// V0.5.7 取消置顶持久化（DELETE）。磁盘失败静默降级。
+/// V0.5.7 取消置顶持久化。
 pub fn remove_pin_word(word: &str) {
     if word.is_empty() {
         return;
     }
-    let Some(path) = user_dict_db_path() else {
-        return;
-    };
-    if let Ok(conn) = write_back::open_user_db(&path) {
-        ensure_pin_demote_tables(&conn);
-        if let Err(e) = conn.execute(
-            "DELETE FROM pin_words WHERE word = ?1",
-            rusqlite::params![word],
-        ) {
-            crate::log::error(&format!("pin_words 删除失败: {e}"));
-        }
+    let mirrored = mirror_global_memory_op(MemoryOp::UnpinWord {
+        word: word.to_string(),
+    });
+    if !mirrored && let Some(path) = user_dict_db_path() {
+        write_back::remove_pin_word(&path, word);
     }
 }
 
-/// V0.5.7 持久化降权词（INSERT OR REPLACE）。磁盘失败静默降级。
+/// V0.5.7 持久化降权词。
 pub fn save_demoted_word(word: &str) {
     if word.is_empty() {
         return;
     }
-    let Some(path) = user_dict_db_path() else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(conn) = write_back::open_user_db(&path) {
-        ensure_pin_demote_tables(&conn);
-        if let Err(e) = conn.execute(
-            "INSERT OR REPLACE INTO demoted_words (word) VALUES (?1)",
-            rusqlite::params![word],
-        ) {
-            crate::log::error(&format!("demoted_words 写入失败: {e}"));
-        }
+    let mirrored = mirror_global_memory_op(MemoryOp::DemoteWord {
+        word: word.to_string(),
+    });
+    if !mirrored && let Some(path) = user_dict_db_path() {
+        write_back::save_demoted_word(&path, word);
     }
 }
 
-/// V0.5.7 恢复候选持久化（DELETE）。磁盘失败静默降级。
+/// V0.5.7 恢复候选持久化。
 pub fn remove_demoted_word(word: &str) {
     if word.is_empty() {
         return;
     }
-    let Some(path) = user_dict_db_path() else {
-        return;
-    };
-    if let Ok(conn) = write_back::open_user_db(&path) {
-        ensure_pin_demote_tables(&conn);
-        if let Err(e) = conn.execute(
-            "DELETE FROM demoted_words WHERE word = ?1",
-            rusqlite::params![word],
-        ) {
-            crate::log::error(&format!("demoted_words 删除失败: {e}"));
-        }
+    let mirrored = mirror_global_memory_op(MemoryOp::UndemoteWord {
+        word: word.to_string(),
+    });
+    if !mirrored && let Some(path) = user_dict_db_path() {
+        write_back::remove_demoted_word(&path, word);
     }
 }
 
-/// 学习型上下文搭配表：prev → next 及共现次数（P1-2 自学习 bigram）。
-fn ensure_context_pair_table(conn: &Connection) {
-    let _ = conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS context_pairs (
-            prev TEXT NOT NULL,
-            next TEXT NOT NULL,
-            count INTEGER NOT NULL DEFAULT 1,
-            PRIMARY KEY (prev, next)
-        );",
-    );
-}
-
 /// 记录一次上屏搭配：prev 之后接了 next，共现次数 +1。
-/// 磁盘失败静默降级（不阻塞输入）。
 pub fn save_context_pair(prev: &str, next: &str) {
     if prev.is_empty() || next.is_empty() || prev == next {
         return;
     }
-    let Some(path) = user_dict_db_path() else {
-        return;
-    };
-    write_back::enqueue_context_pair(&path, prev, next);
+    let t = crate::tuning::tuning();
+    let mirrored = mirror_global_memory_op(MemoryOp::LearnContextPair {
+        prev: prev.to_string(),
+        next: next.to_string(),
+        weight_cap: t.context_weight_cap,
+        per_prev_cap: t.learned_context_cap,
+    });
+    if !mirrored && let Some(path) = user_dict_db_path() {
+        write_back::enqueue_context_pair(&path, prev, next);
+    }
 }
 
 /// 静态 bigram 搭配表（V0.5.x / Q4.2 TSBGRAM3 mmap）：prev → [(next, 档位)]。
@@ -7236,95 +7020,32 @@ pub fn bigram_scores(prev: &str, nexts: &[&str]) -> Vec<u32> {
     current_bigram_snapshot().scores(prev, nexts)
 }
 
-/// 离线上下文先验表：相邻词共现统计（prev, next, count）。
-/// count 为生成脚本归一化后的档位（1-6），引擎直接当权重用。
-/// 文件缺失/损坏 → 空（先验只做冷启动补充，不阻塞启动）。
+/// 离线上下文先验表只读加载（委托 `crates/runtime::write_back::load_context_prior`）。
 pub fn load_context_prior(
     path: &Path,
     min_count: i64,
     per_prev: usize,
 ) -> Vec<(String, String, i64)> {
-    if !path.exists() {
-        return Vec::new();
-    }
-    let Ok(conn) = Connection::open(path) else {
-        crate::log::info(&format!("上下文先验表打开失败: {}", path.display()));
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT prev, next, count FROM context_prior WHERE count >= ?1 ORDER BY prev, count DESC, next",
-    ) else {
-        return Vec::new();
-    };
-    if let Ok(rows) = stmt.query_map(rusqlite::params![min_count], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    }) {
-        for (prev, next, count) in rows.flatten() {
-            let n = seen.entry(prev.clone()).or_insert(0);
-            if *n >= per_prev {
-                continue;
-            }
-            *n += 1;
-            out.push((prev, next, count));
-        }
-    }
-    crate::log::info(&format!(
-        "上下文先验表加载: {} 对（{} → 每前词 ≤{}）",
-        out.len(),
-        path.display(),
-        per_prev
-    ));
-    out
+    write_back::load_context_prior(path, min_count, per_prev)
 }
 
-/// 落盘用户数据写入队列。`force=false` 时仅在阈值到达才写（供空闲定时器调用）。
+/// 落盘用户数据写入队列与异步 WAL。`force=false` 时仅在阈值到达才写（供空闲定时器调用）。
 pub fn flush_user_writes(force: bool) {
     write_back::flush(force);
+    if force {
+        let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = dict.as_ref() {
+            let _ = d.memory.flush_wal();
+        }
+    }
 }
 
-/// 加载学习型搭配：按共现次数降序，每个前词最多保留 `per_prev` 条。
-/// 返回 (前词, 后词, 共现次数)——次数作为排序权重使用。
-/// `min_count` 过滤偶然共现（默认 2）。db 缺失 → 空。
+/// 加载学习型搭配（委托 `crates/runtime::write_back::load_context_pairs`）。
 pub fn load_context_pairs(min_count: i64, per_prev: usize) -> Vec<(String, String, i64)> {
-    // 先落盘待写队列，保证读到最新共现次数
-    write_back::flush(true);
     let Some(path) = user_dict_db_path() else {
         return Vec::new();
     };
-    let Ok(conn) = write_back::open_user_db(&path) else {
-        return Vec::new();
-    };
-    ensure_context_pair_table(&conn);
-    let mut out = Vec::new();
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT prev, next, count FROM context_pairs WHERE count >= ?1 ORDER BY prev, count DESC, next",
-    ) else {
-        return Vec::new();
-    };
-    if let Ok(rows) = stmt.query_map(rusqlite::params![min_count], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    }) {
-        for (prev, next, count) in rows.flatten() {
-            let n = seen.entry(prev.clone()).or_insert(0);
-            if *n >= per_prev {
-                continue;
-            }
-            *n += 1;
-            out.push((prev, next, count));
-        }
-    }
-    out
+    write_back::load_context_pairs(&path, min_count, per_prev)
 }
 
 /// 锁外构建领域词库数据（domains.db 优先 + .bin 缓存）。
@@ -7474,7 +7195,7 @@ pub fn domain_names() -> Vec<String> {
 pub fn domain_heats() -> Vec<i64> {
     let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
     match dict.as_ref() {
-        Some(d) => d.domain_heat().to_vec(),
+        Some(d) => d.domain_heat(),
         None => Vec::new(),
     }
 }
@@ -7485,7 +7206,7 @@ pub fn word_domain_heat(word: &str) -> Option<i64> {
     match dict.as_ref() {
         Some(d) => {
             let id = d.word_domain(word)?;
-            d.domain_heat().get(id).copied()
+            d.memory.latest_view().domain_heats().get(id).copied()
         }
         None => None,
     }
@@ -7526,12 +7247,7 @@ pub fn user_short_hit(code: &str) -> bool {
     let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
     let key = crate::pinyin::normalize_v(&code.to_lowercase());
     match dict.as_ref() {
-        Some(d) => {
-            d.user_short_index.get(&key).is_some_and(|v| !v.is_empty())
-                || d.user_short_full_index
-                    .get(&key)
-                    .is_some_and(|v| !v.is_empty())
-        }
+        Some(d) => d.memory.latest_view().user_short_hit(&key),
         None => false,
     }
 }
@@ -7659,7 +7375,7 @@ pub fn is_common_word(word: &str) -> bool {
 pub fn is_user_word(word: &str) -> bool {
     let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
     match dict.as_ref() {
-        Some(d) => d.user_words.contains(word),
+        Some(d) => d.memory.latest_view().is_user_word(word),
         None => false,
     }
 }
@@ -7908,6 +7624,25 @@ pub fn current_lexicon_snapshot() -> ReadOnlyLexicon {
 pub fn global_lexicon_hash128() -> [u8; 16] {
     use dict::LexiconSnapshot;
     current_lexicon_snapshot().content_hash128()
+}
+
+/// 返回当前进程级 `runtime::UserMemory` 句柄（O(1) `Arc` 引用，供 S1-4/S1-5 钉住 `memory_epoch`）。
+pub fn global_user_memory() -> Option<Arc<UserMemory>> {
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    dict.as_ref().map(|d| Arc::clone(&d.memory))
+}
+
+/// 返回当前进程级 `UserMemory` 的最新 `memory_epoch`。
+pub fn global_memory_epoch() -> u64 {
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    dict.as_ref().map_or(0, |d| d.memory.current_epoch())
+}
+
+/// 返回当前进程级 `UserMemory` 的 128 位增量哈希链头（填入 `Provenance.memory`，N6）。
+pub fn global_memory_hash128() -> [u8; 16] {
+    let dict = DICT.lock().unwrap_or_else(|e| e.into_inner());
+    dict.as_ref()
+        .map_or_else(runtime::genesis_memory_hash, |d| d.memory.current_hash())
 }
 
 /// 快速无锁判断多音字误读表是否非空（供 `sentence.rs` 词图热路径剪枝）。
@@ -8450,7 +8185,7 @@ mod tests {
         d.add_user_entry("taishen".to_string(), "泰深".to_string(), 1, 0);
         assert_eq!(d.word_source("泰深"), 1, "用户词应标为 1");
         assert_eq!(d.word_source("不存在的词xyz"), 3, "未知词归系统词");
-        d.user_words.clear();
+        d.memory.apply_op(MemoryOp::ClearUserWords);
         assert_eq!(d.word_source("泰深"), 3, "清空来源集合后回落系统词");
     }
 
@@ -8724,7 +8459,7 @@ mod tests {
         d.merge_domains(loaded);
         assert_eq!(d.domain_name(0), Some("physics"));
         assert_eq!(d.domain_name(1), Some("modern"));
-        assert_eq!(d.domain_heat(), &[0, 1]);
+        assert_eq!(d.domain_heat(), vec![0, 1]);
         assert_eq!(d.word_domain("量子通信"), Some(0));
         assert_eq!(d.word_domain("两全其美"), Some(1));
         assert_eq!(d.word_source("量子通信"), 2);
@@ -8746,7 +8481,7 @@ mod tests {
         assert_eq!(d.query_trad("liangzi"), vec!["量子通訊".to_string()]);
 
         d.record_domain_hit("量子通信");
-        assert_eq!(d.domain_heat(), &[1, 1]);
+        assert_eq!(d.domain_heat(), vec![1, 1]);
 
         d.clear_domain();
         assert!(d.domain_names().is_empty());
@@ -9444,13 +9179,13 @@ mod tests {
         let mut d = dict_with_common();
         d.load_domain_dict(std::path::Path::new("tests/data/domain_test.txt"));
         // 初始热度 0
-        assert_eq!(d.domain_heat(), &[0]);
+        assert_eq!(d.domain_heat(), vec![0]);
         // 命中领域词 → 热度 +1
         d.record_domain_hit("神经网络");
-        assert_eq!(d.domain_heat(), &[1]);
+        assert_eq!(d.domain_heat(), vec![1]);
         // 非领域词不升温
         d.record_domain_hit("你好");
-        assert_eq!(d.domain_heat(), &[1]);
+        assert_eq!(d.domain_heat(), vec![1]);
         // 领域归属查询
         assert!(d.word_domain("神经网络").is_some());
         assert!(d.word_domain("随便").is_none());
@@ -10374,15 +10109,10 @@ mod tests {
     fn test_single_char_query_matches_full_query_prefix() {
         let mut d = Dictionary::from_builtin();
         let now = unix_now();
-        d.user_index.insert(
-            "z".to_string(),
-            vec![
-                ("在".to_string(), 5, now, 1),
-                ("中国".to_string(), 5, now, 8),
-                ("再".to_string(), 1, now, 1),
-                ("早".to_string(), 1, 0, 1),
-            ],
-        );
+        d.add_user_entry("z".to_string(), "在".to_string(), 5, now);
+        d.add_user_entry("zhongguo".to_string(), "中国".to_string(), 5, now);
+        d.add_user_entry("z".to_string(), "再".to_string(), 1, now);
+        d.add_user_entry("z".to_string(), "早".to_string(), 1, 0);
         let mut common_idx = d.common.index().clone();
         common_idx.insert(
             "z".to_string(),
@@ -10418,14 +10148,8 @@ mod tests {
             vec![("帧".to_string(), 500, 1), ("栈".to_string(), 400, 4)],
         );
 
-        d.user_short_index.insert(
-            "zh".to_string(),
-            vec![
-                ("中".to_string(), 4, now, 2),
-                ("中国".to_string(), 6, now, 8),
-                ("这".to_string(), 2, now, 2),
-            ],
-        );
+        d.add_user_entry("zhong".to_string(), "中".to_string(), 4, now);
+        d.add_user_entry("zhe".to_string(), "这".to_string(), 2, now);
         let mut common_short = d.common.short_index().clone();
         common_short.insert(
             "zh".to_string(),
@@ -10619,7 +10343,8 @@ mod tests {
             .join("taishen_nonexistent_dir_for_heal_test")
             .join("user_dict.db");
         let rows = vec![("l".to_string(), "你".to_string(), 40u32, 100i64)];
-        let out = dict.heal_user_dict_once(&missing, &conn, rows.clone());
+        let (out, changed) = dict.heal_user_dict_once(&missing, &conn, rows.clone());
+        assert!(!changed, "备份失败时不得标记自愈已变更");
         assert_eq!(out, rows, "备份失败时应原样返回未改动行");
 
         let cnt: i64 = conn

@@ -294,10 +294,11 @@ pub fn current_models_provenance() -> runtime::protocol::Hash128 {
     )
 }
 
-/// 返回填充了真实 `lexicon` 与 `models` 哈希的 `protocol::Provenance` 快照（供 N6 复现锚点使用）。
+/// 返回填充了真实 `lexicon`、`memory` 与 `models` 哈希的 `protocol::Provenance` 快照（供 N6 复现锚点使用）。
 pub fn current_provenance() -> runtime::protocol::Provenance {
     runtime::protocol::Provenance {
         lexicon: crate::dictionary::global_lexicon_hash128(),
+        memory: crate::dictionary::global_memory_hash128(),
         models: current_models_provenance(),
         ..runtime::protocol::Provenance::default()
     }
@@ -377,5 +378,36 @@ mod tests {
             p1.lexicon, p3.lexicon,
             "恢复相同词库状态后 Provenance.lexicon 必须确定性复现"
         );
+    }
+
+    #[test]
+    fn provenance_memory_advances_deterministically_with_user_memory() {
+        let _guard = crate::dictionary::TEST_DICT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::dictionary::init_blocking(None);
+        crate::dictionary::set_user_dict_path(None);
+
+        let e0 = crate::dictionary::global_memory_epoch();
+        let p0 = current_provenance();
+        assert_ne!(p0.memory, [0u8; 16], "Provenance.memory 不得为零");
+
+        // 只读查询不得推进 epoch 或改变 memory 哈希
+        let _ = crate::dictionary::query("nihao");
+        assert_eq!(crate::dictionary::global_memory_epoch(), e0);
+        assert_eq!(current_provenance().memory, p0.memory);
+
+        // Pin / Demote / ContextPair 等用户记忆变更必须单调推进 epoch 并改变 128 位哈希链头
+        crate::dictionary::save_pin_word("泰深测试词");
+        let e1 = crate::dictionary::global_memory_epoch();
+        let p1 = current_provenance();
+        assert_eq!(e1, e0 + 1);
+        assert_ne!(p1.memory, p0.memory);
+
+        crate::dictionary::remove_pin_word("泰深测试词");
+        let e2 = crate::dictionary::global_memory_epoch();
+        let p2 = current_provenance();
+        assert_eq!(e2, e1 + 1);
+        assert_ne!(p2.memory, p1.memory);
     }
 }
