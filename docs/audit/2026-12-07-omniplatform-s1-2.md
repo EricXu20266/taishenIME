@@ -80,7 +80,10 @@ C2 是典型「静默失败」：**校验命令本身必须 fail-closed**，任�
 - 模型体积 `5.47MB → 3.89MB`（−28.9%）为净收益。
 - 登记优化方向：AVX-VNNI `vpdpwssd` / ARMv8.2 `sdot` 指令路径；或经 QAT 将权重量化粒度放宽到 per-row（`ng=1`，消除 7/8 组重定量）。
 
-> 注：主会话只复现到 `Cold open (mmap+sha256) avg=23.246ms`（`bench_neural_lm --model resources/lm/neural_lm.bin` 缺 `--golden` / `--nbest` 不进入 Trie 与增量段），上表 Trie/增量数据来自开发代理与 `IMPLEMENTATION-PLAN` 回填，**未经主会话独立复现**。
+> 注：最初审计时仅复现到 `Cold open`，后续补跑 `bench_neural_lm --nbest tmp/lm_p3/eval/dev2000_b2_tech/blind_nbest.jsonl --top-n 16 --weight 1.2 --limit 500` 与 `b500_b2_tech` 全量已完成独立复现：
+> - `w8a8`（`quant=4`）：`dev2000[:500]` Cold Trie `avg=8.255ms / p99=14.453ms`、增量 `avg=1.009ms / p99=3.732ms`、`Cold open avg=1.492–2.116ms`、`lm_heap=0.98MB`；
+> - `hybrid`（`quant=2` 加载期转定点）：`dev2000[:500]` Cold Trie `avg=8.276ms / p99=14.370ms`、增量 `avg=0.992ms / p99=3.687ms`、`Cold open avg=26.229ms`、`lm_heap=2.79MB`。
+> 两者运行时延一致，原生 `w8a8` 额外节省约 15× 冷打开耗时与 1.81 MB 堆常驻。
 
 ---
 
@@ -95,12 +98,24 @@ C2 是典型「静默失败」：**校验命令本身必须 fail-closed**，任�
 
 ## 六、遗留待办（三项）
 
-1. **`284/500` 口径未澄清（唯一可能的隐性退化信号）**
-   开发代理口述「运行时自动零浮点转定点运行，Top-1 284/500」，但：
-   - B-0 报告：`b500_b2_tech` `fixed_w=1.2` Top-1 = **390/500（78.00%）**
-   - 主会话实跑 `corpus_invert`：`full_pinyin` `rank_1` = **389/500（77.8%）**
-   - 全部 `docs/**` grep 无此数字
-   → 要求开发代理提供复现命令；若确为第三个口径（如端到端全流程命中），需评估是否属可接受范围。
+1. **`284/500` 口径已澄清（✅ 已解决，非退化）**
+   经实跑复现，`284/500 (56.80%)` **并非 `b500` 退化**，而是 `bench_neural_lm` 在 `dev2000_b2_tech` 前 500 条（400 `daily_chat` + 100 `work_office`，粗排基线 `236/500 = 47.20%`）上的 `--limit 500` 离线重排结果。复现命令：
+   ```powershell
+   cargo run --release --example bench_neural_lm --manifest-path engine/Cargo.toml -- `
+     --model resources/lm/neural_lm.bin `
+     --nbest tmp/lm_p3/eval/dev2000_b2_tech/blind_nbest.jsonl `
+     --top-n 16 --weight 1.2 --limit 500
+   ```
+   全口径同池对照（均 `top_n=16, w=1.2`）：
+
+   | 评测池 / 口径 | 粗排基线 | FP32 (`best.pt`) | `quant=2` (`neural_lm.bin` 转定点) | `quant=4` (`w8a8` 原生) |
+   |---|---:|---:|---:|---:|
+   | `dev2000_b2_tech` 前 500 句（`--limit 500`） | `236/500 (47.20%)` | **`284/500 (56.80%)`** | **`284/500 (56.80%, 0.00pp)`** | `283/500 (56.60%, -0.20pp)` |
+   | `dev2000_b2_tech` 全量 2,000 句 | `853/2000 (42.65%)` | `1054/2000 (52.70%)` | `1052/2000 (52.60%, -0.10pp)` | `1051/2000 (52.55%, -0.15pp)` |
+   | `b500_b2_tech` 离线重排 500 句 | `330/500 (66.00%)` | `390/500 (78.00%)` | `389/500 (77.80%, -0.20pp)` | **`390/500 (78.00%, 0.00pp)`** |
+   | `sentence_blind_eval` / `corpus_invert` 端到端 500 句 | — | `390/500 (78.00%)` | `389/500 (77.80%)`, `1-CER 96.2%` | `390/500 (78.00%)`, `char_acc 96.22%` |
+
+   结论：`dev2000[:500]` 与 FP32 精确持平（`284/500`, 0.00pp），`dev2000` 全量与 `b500` 全量均与 B-0 模拟结论严密吻合，**不存在隐性退化**。
 
 2. **生产模型是否替换为 w8a8 原生容器**
    当前 `resources/lm/neural_lm.bin` 仍是 `quant=2`（hybrid），靠加载期转定点运行：
@@ -145,6 +160,6 @@ cargo run --release --manifest-path engine/Cargo.toml --example bench_neural_lm 
 
 S1-2 主体已可收口，进入 **S1-3（`crates/dict` 抽取）**。三项遗留中：
 
-- 第 1 项（284 口径）应在 S1-3 开工前澄清，避免把不确定数字带进下一阶段；
+- 第 1 项（284 口径）**已澄清闭环**（为 `dev2000[:500]` 口径，与 FP32 `284/500` 持平，零退化），可正式进入 S1-3；
 - 第 2 项（生产模型替换）可与 S1-3 并行决策，不阻塞；
 - 第 3 项（engine 零浮点校验）建议在 S1-6 宿主接入前补齐，因为届时 engine 的推理路径会真正进入生产二进制。
