@@ -31,14 +31,8 @@ pub fn step(_dict: &dyn LexiconSnapshot, _state: &EditState, _event: InputEvent)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dict::EmptyLexicon;
     use protocol::{CapsMode, ModeBits, Mods, SpecialMode};
-
-    struct DummyDict;
-    impl LexiconSnapshot for DummyDict {
-        fn entry_count(&self) -> usize {
-            0
-        }
-    }
 
     fn ev(key: LogicalKey, mods: Mods, caps: CapsMode) -> ClassifyKeyEvent {
         ClassifyKeyEvent { key, mods, caps }
@@ -361,6 +355,6 @@ mod tests {
         let ev = InputEvent::Key {
             intent: protocol::KeyIntent::Confirm,
         };
-        let _ = step(&DummyDict, &st, ev);
+        let _ = step(&EmptyLexicon, &st, ev);
     }
 }

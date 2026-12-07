@@ -4,5 +4,15 @@ version = "0.1.0"
 edition = "2024"
 description = "泰深输入法只读知识层 LexiconSnapshot（允许平台 mmap 分支，禁止 EditState 与写方法）"
 
+[features]
+# 默认启用 std（零拷贝 mmap 容器与只读词库快照）；
+# S1-7 起 `core` 以 `default-features = false` 消费 `no_std + alloc` 的 `LexiconSnapshot` 契约。
+default = ["std"]
+std = ["dep:memmap2"]
+# 可选只读 SQLite 加载器（严格 SQLITE_OPEN_READ_ONLY，供离线构建与过渡加载使用）
+sqlite = ["std", "dep:rusqlite"]
+
 [dependencies]
 protocol = { path = "../protocol" }
+memmap2 = { version = "0.9", optional = true }
+rusqlite = { version = "0.31", features = ["bundled"], optional = true }

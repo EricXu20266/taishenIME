@@ -1,0 +1,5 @@
+# S1-3: 禁止浮点偏序比较进入只读词库层（对应 ARCHITECTURE-OMNIPLATFORM.md §3.7 & N5）
+disallowed-methods = [
+    { path = "f32::partial_cmp", reason = "禁止浮点偏序比较进入只读词库层，请使用全序整数比较（N5）" },
+    { path = "f64::partial_cmp", reason = "禁止浮点偏序比较进入只读词库层，请使用全序整数比较（N5）" },
+]
