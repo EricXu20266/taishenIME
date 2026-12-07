@@ -31,8 +31,8 @@ ALLOWED_INTERNAL_DEPS = {
     "trace": {"protocol"},
     "xtask": set(),
     "corpus_invert": {"taishen_engine"},
-    # S0.5-5 / S1-2 过渡桥接：taishen_server.exe 单一静态库复用 runtime，neural_lm 接入 rescore 定点内核（S1-6 拆除 taishen_engine）
-    "taishen_engine": {"runtime", "rescore"},
+    # S0.5-5 / S1-2 / S1-3 过渡桥接：taishen_server.exe 复用 runtime，neural_lm 接入 rescore，词库只读层消费 dict（S1-6 拆除 taishen_engine）
+    "taishen_engine": {"runtime", "rescore", "dict"},
 }
 
 # N2: protocol 源码禁用平台键码标识符
@@ -338,11 +338,144 @@ def check_interp_standalone_gate():
     return failed
 
 
+H2_BANNED_WRITE_PATTERNS = [
+    (re.compile(r"\bEditState\b"), "禁止在 crates/dict 中出现 EditState（H2）"),
+    (re.compile(r"\bstd::fs::(write|rename|remove_file|remove_dir|remove_dir_all|create_dir|create_dir_all)\b"), "禁止文件系统写操作（H2）"),
+    (re.compile(r"\b(?:std::fs::)?File::create(?:_new)?\b"), "禁止创建/覆写文件（H2）"),
+    (re.compile(r"\.(write|create|create_new|truncate|append)\s*\(\s*true\s*\)"), "禁止以写模式打开文件（H2）"),
+    (re.compile(r"\bwrite_bin_atomic\b"), "禁止原子写盘函数进入 crates/dict（H2）"),
+    (re.compile(r"\bSQLITE_OPEN_(READ_WRITE|CREATE)\b"), "禁止 SQLite 写打开标志（H2）"),
+    (re.compile(r"\bConnection::open\s*\("), "禁止默认读写模式 Connection::open，必须显式 open_with_flags(SQLITE_OPEN_READ_ONLY)（H2）"),
+    (re.compile(r"\.execute(?:_batch)?\s*\("), "禁止 SQLite execute 写语句（H2）"),
+    (re.compile(r"\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE)\b", re.I), "禁止 SQL 写入/DDL 语句（H2）"),
+    (re.compile(r"\b(write_back|user_io|learn_user_word|enqueue_user_word|record_domain_hit|save_pin|save_demote|save_context)\b"), "禁止用户记忆写回逻辑进入 crates/dict（H2）"),
+]
+
+H2_READONLY_BLOCK_HEADER = re.compile(
+    r"\b(?:pub\s+trait\s+LexiconSnapshot|impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:]+\s+for\s+)?(?:ReadOnlyLexicon|SystemLexicon|DomainLexicon|CommonLexicon|BigramLexicon|PolyphoneMisreadTable|EmptyLexicon|MappedIndex|MappedSuffixIndex|MappedU32Map|MappedU32ListMap))\b"
+)
+
+
+def _strip_rust_comments(text: str) -> str:
+    """移除 // 行注释与 /* ... */ 块注释，保留换行符以便精准定位行号。"""
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+            else:
+                if ch == '"':
+                    in_str = False
+                i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _prod_portion(text: str) -> str:
+    """截取 #[cfg(test)] 之前的生产代码段（测试代码允许构造临时文件夹测只读 mmap）。"""
+    m = re.search(r"^\s*#\[cfg\(test\)\]", text, re.M)
+    return text[: m.start()] if m else text
+
+
+def check_h2_dict():
+    """H2（S1-3 硬门禁）：crates/dict 严格只读——零 EditState、零写盘/写 SQLite/写用户记忆、只读 trait 与快照类型零 &mut self。"""
+    dict_src = ROOT / "crates/dict/src"
+    if not dict_src.exists():
+        print("[FAIL] H2: 缺少 crates/dict/src 目录")
+        return 1
+
+    failed = 0
+    found_trait = False
+    for p in sorted(dict_src.rglob("*.rs")):
+        raw = p.read_text(encoding="utf-8", errors="ignore")
+        rel = p.relative_to(ROOT).as_posix()
+        prod = _strip_rust_comments(_prod_portion(raw))
+
+        for lineno, line in enumerate(prod.splitlines(), 1):
+            for pat, reason in H2_BANNED_WRITE_PATTERNS:
+                m = pat.search(line)
+                if m:
+                    print(f"[FAIL] H2 违规: {rel}:{lineno} 命中 `{m.group(0)}` — {reason}")
+                    failed += 1
+
+        # 检查 LexiconSnapshot trait 与只读词库/索引快照类型的 impl 块禁止出现 &mut self
+        for hdr in H2_READONLY_BLOCK_HEADER.finditer(prod):
+            if "LexiconSnapshot" in hdr.group(0) and "trait" in hdr.group(0):
+                found_trait = True
+            brace_open = prod.find("{", hdr.end())
+            if brace_open == -1:
+                continue
+            depth = 0
+            end_pos = brace_open
+            for pos in range(brace_open, len(prod)):
+                c = prod[pos]
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = pos
+                        break
+            block = prod[brace_open : end_pos + 1]
+            for m in re.finditer(r"&\s*mut\s+self\b", block):
+                abs_pos = brace_open + m.start()
+                lineno = prod.count("\n", 0, abs_pos) + 1
+                print(
+                    f"[FAIL] H2 违规: {rel}:{lineno} 只读 trait/快照类型块内禁止出现 `&mut self`"
+                )
+                failed += 1
+
+    if not found_trait:
+        print("[FAIL] H2: crates/dict/src 中未找到 `pub trait LexiconSnapshot` 定义")
+        failed += 1
+
+    if failed == 0:
+        print("[OK]   H2: crates/dict 严格只读（零 EditState、零写操作、LexiconSnapshot 与快照类型零 &mut self）")
+    return failed
+
+
 def main():
     failed = 0
     failed += check_cargo_metadata()
     failed += check_n2_protocol()
     failed += check_n12_source_scan()
+    failed += check_h2_dict()
     failed += check_protocol_ipc_sync()
     failed += check_c1_registered_red_list()
     failed += check_interp_standalone_gate()

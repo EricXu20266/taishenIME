@@ -120,6 +120,8 @@ jobs:
         run: |
           cargo clippy --manifest-path engine/Cargo.toml -- -D warnings
           cargo clippy -p protocol -p core_engine -p rescore -p interp -p dict -p runtime -p compiler -p trace -p xtask -p corpus_invert -- -D warnings
+          cargo clippy -p dict --no-default-features -- -D warnings
+          cargo clippy -p dict --all-features -- -D warnings
 
       - name: Workspace build check (P0-2)
         shell: pwsh
@@ -129,9 +131,12 @@ jobs:
         shell: pwsh
         run: cargo check --manifest-path engine/Cargo.toml --target i686-pc-windows-msvc
 
-      - name: Omniplatform contract & invariant tests (S0-2)
+      - name: Omniplatform contract & invariant tests (S0-2 / S1-3)
         shell: pwsh
-        run: cargo test -p protocol -p core_engine -p rescore -p interp -p runtime
+        run: |
+          cargo check -p dict --no-default-features
+          cargo test -p protocol -p dict -p core_engine -p rescore -p interp -p runtime
+          cargo test --release -p dict --all-features
 
       - name: Rescore release parity & zero-float artifact gate (S1-2 N5)
         shell: pwsh
