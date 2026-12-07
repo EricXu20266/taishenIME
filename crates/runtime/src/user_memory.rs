@@ -1744,10 +1744,20 @@ impl UserMemory {
                     replayed_entries = report.entries;
                 }
                 Err(e) => {
+                    // fail-closed：不删除 WAL（可能是篡改/损坏的唯一证据），
+                    // 转存为 .corrupt-<pid> 保留证据，本次启动降级为 SQLite 基线。
                     log_sink::log_error(&format!(
-                        "UserMemory WAL 重放失败（降级保留 SQLite 基线）: {e}"
+                        "UserMemory WAL 重放失败（降级 SQLite 基线，原文件转存保留）: {e}"
                     ));
-                    let _ = std::fs::remove_file(&wal_path);
+                    let backup = wal_path.with_file_name(format!(
+                        "{}.corrupt-{}",
+                        wal_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "wal".to_string()),
+                        std::process::id()
+                    ));
+                    let _ = std::fs::rename(&wal_path, &backup);
                 }
             }
         } else {
@@ -1810,52 +1820,77 @@ impl UserMemory {
     pub fn detach_sqlite(&self) {
         let _ = self.checkpoint();
         self.close_wal_only();
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.db_path = None;
-        guard.wal_path = None;
-        let _ = guard.apply_op_inner(&MemoryOp::ClearUserWords);
+        let (db_path, epoch, hash) = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.apply_op_inner(&MemoryOp::ClearUserWords);
+            let db_path = guard.db_path.clone();
+            guard.db_path = None;
+            guard.wal_path = None;
+            (db_path, entry.epoch, entry.next_hash)
+        };
+        // WAL 已关闭，这一帧不会落 WAL；立即把新基准写回 meta，避免留下 epoch 空洞
+        if let Some(path) = db_path {
+            let _ = write_back::save_memory_checkpoint_meta(
+                &path,
+                MemoryCheckpointMeta { epoch, hash },
+            );
+        }
+    }
+
+    /// 配置变更（领域热度 / 上下文先验）的统一重定基准。
+    ///
+    /// 这类变更不是用户数据操作，但会改变候选排序。为保证 WAL 中不出现 epoch 空洞：
+    /// 1. 先 checkpoint，把已有增量落盘并清空 WAL，meta 对齐当前状态；
+    /// 2. 再推进 epoch 并立刻写回 meta，使崩溃后的重放起点与内存一致。
+    fn rebase_config<F>(&self, apply: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut MemoryBase),
+    {
+        self.checkpoint()?;
+        let (db_path, epoch, hash) = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let extractors = guard.extractors;
+            let prev = guard.latest_snap();
+            let mut mat = prev.materialize_base(extractors);
+            apply(&mut mat);
+            let next_epoch = prev.epoch + 1;
+            let next_hash = mat.deterministic_hash128();
+            let snap = Arc::new(EpochSnapshot {
+                epoch: next_epoch,
+                hash: next_hash,
+                base: Arc::new(mat),
+                overlay: Arc::new(OverlayState::default()),
+            });
+            guard.current_epoch = next_epoch;
+            guard.versions.insert(next_epoch, snap);
+            guard.gc_unpinned_versions();
+            (guard.db_path.clone(), next_epoch, next_hash)
+        };
+        if let Some(path) = db_path {
+            write_back::save_memory_checkpoint_meta(&path, MemoryCheckpointMeta { epoch, hash })?;
+        }
+        Ok(())
     }
 
     /// 配置领域词库基准热度（领域词库加载/卸载时调用）。
     pub fn reset_domain_heat(&self, initial_heat: Vec<i64>) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let extractors = guard.extractors;
-        let prev = guard.latest_snap();
-        let mut mat = prev.materialize_base(extractors);
-        mat.domain_base_heat = Arc::from(initial_heat.clone().into_boxed_slice());
-        mat.domain_heat = initial_heat;
-        mat.domain_hit_counter = 0;
-        let next_epoch = prev.epoch + 1;
-        let next_hash = mat.deterministic_hash128();
-        let snap = Arc::new(EpochSnapshot {
-            epoch: next_epoch,
-            hash: next_hash,
-            base: Arc::new(mat),
-            overlay: Arc::new(OverlayState::default()),
-        });
-        guard.current_epoch = next_epoch;
-        guard.versions.insert(next_epoch, snap);
-        guard.gc_unpinned_versions();
+        let base_heat: Arc<[i64]> = Arc::from(initial_heat.clone().into_boxed_slice());
+        if let Err(e) = self.rebase_config(|mat| {
+            mat.domain_base_heat = base_heat;
+            mat.domain_heat = initial_heat;
+            mat.domain_hit_counter = 0;
+        }) {
+            log_sink::log_error(&format!("UserMemory 领域热度重定基准失败: {e}"));
+        }
     }
 
     /// 安装只读离线上下文先验（启动一次，跨 epoch 零拷贝共享）。
     pub fn set_context_prior(&self, prior: BTreeMap<String, Vec<(String, u32)>>) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let extractors = guard.extractors;
-        let prev = guard.latest_snap();
-        let mut mat = prev.materialize_base(extractors);
-        mat.context_prior = Arc::new(prior);
-        let next_epoch = prev.epoch + 1;
-        let next_hash = prev.hash;
-        let snap = Arc::new(EpochSnapshot {
-            epoch: next_epoch,
-            hash: next_hash,
-            base: Arc::new(mat),
-            overlay: Arc::new(OverlayState::default()),
-        });
-        guard.current_epoch = next_epoch;
-        guard.versions.insert(next_epoch, snap);
-        guard.gc_unpinned_versions();
+        if let Err(e) = self.rebase_config(|mat| {
+            mat.context_prior = Arc::new(prior);
+        }) {
+            log_sink::log_error(&format!("UserMemory 上下文先验重定基准失败: {e}"));
+        }
     }
 
     /// 绑定独立 WAL 文件路径（不依赖 SQLite，供纯内存 + WAL 测试与轻量运行时使用）。
@@ -2079,6 +2114,8 @@ impl UserMemory {
     /// 执行检查点：先排空 WAL 与 SQLite 写回队列，写入检查点 `(epoch, hash)` 元数据，再清空截断 WAL。
     pub fn checkpoint(&self) -> Result<(), String> {
         self.flush_wal()?;
+        // meta 不得领先于 user_dict 真实数据：先把写回队列落盘，失败即中止
+        write_back::flush_checked(true)?;
         let (db_path, epoch, hash) = {
             let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
             let snap = guard.latest_snap();
@@ -2786,6 +2823,95 @@ mod tests {
         reopened.close();
         write_back::close();
 
+        for p in [
+            db.clone(),
+            db.with_extension("db-wal"),
+            db.with_extension("db-shm"),
+            wal,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn reset_domain_heat_keeps_wal_epoch_continuous_across_crash() {
+        let _g = write_back::TEST_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        write_back::close();
+
+        let db = std::env::temp_dir().join("taishen_rt_usermem_domain_rebase.db");
+        let wal = wal_path_for_db(&db);
+        for p in [
+            db.clone(),
+            db.with_extension("db-wal"),
+            db.with_extension("db-shm"),
+            wal.clone(),
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // 阶段 1：学习一条词并 checkpoint，使 meta 与 SQLite 数据对齐
+        {
+            let mem = UserMemory::open_sqlite(&db, InitialExtractors::default());
+            mem.apply_op(MemoryOp::LearnWord {
+                pinyin: "taishen".to_string(),
+                word: "泰深".to_string(),
+                weight: 1,
+                ts_secs: 1000,
+            });
+            mem.checkpoint().expect("首次 checkpoint 应成功");
+            mem.close();
+            write_back::close();
+        }
+
+        // 阶段 2：模拟域词库异步加载（reset_domain_heat）后再学一条词，崩溃前只 flush WAL
+        let (expected_epoch, expected_hash) = {
+            let mem = UserMemory::open_sqlite(&db, InitialExtractors::default());
+            mem.reset_domain_heat(vec![1, 2, 3]);
+            mem.apply_op(MemoryOp::LearnWord {
+                pinyin: "nihao".to_string(),
+                word: "你好".to_string(),
+                weight: 1,
+                ts_secs: 1010,
+            });
+            mem.flush_wal().expect("flush WAL");
+            let res = (mem.current_epoch(), mem.current_hash());
+            // 崩溃语义：只关 WAL，不写 checkpoint meta
+            mem.close();
+            write_back::close();
+            res
+        };
+
+        // 阶段 3：重放必须成功，WAL 不得被删除或转存为 .corrupt
+        let recovered = UserMemory::open_sqlite(&db, InitialExtractors::default());
+        assert_eq!(
+            recovered.current_epoch(),
+            expected_epoch,
+            "域热度重定基准后 epoch 必须连续"
+        );
+        assert_eq!(recovered.current_hash(), expected_hash);
+        let rv = recovered.latest_view();
+        assert_eq!(
+            rv.user_full_entries("nihao").as_ref(),
+            &[("你好".to_string(), 1)],
+            "域热度重定基准后崩溃，未落盘的学词增量必须可重放"
+        );
+        assert!(wal.exists(), "重放成功后 .mwal 不得被删除或转存");
+        let dir = std::env::temp_dir();
+        let corrupt: Vec<String> = std::fs::read_dir(&dir)
+            .expect("读取临时目录")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("taishen_rt_usermem_domain_rebase.db.corrupt-"))
+            .collect();
+        assert!(
+            corrupt.is_empty(),
+            "不应产生 .corrupt 转存文件: {corrupt:?}"
+        );
+
+        recovered.close();
+        write_back::close();
         for p in [
             db.clone(),
             db.with_extension("db-wal"),

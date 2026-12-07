@@ -47,6 +47,8 @@ struct WriteBuffer {
     /// 库文件 → 常驻连接
     conns: HashMap<PathBuf, Connection>,
     last_flush: Instant,
+    /// 最近一次落盘失败的根因（由 [`flush_checked`] 取出；供 `checkpoint` 中止 meta 推进）
+    last_error: Option<String>,
 }
 
 impl WriteBuffer {
@@ -57,6 +59,7 @@ impl WriteBuffer {
             checkpoints: BTreeMap::new(),
             conns: HashMap::new(),
             last_flush: Instant::now(),
+            last_error: None,
         }
     }
 
@@ -168,6 +171,19 @@ pub fn flush(force: bool) {
     write_pending(&mut buf);
 }
 
+/// 落盘并返回本次（或最近一次未取走的）失败根因。
+///
+/// `checkpoint` 必须先调用本函数并确认 `Ok` 再推进 `memory_checkpoint_meta`，
+/// 否则 meta 会领先于 `user_dict` 真实数据，重启后重放会永久跳过对应 epoch。
+pub fn flush_checked(force: bool) -> Result<(), String> {
+    flush(force);
+    let mut buf = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    match buf.last_error.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// 强制落盘并关闭全部连接（切换/禁用用户词库、进程退出前调用）。
 pub fn close() {
     let mut buf = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,6 +280,7 @@ fn write_pending(buf: &mut WriteBuffer) {
                 }
                 Err(e) => {
                     log_sink::log_error(&format!("用户词库打开失败（保留待写）: {e}"));
+                    buf.last_error = Some(format!("用户词库打开失败: {e}"));
                     if let Some(list) = words.remove(&path) {
                         for (pinyin, word, ts, delta) in list {
                             buf.words.push((path.clone(), pinyin, word, ts, delta));
@@ -289,6 +306,7 @@ fn write_pending(buf: &mut WriteBuffer) {
         };
         if let Err(e) = apply_pending(conn, &word_list, &pair_list, ckpt) {
             log_sink::log_error(&format!("用户词库批量写入失败: {e}"));
+            buf.last_error = Some(format!("用户词库批量写入失败: {e}"));
             for (pinyin, word, ts, delta) in word_list {
                 buf.words.push((path.clone(), pinyin, word, ts, delta));
             }
@@ -303,11 +321,19 @@ fn write_pending(buf: &mut WriteBuffer) {
     }
 
     if buf.pending() > QUEUE_HARD_CAP {
-        let keep_words = buf.words.len().min(FLUSH_ENTRIES);
-        buf.words.truncate(keep_words);
-        let keep_pairs = buf.pairs.len().min(FLUSH_ENTRIES);
-        buf.pairs.truncate(keep_pairs);
-        log_sink::log_error("用户词库待写队列超限，已丢弃最旧条目");
+        // 保留最新 FLUSH_ENTRIES 条：队列尾部是最新学习，丢头部（最旧）才不会丢刚发生的操作。
+        let drop_words = buf.words.len().saturating_sub(FLUSH_ENTRIES);
+        if drop_words > 0 {
+            buf.words.drain(0..drop_words);
+        }
+        let drop_pairs = buf.pairs.len().saturating_sub(FLUSH_ENTRIES);
+        if drop_pairs > 0 {
+            buf.pairs.drain(0..drop_pairs);
+        }
+        let msg =
+            format!("用户词库待写队列超限，已丢弃最旧 {drop_words} 词 / {drop_pairs} 搭配条目");
+        log_sink::log_error(&msg);
+        buf.last_error = Some(msg);
     }
 }
 

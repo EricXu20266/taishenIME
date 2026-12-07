@@ -263,14 +263,20 @@ pub fn replay_wal(
             raw[offset + 6],
             raw[offset + 7],
         ]);
-        if len == 0 || len > MAX_FRAME_LEN || raw.len() - offset - 8 < len {
+        if len == 0 || len > MAX_FRAME_LEN {
+            return Err(format!("WAL 帧长度非法（offset={offset}，len={len}）"));
+        }
+        if raw.len() - offset - 8 < len {
+            // 帧本身未写完（崩溃残尾）：允许按尾部截断恢复
             truncated_tail_bytes = (raw.len() - last_good_offset) as u64;
             break;
         }
         let payload = &raw[offset + 8..offset + 8 + len];
         if crc32_ieee(payload) != stored_crc {
-            truncated_tail_bytes = (raw.len() - last_good_offset) as u64;
-            break;
+            // 帧完整但 CRC 不匹配 = 中部损坏，不得当残尾静默丢弃
+            return Err(format!(
+                "WAL 帧 CRC 校验失败（offset={offset}，len={len}）：文件中部损坏"
+            ));
         }
         let entry: WalEntry = match postcard::from_bytes(payload) {
             Ok(e) => e,
@@ -626,6 +632,51 @@ mod tests {
         }
         let err = replay_wal(&wal_path, 0, h0).expect_err("篡改 next_hash 必须被拒绝");
         assert!(err.contains("哈希链校验失败"), "错误消息={err}");
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn wal_rejects_mid_file_crc_corruption_instead_of_truncating() {
+        let wal_path = temp_wal("taishen_wal_mid_crc.mwal");
+        let h0 = genesis_memory_hash();
+        let op1 = MemoryOp::LearnWord {
+            pinyin: "taishen".to_string(),
+            word: "泰深".to_string(),
+            weight: 1,
+            ts_secs: 1_700_000_000,
+        };
+        let h1 = advance_memory_hash(h0, &op1);
+        let op2 = MemoryOp::PinWord {
+            word: "泰深".to_string(),
+        };
+        let h2 = advance_memory_hash(h1, &op2);
+        {
+            let writer = AsyncWalWriter::open(wal_path.clone()).expect("打开 WAL");
+            writer.enqueue(WalEntry {
+                epoch: 1,
+                prev_hash: h0,
+                next_hash: h1,
+                op: op1,
+            });
+            writer.enqueue(WalEntry {
+                epoch: 2,
+                prev_hash: h1,
+                next_hash: h2,
+                op: op2,
+            });
+            writer.flush().expect("flush");
+        }
+
+        // 破坏第一帧 payload 首字节（文件头之后：帧头 8 字节 = len + crc），保持帧长不变
+        let mut bytes = std::fs::read(&wal_path).expect("读取 WAL");
+        bytes[WAL_HEADER_LEN + 8] ^= 0xFF;
+        std::fs::write(&wal_path, &bytes).expect("写回损坏帧");
+        let original_len = bytes.len();
+
+        let err = replay_wal(&wal_path, 0, h0).expect_err("中部 CRC 损坏必须 fail-closed");
+        assert!(err.contains("CRC"), "错误消息={err}");
+        let len_after = std::fs::metadata(&wal_path).expect("读取文件元数据").len();
+        assert_eq!(len_after as usize, original_len, "中段损坏不得触发截断回写");
         let _ = std::fs::remove_file(&wal_path);
     }
 }
