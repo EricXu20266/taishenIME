@@ -294,9 +294,10 @@ pub fn current_models_provenance() -> runtime::protocol::Hash128 {
     )
 }
 
-/// 返回填充了真实 `models` 哈希的 `protocol::Provenance` 快照（供 N6 复现锚点使用）。
+/// 返回填充了真实 `lexicon` 与 `models` 哈希的 `protocol::Provenance` 快照（供 N6 复现锚点使用）。
 pub fn current_provenance() -> runtime::protocol::Provenance {
     runtime::protocol::Provenance {
+        lexicon: crate::dictionary::global_lexicon_hash128(),
         models: current_models_provenance(),
         ..runtime::protocol::Provenance::default()
     }
@@ -347,5 +348,34 @@ mod tests {
             ..runtime::protocol::Provenance::default()
         };
         assert_eq!(prov.models, p_base);
+    }
+
+    #[test]
+    fn provenance_lexicon_reflects_readonly_snapshot_changes() {
+        let _guard = crate::dictionary::TEST_DICT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::dictionary::init_blocking(None);
+        let p1 = current_provenance();
+        assert_ne!(
+            p1.lexicon, [0u8; 16],
+            "内置词库加载后 Provenance.lexicon 不得为零"
+        );
+
+        let mut bg = std::collections::HashMap::new();
+        bg.insert("你好".to_string(), vec![("世界".to_string(), 5)]);
+        crate::dictionary::install_bigram(bg);
+        let p2 = current_provenance();
+        assert_ne!(
+            p1.lexicon, p2.lexicon,
+            "Bigram 只读快照变更后 Provenance.lexicon 必须变化"
+        );
+
+        crate::dictionary::install_bigram(std::collections::HashMap::new());
+        let p3 = current_provenance();
+        assert_eq!(
+            p1.lexicon, p3.lexicon,
+            "恢复相同词库状态后 Provenance.lexicon 必须确定性复现"
+        );
     }
 }

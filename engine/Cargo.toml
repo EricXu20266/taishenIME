@@ -27,4 +27,6 @@ memmap2 = "0.9"
 runtime = { path = "../crates/runtime" }
 # S1-2 全链路零浮点定点神经重排引擎（N5 跨内核逐位一致；S1-6 随 core_engine 收拢）
 rescore = { path = "../crates/rescore" }
+# S1-3 只读知识层 LexiconSnapshot（TSDICT06/TSDOM003/TSBGRAM3/常用/多音字误读；S1-6 随 core_engine 收拢）
+dict = { path = "../crates/dict", features = ["sqlite"] }
 # [profile.release] 统一在仓库根 Cargo.toml 中配置（workspace 成员级 profile 会被 Cargo 忽略）
