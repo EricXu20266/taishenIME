@@ -12,53 +12,38 @@
 //! - **N10**：置顶/降权尊重 `MemoryView::is_pinned_for` / `is_demoted_for`；
 //! - **N11**：`ModeBits::SECURE` 时清空输入缓冲与滚动上文、零 `MemoryDelta`、零投机帧、丢弃 `SurroundingSync`。
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use dict::{LexiconEntry, LexiconSnapshot, Sha256, sha256_trunc128};
+use dict::{LexiconSnapshot, Sha256, sha256_trunc128};
 use protocol::{
     BUFFER_CAPACITY, Badges, CandidateItem, CandidateKind, CandidateOpKind, EditState, GridSpec,
-    Hash128, HostTransaction, InputEvent, InputLattice, KeyIntent, KeyVerdict, LogProb,
-    MemoryDelta, ModeBits, Orientation, Preedit, PresentationModel, Provenance,
-    ROLLING_CJK_CAPACITY, RankKey, SpecialMode, StepOutput,
+    Hash128, HostTransaction, InputEvent, InputLattice, KeyIntent, KeyVerdict, MemoryDelta,
+    ModeBits, Orientation, Preedit, PresentationModel, Provenance, ROLLING_CJK_CAPACITY,
+    SpecialMode, StepOutput,
 };
 
 use crate::classify::{ClassifyConfig, ClassifyKeyEvent, classify_ref_impl};
 use crate::memory::MemoryView;
+use crate::pipeline::{DecodeConfig, decode_pinyin_candidates};
+use crate::ranking::{Source, reason};
 
 /// 默认逻辑页大小（与既有引擎 `Engine::new().page_size = 7` 对齐）。
 const DEFAULT_PAGE_SIZE: usize = 7;
-/// 候选池确定性上限（有界计算，兼顾性能与 Kani 有界验证）。
-const MAX_CANDIDATE_POOL: usize = 64;
 /// K4 溢出最长前缀探测上限（覆盖绝大多数多音节词条并保证确定性有界耗时）。
 const OVERFLOW_PREFIX_MAX_SCAN: usize = 32;
 
-/// 整数排序分数基线（1/1024 nat 标度，零浮点）。
-const SCORE_USER_PHRASE: LogProb = 260_000;
-const SCORE_BUILTIN_PHRASE: LogProb = 210_000;
-const SCORE_EXACT_COMMON: LogProb = 180_000;
-const SCORE_EXACT_SYSTEM: LogProb = 140_000;
-const SCORE_EXACT_DOMAIN: LogProb = 135_000;
-const SCORE_SHORT_COMMON: LogProb = 115_000;
-const SCORE_SHORT_SYSTEM: LogProb = 95_000;
-const SCORE_SHORT_DOMAIN: LogProb = 92_000;
-const SCORE_PREFIX_COMMON: LogProb = 75_000;
-const SCORE_PREFIX_SYSTEM: LogProb = 55_000;
-const SCORE_PREFIX_DOMAIN: LogProb = 52_000;
-const SCORE_TRAD: LogProb = 145_000;
-const SCORE_PIN_BONUS: LogProb = 500_000;
-const SCORE_DEMOTE_PENALTY: LogProb = -500_000;
-
-/// 内部解码候选记录（供 `step` 排序与提交元数据使用）。
+/// 内部解码候选记录（供 `step` 分页、提交与 K4 溢出元数据使用）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DecodedCandidate {
     text: String,
     comment: Option<String>,
     kind: CandidateKind,
-    rank: RankKey,
+    source: Source,
     learnable: bool,
+    consumed_syllables: u8,
+    reasons: u32,
 }
 
 /// 计算 `EditState` 的确定性 64 位状态哈希（域分离 SHA-256 截断前 8 字节，零 `RandomState`）。
@@ -843,6 +828,61 @@ fn overflow_commit_leading_segment(
     committed
 }
 
+/// 判断候选是否为纯兜底原样英文串（无词库/整句命中，仅回显输入缓冲本身）。
+fn is_raw_english_fallback(cand: &DecodedCandidate, slice: &[char]) -> bool {
+    if cand.source != Source::English {
+        return false;
+    }
+    let raw: String = slice.iter().collect();
+    cand.text.eq_ignore_ascii_case(&raw)
+}
+
+/// 计算部分选段候选消费的缓冲字符数（与 `step_bridge.rs::leading_bytes_matching_segment` 同口径）。
+fn consumed_chars_for_partial(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    state: &EditState,
+    slice: &[char],
+    cand: &DecodedCandidate,
+) -> Option<usize> {
+    let is_partial = cand.consumed_syllables > 0
+        || (cand.reasons & (reason::PREFIX_WORD | reason::PREFIX_CHAR)) != 0;
+    if !is_partial || state.mode.contains(ModeBits::ASCII) {
+        return None;
+    }
+    let raw_lower: String = slice.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let now_secs = (state.last_ts_ms / 1000) as i64;
+    let syls = crate::pipeline::split_compose_syllables_for(dict, memory, now_secs, &raw_lower)?;
+    let advance = if cand.consumed_syllables > 0 {
+        usize::from(cand.consumed_syllables)
+    } else {
+        cand.text.chars().count()
+    };
+    if advance == 0 || advance >= syls.len() {
+        return None;
+    }
+    let seg_py: String = syls[..advance].concat();
+    let mut matched = 0usize;
+    let mut target_chars = seg_py.chars().peekable();
+    for (idx, &ch) in slice.iter().enumerate() {
+        if ch == '\'' {
+            continue;
+        }
+        let Some(&expected) = target_chars.peek() else {
+            break;
+        };
+        if ch.to_ascii_lowercase() != expected {
+            break;
+        }
+        target_chars.next();
+        matched = idx + 1;
+        if target_chars.peek().is_none() {
+            break;
+        }
+    }
+    (matched >= 1 && matched < slice.len()).then_some(matched)
+}
+
 /// 查找 `state.buffer` 中被首选候选覆盖的最长前缀长度及其提交文本。
 ///
 /// 保证与「在仅含 `&buffer[..consumed]` 的同上下文状态上手动执行 `Confirm`」逐字一致。
@@ -852,20 +892,28 @@ fn select_longest_covered_prefix(
     state: &EditState,
 ) -> (usize, String, Option<DecodedCandidate>) {
     let total_len = state.buffer.len();
-    // 1. 若整串有首选候选，直接覆盖整串
+    // 1. 若整串有首选非兜底候选，优先按其实际消费段提交
     let full_cands = query_candidates_for_slice(dict, memory, &state.buffer, state);
     if let Some(top) = full_cands.into_iter().next() {
-        return (total_len, top.text.clone(), Some(top));
+        if let Some(consumed) = consumed_chars_for_partial(dict, memory, state, &state.buffer, &top)
+        {
+            return (consumed, top.text.clone(), Some(top));
+        }
+        if !is_raw_english_fallback(&top, &state.buffer) {
+            return (total_len, top.text.clone(), Some(top));
+        }
     }
 
-    // 2. 向下探测最长有候选前缀（优先精确/短语/简拼直接命中，其次前缀命中）
+    // 2. 向下探测最长有候选前缀（优先精确/短语/简拼直接命中，其次非兜底前缀命中）
     let max_scan = total_len.saturating_sub(1).min(OVERFLOW_PREFIX_MAX_SCAN);
     let mut best_fallback: Option<(usize, DecodedCandidate)> = None;
     for prefix_len in (1..=max_scan).rev() {
         let slice = &state.buffer[..prefix_len];
         let cands = query_candidates_for_slice(dict, memory, slice, state);
         if let Some(top) = cands.into_iter().next() {
-            // 优先直接命中（精确词/短语/特殊模式），保证“nihao...”切在“nihao”而非“niha”
+            if is_raw_english_fallback(&top, slice) {
+                continue;
+            }
             if has_direct_match_for_slice(dict, memory, slice, state) {
                 return (prefix_len, top.text.clone(), Some(top));
             }
@@ -1053,287 +1101,20 @@ fn query_candidates_for_slice(
         SpecialMode::None => {}
     }
 
-    let query = normalize_query_slice(slice);
-    if query.is_empty() {
-        return Vec::new();
-    }
-
-    // 使用 BTreeMap 按词去重并保留最高分，彻底避免 HashMap 随机迭代序（N5）。
-    let mut best_by_word: BTreeMap<String, DecodedCandidate> = BTreeMap::new();
-    let mut next_entry_id: u32 = 1;
-    let prev_ctx = trailing_cjk_context_word(&state.rolling_cjk);
-
-    let mut insert_cand = |best: &mut BTreeMap<String, DecodedCandidate>,
-                           word: String,
-                           base_score: LogProb,
-                           freq: u32,
-                           kind: CandidateKind,
-                           learnable: bool| {
-        if word.is_empty() {
-            return;
-        }
-        let mut score = base_score.saturating_add(freq_log_bonus(freq));
-
-        // 上下文加权（学习表 > 离线先验 > Bigram，全整数标度）
-        if !prev_ctx.is_empty() {
-            if let Some((_, w)) = memory
-                .learned_context(&prev_ctx)
-                .iter()
-                .find(|(next_w, _)| next_w == &word)
-            {
-                score = score.saturating_add((*w as i32).min(32).saturating_mul(1_536));
-            } else if let Some((_, w)) = memory
-                .context_prior(&prev_ctx)
-                .iter()
-                .find(|(next_w, _)| next_w == &word)
-            {
-                score = score.saturating_add((*w as i32).min(20).saturating_mul(1_024));
-            }
-            let bg = dict.bigram_score(&prev_ctx, &word);
-            if bg > 0 {
-                score = score.saturating_add(freq_log_bonus(bg));
-            }
-        }
-
-        // 领域运行期热度（只读快照，N9）
-        if let Some(dom_id) = dict.word_domain(&word) {
-            let heat = memory.domain_heat(dom_id).clamp(0, 64) as i32;
-            score = score.saturating_add(heat.saturating_mul(256));
-        }
-
-        // N10：置顶/降权尊重用户显式优先
-        if memory.is_pinned_for(&query, &word) {
-            score = score.saturating_add(SCORE_PIN_BONUS);
-        } else if memory.is_demoted_for(&query, &word) {
-            score = score.saturating_add(SCORE_DEMOTE_PENALTY);
-        }
-
-        let char_len = word.chars().count().min(usize::from(u8::MAX)) as u8;
-        let cand = DecodedCandidate {
-            text: word.clone(),
-            comment: None,
-            kind,
-            rank: RankKey {
-                score,
-                len: char_len,
-                entry_id: next_entry_id,
-            },
-            learnable,
-        };
-        next_entry_id = next_entry_id.saturating_add(1);
-
-        match best.get(&word) {
-            Some(existing) if existing.rank <= cand.rank => {}
-            _ => {
-                best.insert(word, cand);
-            }
-        }
-    };
-
-    // 2. 快捷短语精确匹配
-    if let Some(phrase) = memory.lookup_phrase(&query) {
-        let base = if memory.is_user_phrase(&query) {
-            SCORE_USER_PHRASE
-        } else {
-            SCORE_BUILTIN_PHRASE
-        };
-        insert_cand(
-            &mut best_by_word,
-            phrase.to_string(),
-            base,
-            0,
-            CandidateKind::Phrase,
-            false,
-        );
-    }
-
-    let mut scratch: Vec<LexiconEntry> = Vec::new();
-
-    // 3. 繁体优先词库（繁体模式开启时）
-    if state.mode.contains(ModeBits::TRADITIONAL) {
-        scratch.clear();
-        dict.lookup_trad(&query, &mut scratch);
-        for e in scratch.iter().take(MAX_CANDIDATE_POOL) {
-            insert_cand(
-                &mut best_by_word,
-                e.word.clone(),
-                SCORE_TRAD,
-                e.freq,
-                CandidateKind::Normal,
-                true,
-            );
-        }
-    }
-
-    // 4. 完整拼音精确命中：常用 → 系统 → 领域
-    scratch.clear();
-    dict.lookup_common_full(&query, &mut scratch);
-    for e in scratch.iter().take(MAX_CANDIDATE_POOL) {
-        insert_cand(
-            &mut best_by_word,
-            e.word.clone(),
-            SCORE_EXACT_COMMON,
-            e.freq,
-            CandidateKind::Normal,
-            true,
-        );
-    }
-
-    scratch.clear();
-    dict.lookup_full(&query, &mut scratch);
-    for e in scratch.iter().take(MAX_CANDIDATE_POOL) {
-        insert_cand(
-            &mut best_by_word,
-            e.word.clone(),
-            SCORE_EXACT_SYSTEM,
-            e.freq,
-            CandidateKind::Normal,
-            true,
-        );
-    }
-
-    scratch.clear();
-    dict.lookup_domain_full(&query, &mut scratch);
-    for e in scratch.iter().take(MAX_CANDIDATE_POOL) {
-        insert_cand(
-            &mut best_by_word,
-            e.word.clone(),
-            SCORE_EXACT_DOMAIN,
-            e.freq,
-            CandidateKind::Normal,
-            true,
-        );
-    }
-
-    // 5. 声母简拼命中
-    if query.len() >= 2 && query.bytes().all(|b| b.is_ascii_lowercase()) {
-        scratch.clear();
-        dict.lookup_common_short_full(&query, &mut scratch);
-        for e in scratch.iter().take(MAX_CANDIDATE_POOL / 2) {
-            insert_cand(
-                &mut best_by_word,
-                e.word.clone(),
-                SCORE_SHORT_COMMON,
-                e.freq,
-                CandidateKind::Normal,
-                true,
-            );
-        }
-
-        scratch.clear();
-        dict.lookup_common_short(&query, &mut scratch);
-        for e in scratch.iter().take(MAX_CANDIDATE_POOL / 2) {
-            insert_cand(
-                &mut best_by_word,
-                e.word.clone(),
-                SCORE_SHORT_COMMON - 2_048,
-                e.freq,
-                CandidateKind::Normal,
-                true,
-            );
-        }
-
-        scratch.clear();
-        dict.lookup_short_full(&query, &mut scratch);
-        for e in scratch.iter().take(MAX_CANDIDATE_POOL / 2) {
-            insert_cand(
-                &mut best_by_word,
-                e.word.clone(),
-                SCORE_SHORT_SYSTEM,
-                e.freq,
-                CandidateKind::Normal,
-                true,
-            );
-        }
-
-        scratch.clear();
-        dict.lookup_short(&query, &mut scratch);
-        for e in scratch.iter().take(MAX_CANDIDATE_POOL / 2) {
-            insert_cand(
-                &mut best_by_word,
-                e.word.clone(),
-                SCORE_SHORT_SYSTEM - 2_048,
-                e.freq,
-                CandidateKind::Normal,
-                true,
-            );
-        }
-
-        scratch.clear();
-        dict.lookup_domain_exact_short(&query, &mut scratch);
-        for e in scratch.iter().take(MAX_CANDIDATE_POOL / 2) {
-            insert_cand(
-                &mut best_by_word,
-                e.word.clone(),
-                SCORE_SHORT_DOMAIN,
-                e.freq,
-                CandidateKind::Normal,
-                true,
-            );
-        }
-    }
-
-    // 6. 前缀扩展（仅当精确+简拼池不足时补充）
-    if best_by_word.len() < DEFAULT_PAGE_SIZE * 2 {
-        scratch.clear();
-        dict.lookup_common_prefix(&query, &mut scratch);
-        for e in scratch.iter().take(MAX_CANDIDATE_POOL / 2) {
-            insert_cand(
-                &mut best_by_word,
-                e.word.clone(),
-                SCORE_PREFIX_COMMON,
-                e.freq,
-                CandidateKind::Normal,
-                true,
-            );
-        }
-
-        scratch.clear();
-        dict.lookup_prefix(&query, &mut scratch);
-        for e in scratch.iter().take(MAX_CANDIDATE_POOL / 2) {
-            insert_cand(
-                &mut best_by_word,
-                e.word.clone(),
-                SCORE_PREFIX_SYSTEM,
-                e.freq,
-                CandidateKind::Normal,
-                true,
-            );
-        }
-
-        scratch.clear();
-        dict.lookup_domain_prefix(&query, &mut scratch);
-        for e in scratch.iter().take(MAX_CANDIDATE_POOL / 4) {
-            insert_cand(
-                &mut best_by_word,
-                e.word.clone(),
-                SCORE_PREFIX_DOMAIN,
-                e.freq,
-                CandidateKind::Normal,
-                true,
-            );
-        }
-    }
-
-    let mut ranked: Vec<DecodedCandidate> = best_by_word.into_values().collect();
-    ranked.sort_by_key(|a| a.rank);
-    ranked.truncate(MAX_CANDIDATE_POOL);
-    ranked
-}
-
-/// 纯整数近似 `log2(freq + 1) * 1024`（零浮点，严格单调）。
-#[inline]
-fn freq_log_bonus(freq: u32) -> LogProb {
-    if freq == 0 {
-        return 0;
-    }
-    let msb = 31u32.saturating_sub(freq.leading_zeros());
-    let frac = if msb >= 8 {
-        ((freq >> (msb - 8)) & 0xFF) * 4
-    } else {
-        ((freq << (8 - msb)) & 0xFF) * 4
-    };
-    (msb.saturating_mul(1024).saturating_add(frac)) as LogProb
+    // 2. 生产对齐的纯 `#![no_std]` 全链路召回 + 整句解码 + ranking v2 + 首屏保护
+    let cfg = DecodeConfig::default();
+    decode_pinyin_candidates(dict, memory, state, slice, &cfg)
+        .into_iter()
+        .map(|c| DecodedCandidate {
+            text: c.text,
+            comment: c.comment,
+            kind: c.kind,
+            source: c.source,
+            learnable: c.learnable,
+            consumed_syllables: c.consumed_syllables,
+            reasons: c.reasons,
+        })
+        .collect()
 }
 
 /// 识别特殊输入模式（与 `Engine::is_calc_mode`/`is_number_mode`/`is_unicode_mode` 同口径）。
@@ -1398,12 +1179,10 @@ fn unicode_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         text: ch.to_string(),
         comment: Some(format!("U+{cp:04X}")),
         kind: CandidateKind::Symbol,
-        rank: RankKey {
-            score: SCORE_USER_PHRASE,
-            len: 1,
-            entry_id: 1,
-        },
+        source: Source::Mode,
         learnable: false,
+        consumed_syllables: 0,
+        reasons: 0,
     }]
 }
 
@@ -1424,17 +1203,14 @@ fn number_upper_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
     if simple.is_empty() {
         return Vec::new();
     }
-    let char_len = simple.chars().count().min(usize::from(u8::MAX)) as u8;
     vec![DecodedCandidate {
         text: simple,
         comment: None,
         kind: CandidateKind::Normal,
-        rank: RankKey {
-            score: SCORE_USER_PHRASE,
-            len: char_len,
-            entry_id: 1,
-        },
+        source: Source::Mode,
         learnable: false,
+        consumed_syllables: 0,
+        reasons: 0,
     }]
 }
 
@@ -1456,17 +1232,14 @@ fn calculator_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         return Vec::new();
     }
     let formatted = format_scaled_10000(val);
-    let char_len = formatted.chars().count().min(usize::from(u8::MAX)) as u8;
     vec![DecodedCandidate {
         text: formatted,
         comment: None,
         kind: CandidateKind::Calculator,
-        rank: RankKey {
-            score: SCORE_USER_PHRASE,
-            len: char_len,
-            entry_id: 1,
-        },
+        source: Source::Mode,
         learnable: false,
+        consumed_syllables: 0,
+        reasons: 0,
     }]
 }
 

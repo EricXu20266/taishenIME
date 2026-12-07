@@ -4,10 +4,21 @@
 extern crate alloc;
 
 mod classify;
+mod context;
+mod correction;
+mod fuzzy;
 #[cfg(kani)]
 mod kani_proofs;
 mod memory;
+mod mistake;
+mod pinyin;
+mod pipeline;
+mod ranking;
+mod recall;
+mod sentence;
 mod step;
+mod symbol;
+mod trad;
 
 use dict::LexiconSnapshot;
 use protocol::{EditState, InputEvent, KeyIntent, KeyVerdict, StepOutput};
@@ -618,8 +629,12 @@ mod tests {
             let view_out = step(&lex, &mem1, &st, InputEvent::Tick { at_ms: 42_000 });
             assert_eq!(view_out.next_state.last_ts_ms, 42_000);
             assert_eq!(view_out.view.items[0].text, "你好");
-            assert_eq!(view_out.next_state.page_len, 2);
-            assert_eq!(view_out.view.grid.digit_slots, 0..2);
+            assert_eq!(view_out.view.items[1].text, "拟好");
+            assert_eq!(
+                usize::from(view_out.next_state.page_len),
+                view_out.view.items.len()
+            );
+            assert_eq!(view_out.view.grid.digit_slots, 0..view_out.view.items.len());
 
             // 上屏：组合边界推进 memory_epoch 至 mem2.epoch() = 99
             let commit_out = step(
@@ -672,9 +687,9 @@ mod tests {
                 last_out = Some(out);
             }
             let out = last_out.unwrap();
-            // N10：置顶词「拟好」压倒高频常用词「你好」
+            // N10：置顶词「拟好」居首位，降权词「你好」排在所有非降权候选之后
             assert_eq!(out.view.items[0].text, "拟好");
-            assert_eq!(out.view.items[1].text, "你好");
+            assert_eq!(out.view.items.last().map(|c| c.text.as_str()), Some("你好"));
 
             // 过期 rev 的 CandidateOp 必须被静默丢弃且不递增 view_rev
             let stale = step(
