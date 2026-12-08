@@ -15,8 +15,7 @@
 # 输入法——表现是「这些应用里打不了中文」。静态链接后只依赖系统自带 DLL。
 #
 # 注：cargo 从工作目录向上查找 .cargo/config.toml。本文件放在仓库根，
-# 无论 cwd 是仓库根（cargo build --manifest-path engine/Cargo.toml）
-# 还是 engine/（package.ps1 的 Push-Location），都能命中。
+# 无论 cwd 是仓库根（cargo build --workspace）还是任意子 crate 目录，都能命中。
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 

@@ -201,14 +201,14 @@ Expand-Archive dict.zip -DestinationPath resources -Force
 项目内置多维自动化回归门禁，每次引擎或词库迭代均经过基线校验：
 
 ```powershell
-# Rust 单元测试与集成测试（480+ 用例）
-cargo test --release --manifest-path engine/Cargo.toml --lib --tests -- --test-threads=1
+# Rust 全 workspace 单元测试与集成测试
+cargo test --workspace --release -- --test-threads=1
 
-# 290 项核心候选质量分级必考题（L1 基础日常 100% 通过）
-cargo run --release --manifest-path engine/Cargo.toml --example exam
+# 296 项核心候选质量分级必考题（L1 基础日常 100% 通过）
+cargo run --release -p runtime --example exam
 
-# 500 句八大场景整句盲测集评估
-cargo run --release --manifest-path engine/Cargo.toml --example sentence_blind_eval
+# 语料反演评测（500 句盲测集 + 真实文章逐词回放）
+cargo run --release -p corpus_invert
 ```
 
 ---

@@ -11,14 +11,16 @@ $failed = 0
 
 Write-Host "=== 泰深架构边界自检 ===" -ForegroundColor Cyan
 
-# 1. engine/ 禁止依赖 Windows crate
-$engineToml = Join-Path $repoRoot "engine\Cargo.toml"
-$winDeps = Select-String -Path $engineToml -Pattern '\b(windows|winapi|windows-sys)\b'
+# 1. workspace 核心 crates 禁止直接依赖 Windows crate
+$crateTomls = @((Join-Path $repoRoot "Cargo.toml")) + @(
+    Get-ChildItem (Join-Path $repoRoot "crates") -Filter "Cargo.toml" -Recurse | ForEach-Object { $_.FullName }
+)
+$winDeps = Select-String -Path $crateTomls -Pattern '^\s*[^#]*\b(windows|winapi|windows-sys)\b'
 if ($winDeps) {
-    Write-Host "[FAIL] engine/Cargo.toml 含 Windows 依赖：$winDeps" -ForegroundColor Red
+    Write-Host "[FAIL] 核心 crate Cargo.toml 含 Windows 依赖：$winDeps" -ForegroundColor Red
     $failed++
 } else {
-    Write-Host "[OK]   engine/ 无 Windows crate 依赖" -ForegroundColor Green
+    Write-Host "[OK]   workspace 核心 crates 无 Windows crate 依赖" -ForegroundColor Green
 }
 
 # 2. 词库清单与常用词表一致性

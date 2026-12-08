@@ -135,4 +135,13 @@ git 已追踪文件（6 个）：
 
 ## 三、阶段 1–4 实测验收记录
 
-> 随阶段 1、2、3、4 逐步回填实测结果。
+### 3.1 阶段 1：版本号唯一真源迁移
+
+- 根 `Cargo.toml` 已新增 `[workspace.package]` + `version = "0.2.4"`；全仓 11 个内部 crate（`compiler` / `core_engine` / `dict` / `interp` / `protocol` / `rescore` / `runtime` / `trace` / `xtask` / `corpus_invert` / `platform/macos/nsh`）独立 `version = "0.1.0"` 保持不变。
+- 已迁移全部 14 个活动读取点与约定文件（含 `package.ps1`、`platform/windows/CMakeLists.txt`、`platform/windows/res/taishen_version.rc.in`、`platform/macos/package.sh`、`.github/workflows/{macos-dmg,windows-build}.yml`、`tools/baseline/collect_baseline.py`、`tools/check-structure.ps1`、`tools/lm_train/run_eval.py`、`AGENTS.md`、`README.md`、`.cargo/config.toml` 及本地 gitignore 宪法 `taishenIME.md`）。
+- 实测提取验证：
+  - PowerShell `Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1` → `0.2.4`
+  - Python `collect_baseline.read_version()['cargo']` → `0.2.4`
+  - `git grep -n -E "engine[/\\]Cargo\.toml" -- ':!docs/'` → 仅命中 1 处不可修改的冻结基线文件 `tools/baseline/2026-12/baseline.md:96`，其余非 `docs/` 命中清零（`docs/` 下历史文档 52 份保持原貌）。
+  - `pwsh -NoProfile -File tools/check-structure.ps1` → `PASS`（新增 workspace 核心 crates 零 Windows 依赖检查通过）。
+

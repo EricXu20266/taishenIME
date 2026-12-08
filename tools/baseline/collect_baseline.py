@@ -65,7 +65,7 @@ def run(cmd, timeout=600, env=None):
 def read_version(ignore_prefix=None):
     v = {"cargo": None, "git": None, "dict": None}
     try:
-        with open(os.path.join(ROOT, "engine/Cargo.toml"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
             m = re.search(r'^version\s*=\s*"(.+)"', f.read(), re.M)
             v["cargo"] = m.group(1) if m else None
     except Exception:
@@ -419,8 +419,8 @@ def to_md(d):
     sc = d["scale"]
     L.append("| 口径 | 文件数 | 行数 |")
     L.append("|---|---:|---:|")
-    for k, label in [("engine_src_rs", "engine/src (*.rs)"),
-                     ("engine_all_rs", "engine/** (*.rs，含 examples/tests)"),
+    for k, label in [("engine_src_rs", "crates/** (*.rs)"),
+                     ("engine_all_rs", "crates/** (*.rs，全量)"),
                      ("win_src_cpp_h", "platform/windows/src (cpp+h)"),
                      ("win_all_cpp_h", "platform/windows/** (cpp+h，含 test)")]:
         L.append(f"| {label} | {sc[k]['files']} | {sc[k]['lines']} |")

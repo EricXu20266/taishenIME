@@ -148,7 +148,7 @@ def main() -> int:
         if not exe_map[t].is_file():
             raise FileNotFoundError(
                 f"缺少已编译的 release example: {exe_map[t]}；"
-                f"请先执行 cargo build --release --manifest-path engine/Cargo.toml --example {exe_map[t].stem}"
+                f"请先执行 cargo build --release -p runtime --example {exe_map[t].stem}"
             )
 
     env = os.environ.copy()

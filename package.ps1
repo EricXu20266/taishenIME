@@ -28,7 +28,7 @@ $commonDb = Join-Path $repoRoot "resources\common.db"
 
 # ---- 版本号 ----
 if (-not $Version) {
-    $cargoToml = Join-Path $repoRoot "engine\Cargo.toml"
+    $cargoToml = Join-Path $repoRoot "Cargo.toml"
     if (Test-Path $cargoToml) {
         $match = Select-String -Path $cargoToml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1
         if ($match) { $Version = $match.Matches.Groups[1].Value }

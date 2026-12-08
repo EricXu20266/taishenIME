@@ -3,7 +3,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-ENGINE_DIR="$REPO_ROOT/engine"
 APP="$SCRIPT_DIR/dist/TaishenIME.app"
 BUILD_DIR="${TAISHEN_BUILD_DIR:-$SCRIPT_DIR/.build}"
 
@@ -80,7 +79,7 @@ for locale in en zh-Hans zh-Hant; do
     done
 done
 
-VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ENGINE_DIR/Cargo.toml")"
+VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$REPO_ROOT/Cargo.toml" | head -1)"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 
 RES="${TAISHEN_RESOURCE_DIR:-$REPO_ROOT/resources}"

@@ -18,8 +18,10 @@ exclude = [
     "fuzz",
 ]
 
-# 注：按 IMPLEMENTATION-PLAN-OMNIPLATFORM.md P0-2，
-# 产品版本号唯一真源暂保留在 engine/Cargo.toml（S1 结束后再迁入 workspace.package）。
+# 产品版本号唯一真源（S1-7 起迁入 workspace.package；各内部 crate 保持独立 patch 版本）。
+[workspace.package]
+version = "0.2.4"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
