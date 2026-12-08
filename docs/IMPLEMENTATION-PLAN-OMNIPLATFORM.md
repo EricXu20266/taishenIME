@@ -307,9 +307,25 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | 事项 | 复核节点 | 默认推进方案 | 说明 |
 |---|---|---|---|
 | **ISA v1 冻结** | S0.5-1 | 采用“状态变量表 + 无回跳判定 DAG + Mealy 转移表”，预留操作码与特性位，通过 S2 `punct_fst` 草案试编即冻结 | 决定之后十年的宿主侧 ABI |
-| **架构 §11 server 语言分岔** | S1 结束 | **先按选项 C 推迟至 S1 结束**；S1 完成后依据届时 TSF/COM 搬迁量评估，在 A（C++ 嵌 Rust）与 B（全 Rust server + 统一 NSH 桌面渲染）之间二选一 | S0–S1 成果对 A/B 均不浪费 |
+| **架构 §11 server 语言分岔** | ~~S1 结束~~ **已拍板 2026-12-08** | **已决策：方案 3「部分下沉」**——候选窗/工具栏/UIA/WASAPI 留 C++（`ZBID_UIACCESS`、UIA Provider、输入热路径均已真机验证），9 页设置中心与自研 D2D 控件库拆为独立 `taishen_settings.exe`，并以 `xtask` 生成 wire/IPC 契约头。方案 2（全 Rust + NSH 统一渲染）被否：它追求「统一渲染」而非「统一语义」，需自行补 `CreateWindowInBand(ZBID_UIACCESS)`，且空闲工作集 36.7–42.5 MB（超内存门禁 1.6–1.9×）、体积 +138%。执行拆解见 §10.3 | 材料：[S1-7-SERVER-LANGUAGE-OPTIONS.md](reviews/S1-7-SERVER-LANGUAGE-OPTIONS.md) |
 | **`objective.toml` 权重** | S3-5 | 初始默认 `kspc = 0.50`、`regret = 0.30`、`stability = 0.20`，`exam-cases.tsv` 作为硬约束 | 定义慢脑优化器的“什么叫更好” |
 | **V3 反射锁定产品结论** | V3 结束 | 严格按架构 §10 判据执行：锁定日 KSPC 下降 ≥ 5% 则开启，否则降级为“只记录耗时、不锁定位置”；N10 硬保用户显式操作永远优先 | 涉及主观打字手感 |
+
+---
+
+### 10.3 已拍板待执行：§11 方案 3（Windows 渲染层收敛，2026-12-08）
+
+> 拍板口径「统一语义，不同渲染」：语义层已在 `crates/{core,dict,runtime}` 统一，渲染按平台能力差异保留。
+> 与 S2–S5 主线**正交、可并行**，不阻塞任何阶段。
+
+| WP | 任务 | 规模 | 不做 | 门禁 |
+|---|---|---|---|---|
+| **S6-1** `xtask` 生成 wire/IPC 契约 | 从 `crates/runtime/src/wire.rs` 变体序生成 C++ `kReq*`/`kResp*` 常量头；`render_ipc.h` 帧结构双端对齐 | S | 不改任何协议语义 | 生成物与现有手写常量逐项一致后才替换；`check_structure.py` 的 wire 门禁改为比对生成物 |
+| **S6-2** 设置进程骨架与回退开关 | `taishen_settings.exe` 骨架 + `settings_ui = legacy\|nsh` 开关 + `config.ini` 单写者约束 | M | 不迁任何页面 | 双模式可切换、回退即时生效、零输入热路径介入 |
+| **S6-3** 9 页设置迁移 | 设置页 + 自研 D2D 控件库迁 Rust/NSH，复用 macOS `settings_view.rs`（460 行） | L | 不动候选窗/工具栏/UIA | 9 页功能对等、DPI 150%/200%、配置即时生效、回退可用 |
+| **S6-4** 打包与安装器适配 | NSIS 与 `package.ps1` 双进程产物；安装/卸载/升级路径 | M | 不改薄 DLL 与 TSF 注册 | 打包含双 exe、升级与卸载干净、CTest 与 CI 全绿 |
+
+**明确不随本 WP 变动的边界**（「不同渲染」的落点）：`platform/windows/src/tsf_*`（11,132 行薄 DLL）、`candidate_window`/`banner_window`/`candidate_uia`（ZBID + UIA Provider）、`audio_capture`/`voice_manager`（WASAPI）、`runtime_bridge` 与唯一 C FFI `taishen_step`。
 
 ---
 
