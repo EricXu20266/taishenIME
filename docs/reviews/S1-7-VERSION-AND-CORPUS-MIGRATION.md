@@ -157,4 +157,43 @@ git 已追踪文件（6 个）：
   - `python -m unittest tools.lm_train.test_tools.TestVocab.test_from_system_dict_save_load_and_blind_coverage` → `OK`（500 句 blind 语料读取与零 UNK 校验通过）
   - `python tools/check_structure.py` & `pwsh -NoProfile -File tools/check-structure.ps1` → `PASS`
 
+### 3.3 阶段 3.1：S1 完成判据实测复核
+
+| 判据 | 实测方式 | 实测结果 | 结论 |
+|---|---|---|---|
+| **N3**（`core` `#![no_std]` 与无 `std` 依赖） | `cargo build -p core_engine` + 全目录生产区 `std::` 静态扫描 | 编译通过（4.04s）；`crates/core/src/lib.rs:1-2` 保持 `#![no_std]` + `#![forbid(unsafe_code)]`；`crates/core/Cargo.toml` 仅依赖 `protocol`、`dict (default-features = false)`、`rescore`；生产区 0 处 `std::`（唯一 `std::sync::Mutex` 位于 `#[cfg(test)] pub(crate) mod test_support`） | **PASS** |
+| **N5**（跨 kernel 确定性与零浮点） | 核查 `.github/workflows/engine-arm64.yml` + 本机运行 `tools/check_rescore_no_float.py`（x86_64 & i686） | `engine-arm64.yml` 文件名、job 名与 QEMU `aarch64` NEON 对拍 + `check_rescore_no_float.py --target aarch64-unknown-linux-gnu` 步骤完好（仅移除失效 `'engine/**'` 路径触发）；本机 `rescore` 零浮点校验通过（x86_64: 9,241 指令 `fp_instr=0`；i686: 8,449 指令 `fp_instr=0`） | **PASS**（远端 ARM64 QEMU 仍待 push 后触发实跑） |
+| **N6**（`Provenance` 真内容哈希） | 以真实 `resources/system_dict.db` + `resources/bigram.db` + `resources/lm/` 实例化 `RuntimeHost`，输入 `"nihao"` 读取 `session_provenance(sid)` | `lexicon = d234438d07c9a55296a0c8526cc144b4`、`memory = 6807c236aa91084bba41539e847cde26`、`models = 2e35129e8f00e5452dbb120dd49b0b80`、`decode = 4eeef52d0f131841c70e05e45015663b`、`config = 1d85f21a1d6fcd64f9be6f53813a5ddd`，全部为非零 128 位真值 | **PASS** |
+| **N9**（跨进程确定性与零墙钟依赖） | `collect_baseline.py --determinism-only --determinism-runs 5` + `cargo test --workspace --release` | 5/5 独立进程同哈希 **`f5abd6b070e8b316`**（307 用例 × Top-9，`datetime_slots_normalized=0`）；`n9_random_thread_schedule_invariance` 与 `n9_wall_clock_independence` 全绿 | **PASS** |
+| **N12**（`voice` 非回环拦截返回 `-12`） | `cargo test --workspace --release` + Windows CTest `test_voice` | `tests::n12_loopback_only`、`voice::tests::n12_rejects_all_non_loopback_urls_before_network`、`ffi_step_n12_blocks_non_loopback_voice_urls`（断言 `code == -12`）与 C++ `test_voice` 全绿 | **PASS** |
+| **版本号三端一致** | 对比根 `Cargo.toml`、`package.ps1`/CI 提取逻辑与 Windows 5 份实编产物 `VersionInfo` | 根 `Cargo.toml [workspace.package].version` = `0.2.4`；PowerShell / Python 提取 = `0.2.4`；`taishen_ime.dll`、`taishen_ime_x86.dll`、`taishen_server.exe`、`taishen_ime_imm32.ime`、`taishen_ime_imm32_x86.ime` 的 `FileVersion` / `ProductVersion` 均为 `0.2.4.0` | **PASS** |
+
+- **§11 server 语言分岔评估材料**：已独立写入 [S1-7-SERVER-LANGUAGE-OPTIONS.md](S1-7-SERVER-LANGUAGE-OPTIONS.md)，结论保持**待决策**。
+
+### 3.4 阶段 4：全量门禁实测汇总
+
+| 门禁 | 基线要求 | 本轮实测 | 判定 |
+|---|---|---|---|
+| `cargo build --workspace --release` | 通过 | 通过（含 `exam` / `lat_probe`） | **PASS** |
+| `cargo test --workspace --release -- --test-threads=1` | 158 passed / 0 failed / 26 套件 | **158 passed / 0 failed / 0 ignored / 26 套件** | **PASS** |
+| `cargo fmt --all -- --check` | 0 | **0** | **PASS** |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | **0** | **PASS** |
+| `cargo check -p runtime --target i686-pc-windows-msvc` | 通过 | 通过 | **PASS** |
+| `cargo run -q -p xtask -- codegen --check` | PASS | **PASS**（75 settings keys, protocol v1） | **PASS** |
+| `python tools/check_structure.py` / `check-structure.ps1` | PASS（含 wire 42/48、14/15 + `engine/` 不存在） | **PASS**（Req 42/48、Resp 14/15、`engine/` 已删、FFI=4、C4=2+3） | **PASS** |
+| `exam`（`tools/eval/exam-cases.tsv`） | 291/296，5 条失败不变 | **291/296（98.3%）**，已知缺陷 11/11；5 条明细逐字相同（`nihaoshj`、`dianjishiyong`、`nihaoa`、`nihao@no_src=Fuzzy`、`xswl`） | **PASS** |
+| `corpus_invert`（`tools/eval/`） | 96.14 / 74.60 / 72.59；KSPC 3.089 / 3.089 / 2.763 | **96.14 / 74.60 / 72.59**；KSPC **3.089 / 3.089 / 2.763** | **PASS** |
+| 确定性 5 进程 | `f5abd6b070e8b316`（`datetime_slots_normalized=0`） | **5/5 `f5abd6b070e8b316`**（`datetime_slots_normalized=0`） | **PASS** |
+| `collect_baseline.py --diff`（含内存/延迟/薄 DLL 依赖） | 四项硬指标 PASS | **PASS**（`cargo=0.2.4`，峰值私有内存 **22.11 MB** ≤ 22.91 MB，`lat_probe` 峰值 7,677 us，薄 DLL 无新增依赖） | **PASS** |
+| Windows x64 `nmake clean && nmake` + CTest | 14/14（`-E test_settings_dialog`） | **14/14 Passed**（7.85s），全产物 `FileVersion=0.2.4.0` | **PASS** |
+| Windows x86 `nmake clean && nmake` + CTest | 2/2 | **2/2 Passed**（6.26s），全产物 `FileVersion=0.2.4.0` | **PASS** |
+
+### 3.5 仍未闭环项与原因说明
+
+1. **架构 §11 server 语言分岔决策**：评估材料已归档于 [S1-7-SERVER-LANGUAGE-OPTIONS.md](S1-7-SERVER-LANGUAGE-OPTIONS.md)，按任务边界留待项目负责人拍板。
+2. **远端 CI（`ci-verify` / `windows-build` / `engine-arm64` QEMU / `kani-verify` / `macos-dmg`）**：受「本轮不 `git push`」与本机 Windows 无 Linux/QEMU/Kani/AppKit SDK 限制，待推送分支后在 GitHub Actions 远端触发复核。
+3. **既有废弃辅助脚本（非本阶段语料消费方）**：`tools/run_ffi_test.py`、`tools/apply_symbol_table.py`、`tools/check_codes.py` 仍含 S1-6 前旧 `engine/src` 或 `engine` 目录硬编码路径，不影响任何构建/CI/评测门禁，留待后续 `tools/` 专项清理。
+4. **S1-6 审计提及的 `corpus_invert` `article_words` +5.92pt 归因**：属 S1-6 整句管线行为特征，本轮语料仅迁路径、逐字节不变，结果与 S1-6 基线逐位相同（72.59% / KSPC 2.763），未额外改动解码逻辑。
+
+
 
