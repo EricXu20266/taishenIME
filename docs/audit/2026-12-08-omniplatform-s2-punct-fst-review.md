@@ -79,13 +79,15 @@
 
 ---
 
-## 五、未验证项
+## 五、验证状态
 
-| 项 | 原因 |
+| 项 | 状态 |
 |---|---|
-| macOS `nsh` 实编与标点实跑 | 本机无 AppKit SDK，需 macOS 机器或远端 CI |
-| 远端 CI（`ci-verify` / `engine-arm64`） | 本轮改动未 push |
-| 实机手感验收 | 未部署本次构建；标点行为需人眼确认（尤其引号奇偶交替与数字后小数点） |
+| macOS `nsh` 实编与标点实跑 | **仍未验证**——本机无 AppKit SDK，需 macOS 机器或远端 CI |
+| 远端 CI | ✅ **已闭环**：`ci-verify` 18m9s、`engine-arm64` 1m15s、`windows-ctest` 8m55s（含 `test_punctuation`）全绿 |
+| 实机手感验收 | ✅ **2026-12-09 已确认**：负责人实测四项均正常——配对符号光标落点（`caret_delta=-1`）、数字后小数点保半角、引号奇偶交替、任务栏搜索候选窗（`uiAccess` 生效） |
+
+实机验收闭合了 §四.3 指出的方法学缺口：`test_punctuation` 只验到 `HostTransaction.caret_delta`，**未覆盖 TSF 宿主侧的实际光标落点**，那一段只能由人眼判定。现已确认正常。
 
 ---
 
