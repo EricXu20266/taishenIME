@@ -500,10 +500,19 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             const uint8_t verdict = m_renderClient.ClassifyKey(
                 probe, static_cast<uint32_t>(rawVk), mods, caps,
                 m_renderSessionId, &intentBytes);
-            return verdict == taishen::kKeyVerdictEatAndStep &&
-                   taishen::DecodeKeyIntentPostcard(
-                       intentBytes.data(), intentBytes.size(), decoded) &&
-                   decoded.IsTextOutput();
+            if (verdict != taishen::kKeyVerdictEatAndStep || intentBytes.empty()) {
+                return false;
+            }
+            if (!taishen::DecodeKeyIntentPostcard(
+                    intentBytes.data(), intentBytes.size(), decoded)) {
+                taishen::ForceLog(
+                    "tsf_key_sink: DecodeKeyIntentPostcard failed (unknown/invalid KeyIntent tag=" +
+                    std::to_string(decoded.variant) +
+                    " vk=" + std::to_string(rawVk) +
+                    " bytes=" + std::to_string(intentBytes.size()) + ")");
+                return false;
+            }
+            return decoded.IsTextOutput();
         };
 
         const bool hadDigitBefore = m_editState.afterDigit;

@@ -239,6 +239,18 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 break;
             }
             const auto ds = taishen::rt::QueryDictStatus();
+            const uint32_t serverProto =
+                (st->testIsolatedMode && st->hasTestProtocolVersion)
+                    ? st->testProtocolVersion
+                    : taishen::rt::QueryProtocolVersion();
+            if (connVersion >= 4 && pingCmd.protocolVersion != 0 &&
+                pingCmd.protocolVersion != serverProto) {
+                taishen::ForceLog(
+                    "taishen_server: wire protocolVersion mismatch client_proto=" +
+                    std::to_string(pingCmd.protocolVersion) +
+                    " server_proto=" + std::to_string(serverProto) +
+                    " clientPid=" + std::to_string(clientPid));
+            }
             uint16_t serverIsa = 0;
             uint16_t graphIsa = 0;
             uint64_t graphGen = 0;
@@ -267,7 +279,8 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 graphGen,
                 graphHash,
                 graphB64,
-                stateB64);
+                stateB64,
+                serverProto);
             if (!taishen::ipc::WritePipeFrameTimed(hPipe, reply, kServerWriteTimeoutMs)) {
                 break;
             }

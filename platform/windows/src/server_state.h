@@ -88,13 +88,15 @@ struct ServerState {
     FILETIME configMtime = {};
     taishen::ImeConfig cfg;
 
-    // 测试隔离与 S0.5-6 故障注入开关（仅在命令行显式携带 --test-pipe 时启用）
+    // 测试隔离与 S0.5-6 / S6-1 故障注入开关（仅在命令行显式携带 --test-pipe 时启用）
     bool testIsolatedMode = false;
     uint16_t serverMaxIsa = 1;
     bool testNoV1Fallback = false;
     bool testCorruptGraph = false;
     bool testNoGraph = false;
     DWORD testClassifyDelayMs = 0;
+    bool hasTestProtocolVersion = false;
+    uint32_t testProtocolVersion = 0;
 
     // IPC v4 吞键分类图缓存（独立于 engineMutex，保证 ping / classify 零阻塞词库加载）
     std::mutex classifyMutex;

@@ -55,6 +55,7 @@ constexpr uint32_t kReqTakeChar = 44;
 constexpr uint32_t kReqVoiceInjectResult = 45;
 constexpr uint32_t kReqGetCandidateAt = 46;
 constexpr uint32_t kReqComposeInfo = 47;
+constexpr uint32_t kReqProtocolVersion = 48;
 
 // RuntimeResponse
 constexpr uint32_t kRespOk = 0;
@@ -72,5 +73,6 @@ constexpr uint32_t kRespInt = 11;
 constexpr uint32_t kRespText = 12;
 constexpr uint32_t kRespBytes = 13;
 constexpr uint32_t kRespClassifySync = 14;
+constexpr uint32_t kRespProtocolVersion = 15;
 
 } // namespace taishen::wire

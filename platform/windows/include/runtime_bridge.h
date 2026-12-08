@@ -205,6 +205,7 @@ struct ExplicitEditStateWire {
 };
 
 // ─── 生命周期与词库管理 ───
+uint32_t QueryProtocolVersion();
 bool InitDict(const char* dictPath, bool blocking = false);
 void Shutdown();
 DictStatus QueryDictStatus();

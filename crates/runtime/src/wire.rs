@@ -8,7 +8,8 @@ use std::path::Path;
 
 use core_engine::ClassifyConfig;
 use protocol::{
-    CapsMode, EditState, InputEvent, KeyVerdict, ModeBits, Mods, PunctState, SpecialMode,
+    CapsMode, EditState, InputEvent, KeyVerdict, ModeBits, Mods, PROTOCOL_VERSION, PunctState,
+    SpecialMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -151,11 +152,11 @@ impl ExplicitEditStateWire {
     }
 }
 
-/// 统一 `taishen_step` 请求信封（变体编号 0..=47 固定，与 C++ 侧严格对应）。
+/// 统一 `taishen_step` 请求信封（变体编号 0..=48 固定，与 C++ 侧严格对应）。
 ///
-/// ⚠️ 判别值 = 变体出现顺序。中途插入或重排变体必须同步更新
-/// `platform/windows/src/runtime_bridge.cpp` 的 `kReq*` 常量（由
-/// `tools/check_structure.py` 的 S1-6 wire 契约门禁自动校验）。
+/// ⚠️ 判别值 = 变体出现顺序。新变体只能追加到末尾，改动后运行
+/// `cargo run -p xtask -- codegen` 同步 `platform/windows/include/generated_wire_tags.h`
+/// （由 `tools/check_structure.py` 与 `xtask codegen --check` 自动门禁）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RuntimeRequest {
     // 0: 初始化词库（path=None 回退内置词库）
@@ -364,13 +365,15 @@ pub enum RuntimeRequest {
     ComposeInfo {
         session_id: u64,
     },
+    // 48: 查询运行时线协议版本号（对齐 `protocol::PROTOCOL_VERSION`，严禁插到中间）
+    ProtocolVersion,
 }
 
-/// 统一 `taishen_step` 响应信封（变体编号 0..=14 固定，与 C++ 侧严格对应）。
+/// 统一 `taishen_step` 响应信封（变体编号 0..=15 固定，与 C++ 侧严格对应）。
 ///
-/// ⚠️ 判别值 = 变体出现顺序。中途插入或重排变体必须同步更新
-/// `platform/windows/src/runtime_bridge.cpp` 的 `kResp*` 常量（由
-/// `tools/check_structure.py` 的 S1-6 wire 契约门禁自动校验）。
+/// ⚠️ 判别值 = 变体出现顺序。新变体只能追加到末尾，改动后运行
+/// `cargo run -p xtask -- codegen` 同步 `platform/windows/include/generated_wire_tags.h`
+/// （由 `tools/check_structure.py` 与 `xtask codegen --check` 自动门禁）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuntimeResponse {
     // 0: 成功无附加负载
@@ -422,6 +425,10 @@ pub enum RuntimeResponse {
     ClassifySync {
         verdict: u8,
         intent_bytes: Vec<u8>,
+    },
+    // 15: 运行时线协议版本号（对齐 `protocol::PROTOCOL_VERSION`，严禁插到中间）
+    ProtocolVersion {
+        version: u32,
     },
 }
 
@@ -893,5 +900,218 @@ pub fn handle_request(host: &RuntimeHost, req: RuntimeRequest) -> RuntimeRespons
         RuntimeRequest::ComposeInfo { session_id } => {
             RuntimeResponse::Text(host.compose_info(session_id))
         }
+        RuntimeRequest::ProtocolVersion => RuntimeResponse::ProtocolVersion {
+            version: PROTOCOL_VERSION,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// 穷举匹配所有 `RuntimeRequest` 变体（零通配符），若新增/删减变体未同步将编译失败。
+    fn request_variant_index(req: &RuntimeRequest) -> usize {
+        match req {
+            RuntimeRequest::InitDict { .. } => 0,
+            RuntimeRequest::Shutdown => 1,
+            RuntimeRequest::DictStatus => 2,
+            RuntimeRequest::SetResourcePath { .. } => 3,
+            RuntimeRequest::FlushUserWrites { .. } => 4,
+            RuntimeRequest::CreateSession => 5,
+            RuntimeRequest::DestroySession { .. } => 6,
+            RuntimeRequest::GetSnapshot { .. } => 7,
+            RuntimeRequest::GetSettings { .. } => 8,
+            RuntimeRequest::ProcessKey { .. } => 9,
+            RuntimeRequest::StepEvent { .. } => 10,
+            RuntimeRequest::Backspace { .. } => 11,
+            RuntimeRequest::BackspaceSyllable { .. } => 12,
+            RuntimeRequest::MoveCursor { .. } => 13,
+            RuntimeRequest::Page { .. } => 14,
+            RuntimeRequest::SelectCandidate { .. } => 15,
+            RuntimeRequest::Confirm { .. } => 16,
+            RuntimeRequest::CommitRaw { .. } => 17,
+            RuntimeRequest::ComposeUndo { .. } => 18,
+            RuntimeRequest::Reset { .. } => 19,
+            RuntimeRequest::ClearContext { .. } => 20,
+            RuntimeRequest::NotifyPunctuation { .. } => 21,
+            RuntimeRequest::CommitWord { .. } => 22,
+            RuntimeRequest::SetOption { .. } => 23,
+            RuntimeRequest::CandidateMemoryOp { .. } => 24,
+            RuntimeRequest::Reconvert { .. } => 25,
+            RuntimeRequest::UserDictStats { .. } => 26,
+            RuntimeRequest::ExportUserDict { .. } => 27,
+            RuntimeRequest::ImportUserDict { .. } => 28,
+            RuntimeRequest::ClearUserDict { .. } => 29,
+            RuntimeRequest::VoiceStart { .. } => 30,
+            RuntimeRequest::VoiceStop => 31,
+            RuntimeRequest::VoiceResume => 32,
+            RuntimeRequest::VoiceState => 33,
+            RuntimeRequest::VoiceSetVadConfig { .. } => 34,
+            RuntimeRequest::VoiceVadProcess { .. } => 35,
+            RuntimeRequest::VoiceFlush => 36,
+            RuntimeRequest::VoiceTranscribe { .. } => 37,
+            RuntimeRequest::VoiceResult => 38,
+            RuntimeRequest::DetectTaishen { .. } => 39,
+            RuntimeRequest::BuildClassifyGraph { .. } => 40,
+            RuntimeRequest::EncodeEditState { .. } => 41,
+            RuntimeRequest::EncodeExplicitEditState { .. } => 42,
+            RuntimeRequest::ClassifySync { .. } => 43,
+            RuntimeRequest::TakeChar { .. } => 44,
+            RuntimeRequest::VoiceInjectResult { .. } => 45,
+            RuntimeRequest::GetCandidateAt { .. } => 46,
+            RuntimeRequest::ComposeInfo { .. } => 47,
+            RuntimeRequest::ProtocolVersion => 48,
+        }
+    }
+
+    /// 穷举匹配所有 `RuntimeResponse` 变体（零通配符），若新增/删减变体未同步将编译失败。
+    fn response_variant_index(resp: &RuntimeResponse) -> usize {
+        match resp {
+            RuntimeResponse::Ok => 0,
+            RuntimeResponse::Error { .. } => 1,
+            RuntimeResponse::SessionId(_) => 2,
+            RuntimeResponse::Step(_) => 3,
+            RuntimeResponse::Snapshot(_) => 4,
+            RuntimeResponse::Settings(_) => 5,
+            RuntimeResponse::DictStatus { .. } => 6,
+            RuntimeResponse::BoolAndSnapshot { .. } => 7,
+            RuntimeResponse::Reconvert { .. } => 8,
+            RuntimeResponse::UserDictStats { .. } => 9,
+            RuntimeResponse::Count(_) => 10,
+            RuntimeResponse::Int(_) => 11,
+            RuntimeResponse::Text(_) => 12,
+            RuntimeResponse::Bytes(_) => 13,
+            RuntimeResponse::ClassifySync { .. } => 14,
+            RuntimeResponse::ProtocolVersion { .. } => 15,
+        }
+    }
+
+    const EXPECTED_REQUEST_VARIANT_COUNT: usize = 49;
+    const EXPECTED_RESPONSE_VARIANT_COUNT: usize = 16;
+
+    fn parse_generated_cpp_u32_consts(header: &str, prefix: &str) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        for line in header.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("constexpr uint32_t ") else {
+                continue;
+            };
+            let Some((name, rhs)) = rest.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let val: u32 = rhs
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .parse()
+                .expect("valid u32 discriminant in generated header");
+            out.push((name.to_string(), val));
+        }
+        out
+    }
+
+    #[test]
+    fn protocol_version_request_returns_schema_version_and_appended_tags() {
+        let host = RuntimeHost::new();
+        let req = RuntimeRequest::ProtocolVersion;
+        assert_eq!(request_variant_index(&req), 48);
+        let req_bytes = postcard::to_allocvec(&req).expect("encode ProtocolVersion req");
+        assert_eq!(req_bytes, vec![48]);
+
+        let resp = handle_request(&host, req);
+        assert_eq!(response_variant_index(&resp), 15);
+        assert_eq!(
+            resp,
+            RuntimeResponse::ProtocolVersion {
+                version: PROTOCOL_VERSION
+            }
+        );
+        let resp_bytes = postcard::to_allocvec(&resp).expect("encode ProtocolVersion resp");
+        assert_eq!(resp_bytes[0], 15);
+        let decoded: RuntimeResponse =
+            postcard::from_bytes(&resp_bytes).expect("decode ProtocolVersion resp");
+        assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn generated_wire_header_matches_runtime_enum_variant_counts() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("crates/runtime sits two levels below repo root")
+            .to_path_buf();
+
+        let wire_hdr_path = repo_root.join("platform/windows/include/generated_wire_tags.h");
+        let wire_hdr = std::fs::read_to_string(&wire_hdr_path)
+            .expect("read platform/windows/include/generated_wire_tags.h");
+
+        assert!(wire_hdr.contains("@generated by `cargo run -p xtask -- codegen`. DO NOT EDIT."));
+
+        let proto_consts = parse_generated_cpp_u32_consts(&wire_hdr, "kProtocolVersion");
+        assert_eq!(
+            proto_consts,
+            vec![("kProtocolVersion".to_string(), PROTOCOL_VERSION)]
+        );
+
+        let req_consts = parse_generated_cpp_u32_consts(&wire_hdr, "kReq");
+        assert_eq!(
+            req_consts.len(),
+            EXPECTED_REQUEST_VARIANT_COUNT,
+            "RuntimeRequest 变体总数与 generated_wire_tags.h 中 kReq* 条目数不一致"
+        );
+        for (idx, (_, val)) in req_consts.iter().enumerate() {
+            assert_eq!(*val, idx as u32, "kReq* 判别值必须连续对齐 0..N");
+        }
+        assert_eq!(
+            req_consts.last().map(|(n, v)| (n.as_str(), *v)),
+            Some(("kReqProtocolVersion", 48))
+        );
+
+        let resp_consts = parse_generated_cpp_u32_consts(&wire_hdr, "kResp");
+        assert_eq!(
+            resp_consts.len(),
+            EXPECTED_RESPONSE_VARIANT_COUNT,
+            "RuntimeResponse 变体总数与 generated_wire_tags.h 中 kResp* 条目数不一致"
+        );
+        for (idx, (_, val)) in resp_consts.iter().enumerate() {
+            assert_eq!(*val, idx as u32, "kResp* 判别值必须连续对齐 0..N");
+        }
+        assert_eq!(
+            resp_consts.last().map(|(n, v)| (n.as_str(), *v)),
+            Some(("kRespProtocolVersion", 15))
+        );
+
+        // 同时核对 KeyIntent 生成头与 postcard 线判别值一致
+        let ki_hdr_path = repo_root.join("platform/windows/include/generated_key_intent_tags.h");
+        let ki_hdr = std::fs::read_to_string(&ki_hdr_path)
+            .expect("read platform/windows/include/generated_key_intent_tags.h");
+        let tag_consts = parse_generated_cpp_u32_consts(&ki_hdr, "kTag");
+        let count_consts = parse_generated_cpp_u32_consts(&ki_hdr, "kKeyIntentCount");
+        assert_eq!(
+            count_consts,
+            vec![("kKeyIntentCount".to_string(), tag_consts.len() as u32)]
+        );
+        let char_wire =
+            postcard::to_allocvec(&protocol::KeyIntent::Char('a')).expect("encode Char");
+        let pair_wire = postcard::to_allocvec(&protocol::KeyIntent::PunctPair {
+            open: '“',
+            close: '”',
+            caret_delta: -1,
+        })
+        .expect("encode PunctPair");
+        assert_eq!(
+            tag_consts[0],
+            ("kTagChar".to_string(), u32::from(char_wire[0]))
+        );
+        assert_eq!(
+            tag_consts.last().cloned(),
+            Some(("kTagPunctPair".to_string(), u32::from(pair_wire[0])))
+        );
     }
 }

@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "generated_wire_tags.h"
+
 namespace taishen {
 namespace ipc {
 
@@ -105,6 +107,8 @@ struct RenderCommand {
     bool holdFirstFrame = false;
     /// IPC v4（S0.5-5）：宿主上报的冻结解释器指令集版本（`Capabilities.interp_isa`，旧 v2/v3 为 0）
     uint16_t interpIsa = 0;
+    /// S6-1：宿主上报的 wire `PROTOCOL_VERSION`（旧版客户端未携带时为 0）
+    uint32_t protocolVersion = 0;
 };
 
 /// 统一将导航虚拟键映射到 `engine_move_cursor(delta)` 参数（±1 音节 / ±2 字符 / ∓3 首尾）
@@ -206,6 +210,8 @@ struct PongInfo {
     std::string graphHash;
     std::string graphB64;
     std::string stateB64;
+    /// S6-1：服务端经 `RuntimeRequest::ProtocolVersion` 查得的线协议版本（旧 server 未携带时为 0）
+    uint32_t protocolVersion = 0;
 };
 
 /// IPC v4（S0.5-6）：宿主 ISA 超出本地解释器版本时的同步 IPC classify 回退请求（50ms 预算）
@@ -367,7 +373,8 @@ inline std::string EncodeReloadCommand()
 
 inline std::string EncodePingCommand(uint64_t sessionId = 0,
                                      uint32_t hostPid = 0,
-                                     uint16_t interpIsa = 1)
+                                     uint16_t interpIsa = 1,
+                                     uint32_t wireProtocolVersion = taishen::wire::kProtocolVersion)
 {
     std::string j = "{\"v\":";
     j += std::to_string(kRenderIpcVersion);
@@ -378,6 +385,10 @@ inline std::string EncodePingCommand(uint64_t sessionId = 0,
     if (interpIsa > 0) {
         j += ",\"isa\":";
         j += std::to_string(interpIsa);
+    }
+    if (wireProtocolVersion > 0) {
+        j += ",\"proto\":";
+        j += std::to_string(wireProtocolVersion);
     }
     j += "}";
     return j;
@@ -426,7 +437,8 @@ inline std::string EncodePongReply(bool dictReady, int32_t entries, const std::s
                                    uint16_t serverIsa = 0, uint16_t graphIsa = 0,
                                    uint64_t graphGen = 0, const std::string& graphHash = "",
                                    const std::string& graphB64 = "",
-                                   const std::string& stateB64 = "")
+                                   const std::string& stateB64 = "",
+                                   uint32_t wireProtocolVersion = taishen::wire::kProtocolVersion)
 {
     std::string j;
     j.reserve(256 + build.size() + graphHash.size() + graphB64.size() + stateB64.size());
@@ -451,6 +463,10 @@ inline std::string EncodePongReply(bool dictReady, int32_t entries, const std::s
     j += ",\"toolbar\":";
     j += (toolbarEnabled ? "1" : "0");
     if (protocolVersion >= 4) {
+        if (wireProtocolVersion > 0) {
+            j += ",\"proto\":";
+            j += std::to_string(wireProtocolVersion);
+        }
         j += ",\"serverIsa\":";
         j += std::to_string(serverIsa);
         j += ",\"graphIsa\":";
@@ -1088,6 +1104,9 @@ inline bool DecodeCommand(const std::string& json, RenderCommand& out)
         if (key == "isa") {
             return detail::ParseUint16(json, p, out.interpIsa);
         }
+        if (key == "proto") {
+            return detail::ParseUint32(json, p, out.protocolVersion);
+        }
         if (key == "tab") {
             int32_t v = 0;
             if (!detail::ParseInt32(json, p, v)) return false;
@@ -1270,6 +1289,9 @@ inline bool DecodePong(const std::string& json, PongInfo& out)
         }
         if (key == "stateB64") {
             return detail::ParseString(json, p, out.stateB64);
+        }
+        if (key == "proto") {
+            return detail::ParseUint32(json, p, out.protocolVersion);
         }
         return detail::SkipValue(json, p);
     });

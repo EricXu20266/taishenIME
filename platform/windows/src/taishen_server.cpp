@@ -35,6 +35,7 @@
 #include "config_apply.h"
 #include "config_reader.h"
 #include "debug_log.h"
+#include "generated_wire_tags.h"
 #include "render_ipc.h"
 #include "runtime_bridge.h"
 #include "server_state.h"
@@ -606,6 +607,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         bool corruptGraph = false;
         bool noGraph = false;
         DWORD classifyDelayMs = 0;
+        bool hasProtocolVersion = false;
+        uint32_t protocolVersion = 0;
     } testOpts;
     {
         int argc = 0;
@@ -631,6 +634,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
                     testOpts.noGraph = true;
                 } else if (arg == L"--test-classify-delay-ms" && i + 1 < argc) {
                     testOpts.classifyDelayMs = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
+                } else if (arg == L"--test-protocol-version" && i + 1 < argc) {
+                    testOpts.hasProtocolVersion = true;
+                    testOpts.protocolVersion = static_cast<uint32_t>(wcstoul(argv[++i], nullptr, 10));
                 }
             }
             LocalFree(argv);
@@ -688,6 +694,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         state.testCorruptGraph = testOpts.corruptGraph;
         state.testNoGraph = testOpts.noGraph;
         state.testClassifyDelayMs = testOpts.classifyDelayMs;
+        state.hasTestProtocolVersion = testOpts.hasProtocolVersion;
+        state.testProtocolVersion = testOpts.protocolVersion;
     }
     if (testOpts.isolated && !testOpts.configDir.empty()) {
         state.configDir = testOpts.configDir;
@@ -833,7 +841,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
     SetTimer(state.msgHwnd, kTimerToolbarFgId, kTimerToolbarFgMs, nullptr);
     SetTimer(state.msgHwnd, kTimerMaintenanceId, kTimerMaintenanceMs, nullptr);
 
+    const uint32_t runtimeProto = taishen::rt::QueryProtocolVersion();
+    if (runtimeProto != taishen::wire::kProtocolVersion) {
+        taishen::ForceLog(
+            "taishen_server: ERROR wire protocolVersion mismatch between runtime.lib and C++ "
+            "(runtime_proto=" + std::to_string(runtimeProto) +
+            " cpp_proto=" + std::to_string(taishen::wire::kProtocolVersion) + ")");
+    }
     taishen::ForceLog("taishen_server: started v" + std::to_string(taishen::ipc::kRenderIpcVersion) +
+                      " proto=" + std::to_string(runtimeProto) +
                       " uiAccess=" + (IsCurrentProcessUiAccess() ? "1" : "0") + " band=" +
                       std::to_string(state.windowBand.load()) + " token=" + GetTokenIntegrityLabel() +
                       " dictDir=" + taishen::WideToUtf8(state.dictDir));

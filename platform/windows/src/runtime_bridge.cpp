@@ -216,6 +216,25 @@ int64_t CallExpectCount(const postcard::Encoder& enc)
 
 } // namespace
 
+uint32_t QueryProtocolVersion()
+{
+    postcard::Encoder enc(8);
+    enc.WriteVariant(taishen::wire::kReqProtocolVersion);
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    if (!CallRaw(enc, ptr, len)) {
+        return 0;
+    }
+    postcard::Decoder dec(ptr, len);
+    uint32_t tag = 0;
+    uint32_t version = 0;
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespProtocolVersion &&
+        dec.ReadU32(version)) {
+        return version;
+    }
+    return 0;
+}
+
 bool InitDict(const char* dictPath, bool blocking)
 {
     postcard::Encoder enc;

@@ -348,3 +348,15 @@ fn ffi_step_classify_graph_and_sync_fallback() {
         other => panic!("期望 ClassifySync，实际 {other:?}"),
     }
 }
+
+#[test]
+fn ffi_step_protocol_version_handshake() {
+    let host = RuntimeHost::new();
+    let resp = call_step(&host, &RuntimeRequest::ProtocolVersion);
+    assert_eq!(
+        resp,
+        RuntimeResponse::ProtocolVersion {
+            version: protocol::PROTOCOL_VERSION
+        }
+    );
+}

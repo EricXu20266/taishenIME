@@ -510,7 +510,11 @@ struct DecodedKeyIntent {
     }
 };
 
-/// 零堆分配解码 `protocol::KeyIntent` postcard 字节流（Char=0、PunctPair=23、其余控制意图归为 Other）。
+/// 零堆分配解码 `protocol::KeyIntent` postcard 字节流：
+/// - Char(0) / PunctPair(23) 解码为文本输出意图；
+/// - 其余已知控制意图（1..kKeyIntentCount-1）归为 Kind::Other 并返回 true；
+/// - 未知 tag（>= kKeyIntentCount，例如旧 DLL 遇到新 server 追加变体）显式返回 false，
+///   同时在 `out.variant` 保留原始 tag 供调用方记录日志。
 inline bool DecodeKeyIntentPostcard(const uint8_t* data, size_t len, DecodedKeyIntent& out)
 {
     out = DecodedKeyIntent{};
@@ -519,13 +523,14 @@ inline bool DecodeKeyIntentPostcard(const uint8_t* data, size_t len, DecodedKeyI
     }
     size_t pos = 0;
     uint64_t tag = 0;
-    if (!detail::ReadPostcardVarintU64(data, len, pos, tag) || tag > 0xFFFFu) {
+    if (!detail::ReadPostcardVarintU64(data, len, pos, tag)) {
         return false;
     }
-    out.variant = static_cast<uint32_t>(tag);
+    out.variant = static_cast<uint32_t>(tag <= 0xFFFFFFFFULL ? tag : 0xFFFFFFFFu);
     if (tag == keyintent::kTagChar) {
         if (!detail::ReadPostcardCharUtf8(data, len, pos, out.openUtf8, out.openLen)) {
             out = DecodedKeyIntent{};
+            out.variant = static_cast<uint32_t>(tag);
             return false;
         }
         out.kind = DecodedKeyIntent::Kind::Char;
@@ -536,14 +541,20 @@ inline bool DecodeKeyIntentPostcard(const uint8_t* data, size_t len, DecodedKeyI
             !detail::ReadPostcardCharUtf8(data, len, pos, out.closeUtf8, out.closeLen) ||
             pos >= len) {
             out = DecodedKeyIntent{};
+            out.variant = static_cast<uint32_t>(tag);
             return false;
         }
         out.caretDelta = static_cast<int8_t>(data[pos++]);
         out.kind = DecodedKeyIntent::Kind::PunctPair;
         return true;
     }
-    out.kind = DecodedKeyIntent::Kind::Other;
-    return true;
+    if (tag < keyintent::kKeyIntentCount) {
+        out.kind = DecodedKeyIntent::Kind::Other;
+        return true;
+    }
+    // 未知 KeyIntent tag：显式失败并保留 variant，避免故障被静默吞掉
+    out.kind = DecodedKeyIntent::Kind::None;
+    return false;
 }
 
 /// 根据 `interp` 解码出的标点意图同步 `EditStateCache` 中的标点子状态（严格对齐 `punct_fst.toml`）：

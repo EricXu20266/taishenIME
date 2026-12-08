@@ -22,6 +22,7 @@
 
 #include "app_container.h"
 #include "debug_log.h"
+#include "generated_wire_tags.h"
 
 namespace taishen {
 
@@ -412,7 +413,8 @@ bool CRenderIpcClient::PerformHandshake(HANDLE hPipe, DWORD timeoutMs, ipc::Pong
     if (writeMs == 0 ||
         !ipc::WritePipeFrameTimed(
             hPipe,
-            ipc::EncodePingCommand(0, GetCurrentProcessId(), kSupportedInterpIsa),
+            ipc::EncodePingCommand(
+                0, GetCurrentProcessId(), kSupportedInterpIsa, wire::kProtocolVersion),
             writeMs)) {
         return false;
     }
@@ -448,6 +450,18 @@ bool CRenderIpcClient::PerformHandshake(HANDLE hPipe, DWORD timeoutMs, ipc::Pong
         ForceLog("RenderIpc: handshake rejected v=" + std::to_string(outPong.version) +
                  " expected=" + std::to_string(ipc::kRenderIpcVersion) +
                  " code=" + outPong.errorCode);
+        return false;
+    }
+    if (outPong.protocolVersion != wire::kProtocolVersion) {
+        m_protocolMismatch.store(true);
+        const ULONGLONG now = GetTickCount64();
+        if (m_lastMismatchLogTick == 0 ||
+            (now - m_lastMismatchLogTick) >= kMismatchLogIntervalMs) {
+            m_lastMismatchLogTick = now;
+            ForceLog("RenderIpc: wire 协议版本不匹配，拒绝进入输入流程 "
+                     "(server_proto=" + std::to_string(outPong.protocolVersion) +
+                     " dll_proto=" + std::to_string(wire::kProtocolVersion) + ")");
+        }
         return false;
     }
     m_protocolMismatch.store(false);
@@ -587,6 +601,7 @@ bool CRenderIpcClient::EnsureConnected(bool ignoreBackoff, DWORD budgetMs, bool 
             m_circuitOpenUntil = 0;
             const std::string msg = "RenderIpc: connected v" +
                                     std::to_string(ipc::kRenderIpcVersion) +
+                                    " proto=" + std::to_string(pong.protocolVersion) +
                                     " dictReady=" + (pong.dictReady ? "1" : "0") +
                                     " entries=" + std::to_string(pong.entries) +
                                     " uiAccess=" + (pong.uiAccess ? "1" : "0") +

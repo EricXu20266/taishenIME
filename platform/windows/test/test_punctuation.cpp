@@ -9,6 +9,7 @@
 ///   6. pre_toggle_punct (Ctrl+.) 与 chinese_fullwidth_punct 衔接；
 ///   7. 真实 `classify.bin` 经 `taishen_interp_load`/`taishen_interp_key` 与 `rt::ClassifySync` 逐条等价。
 
+#include "generated_wire_tags.h"
 #include "interp_host.h"
 #include "runtime_bridge.h"
 #include "tsf_keyevent.h"
@@ -375,6 +376,32 @@ int main()
             return 1;
         }
         printf("STEP5 OK HandleKeyDown end-to-end punctuation & quote/after_digit state\n");
+    }
+
+    // 6) S6-1：wire 协议版本查询 & 未知 KeyIntent tag 显式失败验证
+    {
+        const uint32_t rtProto = taishen::rt::QueryProtocolVersion();
+        if (rtProto != taishen::wire::kProtocolVersion) {
+            printf("FAIL: rt::QueryProtocolVersion()=%u != kProtocolVersion=%u\n",
+                   rtProto, taishen::wire::kProtocolVersion);
+            return 1;
+        }
+        for (uint8_t badTag : {static_cast<uint8_t>(taishen::keyintent::kKeyIntentCount),
+                               static_cast<uint8_t>(99)}) {
+            const uint8_t wireBytes[1] = {badTag};
+            taishen::DecodedKeyIntent badDec;
+            if (taishen::DecodeKeyIntentPostcard(wireBytes, sizeof(wireBytes), badDec) ||
+                badDec.kind != taishen::DecodedKeyIntent::Kind::None ||
+                badDec.variant != static_cast<uint32_t>(badTag)) {
+                printf("FAIL: unknown KeyIntent tag=%u should return false & preserve variant "
+                       "(got kind=%u var=%u)\n",
+                       static_cast<unsigned>(badTag),
+                       static_cast<unsigned>(badDec.kind),
+                       badDec.variant);
+                return 1;
+            }
+        }
+        printf("STEP6 OK wire QueryProtocolVersion & unknown KeyIntent tag explicit failure\n");
     }
 
     printf("ALL PUNCTUATION TESTS PASSED\n");

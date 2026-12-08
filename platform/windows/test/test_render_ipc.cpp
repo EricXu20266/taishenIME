@@ -448,6 +448,8 @@ int main()
     }
     Check(pingOk, "Named pipe V4 Ping -> Pong with taishen_server.exe");
     Check(dictReady, "Server dictionary ready");
+    Check(client.LastPongInfo().protocolVersion == taishen::wire::kProtocolVersion,
+          "S6-1: V4 handshake returns matching wire protocolVersion");
     std::printf("[INFO] Server pong: v=%u dictReady=%d entries=%d uiAccess=%d band=%u trad=%d sp=%d "
                 "serverIsa=%u graphIsa=%u graphGen=%llu hash=%s build=%s\n",
                 client.LastPongInfo().version,
@@ -1370,6 +1372,49 @@ int main()
                   elapsedMs < 50.0,
                   "S0.5-6 (6f): killed server -> immediate Pass on first key, never eats or hangs");
             c.Disconnect();
+        }
+
+        // 6g. S6-1 协议版本握手：旧 server 缺省 proto=0 或未来 server proto=99 → 拒绝进入输入流程
+        {
+            for (uint32_t badProto : {0u, 99u}) {
+                const std::wstring pipe6g =
+                    L"\\\\.\\pipe\\taishen-ime-test-proto-" +
+                    std::to_wstring(badProto) + L"-" + std::to_wstring(pid);
+                HANDLE proc = spawnTestServer(
+                    pipe6g, L"--test-protocol-version " + std::to_wstring(badProto));
+                taishen::CRenderIpcClient c(pipe6g);
+                bool handshakeOk = false;
+                for (int i = 0; i < 120; ++i) {
+                    if (c.Ping()) {
+                        handshakeOk = true;
+                        break;
+                    }
+                    if (c.IsProtocolIncompatible()) {
+                        break;
+                    }
+                    Sleep(50);
+                }
+                taishen::ipc::KeyInputRequest keyReq;
+                keyReq.seq = 1;
+                keyReq.sessionId = 555;
+                keyReq.hostPid = pid;
+                keyReq.vk = 'N';
+                keyReq.rawVk = 'N';
+                keyReq.fresh = true;
+                taishen::ipc::CandidateListResponse keyResp;
+                const bool keyOk = c.SendKeyInput(keyReq, keyResp, 50);
+                const uint8_t clsVerdict = c.ClassifyKey(cnState, 'A', 0, 0);
+                Check(!handshakeOk &&
+                      c.IsProtocolIncompatible() &&
+                      !c.IsConnected() &&
+                      !keyOk &&
+                      clsVerdict == taishen::kKeyVerdictPass,
+                      badProto == 0u
+                          ? "S6-1 (6g): old server without wire proto rejected before ProcessKey"
+                          : "S6-1 (6g): mismatched server wire proto=99 rejected before ProcessKey");
+                c.Disconnect();
+                killTestServer(proc);
+            }
         }
     }
 
