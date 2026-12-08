@@ -2,7 +2,7 @@
 
 > 对应文档：[ARCHITECTURE-OMNIPLATFORM.md](../ARCHITECTURE-OMNIPLATFORM.md) §11 · [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](../IMPLEMENTATION-PLAN-OMNIPLATFORM.md) §10.2（第 310 行）
 > 统计基线：分支 `feature/omniplatform-p0-s0-s05`，S1-6 退役旧 Engine + S1-7 迁出 `engine/` 后实测源码行数（2026-12-08）
-> **性质说明**：本文仅提供代码规模、职责边界、接口搬迁面与三方案量化对比材料，**不做架构拍板**；最终路线留待项目负责人决策（**状态：待决策**）。
+> **性质说明**：本文提供代码规模、职责边界、接口搬迁面与三方案量化对比材料。**结论已于 2026-12-08 由负责人拍板：采用方案 3「部分下沉」**（详见文末结论行），执行另立 WP。
 
 ---
 
@@ -83,4 +83,12 @@
 2. **Win11 任务栏搜索 / AppContainer 覆盖优先级**：若采纳方案 2，是否接受在 `nsh-platform-windows` 上游或 fork 中维护 `CreateWindowInBand(ZBID_UIACCESS)` 与输入法 UIA Provider 补丁？
 3. **S2/S3 排期优先级**：当前是优先推进全平台语义主线（S2 标点 FST → S3 三段管线），还是优先收敛 Windows/macOS UI 技术栈？
 
-> **结论状态：待决策**（本阶段不修改任何 server 架构或语言归属，待负责人从上述方案 1 / 2 / 3 中拍板后再另立 WP 执行）。
+> **结论状态：已拍板（2026-12-08，负责人 Eric）——采用方案 3「部分下沉」。**
+>
+> 判定依据不是工作量，而是本次结构调整的核心「统一语义，不同渲染」：
+> 方案 2 追求的是「统一渲染」（把 Windows 拽到 NSH），反而抹掉「不同渲染」，且需自行补 `CreateWindowInBand(ZBID_UIACCESS)`、空闲工作集 36.7–42.5 MB（超内存门禁约 1.6–1.9×）、体积 +138%，会阻塞 S2/S3 一至两个大阶段；
+> 方案 1 符合核心但停滞，7,129 行 C++ 设置中心与自研 D2D 控件库永久双轨；
+> 方案 3 按**渲染能力需求**分层而非按技术栈洁癖切片——保留已验证的 C++ 候选窗/工具栏/UIA/WASAPI 与 `ZBID_UIACCESS`（「不同渲染」边界不破），将 9 页设置中心与自研控件库（约 5,700 行）拆为独立 `taishen_settings.exe`（不在输入热路径、不需 `uiAccess`、与 macOS `settings_view.rs` 同构），并以 `xtask` 生成 `wire`/`IPC` 契约头文件消除手工判别值漂移。
+>
+> **注意区分**：设置窗下沉属于「解耦进程职责」，不是「统一渲染」；渲染仍按平台最优选择。
+> 后续执行另立 WP，不在 S1-7 范围内。

@@ -23,6 +23,14 @@ import subprocess
 import sys
 import time
 
+# 中文 Windows 默认 GBK、GitHub Actions runner 默认 cp1252 控制台，
+# 直接 print 中文会 UnicodeEncodeError 崩溃（S1-6 修 check_rescore_no_float.py 的同类缺陷，
+# 本采集器是第二处，2026-12-08 CI 实测复发）。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 try:
     import psutil
 except ImportError:
@@ -522,7 +530,7 @@ def resolve_input_path(path_arg):
     return rel if os.path.exists(rel) else path_arg
 
 
-def diff_baselines(old, cur, old_label, cur_label):
+def diff_baselines(old, cur, old_label, cur_label, mem_delta=3.0):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print(f"diff 模式：对比 {old_label} -> {cur_label}")
@@ -648,13 +656,13 @@ def diff_baselines(old, cur, old_label, cur_label):
     elif cur_mem is None:
         print("  [SKIP] peak_private_mb: 缺失（未安装 psutil）")
     else:
-        limit = 42.0 if old_mem is None else min(42.0, float(old_mem) + 3.0)
-        if float(cur_mem) > 42.0 or (old_mem is not None and float(cur_mem) > float(old_mem) + 3.0):
-            print(f"  [FAIL] peak_private_mb: {cur_mem} MB > 门禁 {limit:.2f} MB (old={old_mem})")
+        limit = 42.0 if old_mem is None else min(42.0, float(old_mem) + mem_delta)
+        if float(cur_mem) > 42.0 or (old_mem is not None and float(cur_mem) > float(old_mem) + mem_delta):
+            print(f"  [FAIL] peak_private_mb: {cur_mem} MB > 门禁 {limit:.2f} MB (old={old_mem}, delta<={mem_delta})")
             failed += 1
         else:
             delta = f" ({float(cur_mem) - float(old_mem):+.2f} MB)" if old_mem is not None else ""
-            print(f"  [PASS] peak_private_mb: {cur_mem} MB{delta} (门禁 <= 42.0 且 <= old+3.0)")
+            print(f"  [PASS] peak_private_mb: {cur_mem} MB{delta} (门禁 <= 42.0 且 <= old+{mem_delta})")
 
     if failed:
         print(f"[FAIL] 基线对比共 {failed} 项硬指标劣化")
@@ -669,6 +677,10 @@ def main():
     ap.add_argument("--with-tests", action="store_true")
     ap.add_argument("--diff", help="与旧 baseline.json 对比")
     ap.add_argument("--cur", help="diff 模式下的当前 baseline.json（默认 <out>/baseline.json）")
+    ap.add_argument("--mem-delta", type=float, default=3.0,
+                    help="峰值私有内存允许相对旧基线的增量上限（MB，默认 3.0）。"
+                         "CI runner 的私有内存统计比本地高约 1.1 MB（2026-12-08 实测：本地 22.08 / CI 23.20），"
+                         "CI 侧显式放宽到 4.0，本地口径不变。")
     ap.add_argument("--determinism-runs", type=int, default=2,
                     help="确定性独立进程比对次数（默认 2，CI 用 2，本地审计用 20）")
     ap.add_argument("--determinism-top", type=int, default=9,
@@ -697,7 +709,7 @@ def main():
             old = json.load(f)
         with open(cur_path, encoding="utf-8") as f:
             cur = json.load(f)
-        sys.exit(diff_baselines(old, cur, old_path, cur_path))
+        sys.exit(diff_baselines(old, cur, old_path, cur_path, args.mem_delta))
 
     data = {
         "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
