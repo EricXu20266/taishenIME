@@ -73,18 +73,35 @@ flowchart LR
     S3 -.-> V3["V3 反射锁定"]
 ```
 
-| 阶段 | 建议版本 | 关键交付 | 解锁什么 |
-|---|---|---|---|
-| P0 | — | v1.4.1、workspace 骨架、基线冻结 | 一切后续工作 |
-| S0 | 0.3.0 | `schema`、`protocol`、结构检查、裁判三件套 | 契约定型；之后的重构都有裁判 |
-| S0.5 | 0.4.0 | `interp` + `classify.bin` v1，DLL 中删除吞键逻辑 | 之后所有语义升级都不再受旧 DLL 约束 |
-| S1 | 0.5.0 | `dict` / `core` / `rescore` / `runtime` 落地，108 个 FFI 收敛为 4 个 | 确定性；跨平台共用内核 |
-| S2 | 0.6.0 | 标点 FST 编入 `classify.bin` | D2 的实证（DLL 不变） |
-| S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 |
-| S4 | 0.8.0 | 一维网格；Windows 投机帧 | 跨平台渲染一致；关键路径零 IPC |
-| S5 | 1.0.0 | Linux / Android / iOS | 五平台 |
+| 阶段 | 建议版本 | 关键交付 | 解锁什么 | 状态 |
+|---|---|---|---|---|
+| P0 | — | v1.4.1、workspace 骨架、基线冻结 | 一切后续工作 | ✅ 完成 |
+| S0 | 0.3.0 | `schema`、`protocol`、结构检查、裁判三件套 | 契约定型；之后的重构都有裁判 | ✅ 完成 |
+| S0.5 | 0.4.0 | `interp` + `classify.bin` v1，DLL 中删除吞键逻辑 | 之后所有语义升级都不再受旧 DLL 约束 | ✅ 完成 |
+| S1 | 0.5.0 | `dict` / `core` / `rescore` / `runtime` 落地，108 个 FFI 收敛为 4 个 | 确定性；跨平台共用内核 | ✅ 完成（S1-1…S1-7，审计 `2026-12-08-…s1-7-retire-engine-dir-review.md`） |
+| S2 | 0.6.0 | 标点 FST 编入 `classify.bin` | D2 的实证（DLL 不变） | ✅ 完成（审计 `2026-12-08-…s2-punct-fst-review.md`） |
+| S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 | 🚧 下一阶段（执行顺序见 §3.1） |
+| S4 | 0.8.0 | 一维网格；Windows 投机帧 | 跨平台渲染一致；关键路径零 IPC | ⏳ 待 S3 |
+| S5 | 1.0.0 | Linux / Android / iOS | 五平台 | ⏳ 待 S4 |
+| S6 | — | Windows 渲染层收敛（§11 方案 3） | 设置窗与 macOS 共用视图模型 | 🔄 S6-1 完成，S6-2…S6-4 待启 |
 
-S2 和 S3 都只依赖 S1，**可以并行推进**。
+**并行关系**：S2 与 S3 都只依赖 S1，可并行（S2 已完成）；S6 与 S2–S5 正交，可随时插入。
+
+### 3.1 S3 执行顺序与依赖
+
+S3 五个工作包不是线性关系，按依赖排出的推荐顺序：
+
+| 顺序 | WP | 规模 | 依赖 | 为什么排这里 |
+|---|---|---|---|---|
+| 1 | **S3-5** `objective.toml` | S | 无 | 最小、无依赖，且是 S3-4 的前置。目标函数（`kspc/regret/stability`）定义「什么叫更好」，后续所有门禁都要引用它 |
+| 2 | **S3-3** EventLog | M | 无 | 独立于管线。它产出本地日志语料，是 **V5 回放成本**与 **V3 反射锁定**的前置（两者都需要「已积累日志」这个条件） |
+| 3 | **S3-1** 三段管线 | XL | 无（但建议先出设计） | 价值主体。27 阶段改写 + 5 张 side-table 合并成 `CandidateRecord`，一次性做完风险高，建议拆块：先 `CandidateRecord` + `ScoreTrace` 骨架，再逐段迁移 |
+| 4 | **S3-2** V1 实验 | L | S3-1 + V1 报告 | decode.bin 的引入决策依赖管线已图化，否则实验对象不成立 |
+| 5 | **S3-4** 反事实门禁 | L | S3-1（ScoreTrace）+ S3-3（日志）+ S3-5（目标函数） | 三个前置全齐才能做。它优化的是 S3-1 产出的 `ranking_weights` |
+
+**关键判断**：S3-4 必须排在 S3-1 之后，不是因为它技术上依赖，而是因为它优化的对象（`ranking_weights` 与 `ScoreTrace` 的分数结构）在 S3-1 之前还不稳定——提前做会白做一遍。
+
+**V3 的时间门槛**：V3 要求「已积累至少 4 周本地日志」。所以 S3-3 落地后要尽早开始积累，否则 V3 会卡时间而不是卡工作量。
 
 ---
 
@@ -170,17 +187,23 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | **S1-4** `UserMemory` `[已完成 / 未 review]` | L | 落地多版本用户记忆与异步持久化层：① `crates/core/src/memory.rs` 定义 `#![no_std]` 纯 `&self` 的 `MemoryView` 契约、`EmptyMemoryView` 与创世哈希 `genesis_memory_hash()`，`core::step` 签名接入 `&dyn MemoryView`（准备 S1-5）；② `engine/src/dictionary/write_back.rs`（-446 行）与 `user_io.rs`（-337 行）整体迁入 `crates/runtime` 并删除旧实现，`write_back` 补充 `context_pairs` `BTreeMap` 确定性写盘与 `MemoryCheckpointMeta` 原子事务锚点；③ `crates/runtime/src/wal.rs` 实现 `TSMWAL01` 帧式二进制 WAL（IEEE CRC-32 + 崩溃残尾截断恢复 + O(1) 128 位增量哈希链 `H(n+1)=H(H(n)‖op)` 篡改拦截 + 后台异步写线程 `AsyncWalWriter`）；④ `crates/runtime/src/user_memory.rs` 实现 `UserMemory` / `UserMemoryView` / `PinnedMemoryView` / `CompositionEpochGuard`（`Arc<MemoryBase>` + 轻量增量 `OverlayState` 多版本快照、按 `memory_epoch` 钉住组合内视图、无墙钟依赖显式时间戳注入、N10 用户显式操作优先于自动策略、N11 `secure=true` 硬丢弃守卫、检查点幂等恢复零双计）；⑤ `engine/src/dictionary/mod.rs`（+611/-886，净删 275 行）移除 8 个可变用户态与领域热度字段改消费 `runtime::UserMemory`，`engine/src/runtime_bridge.rs` 填充 `Provenance.memory` 真哈希链头（N6）；⑥ `tools/check_structure.py` 新增 S1-4 自动硬门禁（旧文件已删、`MemoryView` 零 `&mut self`、`UserMemory` 生产路径零 `SystemTime::now`/`Instant::now`），`.github/workflows/ci-verify.yml` 接入 `cargo test --release -p runtime`（N9 门禁） | **已通过门禁**：N9 属性测试（`n9_random_thread_schedule_invariance` 8 组种子 × 4 线程对抗随机调度/压实/WAL 人工延迟抖动，`view_at(pinned_epoch)` 输出与哈希链 100% 逐位一致；`n9_wall_clock_independence` 跨墙钟输出一致）；N10（用户显式 Pin/Demote/Delete 压倒自动策略）与 N11（`secure=true` 零 epoch 推进/零哈希变更/零写入）单测全绿；WAL 断尾截断恢复、哈希链篡改拒收、自动批量落盘中段崩溃精确恢复与 checkpoint 零双计全绿；`check-structure.ps1`（含 H2 + S1-4 + C1 + N2 + N12 + P1-3）PASS；`runtime` 16/16（debug+release）、`core_engine` 6/6、`dict` 11/11（含 `--no-default-features` 与 `--all-features`）、`protocol` 3/3、`rescore` 7/7、`interp` 20/20 全绿；`engine` 485 单测（6 条迁入 `runtime` + 新增 `Provenance.memory` 单测）+ 15 个集成测试套件（31 条）全绿；`exam` **291/296**（0 新增失败，现存 5 条不变）；`corpus_invert` 三组全 PASS（`96.15% / 74.90% / 66.67%`，KSPC `3.089 / 3.089 / 2.719` 与基线逐位一致）；5 进程确定性全一致（**`35bb37cc83e2c1da`**，与 S1-1/S1-2/S1-3 逐位一致）；峰值内存 `22.14 MB` PASS；`clippy -D warnings` = 0、`fmt` = 0、`i686` check = 0、`xtask codegen --check` PASS、`cargo build --workspace --release` PASS。**未满足/待验收项**：尚未经主会话/负责人 review；旧 `engine` FFI 入口边界的 `unix_now()` 与 `datetime.rs` / `set_group_limits(10ms)` 墙钟依赖归口 S1-5 统一经 `InputEvent::Tick` 注入 |
 | **S1-5** `EditState` 与 `core::step` `[已完成（本地全门禁通过；V4 Kani #1/#2 待 Linux CI 实跑）/ 未 review]` | XL | ① `crates/core/src/step.rs` 落地纯 `#![no_std] + alloc`、`#![forbid(unsafe_code)]` 的 `core::step`、`edit_state_hash`（域分离 SHA-256）与同源吞键入口 `step_key`（先调用 `classify_ref` 再触词库，N7）；完整处理 `Key`/`CandidateOp`（含过期 `rev` 丢弃）/`PreeditTap`（含过期 `rev` 丢弃）/`SurroundingSync`/`ContextUpdate`（N11 `secure` 硬重置）/`Focus`/`Tick`/`LatticeInput`/`Touch`，内置 K4 128 字符缓冲区确定性溢出语义（组词栈首段优先，否则首选覆盖最长前缀，通过 `HostTransaction` 原子提交）、N5 `BTreeMap` + `RankKey` 全整数排序（含纯整数计算器/数字大写/Unicode 特殊模式）、N9 `memory_epoch` 组合内钉住与 N10 置顶/降权优先；② `crates/core/src/kani_proofs.rs` 落地 V4 Kani #1（`prove_alpha_abstraction_soundness`）与 #2（`prove_step_verdict_independent_of_lexicon`）有界形式化证明，并接入 `.github/workflows/kani-verify.yml`；③ `engine` 嵌入并实时同步 `protocol::EditState`（K1/K2/K4 字段）、通过 `engine/src/step_bridge.rs` 收敛 `Engine::step` / `Engine::step_key` 与 K4 128 字符确定性溢出语义；消除剩余生产墙钟依赖（`datetime.rs` 抽出 `*_at(unix_secs)`、`dictionary/mod.rs` 接入 `with_tick_secs`、`engine/src/lib.rs` 逻辑时钟超时与移除 `set_group_limits(400, Some(10))` 10ms 墙钟截止）；④ `crates/runtime/src/event_recorder.rs` 落地 S0-4 ③ `(InputEvent, Outcome)` JSONL 事件流录制/回放器（强守 N11 `secure=true` 零落盘）；⑤ `engine/tests/step_event_diff.rs` 落地真实词库事件流差分裁判与全属性门禁；⑥ `tools/check_structure.py` 新增 S1-5 自动门禁（`core` `#![no_std]` / 零墙钟 / 零 `HashMap` / 移除 `unimplemented!("S1-5")` / V4 #1·#2 就绪 / 零 `set_group_limits(..., Some(...))`），`.github/workflows/ci-verify.yml` 补充 `cargo test --release -p core_engine` | **已通过门禁**：N4（`size_of::<EditState>() <= 2048` + 每步 `postcard` 编码 ≤ 2048B 往返一致）；K4 溢出属性测试（`core::step` 266 字符 / 组词栈 / 空词库 160 字符 与 `Engine::step` 264 字符 / 180 字符随机串均零丢键、零 panic，且溢出自动上屏与溢出点手动选词逐字一致）；S0-4 ③ 事件流差分 `engine/tests/step_event_diff.rs` 6/6 全绿（覆盖全部 296 条 `exam-cases.tsv` + 30 条最长 `sentence-blind-500.tsv`（含 54 字符与全部 ≥48 字符长句）+ 光标/翻页/3 页组词/撤销/以词定字/模式切换/特殊模式交互流共 >2,500 步 **0 未登记差异**，JSONL 录制/回放逐帧 `Outcome` 与 `state_hash` 逐位一致）；N7 同源验证（真实词库/空词库/多态 `Engine` 上 `classify_ref ≡ Engine::step_key ≡ core::step_key` 零分歧，且 `compiler classify --platform all` 102,523,392 点 100% 等价 2.572s）；N9 `Tick` 注入 `rq`/`sj`/`xq`/`nl`/`dt`/`ts`/`rqzh`/`rqen` 与 120s 上下文超时零墙钟睡眠通过；N11 `secure=true` 零学习/零录制与过期 `rev` 丢弃通过；独立 `#![no_std]` `core::step` 消费真实 `ReadOnlyLexicon` 解码通过；`core_engine` 10/10（debug+release）、`runtime` 17/17（debug+release）、`dict` 11/11（含 `--no-default-features`/`--all-features`）、`protocol` 3/3、`rescore` 7/7、`interp` 20/20、`engine` 485 单测 + 16 个集成测试套件（37 条）全绿；`exam` **291/296**（0 新增失败，现存 5 条不变）；`corpus_invert` 三组全 PASS（`96.15% / 74.90% / 66.67%`，KSPC `3.089 / 3.089 / 2.719` 与基线逐位一致）；5 进程确定性全一致（**`35bb37cc83e2c1da`**）；峰值内存 `22.56 MB` PASS；`check-structure.ps1`（含 S1-5 门禁）PASS、`xtask codegen --check` PASS、`clippy -D warnings` = 0、`fmt` = 0、`i686` check = 0、`cargo build --workspace --release` PASS。**未满足/待验收项**：① V4 Kani #1/#2 证明代码与 `kani-verify.yml` `kani-core` job 已就绪，本机 Windows 无 Kani 工具链，待远端 Linux CI 实跑验收；② 尚未经主会话/负责人 review；③ 108 个旧 FFI 与 `Engine` 结构体拆除及 `taishen_server` 切换链接 `runtime` 归口 S1-6 |
 | **S1-6** runtime 与宿主接入 `[已完成（本地全门禁通过；macOS CI 与远端 ARM64/Kani 待跑）/ 未 review]` | L | ① `crates/dict` 迁入纯 `#![no_std]` `pinyin`/`trad` 表与零分配遍历/批量词提示/`RadicalLookup`，`crates/core` 扩展双拼/`DecodeOptions`/`StepMetadata`/只读 span 记忆化钩子与 3 页组词；② `crates/runtime` 落地完整 `RuntimeHost`（`SessionMap` + 按 `(lex_hash, mem_epoch, mem_hash, profile)` 自动失效的 `RuntimeSpanCache` + 后台并行 N6 哈希预热）、`LexiconStore`、`neural_lm`、`radical`、`tuning`、`cache_io`、`voice.rs`（N12 双层强校验：URL 解析 + DNS 解析 IP 均须为回环地址，否则返回 `-12`）、`wire.rs`（postcard 请求 0..=47 / 响应 0..=14）及唯一服务端 C ABI 入口 `taishen_step`（§4.1，TLS 缓冲区零额外 `free` FFI），并提供 `build_index`/`exam`/`lat_probe`；③ 彻底退役旧 `Engine`（`engine/src/`、`engine/examples/`、108 个旧 FFI 与 4 个过渡 `taishen_server_*` FFI），将 `"engine"` 移出 workspace `members` 并留驻版本号真源与评测语料（待 S1-7 迁出），移除 `core` 的 `engine-compat` 特性并收紧 C4（`core` 零 `pub mod` 且仅公开 `classify_ref`/`step`，`interp` 仅 3 个 FFI，全仓 FFI = 4），同步将 `tools/corpus_invert` 迁至 `runtime::RuntimeHost`；④ Windows `taishen_server.exe` 与 C++ 测试通过 `postcard_codec.h` + `runtime_bridge.{h,cpp}` 全面切换至 `runtime.lib`（单入口 `taishen_step`），删除旧 `engine_bridge.{h,cpp}` / `engine_text.h` 并更新 `CMakeLists.txt` 与 `package.ps1`，四个薄 DLL（`taishen_ime*.dll` / `taishen_ime_imm32*.ime`）维持 `TAISHEN_THIN_DLL=1` 零 `runtime`/`ws2_32`/`d2d1`/`DWrite` 依赖；⑤ macOS `platform/macos/nsh/` 切换至进程内直调 `runtime::RuntimeHost::global()`（零 C FFI，同步更新 `Cargo.lock`），并更新 `.github/workflows/{ci-verify,engine-arm64}.yml`、`tools/baseline/collect_baseline.py` 与 `tools/check_structure.py`（新增 S1-6 C4/FFI=4/退役硬门禁） | **已通过门禁**：C4 & FFI=4 自动硬门禁（`check-structure.ps1`）PASS：`crates/core` 0 `pub mod` 且仅 2 `pub fn`（`classify_ref`、`step`），`crates/interp` 3 FFI + `crates/runtime` 1 FFI（`taishen_step`）共 4 入口，旧 `engine/src/{lib,ffi,runtime_bridge}.rs` 已删除；N12 单测与跨语言 C++→Rust `taishen_step` 测试（`runtime` `voice::tests` / `ffi_step` + Windows `test_voice` STEP6）全绿（一切非回环 URL / userinfo / SSRF 绕过一律在发包前拦截返回 `-12`）；`xtask codegen --check` PASS、`fmt --check` = 0、`clippy --workspace --all-targets -D warnings` + `dict --no-default-features`/`--all-features` = 0、`i686` check = 0；全 workspace 单测（`compiler` 10、`core_engine` 57、`dict` 16、`interp` 20、`protocol` 3、`rescore` 7、`runtime` 36 + `ffi_step` 3 + `quality_regressions` 6）debug/release 全绿；`rescore` x86_64/i686 零浮点校验（`fp_instr=0`）PASS、`interp` x64/i686 `standalone-nostd` 零 `std` 符号 PASS、`compiler classify --platform all` 102,523,392 点 100% 穷举等价（2.010s）PASS；`exam` **291/296（98.3%）**（0 新增失败，现存 5 条不变，已知缺陷 **11/11**）、5 进程确定性全一致（**`f5abd6b070e8b316`**）、峰值内存 **22.12 MB**（门禁 `<= 42.0` 且 `<= old+3.0`）、`lat_probe` 单键峰值 **`7296us`**（≤ 基线 `8086 × 1.1 = 8895us`，较基线降 9.8%）；`corpus_invert` 三组全 PASS（`96.14% / 74.60% / 72.59%`，KSPC `3.089 / 3.089 / 2.763`）；Windows x64/x86 `--clean-first` 全量构建与 CTest 100% 通过（x64 **14/14** `-E test_settings_dialog`，x86 **2/2**），薄 DLL 体积 `0.80 / 0.68 / 0.53 / 0.44 MB` 依赖清零，`taishen_server.exe` `6.01 MB`。**未满足/待验收项**：① macOS `nsh` 代码与 `Cargo.lock` 已切换并格式化，本机 Windows 无 AppKit SDK，待远端 macOS CI 实编验收；② 远端 `ci-verify` / `engine-arm64` / `kani-verify` 待推送后触发；③ 尚未经主会话/负责人 review |
-| **S1-7** 版本号真源迁 workspace 与 `engine/` 彻底退役 `[已完成（本地全门禁通过；远端 CI 与 §11 拍板待定）/ 未 review]` | M | 注：原计划「`core` 开启 `#![no_std]`」已于 S1-5 落地（`crates/core/src/lib.rs` 首行 `#![no_std]` + `#![forbid(unsafe_code)]`，仅依赖 `protocol`/`dict (no-default-features)`/`rescore`）。本 WP 收尾 S1 剩余判据：① 产品版本号唯一真源迁入根 `Cargo.toml` `[workspace.package]`（保持 `0.2.4`，各内部 crate 独立 patch 版本不动），同步更新 `package.ps1`、`platform/windows/CMakeLists.txt`、`platform/macos/package.sh`、CI workflows、`collect_baseline.py`、`check-structure.ps1`、`AGENTS.md` 与本地 `taishenIME.md`；② `git mv` 将 4 份评测语料逐字节迁至 `tools/eval/`（SHA-256 全部一致），更新全部消费方并彻底删除 `engine/` 目录与 workspace `exclude`，`tools/check_structure.py` 升级为强校验 `engine/` 目录不存在；③ 复核 N3/N5/N6/N9/N12 与版本号三端一致，并产出 §11 server 语言分岔量化对比材料（见 [S1-7-VERSION-AND-CORPUS-MIGRATION.md](reviews/S1-7-VERSION-AND-CORPUS-MIGRATION.md)、[S1-7-SERVER-LANGUAGE-OPTIONS.md](reviews/S1-7-SERVER-LANGUAGE-OPTIONS.md)） | **已通过门禁**：`Test-Path engine = False`、非 `docs/` 及冻结基线外 `engine/Cargo.toml` 与 `engine/tests` 引用清零；`cargo build/test --workspace --release` **158 passed / 0 failed / 26 套件**、`fmt` = 0、`clippy -D warnings` = 0、`i686` check = 0、`xtask codegen --check` PASS、`check_structure.py`（含 wire 42/48·14/15 与 `engine/` 不存在）PASS；`exam` **291/296**（5 条失败明细逐字不变）、`corpus_invert` **96.14 / 74.60 / 72.59**（KSPC 3.089 / 3.089 / 2.763）、5 进程确定性 **`f5abd6b070e8b316`**（`datetime_slots_normalized=0`）、峰值私有内存 **22.11 MB**（`collect_baseline.py --diff` 四项 PASS）；`rescore` x86_64/i686 零浮点校验 PASS；N6 实测 `Provenance.{lexicon,memory,models,decode,config}` 全非零；Windows x64 **14/14**、x86 **2/2**（5 份产物 `FileVersion=0.2.4.0`）。**未满足/待验收项**：① 架构 §11 server 语言分岔待负责人拍板；② 远端 CI（`ci-verify`/`windows-build`/`engine-arm64`/`kani-verify`/`macos-dmg`）待推送后实跑；③ 尚未经主会话/负责人 review |
+| **S1-7** 版本号真源迁 workspace 与 `engine/` 彻底退役 `[已完成（远端 CI 全绿；审计已归档）]` | M | 注：原计划「`core` 开启 `#![no_std]`」已于 S1-5 落地（`crates/core/src/lib.rs` 首行 `#![no_std]` + `#![forbid(unsafe_code)]`，仅依赖 `protocol`/`dict (no-default-features)`/`rescore`）。本 WP 收尾 S1 剩余判据：① 产品版本号唯一真源迁入根 `Cargo.toml` `[workspace.package]`（保持 `0.2.4`，各内部 crate 独立 patch 版本不动），同步更新 `package.ps1`、`platform/windows/CMakeLists.txt`、`platform/macos/package.sh`、CI workflows、`collect_baseline.py`、`check-structure.ps1`、`AGENTS.md` 与本地 `taishenIME.md`；② `git mv` 将 4 份评测语料逐字节迁至 `tools/eval/`（SHA-256 全部一致），更新全部消费方并彻底删除 `engine/` 目录与 workspace `exclude`，`tools/check_structure.py` 升级为强校验 `engine/` 目录不存在；③ 复核 N3/N5/N6/N9/N12 与版本号三端一致，并产出 §11 server 语言分岔量化对比材料（见 [S1-7-VERSION-AND-CORPUS-MIGRATION.md](reviews/S1-7-VERSION-AND-CORPUS-MIGRATION.md)、[S1-7-SERVER-LANGUAGE-OPTIONS.md](reviews/S1-7-SERVER-LANGUAGE-OPTIONS.md)） | **已通过门禁**：`Test-Path engine = False`、非 `docs/` 及冻结基线外 `engine/Cargo.toml` 与 `engine/tests` 引用清零；`cargo build/test --workspace --release` **158 passed / 0 failed / 26 套件**、`fmt` = 0、`clippy -D warnings` = 0、`i686` check = 0、`xtask codegen --check` PASS、`check_structure.py`（含 wire 42/48·14/15 与 `engine/` 不存在）PASS；`exam` **291/296**（5 条失败明细逐字不变）、`corpus_invert` **96.14 / 74.60 / 72.59**（KSPC 3.089 / 3.089 / 2.763）、5 进程确定性 **`f5abd6b070e8b316`**（`datetime_slots_normalized=0`）、峰值私有内存 **22.11 MB**（`collect_baseline.py --diff` 四项 PASS）；`rescore` x86_64/i686 零浮点校验 PASS；N6 实测 `Provenance.{lexicon,memory,models,decode,config}` 全非零；Windows x64 **14/14**、x86 **2/2**（5 份产物 `FileVersion=0.2.4.0`）。**未满足/待验收项**：① 架构 §11 server 语言分岔待负责人拍板；② 远端 CI（`ci-verify`/`windows-build`/`engine-arm64`/`kani-verify`/`macos-dmg`）待推送后实跑；③ 尚未经主会话/负责人 review |
 
 **S1 完成判据**：N3–N6、N9、N12 全部成立；N5 跨 kernel 门禁进入 CI；版本号的唯一来源迁到 workspace，并同步更新 `package.ps1`、`CMakeLists.txt` 与 `AGENTS.md`；按本计划 §10 复核架构 §11 server 语言分岔。
+
+> **S1 复核状态（2026-12-09）**：S1-1…S1-7 已由三份独立审计复核并归档——
+> `2026-12-07-omniplatform-s1-3-4-5.md`、`2026-12-08-omniplatform-s1-6-retire-engine-review.md`、
+> `2026-12-08-omniplatform-s1-7-retire-engine-dir-review.md`。
+> 远端 `ci-verify` / `engine-arm64` 全绿；S2 与 S6-1 亦已闭环。
+> **仍未闭环**：V4 Kani #1/#2 需 `kani-verify.yml` 合入默认分支后才会实跑（当前本机无 Kani 工具链）。
 
 ### S2 · 键位与标点 FST
 
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
-| **S2-1** 统一标点行为 | S | 按本规划定稿的并集方案实施：10 组全角配对符号，加上数字后小数点保持半角；把 Win/Mac 变更差异写入 WP 文档留档 | 差异留档完整，覆盖全部 10 组配对符与小数点场景 |
-| **S2-2** `punct_fst.toml` 与编译检查 | M | 写出完整的 Mealy 机；`compiler` 做全状态穷举、可达性和冲突检查 | 三项检查全部通过 |
-| **S2-3** 编入 `classify.bin` 并删除旧实现 | M | 删除 `tsf_keyevent.cpp` 中的标点、配对、小键盘和 Vim 逻辑，以及 `punctuation.rs`、`input_routing.rs` 中的对应部分；macOS keymap 正式落地 | **S1 和 S2 两个发布版本中 `taishen_ime.dll` 的二进制哈希完全相同**；Windows 和 macOS 的标点测试集 `Outcome` 一致 |
+| **S2-1** 统一标点行为 `[已完成 2026-12-08]` | S | 按本规划定稿的并集方案实施：10 组全角配对符号，加上数字后小数点保持半角；把 Win/Mac 变更差异写入 WP 文档留档 | 差异留档完整，覆盖全部 10 组配对符与小数点场景 |
+| **S2-2** `punct_fst.toml` 与编译检查 `[已完成 2026-12-08]` | M | 写出完整的 Mealy 机；`compiler` 做全状态穷举、可达性和冲突检查 | 三项检查全部通过 |
+| **S2-3** 编入 `classify.bin` 并删除旧实现 `[已完成 2026-12-08]` | M | 删除 `tsf_keyevent.cpp` 中的标点、配对、小键盘和 Vim 逻辑，以及 `punctuation.rs`、`input_routing.rs` 中的对应部分；macOS keymap 正式落地 | **S1 和 S2 两个发布版本中 `taishen_ime.dll` 的二进制哈希完全相同**；Windows 和 macOS 的标点测试集 `Outcome` 一致 |
 
 ### S3 · 管线图化与门禁
 
@@ -320,7 +343,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 
 | WP | 任务 | 规模 | 不做 | 门禁 |
 |---|---|---|---|---|
-| **S6-1** `xtask` 生成 wire/IPC 契约 | 从 `crates/runtime/src/wire.rs` 变体序生成 C++ `kReq*`/`kResp*` 常量头；`render_ipc.h` 帧结构双端对齐 | S | 不改任何协议语义 | 生成物与现有手写常量逐项一致后才替换；`check_structure.py` 的 wire 门禁改为比对生成物 |
+| **S6-1** `xtask` 生成 wire/IPC 契约 `[已完成 2026-12-09]` | 从 `crates/runtime/src/wire.rs` 变体序生成 C++ `kReq*`/`kResp*` 常量头；`render_ipc.h` 帧结构双端对齐 | S | 不改任何协议语义 | 生成物与现有手写常量逐项一致后才替换；`check_structure.py` 的 wire 门禁改为比对生成物 |
 | **S6-2** 设置进程骨架与回退开关 | `taishen_settings.exe` 骨架 + `settings_ui = legacy\|nsh` 开关 + `config.ini` 单写者约束 | M | 不迁任何页面 | 双模式可切换、回退即时生效、零输入热路径介入 |
 | **S6-3** 9 页设置迁移 | 设置页 + 自研 D2D 控件库迁 Rust/NSH，复用 macOS `settings_view.rs`（460 行） | L | 不动候选窗/工具栏/UIA | 9 页功能对等、DPI 150%/200%、配置即时生效、回退可用 |
 | **S6-4** 打包与安装器适配 | NSIS 与 `package.ps1` 双进程产物；安装/卸载/升级路径 | M | 不改薄 DLL 与 TSF 注册 | 打包含双 exe、升级与卸载干净、CTest 与 CI 全绿 |

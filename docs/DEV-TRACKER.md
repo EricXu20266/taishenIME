@@ -3,7 +3,7 @@
 > 新需求先记账再开发。每项需求标注：状态、涉及 Root、预计工时、验证标准。
 > **当前活跃排期（2026-11-23，基线 `v0.1.90`）**：[V4 打薄与工程强化排期（Wave 0–Wave 5，29 项原子任务）](#v4-打薄与工程强化排期2026-11-23基线-v0190) · 统一验收与自测标准见 [AUDIT-CHECKLIST.md](AUDIT-CHECKLIST.md)。按评估方案 v3.0 / 实施计划书 v2.0，本轮取消工时估算，推进节奏由基线门禁控制；旧未启待办（`V0.7`/`V0.8`/英文输入体验）顺延至第一档 V4 打薄收口后再排。
 >
-> **全平台架构（OMNIPLATFORM，2026-12-06 起并行主线）**：开发分支 `feature/omniplatform-p0-s0-s05`，**不逐步合并 master**（master 保持稳定版本状态，阶段交付时一次性 `--no-ff` 合并）。当前进度：**P0 / S0 / S0.5 / S1 全部完成**（S1-1…S1-7 本地门禁绿、Windows x64/x86 与 Rust 网格独立复核通过，远端 CI 收口进行中），下一步 S2 键位与标点 FST。工作包状态与缺口详见 [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)。**架构 §11 已于 2026-12-08 拍板方案 3「部分下沉」**，执行项见下方「OMNIPLATFORM S6」小节。
+> **全平台架构（OMNIPLATFORM，2026-12-06 起并行主线）**：开发分支 `feature/omniplatform-p0-s0-s05`，**不逐步合并 master**（master 保持稳定版本状态，阶段交付时一次性 `--no-ff` 合并）。当前进度：**P0 / S0 / S0.5 / S1 / S2 / S6-1 全部完成**（远端 `ci-verify` / `engine-arm64` / `windows-ctest` 全绿，三份审计报告已归档），下一步 **S3 管线图化**——执行顺序 **S3-5 → S3-3 → S3-1 → S3-2 → S3-4**（依赖关系见计划书 §3.1）。工作包状态与缺口详见 [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)。**架构 §11 已于 2026-12-08 拍板方案 3「部分下沉」**，执行项见下方「OMNIPLATFORM S6」小节。
 
 ## OMNIPLATFORM S6 · Windows 渲染层收敛（§11 方案 3，已拍板待执行）
 
@@ -12,7 +12,7 @@
 
 | # | 任务 | Root | 状态 | 门禁 |
 |---|------|------|------|------|
-| S6-1 | `xtask` 从 `wire.rs` 变体序生成 C++ `kReq*`/`kResp*` 头，消除手工判别值漂移 | #3 #4 | 📋 待开始 | 生成物与现有手写常量逐项一致后才替换；`check_structure` wire 门禁改为比对生成物 |
+| S6-1 | `xtask` 从 `wire.rs` 变体序生成 C++ `kReq*`/`kResp*` 头，消除手工判别值漂移 | #3 #4 | ✅ 完成（2026-12-09，审计 `2026-12-09-…s6-1-wire-contract-review.md`） | 生成物与现有手写常量逐项一致后才替换；`check_structure` wire 门禁改为比对生成物 |
 | S6-2 | `taishen_settings.exe` 骨架 + `settings_ui = legacy\|nsh` 回退开关 + `config.ini` 单写者 | #7 | 📋 待开始 | 双模式切换可用、回退即时生效、零输入热路径介入 |
 | S6-3 | 9 页设置页 + 自研 D2D 控件库迁 Rust/NSH（复用 macOS `settings_view.rs`） | #7 #8 | 📋 待开始 | 9 页功能对等、DPI 150%/200%、配置即时生效 |
 | S6-4 | 打包与安装器双进程适配（NSIS + `package.ps1`） | #12 | 📋 待开始 | NSIS 双 exe、升级/卸载干净、CTest 与 CI 全绿 |
