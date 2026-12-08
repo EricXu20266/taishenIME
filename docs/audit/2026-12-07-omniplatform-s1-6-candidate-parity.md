@@ -133,3 +133,32 @@ engine 全量测试与 clippy 结果见本文件末尾更新。
 engine 其余 14 套集成测试未跑完：两次全量尝试都在 release 重编阶段被后台静默超时（>10 分钟）终止。已用 lib 全量 + `step_event_diff` 覆盖；本次改动只涉及 `core`/`dict` 与 `engine` 的只读共享层，其余套件不触及。
 
 结论不变：**60 条门禁真实通过，全量 298 条仍有 28 条上屏差异；`core` 与 `Engine` 是两份实现。S1-6 仍不可执行。**
+
+---
+
+## 八、2026-12-08 修复复审与本地全量 CI 闭环
+
+本轮已逐项修复上述 P1-1、P1-2、P1-3 与 P2（`in_compose`），并完成本地全量复审与 `ci-verify.yml` 全门禁复测：
+
+| 审计项 | 闭环措施 | 实测结论 |
+|---|---|---|
+| **P1-1（全量 298 差异 + 门禁扩容）** | `engine/tests/core_engine_diff.rs` 门禁由前 60 条扩至全部 **298 条**纯 ASCII 用例；用例边界刷新 `MemoryView` 并注入固定 `InputEvent::Tick`（N9 零墙钟）；`crates/core` 新增 `datetime`、`v` 符号模式与 `in_compose` 增量组词 | 全量运行与 `probe_core_step_vs_engine_step` 冷启动单独运行均 **0/298 候选差异、0/298 上屏差异**，新增 `probe_core_step_compose_parity` 通过 |
+| **P1-2（单真源，零重复）** | `crates/core` 新增 `engine-compat` 过渡 feature（默认保持 C4 最小公开面）；`Engine::query_pinyin_core`、`query_all_shuangpin`、`dictionary` 召回/归约、`sentence`、`ranking`、`pinyin`、`trad`、`correction`/`fuzzy`/`mistake`/`context`/`symbol`/`emoji`/`datetime` 全部委托 `core_engine`，删除 `trad_full.rs` / `trad_simp.rs` 等重复实现（净删 **11,202 行**），并同步更新 `tools/check_structure.py` 与 `tools/verify_common_dict.py` | `Engine` 与 `core::step` 共享唯一实现；`is_hanzi` CJK 扩展区漏判与 `scale_ratio_i64` 除零保护一并修复 |
+| **P1-3（`crates/core` 分阶段单测）** | 新增 `#![no_std]` 测试桩 `crates/core/src/test_support.rs` 及 14 个模块共 45 项分阶段单测 | `core_engine` 单测 **10 → 55 项**，默认与 `--features engine-compat` 双配置 55/55 全绿 |
+| **P2（`in_compose`）** | `core::step` 与 `pipeline::decode_pinyin_full` 接入 `in_compose` 进入/多段推进/退格撤销/最终提交（零改动 `EditState` 线缆结构） | `probe_core_step_compose_parity` 与 `step::tests::incremental_compose_*` 全绿 |
+
+### 本地全量 CI 门禁复测记录
+
+- `cargo run -p xtask -- codegen --check`：PASS（75 键，protocol v1）
+- `cargo fmt --all -- --check`：0 差异
+- `cargo clippy -D warnings`（`engine`、全部 10 个 workspace crate、`dict --no-default-features`/`--all-features`、`core_engine --features engine-compat`/`--tests`）：全部 0 警告
+- `cargo build --workspace --release`、`cargo check --manifest-path engine/Cargo.toml --target i686-pc-windows-msvc`、`--features legacy_float_neural_lm`：全部通过
+- `pwsh -NoProfile -File tools/check-structure.ps1`：PASS（含 `common_dict.txt` 对账、H2/S1-4/S1-5/N12/C1）
+- `tools/check_rescore_no_float.py`（x86_64 9,241 条指令 + i686 8,449 条指令）：`fp_instr=0, fp_libm_calls=0, fp_rlib_syms=0`
+- `cargo test --release -p compiler`（10/10）与 `compiler classify --platform all`：102,523,392 点 100% 等价（2.665s）
+- 单测与集成测试（`--release`）：`core_engine` 55/55（default + `engine-compat`）、`dict` 13/13（含 `--all-features`）、`runtime` 19/19、`protocol` 3/3、`rescore` 7/7、`interp` 20/20、`taishen_engine --lib` 464/464（5 ignored）、`engine` 全部 17 套集成测试套件 39/39（含 `core_engine_diff` 3/3 与 `step_event_diff` 6/6）全绿
+- `exam`：**291/296（98.3%）**，已知缺陷 11/11，5 项基线失败不变
+- `corpus_invert`：`96.15% / 74.90% / 66.67%`（KSPC `3.089 / 3.089 / 2.719`），全 PASS 零漂移
+- 5 进程确定性：`35bb37cc83e2c1da`（5/5 同哈希，与重构前逐比特一致）
+
+**复审结论**：全部 P1/P2 项已闭环，**S1-6 前置门禁正式解锁**；待推送至远端触发 GitHub `ci-verify` / `engine-arm64` 并手动触发 `kani-verify` 完成云端留档。
