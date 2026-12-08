@@ -101,7 +101,10 @@ endif()
 # 版本号唯一来源：根 Cargo.toml 的 [workspace.package] version 字段（package.ps1 用同一来源）
 # 声明配置依赖：Cargo.toml 的版本变更需触发 cmake 重新配置，否则版本资源停在旧值
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-             "${CMAKE_SOURCE_DIR}/../../Cargo.toml")
+             "${CMAKE_SOURCE_DIR}/../../Cargo.toml"
+             "${ENGINE_INCLUDE_DIR}/generated_settings_keys.h"
+             "${ENGINE_INCLUDE_DIR}/generated_wire_tags.h"
+             "${ENGINE_INCLUDE_DIR}/generated_key_intent_tags.h")
 file(STRINGS "${CMAKE_SOURCE_DIR}/../../Cargo.toml" TAISHEN_VER_LINE
      REGEX "^version[ \t]*=")
 if(TAISHEN_VER_LINE MATCHES "\"([0-9]+)\\.([0-9]+)\\.([0-9]+)\"")

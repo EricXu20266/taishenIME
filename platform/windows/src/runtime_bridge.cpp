@@ -6,72 +6,13 @@
 
 #include <cstring>
 
+#include "generated_wire_tags.h"
 #include "postcard_codec.h"
 
 namespace taishen {
 namespace rt {
 
 namespace {
-
-// ─── RuntimeRequest 枚举判别值（严格对齐 crates/runtime/src/wire.rs 0..=47）───
-constexpr uint32_t kReqInitDict = 0;
-constexpr uint32_t kReqShutdown = 1;
-constexpr uint32_t kReqDictStatus = 2;
-constexpr uint32_t kReqSetResourcePath = 3;
-constexpr uint32_t kReqFlushUserWrites = 4;
-constexpr uint32_t kReqGetSnapshot = 7;
-constexpr uint32_t kReqGetSettings = 8;
-constexpr uint32_t kReqProcessKey = 9;
-constexpr uint32_t kReqBackspace = 11;
-constexpr uint32_t kReqBackspaceSyllable = 12;
-constexpr uint32_t kReqMoveCursor = 13;
-constexpr uint32_t kReqPage = 14;
-constexpr uint32_t kReqSelectCandidate = 15;
-constexpr uint32_t kReqConfirm = 16;
-constexpr uint32_t kReqCommitRaw = 17;
-constexpr uint32_t kReqComposeUndo = 18;
-constexpr uint32_t kReqReset = 19;
-constexpr uint32_t kReqCommitWord = 22;
-constexpr uint32_t kReqSetOption = 23;
-constexpr uint32_t kReqCandidateMemoryOp = 24;
-constexpr uint32_t kReqReconvert = 25;
-constexpr uint32_t kReqUserDictStats = 26;
-constexpr uint32_t kReqExportUserDict = 27;
-constexpr uint32_t kReqImportUserDict = 28;
-constexpr uint32_t kReqClearUserDict = 29;
-constexpr uint32_t kReqVoiceStart = 30;
-constexpr uint32_t kReqVoiceStop = 31;
-constexpr uint32_t kReqVoiceResume = 32;
-constexpr uint32_t kReqVoiceState = 33;
-constexpr uint32_t kReqVoiceSetVadConfig = 34;
-constexpr uint32_t kReqVoiceVadProcess = 35;
-constexpr uint32_t kReqVoiceFlush = 36;
-constexpr uint32_t kReqVoiceTranscribe = 37;
-constexpr uint32_t kReqDetectTaishen = 39;
-constexpr uint32_t kReqBuildClassifyGraph = 40;
-constexpr uint32_t kReqEncodeEditState = 41;
-constexpr uint32_t kReqEncodeExplicitEditState = 42;
-constexpr uint32_t kReqClassifySync = 43;
-constexpr uint32_t kReqTakeChar = 44;
-constexpr uint32_t kReqVoiceInjectResult = 45;
-constexpr uint32_t kReqGetCandidateAt = 46;
-constexpr uint32_t kReqComposeInfo = 47;
-
-// ─── RuntimeResponse 枚举判别值（严格对齐 crates/runtime/src/wire.rs 0..=14）───
-constexpr uint32_t kRespOk = 0;
-constexpr uint32_t kRespError = 1;
-constexpr uint32_t kRespStep = 3;
-constexpr uint32_t kRespSnapshot = 4;
-constexpr uint32_t kRespSettings = 5;
-constexpr uint32_t kRespDictStatus = 6;
-constexpr uint32_t kRespBoolAndSnapshot = 7;
-constexpr uint32_t kRespReconvert = 8;
-constexpr uint32_t kRespUserDictStats = 9;
-constexpr uint32_t kRespCount = 10;
-constexpr uint32_t kRespInt = 11;
-constexpr uint32_t kRespText = 12;
-constexpr uint32_t kRespBytes = 13;
-constexpr uint32_t kRespClassifySync = 14;
 
 bool CallRaw(const postcard::Encoder& enc, const uint8_t*& outPtr, size_t& outLen)
 {
@@ -191,7 +132,7 @@ StepReply CallExpectStep(const postcard::Encoder& enc)
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    if (!dec.ReadVariant(tag) || tag != kRespStep) {
+    if (!dec.ReadVariant(tag) || tag != taishen::wire::kRespStep) {
         return reply;
     }
     DecodeStepReply(dec, reply);
@@ -208,7 +149,7 @@ SessionSnapshot CallExpectSnapshot(const postcard::Encoder& enc)
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    if (!dec.ReadVariant(tag) || tag != kRespSnapshot) {
+    if (!dec.ReadVariant(tag) || tag != taishen::wire::kRespSnapshot) {
         return snap;
     }
     DecodeSnapshot(dec, snap);
@@ -227,10 +168,10 @@ int32_t CallExpectOkOrError(const postcard::Encoder& enc)
     if (!dec.ReadVariant(tag)) {
         return -1;
     }
-    if (tag == kRespOk) {
+    if (tag == taishen::wire::kRespOk) {
         return 0;
     }
-    if (tag == kRespError) {
+    if (tag == taishen::wire::kRespError) {
         int32_t code = -1;
         std::string msg;
         if (dec.ReadI32(code)) {
@@ -251,7 +192,7 @@ int32_t CallExpectInt(const postcard::Encoder& enc, int32_t fallback = -1)
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
     int32_t val = fallback;
-    if (dec.ReadVariant(tag) && tag == kRespInt && dec.ReadI32(val)) {
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespInt && dec.ReadI32(val)) {
         return val;
     }
     return fallback;
@@ -267,7 +208,7 @@ int64_t CallExpectCount(const postcard::Encoder& enc)
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
     uint64_t count = 0;
-    if (dec.ReadVariant(tag) && tag == kRespCount && dec.ReadU64(count)) {
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespCount && dec.ReadU64(count)) {
         return static_cast<int64_t>(count);
     }
     return -1;
@@ -278,7 +219,7 @@ int64_t CallExpectCount(const postcard::Encoder& enc)
 bool InitDict(const char* dictPath, bool blocking)
 {
     postcard::Encoder enc;
-    enc.WriteVariant(kReqInitDict);
+    enc.WriteVariant(taishen::wire::kReqInitDict);
     enc.WriteOptCStr(dictPath);
     enc.WriteBool(blocking);
     return CallExpectOkOrError(enc) == 0;
@@ -287,7 +228,7 @@ bool InitDict(const char* dictPath, bool blocking)
 void Shutdown()
 {
     postcard::Encoder enc(8);
-    enc.WriteVariant(kReqShutdown);
+    enc.WriteVariant(taishen::wire::kReqShutdown);
     CallExpectOkOrError(enc);
 }
 
@@ -295,7 +236,7 @@ DictStatus QueryDictStatus()
 {
     DictStatus st;
     postcard::Encoder enc(8);
-    enc.WriteVariant(kReqDictStatus);
+    enc.WriteVariant(taishen::wire::kReqDictStatus);
     const uint8_t* ptr = nullptr;
     size_t len = 0;
     if (!CallRaw(enc, ptr, len)) {
@@ -303,7 +244,7 @@ DictStatus QueryDictStatus()
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    if (dec.ReadVariant(tag) && tag == kRespDictStatus) {
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespDictStatus) {
         dec.ReadBool(st.ready);
         dec.ReadI32(st.loadStatus);
         dec.ReadU64(st.entryCount);
@@ -315,7 +256,7 @@ DictStatus QueryDictStatus()
 int64_t SetResourcePath(uint8_t kind, const char* path)
 {
     postcard::Encoder enc;
-    enc.WriteVariant(kReqSetResourcePath);
+    enc.WriteVariant(taishen::wire::kReqSetResourcePath);
     enc.WriteU8(kind);
     enc.WriteOptCStr(path);
     return CallExpectCount(enc);
@@ -324,7 +265,7 @@ int64_t SetResourcePath(uint8_t kind, const char* path)
 bool FlushUserWrites(bool force)
 {
     postcard::Encoder enc(8);
-    enc.WriteVariant(kReqFlushUserWrites);
+    enc.WriteVariant(taishen::wire::kReqFlushUserWrites);
     enc.WriteBool(force);
     return CallExpectOkOrError(enc) == 0;
 }
@@ -332,7 +273,7 @@ bool FlushUserWrites(bool force)
 SessionSnapshot GetSnapshot(uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqGetSnapshot);
+    enc.WriteVariant(taishen::wire::kReqGetSnapshot);
     enc.WriteU64(sid);
     return CallExpectSnapshot(enc);
 }
@@ -341,7 +282,7 @@ SessionSettings GetSettings(uint64_t sid)
 {
     SessionSettings s;
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqGetSettings);
+    enc.WriteVariant(taishen::wire::kReqGetSettings);
     enc.WriteU64(sid);
     const uint8_t* ptr = nullptr;
     size_t len = 0;
@@ -350,7 +291,7 @@ SessionSettings GetSettings(uint64_t sid)
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    if (dec.ReadVariant(tag) && tag == kRespSettings) {
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespSettings) {
         DecodeSettings(dec, s);
     }
     return s;
@@ -359,7 +300,7 @@ SessionSettings GetSettings(uint64_t sid)
 StepReply ProcessKey(uint32_t ch, uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqProcessKey);
+    enc.WriteVariant(taishen::wire::kReqProcessKey);
     enc.WriteU64(sid);
     enc.WriteU32(ch);
     return CallExpectStep(enc);
@@ -368,7 +309,7 @@ StepReply ProcessKey(uint32_t ch, uint64_t sid)
 StepReply Backspace(uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqBackspace);
+    enc.WriteVariant(taishen::wire::kReqBackspace);
     enc.WriteU64(sid);
     return CallExpectStep(enc);
 }
@@ -376,7 +317,7 @@ StepReply Backspace(uint64_t sid)
 StepReply BackspaceSyllable(uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqBackspaceSyllable);
+    enc.WriteVariant(taishen::wire::kReqBackspaceSyllable);
     enc.WriteU64(sid);
     return CallExpectStep(enc);
 }
@@ -384,7 +325,7 @@ StepReply BackspaceSyllable(uint64_t sid)
 StepReply MoveCursor(int32_t delta, uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqMoveCursor);
+    enc.WriteVariant(taishen::wire::kReqMoveCursor);
     enc.WriteU64(sid);
     enc.WriteI32(delta);
     return CallExpectStep(enc);
@@ -393,7 +334,7 @@ StepReply MoveCursor(int32_t delta, uint64_t sid)
 StepReply Page(int32_t delta, uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqPage);
+    enc.WriteVariant(taishen::wire::kReqPage);
     enc.WriteU64(sid);
     enc.WriteI32(delta);
     return CallExpectStep(enc);
@@ -402,7 +343,7 @@ StepReply Page(int32_t delta, uint64_t sid)
 StepReply SelectCandidate(uint8_t pageIndex, uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqSelectCandidate);
+    enc.WriteVariant(taishen::wire::kReqSelectCandidate);
     enc.WriteU64(sid);
     enc.WriteU8(pageIndex);
     return CallExpectStep(enc);
@@ -411,7 +352,7 @@ StepReply SelectCandidate(uint8_t pageIndex, uint64_t sid)
 StepReply Confirm(uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqConfirm);
+    enc.WriteVariant(taishen::wire::kReqConfirm);
     enc.WriteU64(sid);
     return CallExpectStep(enc);
 }
@@ -419,7 +360,7 @@ StepReply Confirm(uint64_t sid)
 StepReply CommitRaw(uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqCommitRaw);
+    enc.WriteVariant(taishen::wire::kReqCommitRaw);
     enc.WriteU64(sid);
     return CallExpectStep(enc);
 }
@@ -427,7 +368,7 @@ StepReply CommitRaw(uint64_t sid)
 StepReply ComposeUndo(uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqComposeUndo);
+    enc.WriteVariant(taishen::wire::kReqComposeUndo);
     enc.WriteU64(sid);
     return CallExpectStep(enc);
 }
@@ -435,7 +376,7 @@ StepReply ComposeUndo(uint64_t sid)
 StepReply Reset(uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqReset);
+    enc.WriteVariant(taishen::wire::kReqReset);
     enc.WriteU64(sid);
     return CallExpectStep(enc);
 }
@@ -443,7 +384,7 @@ StepReply Reset(uint64_t sid)
 StepReply TakeChar(bool first, uint64_t sid)
 {
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqTakeChar);
+    enc.WriteVariant(taishen::wire::kReqTakeChar);
     enc.WriteU64(sid);
     enc.WriteBool(first);
     return CallExpectStep(enc);
@@ -452,7 +393,7 @@ StepReply TakeChar(bool first, uint64_t sid)
 SessionSnapshot CommitWord(const std::string& pinyin, const std::string& word, uint64_t sid)
 {
     postcard::Encoder enc;
-    enc.WriteVariant(kReqCommitWord);
+    enc.WriteVariant(taishen::wire::kReqCommitWord);
     enc.WriteU64(sid);
     enc.WriteString(pinyin);
     enc.WriteString(word);
@@ -462,7 +403,7 @@ SessionSnapshot CommitWord(const std::string& pinyin, const std::string& word, u
 SessionSnapshot SetOption(uint8_t key, uint32_t value, uint64_t sid)
 {
     postcard::Encoder enc(24);
-    enc.WriteVariant(kReqSetOption);
+    enc.WriteVariant(taishen::wire::kReqSetOption);
     enc.WriteU64(sid);
     enc.WriteU8(key);
     enc.WriteU32(value);
@@ -498,7 +439,7 @@ bool GetCandidateAt(uint32_t globalIndex, std::string& outText, uint64_t sid)
 {
     outText.clear();
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqGetCandidateAt);
+    enc.WriteVariant(taishen::wire::kReqGetCandidateAt);
     enc.WriteU64(sid);
     enc.WriteU32(globalIndex);
     const uint8_t* ptr = nullptr;
@@ -508,7 +449,7 @@ bool GetCandidateAt(uint32_t globalIndex, std::string& outText, uint64_t sid)
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    if (dec.ReadVariant(tag) && tag == kRespText && dec.ReadString(outText)) {
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespText && dec.ReadString(outText)) {
         return !outText.empty();
     }
     return false;
@@ -518,7 +459,7 @@ std::string ComposeInfo(uint64_t sid)
 {
     std::string out;
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqComposeInfo);
+    enc.WriteVariant(taishen::wire::kReqComposeInfo);
     enc.WriteU64(sid);
     const uint8_t* ptr = nullptr;
     size_t len = 0;
@@ -527,7 +468,7 @@ std::string ComposeInfo(uint64_t sid)
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    if (dec.ReadVariant(tag) && tag == kRespText) {
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespText) {
         dec.ReadString(out);
     }
     return out;
@@ -542,7 +483,7 @@ bool CandidateMemoryOp(
     uint64_t sid)
 {
     postcard::Encoder enc;
-    enc.WriteVariant(kReqCandidateMemoryOp);
+    enc.WriteVariant(taishen::wire::kReqCandidateMemoryOp);
     enc.WriteU64(sid);
     enc.WriteU8(op);
     enc.WriteCStr(pinyin);
@@ -558,7 +499,7 @@ bool CandidateMemoryOp(
     uint32_t tag = 0;
     bool flag = false;
     SessionSnapshot snap;
-    if (dec.ReadVariant(tag) && tag == kRespBoolAndSnapshot &&
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespBoolAndSnapshot &&
         dec.ReadBool(flag) && DecodeSnapshot(dec, snap)) {
         if (outSnap != nullptr) {
             *outSnap = std::move(snap);
@@ -577,7 +518,7 @@ bool Reconvert(
     outPinyin.clear();
     outCandidates.clear();
     postcard::Encoder enc;
-    enc.WriteVariant(kReqReconvert);
+    enc.WriteVariant(taishen::wire::kReqReconvert);
     enc.WriteString(text);
     enc.WriteU8(maxCount);
 
@@ -589,7 +530,7 @@ bool Reconvert(
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
     uint64_t count = 0;
-    if (!dec.ReadVariant(tag) || tag != kRespReconvert ||
+    if (!dec.ReadVariant(tag) || tag != taishen::wire::kRespReconvert ||
         !dec.ReadString(outPinyin) || !dec.ReadVarU64(count) || count > 256) {
         return false;
     }
@@ -609,7 +550,7 @@ bool UserDictStats(const char* explicitDb, uint64_t& outWords, uint64_t& outCont
     outWords = 0;
     outContexts = 0;
     postcard::Encoder enc;
-    enc.WriteVariant(kReqUserDictStats);
+    enc.WriteVariant(taishen::wire::kReqUserDictStats);
     enc.WriteOptCStr(explicitDb);
 
     const uint8_t* ptr = nullptr;
@@ -619,7 +560,7 @@ bool UserDictStats(const char* explicitDb, uint64_t& outWords, uint64_t& outCont
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    return dec.ReadVariant(tag) && tag == kRespUserDictStats &&
+    return dec.ReadVariant(tag) && tag == taishen::wire::kRespUserDictStats &&
            dec.ReadU64(outWords) && dec.ReadU64(outContexts);
 }
 
@@ -629,7 +570,7 @@ int64_t ExportUserDict(const char* explicitDb, const char* outPath)
         return -1;
     }
     postcard::Encoder enc;
-    enc.WriteVariant(kReqExportUserDict);
+    enc.WriteVariant(taishen::wire::kReqExportUserDict);
     enc.WriteOptCStr(explicitDb);
     enc.WriteCStr(outPath);
     return CallExpectCount(enc);
@@ -641,7 +582,7 @@ int64_t ImportUserDict(const char* explicitDb, const char* inPath)
         return -1;
     }
     postcard::Encoder enc;
-    enc.WriteVariant(kReqImportUserDict);
+    enc.WriteVariant(taishen::wire::kReqImportUserDict);
     enc.WriteOptCStr(explicitDb);
     enc.WriteCStr(inPath);
     return CallExpectCount(enc);
@@ -650,7 +591,7 @@ int64_t ImportUserDict(const char* explicitDb, const char* inPath)
 bool ClearUserDict(const char* explicitDb)
 {
     postcard::Encoder enc;
-    enc.WriteVariant(kReqClearUserDict);
+    enc.WriteVariant(taishen::wire::kReqClearUserDict);
     enc.WriteOptCStr(explicitDb);
     return CallExpectOkOrError(enc) == 0;
 }
@@ -658,7 +599,7 @@ bool ClearUserDict(const char* explicitDb)
 int32_t VoiceStart(const char* serverUrl, const char* language)
 {
     postcard::Encoder enc;
-    enc.WriteVariant(kReqVoiceStart);
+    enc.WriteVariant(taishen::wire::kReqVoiceStart);
     enc.WriteCStr(serverUrl != nullptr ? serverUrl : "");
     enc.WriteCStr(language != nullptr ? language : "zh");
     return CallExpectOkOrError(enc);
@@ -667,28 +608,28 @@ int32_t VoiceStart(const char* serverUrl, const char* language)
 bool VoiceStop()
 {
     postcard::Encoder enc(8);
-    enc.WriteVariant(kReqVoiceStop);
+    enc.WriteVariant(taishen::wire::kReqVoiceStop);
     return CallExpectOkOrError(enc) == 0;
 }
 
 bool VoiceResume()
 {
     postcard::Encoder enc(8);
-    enc.WriteVariant(kReqVoiceResume);
+    enc.WriteVariant(taishen::wire::kReqVoiceResume);
     return CallExpectOkOrError(enc) == 0;
 }
 
 int32_t VoiceState()
 {
     postcard::Encoder enc(8);
-    enc.WriteVariant(kReqVoiceState);
+    enc.WriteVariant(taishen::wire::kReqVoiceState);
     return CallExpectInt(enc, -1);
 }
 
 int32_t VoiceSetVadConfig(float threshold, float silenceSec, float minSpeechSec)
 {
     postcard::Encoder enc(24);
-    enc.WriteVariant(kReqVoiceSetVadConfig);
+    enc.WriteVariant(taishen::wire::kReqVoiceSetVadConfig);
     enc.WriteF32(threshold);
     enc.WriteF32(silenceSec);
     enc.WriteF32(minSpeechSec);
@@ -701,7 +642,7 @@ int32_t VoiceVadProcess(const float* samples, size_t count)
         return 0;
     }
     postcard::Encoder enc(count * sizeof(float) + 16);
-    enc.WriteVariant(kReqVoiceVadProcess);
+    enc.WriteVariant(taishen::wire::kReqVoiceVadProcess);
     enc.WriteF32Slice(samples, count);
     return CallExpectInt(enc, -1);
 }
@@ -709,7 +650,7 @@ int32_t VoiceVadProcess(const float* samples, size_t count)
 int32_t VoiceFlush()
 {
     postcard::Encoder enc(8);
-    enc.WriteVariant(kReqVoiceFlush);
+    enc.WriteVariant(taishen::wire::kReqVoiceFlush);
     return CallExpectInt(enc, 0);
 }
 
@@ -720,7 +661,7 @@ int32_t VoiceTranscribe(const uint8_t* wav, size_t wavLen, std::string& outText)
         return -4;
     }
     postcard::Encoder enc(wavLen + 16);
-    enc.WriteVariant(kReqVoiceTranscribe);
+    enc.WriteVariant(taishen::wire::kReqVoiceTranscribe);
     enc.WriteBytes(wav, wavLen);
 
     const uint8_t* ptr = nullptr;
@@ -733,10 +674,10 @@ int32_t VoiceTranscribe(const uint8_t* wav, size_t wavLen, std::string& outText)
     if (!dec.ReadVariant(tag)) {
         return -1;
     }
-    if (tag == kRespText && dec.ReadString(outText)) {
+    if (tag == taishen::wire::kRespText && dec.ReadString(outText)) {
         return outText.empty() ? -3 : 0;
     }
-    if (tag == kRespError) {
+    if (tag == taishen::wire::kRespError) {
         int32_t code = -1;
         std::string msg;
         if (dec.ReadI32(code)) {
@@ -750,7 +691,7 @@ int32_t VoiceTranscribe(const uint8_t* wav, size_t wavLen, std::string& outText)
 bool VoiceInjectResult(const char* text, SessionSnapshot* outSnap, uint64_t sid)
 {
     postcard::Encoder enc;
-    enc.WriteVariant(kReqVoiceInjectResult);
+    enc.WriteVariant(taishen::wire::kReqVoiceInjectResult);
     enc.WriteU64(sid);
     enc.WriteCStr(text);
 
@@ -763,7 +704,7 @@ bool VoiceInjectResult(const char* text, SessionSnapshot* outSnap, uint64_t sid)
     uint32_t tag = 0;
     bool flag = false;
     SessionSnapshot snap;
-    if (dec.ReadVariant(tag) && tag == kRespBoolAndSnapshot &&
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespBoolAndSnapshot &&
         dec.ReadBool(flag) && DecodeSnapshot(dec, snap)) {
         if (outSnap != nullptr) {
             *outSnap = std::move(snap);
@@ -776,7 +717,7 @@ bool VoiceInjectResult(const char* text, SessionSnapshot* outSnap, uint64_t sid)
 int32_t DetectTaishen(const char* taishenBin, int32_t port)
 {
     postcard::Encoder enc;
-    enc.WriteVariant(kReqDetectTaishen);
+    enc.WriteVariant(taishen::wire::kReqDetectTaishen);
     enc.WriteOptCStr(taishenBin);
     enc.WriteI32(port);
     return CallExpectInt(enc, 0);
@@ -786,7 +727,7 @@ bool BuildClassifyGraph(const ClassifyConfigWire& cfg, std::vector<uint8_t>& out
 {
     outBytes.clear();
     postcard::Encoder enc(32);
-    enc.WriteVariant(kReqBuildClassifyGraph);
+    enc.WriteVariant(taishen::wire::kReqBuildClassifyGraph);
     EncodeClassifyConfig(enc, cfg);
 
     const uint8_t* ptr = nullptr;
@@ -796,14 +737,14 @@ bool BuildClassifyGraph(const ClassifyConfigWire& cfg, std::vector<uint8_t>& out
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    return dec.ReadVariant(tag) && tag == kRespBytes && dec.ReadBytes(outBytes);
+    return dec.ReadVariant(tag) && tag == taishen::wire::kRespBytes && dec.ReadBytes(outBytes);
 }
 
 bool EncodeEditState(uint64_t sid, std::vector<uint8_t>& outBytes)
 {
     outBytes.clear();
     postcard::Encoder enc(16);
-    enc.WriteVariant(kReqEncodeEditState);
+    enc.WriteVariant(taishen::wire::kReqEncodeEditState);
     enc.WriteU64(sid);
 
     const uint8_t* ptr = nullptr;
@@ -813,14 +754,14 @@ bool EncodeEditState(uint64_t sid, std::vector<uint8_t>& outBytes)
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    return dec.ReadVariant(tag) && tag == kRespBytes && dec.ReadBytes(outBytes);
+    return dec.ReadVariant(tag) && tag == taishen::wire::kRespBytes && dec.ReadBytes(outBytes);
 }
 
 bool EncodeExplicitEditState(const ExplicitEditStateWire& state, std::vector<uint8_t>& outBytes)
 {
     outBytes.clear();
     postcard::Encoder enc(128);
-    enc.WriteVariant(kReqEncodeExplicitEditState);
+    enc.WriteVariant(taishen::wire::kReqEncodeExplicitEditState);
     enc.WriteString(state.bufferUtf8);
     enc.WriteU8(state.cursor);
     enc.WriteU16(state.modeBits);
@@ -843,7 +784,7 @@ bool EncodeExplicitEditState(const ExplicitEditStateWire& state, std::vector<uin
     }
     postcard::Decoder dec(ptr, len);
     uint32_t tag = 0;
-    return dec.ReadVariant(tag) && tag == kRespBytes && dec.ReadBytes(outBytes);
+    return dec.ReadVariant(tag) && tag == taishen::wire::kRespBytes && dec.ReadBytes(outBytes);
 }
 
 uint8_t ClassifySync(
@@ -859,7 +800,7 @@ uint8_t ClassifySync(
         outIntent->clear();
     }
     postcard::Encoder enc(stateLen + 64);
-    enc.WriteVariant(kReqClassifySync);
+    enc.WriteVariant(taishen::wire::kReqClassifySync);
     EncodeClassifyConfig(enc, cfg);
     enc.WriteBytes(statePtr, stateLen);
     enc.WriteU32(code);
@@ -875,7 +816,7 @@ uint8_t ClassifySync(
     uint32_t tag = 0;
     uint8_t verdict = 0;
     std::vector<uint8_t> intent;
-    if (dec.ReadVariant(tag) && tag == kRespClassifySync &&
+    if (dec.ReadVariant(tag) && tag == taishen::wire::kRespClassifySync &&
         dec.ReadU8(verdict) && dec.ReadBytes(intent)) {
         if (outIntent != nullptr) {
             *outIntent = std::move(intent);

@@ -208,7 +208,7 @@ int main()
         };
         for (size_t i = 0; i < 10; ++i) {
             std::vector<uint8_t> wire;
-            wire.push_back(static_cast<uint8_t>(taishen::kKeyIntentTagPunctPair)); // tag 23
+            wire.push_back(static_cast<uint8_t>(taishen::keyintent::kTagPunctPair)); // tag 23
             wire.push_back(3);
             wire.insert(wire.end(), kAll10Pairs[i].openUtf8, kAll10Pairs[i].openUtf8 + 3);
             wire.push_back(3);
@@ -253,7 +253,7 @@ int main()
         if (!EvalGraphAndSync(gPair, cfgPair, st, VK_OEM_PERIOD, false, true, false, vToggle, decToggle) ||
             vToggle != taishen::kKeyVerdictEatAndStep ||
             decToggle.kind != taishen::DecodedKeyIntent::Kind::Other ||
-            decToggle.variant != 19) { // KeyIntent::TogglePunct = 19
+            decToggle.variant != taishen::keyintent::kTagTogglePunct) {
             printf("FAIL: Ctrl+. expected TogglePunct(19), got v=%u var=%u\n",
                    vToggle, decToggle.variant);
             return 1;

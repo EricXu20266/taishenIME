@@ -696,77 +696,140 @@ def _parse_rust_enum_variants(text: str, enum_name: str):
     """解析 Rust 枚举的真实变体序：`[(index, name, note_n)]`。
 
     `index` 来自源码出现顺序（唯一真源），`note_n` 来自变体前 `// N:` 注释（仅作交叉校验）。
-    返回 `None` 表示未找到该枚举；属性行（`#[...]`）与非编号注释行被跳过。
+    使用大括号/圆括号/方括号深度计数，跳过变体字段体与注释/字符串字面量。
+    返回 `None` 表示未找到该枚举。
     """
     head = re.search(rf"pub\s+enum\s+{re.escape(enum_name)}\s*\{{", text)
     if not head:
         return None
-    start = head.end()
-    depth = 1
-    i = start
+    i = head.end()
     n = len(text)
-    while i < n and depth > 0:
+    brace_depth = 1
+    paren_depth = 0
+    bracket_depth = 0
+    expect_variant = True
+    pending_note = None
+    variants = []
+
+    while i < n and brace_depth > 0:
         ch = text[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        elif ch == '"':
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            end = text.find("\n", i + 2)
+            if end == -1:
+                end = n
+            if brace_depth == 1 and paren_depth == 0 and bracket_depth == 0:
+                comment_body = text[i + 2 : end]
+                if not comment_body.startswith("/"):
+                    note = re.match(r"\s*(\d+)\s*:", comment_body)
+                    if note:
+                        pending_note = int(note.group(1))
+            i = end
+            continue
+        if ch == "/" and nxt == "*":
+            depth_c = 1
+            i += 2
+            while i < n and depth_c > 0:
+                if i + 1 < n and text[i] == "/" and text[i + 1] == "*":
+                    depth_c += 1
+                    i += 2
+                elif i + 1 < n and text[i] == "*" and text[i + 1] == "/":
+                    depth_c -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch == '"':
             i += 1
             while i < n and text[i] != '"':
                 i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth -= 1
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            i += 1
+            continue
+        if ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            i += 1
+            continue
+        if ch == ",":
+            if brace_depth == 1 and paren_depth == 0 and bracket_depth == 0:
+                expect_variant = True
+            i += 1
+            continue
+        if ch == "#" and brace_depth == 1 and paren_depth == 0 and bracket_depth == 0:
+            i += 1
+            if i < n and text[i] == "!":
+                i += 1
+            continue
+        if brace_depth == 1 and paren_depth == 0 and bracket_depth == 0 and expect_variant:
+            vm = re.match(r"([A-Z][A-Za-z0-9_]*)\b", text[i:])
+            if vm:
+                variants.append((len(variants), vm.group(1), pending_note))
+                pending_note = None
+                expect_variant = False
+                i += vm.end()
+                continue
         i += 1
-    body = text[start : i - 1]
-
-    variants = []
-    pending_note = None
-    for raw in body.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        note = re.match(r"//\s*(\d+)\s*:", line)
-        if note:
-            pending_note = int(note.group(1))
-            continue
-        if line.startswith("#") or line.startswith("//"):
-            continue
-        vm = re.match(r"([A-Z][A-Za-z0-9_]*)\s*(?:[({,]|$)", line)
-        if vm:
-            variants.append((len(variants), vm.group(1), pending_note))
-            pending_note = None
-    return variants
+    return variants if brace_depth == 0 else None
 
 
 def check_s1_6_wire_abi_sync():
-    """S1-6 wire 契约门禁：C++ 手写 postcard 判别值必须等于 Rust 枚举的真实变体序。
-
-    `crates/runtime/src/wire.rs` 是协议单真源；`platform/windows/src/runtime_bridge.cpp`
-    手写 `kReq*` / `kResp*` 常量。Rust 枚举中途插入或重排变体会让 C++ 判别值**静默错位**
-    （编译不报错，只覆盖已用路径的用例也可能全绿），故加此静态门禁：
-    1. `// N:` 注释必须与真实变体序一致（注释是维护者的主要线索）；
-    2. 每个 `kReq*` / `kResp*` 常量必须指向同名的 Rust 变体，且数值等于其真实序号。
+    """S1-6 / S6-1 wire 契约门禁：
+    1. `crates/runtime/src/wire.rs` 的 `// N:` 注释必须与真实变体序一致；
+    2. 两个生成头（`generated_wire_tags.h` / `generated_key_intent_tags.h`）必须存在且含 `@generated` 标记；
+    3. `runtime_bridge.cpp` 与 `interp_host.h` 必须消费生成头且零手写判别值常量；
+    4. `cargo run -q -p xtask -- codegen --check` 必须通过（唯一真源一致，防人工篡改与漂移）。
     """
     failed = 0
     wire_path = ROOT / "crates/runtime/src/wire.rs"
     bridge_path = ROOT / "platform/windows/src/runtime_bridge.cpp"
-    for p in (wire_path, bridge_path):
+    interp_hdr = ROOT / "platform/windows/include/interp_host.h"
+    gen_wire_hdr = ROOT / "platform/windows/include/generated_wire_tags.h"
+    gen_ki_hdr = ROOT / "platform/windows/include/generated_key_intent_tags.h"
+
+    for p in (wire_path, bridge_path, interp_hdr, gen_wire_hdr, gen_ki_hdr):
         if not p.exists():
-            print(f"[FAIL] S1-6 wire 契约: 缺少 `{p.relative_to(ROOT)}`")
-            return 1
+            print(f"[FAIL] S1-6 wire 契约: 缺少 `{p.relative_to(ROOT).as_posix()}`")
+            failed += 1
+    if failed:
+        return failed
 
+    for gh in (gen_wire_hdr, gen_ki_hdr):
+        head_line = gh.read_text(encoding="utf-8", errors="ignore").splitlines()[:1]
+        if not head_line or "@generated" not in head_line[0]:
+            print(f"[FAIL] S1-6 wire 契约: `{gh.relative_to(ROOT).as_posix()}` 缺少 `@generated` 标记")
+            failed += 1
+
+    # 1. 保留 wire.rs 的 // N: 注释编号与真实变体序交叉校验
     wire_text = wire_path.read_text(encoding="utf-8", errors="ignore")
-    bridge_text = _strip_rust_comments(bridge_path.read_text(encoding="utf-8", errors="ignore"))
-
     enum_names = {"Req": "RuntimeRequest", "Resp": "RuntimeResponse"}
     rust_enums = {k: _parse_rust_enum_variants(wire_text, v) for k, v in enum_names.items()}
     for kind, variants in rust_enums.items():
         if not variants:
             print(f"[FAIL] S1-6 wire 契约: 无法解析 `{enum_names[kind]}` 的变体序")
             failed += 1
-    if failed:
-        return failed
-
-    for kind, variants in rust_enums.items():
+            continue
         for idx, name, note in variants:
             if note is not None and note != idx:
                 print(
@@ -775,36 +838,54 @@ def check_s1_6_wire_abi_sync():
                 )
                 failed += 1
 
-    rust_index = {k: {name: idx for idx, name, _ in v} for k, v in rust_enums.items()}
-    cpp: dict[str, dict[str, int]] = {"Req": {}, "Resp": {}}
-    cpp_pat = re.compile(r"constexpr\s+uint32_t\s+k(Req|Resp)([A-Za-z0-9_]*)\s*=\s*(\d+)\s*;")
-    for m in cpp_pat.finditer(bridge_text):
-        cpp[m.group(1)][m.group(2)] = int(m.group(3))
+    # 2. C++ 消费端必须零手写判别值并 include 生成头
+    bridge_text = _strip_rust_comments(bridge_path.read_text(encoding="utf-8", errors="ignore"))
+    if '#include "generated_wire_tags.h"' not in bridge_text:
+        print("[FAIL] S1-6 wire 契约: runtime_bridge.cpp 未包含 `generated_wire_tags.h`")
+        failed += 1
+    handwritten_wire = re.findall(
+        r"constexpr\s+uint32_t\s+k(?:Req|Resp)[A-Za-z0-9_]*\s*=\s*\d+\s*;", bridge_text
+    )
+    if handwritten_wire:
+        print(
+            f"[FAIL] S1-6 wire 契约: runtime_bridge.cpp 仍残留 {len(handwritten_wire)} 处手写 kReq*/kResp* 常量"
+        )
+        failed += 1
 
-    for kind in ("Req", "Resp"):
-        if not cpp[kind]:
-            print(f"[FAIL] S1-6 wire 契约: runtime_bridge.cpp 未找到任何 `k{kind}*` 判别值常量")
-            failed += 1
-            continue
-        for name, value in sorted(cpp[kind].items()):
-            if name not in rust_index[kind]:
-                print(
-                    f"[FAIL] S1-6 wire 契约: C++ `k{kind}{name}` 在 "
-                    f"`{enum_names[kind]}` 中不存在对应变体"
-                )
-                failed += 1
-            elif rust_index[kind][name] != value:
-                print(
-                    f"[FAIL] S1-6 wire 契约: C++ `k{kind}{name}={value}` 与 "
-                    f"`{enum_names[kind]}::{name}` 的真实变体序 {rust_index[kind][name]} 不符"
-                    f"（枚举插入/重排后未同步）"
-                )
-                failed += 1
+    interp_text = _strip_rust_comments(interp_hdr.read_text(encoding="utf-8", errors="ignore"))
+    if '#include "generated_key_intent_tags.h"' not in interp_text:
+        print("[FAIL] S1-6 wire 契约: interp_host.h 未包含 `generated_key_intent_tags.h`")
+        failed += 1
+    handwritten_ki = re.findall(
+        r"constexpr\s+uint32_t\s+kKeyIntentTag[A-Za-z0-9_]*\s*=\s*\d+\s*;", interp_text
+    )
+    if handwritten_ki:
+        print(
+            f"[FAIL] S1-6 wire 契约: interp_host.h 仍残留 {len(handwritten_ki)} 处手写 kKeyIntentTag* 常量"
+        )
+        failed += 1
+
+    # 3. 委托单一真源 `xtask codegen --check` 校验生成头零漂移
+    env = dict(os.environ)
+    cargo_bin = str(Path.home() / ".cargo" / "bin")
+    env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}" if env.get("PATH") else cargo_bin
+    proc = subprocess.run(
+        ["cargo", "run", "-q", "-p", "xtask", "--", "codegen", "--check"],
+        cwd=ROOT,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        print(f"[FAIL] S1-6 wire 契约: `xtask codegen --check` 失败:\n{detail}")
+        failed += 1
 
     if failed == 0:
         print(
-            f"[OK]   S1-6: wire 契约对齐（Req {len(cpp['Req'])}/{len(rust_index['Req'])} 项、"
-            f"Resp {len(cpp['Resp'])}/{len(rust_index['Resp'])} 项判别值均与 Rust 变体序一致）"
+            f"[OK]   S1-6: wire 契约与生成头对齐（Req {len(rust_enums['Req'])} 项、"
+            f"Resp {len(rust_enums['Resp'])} 项，xtask codegen --check 通过，C++ 零手写判别值）"
         )
     return failed
 

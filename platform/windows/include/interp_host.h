@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "generated_key_intent_tags.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -466,10 +468,6 @@ inline uint16_t PeekTscgIsaVersion(const uint8_t* data, size_t len)
     return static_cast<uint16_t>(data[4]) | (static_cast<uint16_t>(data[5]) << 8);
 }
 
-/// `protocol::KeyIntent` 判别值（对齐 `crates/protocol/src/lib.rs`）
-constexpr uint32_t kKeyIntentTagChar = 0;
-constexpr uint32_t kKeyIntentTagPunctPair = 23;
-
 /// 从 `taishen_interp_key` / `ClassifySync` 返回的 postcard 意图字节流零堆分配解码结果（S2-3）。
 struct DecodedKeyIntent {
     enum class Kind : uint8_t {
@@ -525,7 +523,7 @@ inline bool DecodeKeyIntentPostcard(const uint8_t* data, size_t len, DecodedKeyI
         return false;
     }
     out.variant = static_cast<uint32_t>(tag);
-    if (tag == kKeyIntentTagChar) {
+    if (tag == keyintent::kTagChar) {
         if (!detail::ReadPostcardCharUtf8(data, len, pos, out.openUtf8, out.openLen)) {
             out = DecodedKeyIntent{};
             return false;
@@ -533,7 +531,7 @@ inline bool DecodeKeyIntentPostcard(const uint8_t* data, size_t len, DecodedKeyI
         out.kind = DecodedKeyIntent::Kind::Char;
         return true;
     }
-    if (tag == kKeyIntentTagPunctPair) {
+    if (tag == keyintent::kTagPunctPair) {
         if (!detail::ReadPostcardCharUtf8(data, len, pos, out.openUtf8, out.openLen) ||
             !detail::ReadPostcardCharUtf8(data, len, pos, out.closeUtf8, out.closeLen) ||
             pos >= len) {
