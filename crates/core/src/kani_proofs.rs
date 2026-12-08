@@ -24,7 +24,8 @@ use dict::{LexiconEntry, LexiconSnapshot, PolyphoneEntry, SuffixLexiconEntry};
 use protocol::{CapsMode, EditState, Hash128, ModeBits, Mods, PunctState, SpecialMode};
 
 use crate::classify::{AlphaView, ClassifyConfig, ClassifyKeyEvent, LogicalKey};
-use crate::{EmptyMemoryView, classify_ref, step_key};
+use crate::step::step_key;
+use crate::{EmptyMemoryView, classify_ref};
 
 fn any_config() -> ClassifyConfig {
     let trad_sel: u8 = kani::any::<u8>() % 3;

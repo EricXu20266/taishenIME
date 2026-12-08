@@ -16,8 +16,7 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use dict::{
-    ComboMetaEntry, LM_Q_ONE, LexiconEntry, LexiconSnapshot, RangeAction, SuffixLexiconEntry,
-    WordEntry, is_hot_domain,
+    ComboMetaEntry, LM_Q_ONE, LexiconEntry, LexiconSnapshot, RangeAction, WordEntry, is_hot_domain,
 };
 
 use crate::memory::{MemoryView, MemoryWordEntry};
@@ -167,16 +166,16 @@ pub fn user_word_count(memory: &dyn MemoryView, now_secs: i64, prefix: &str) -> 
 }
 
 /// 按领域热度和词长排序并去重追加到 `WordEntry` 结果集。
-fn push_domain_sorted_meta(
+fn push_domain_sorted_meta<'a>(
     memory: &dyn MemoryView,
     result: &mut Vec<WordEntry>,
-    seen: &mut BTreeSet<String>,
-    entries: &[LexiconEntry],
+    seen: &mut BTreeSet<&'a str>,
+    entries: &[&'a LexiconEntry],
     key_len: usize,
     exact_key: Option<&Arc<str>>,
 ) {
     let slice = &entries[..entries.len().min(MAX_DOMAIN_PER_QUERY)];
-    let mut indexed: Vec<(usize, &LexiconEntry)> = slice.iter().enumerate().collect();
+    let mut indexed: Vec<(usize, &'a LexiconEntry)> = slice.iter().copied().enumerate().collect();
     indexed.sort_by(|&(ai, ea), &(bi, eb)| {
         let ca = ea.word.chars().count();
         let cb = eb.word.chars().count();
@@ -191,8 +190,7 @@ fn push_domain_sorted_meta(
             .then(ai.cmp(&bi))
     });
     for (_, e) in indexed {
-        if !seen.contains(&e.word) {
-            seen.insert(e.word.clone());
+        if seen.insert(e.word.as_str()) {
             result.push(WordEntry {
                 word: e.word.clone(),
                 pinyin: exact_key.cloned(),
@@ -215,7 +213,6 @@ pub fn query_with_split_meta(
     let key_len = key.len();
     let key_arc: Arc<str> = Arc::from(key.as_str());
     let mut result: Vec<WordEntry> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
 
     let mut user_entries: Vec<MemoryWordEntry> = Vec::new();
     memory.user_prefix_entries(&key, &mut user_entries);
@@ -225,6 +222,8 @@ pub fn query_with_split_meta(
     dict.lookup_prefix(&key, &mut sys_entries);
     let mut dom_entries: Vec<LexiconEntry> = Vec::new();
     dict.lookup_domain_prefix(&key, &mut dom_entries);
+
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
 
     // 第一层：精确匹配（pinyin_len == key_len）
     if !user_entries.is_empty() {
@@ -240,7 +239,7 @@ pub fn query_with_split_meta(
             .collect();
         active.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.freq.cmp(&a.0.freq)));
         for (e, _) in active {
-            if seen.insert(e.word.clone()) {
+            if seen.insert(e.word.as_str()) {
                 result.push(WordEntry {
                     word: e.word.clone(),
                     pinyin: Some(Arc::clone(&key_arc)),
@@ -252,7 +251,7 @@ pub fn query_with_split_meta(
         }
     }
     for e in common_entries.iter().filter(|e| e.pinyin_len == key_len) {
-        if seen.insert(e.word.clone()) {
+        if seen.insert(e.word.as_str()) {
             result.push(WordEntry {
                 word: e.word.clone(),
                 pinyin: Some(Arc::clone(&key_arc)),
@@ -265,7 +264,7 @@ pub fn query_with_split_meta(
     for e in user_entries.iter().filter(|e| {
         e.pinyin_len == key_len && !memory.user_decay_eval(e.freq, e.last_used, now_secs).0
     }) {
-        if seen.insert(e.word.clone()) {
+        if seen.insert(e.word.as_str()) {
             result.push(WordEntry {
                 word: e.word.clone(),
                 pinyin: Some(Arc::clone(&key_arc)),
@@ -276,7 +275,7 @@ pub fn query_with_split_meta(
         }
     }
     for e in sys_entries.iter().filter(|e| e.pinyin_len == key_len) {
-        if seen.insert(e.word.clone()) {
+        if seen.insert(e.word.as_str()) {
             result.push(WordEntry {
                 word: e.word.clone(),
                 pinyin: Some(Arc::clone(&key_arc)),
@@ -287,11 +286,10 @@ pub fn query_with_split_meta(
         }
     }
     if !dom_entries.is_empty() {
-        let exact: Vec<LexiconEntry> = dom_entries
+        let exact: Vec<&LexiconEntry> = dom_entries
             .iter()
             .filter(|e| e.pinyin_len == key_len)
             .take(60)
-            .cloned()
             .collect();
         push_domain_sorted_meta(
             memory,
@@ -319,7 +317,7 @@ pub fn query_with_split_meta(
             .collect();
         active.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.freq.cmp(&a.0.freq)));
         for (e, _) in active {
-            if seen.insert(e.word.clone()) {
+            if seen.insert(e.word.as_str()) {
                 result.push(WordEntry {
                     word: e.word.clone(),
                     pinyin: None,
@@ -331,7 +329,7 @@ pub fn query_with_split_meta(
         }
     }
     for e in common_entries.iter().filter(|e| e.pinyin_len != key_len) {
-        if seen.insert(e.word.clone()) {
+        if seen.insert(e.word.as_str()) {
             result.push(WordEntry {
                 word: e.word.clone(),
                 pinyin: None,
@@ -344,7 +342,7 @@ pub fn query_with_split_meta(
     for e in user_entries.iter().filter(|e| {
         e.pinyin_len != key_len && !memory.user_decay_eval(e.freq, e.last_used, now_secs).0
     }) {
-        if seen.insert(e.word.clone()) {
+        if seen.insert(e.word.as_str()) {
             result.push(WordEntry {
                 word: e.word.clone(),
                 pinyin: None,
@@ -355,7 +353,7 @@ pub fn query_with_split_meta(
         }
     }
     for e in sys_entries.iter().filter(|e| e.pinyin_len != key_len) {
-        if seen.insert(e.word.clone()) {
+        if seen.insert(e.word.as_str()) {
             result.push(WordEntry {
                 word: e.word.clone(),
                 pinyin: None,
@@ -366,11 +364,10 @@ pub fn query_with_split_meta(
         }
     }
     if !dom_entries.is_empty() {
-        let rest: Vec<LexiconEntry> = dom_entries
+        let rest: Vec<&LexiconEntry> = dom_entries
             .iter()
             .filter(|e| e.pinyin_len != key_len)
             .take(60)
-            .cloned()
             .collect();
         push_domain_sorted_meta(memory, &mut result, &mut seen, &rest, key_len, None);
     }
@@ -476,6 +473,38 @@ pub fn batch_word_facts(
     let full_dict_loaded = dict.full_key_count() >= 1000;
     let key_len = norm_input.len();
 
+    // 批量查询外提（O(N log N) 替代 O(N²) 线性扫描，零语义变化）
+    let mut sys_full_vec = Vec::new();
+    let mut sys_prefix_vec = Vec::new();
+    let mut common_full_vec = Vec::new();
+    let mut sys_full_map: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut sys_prefix_map: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut common_full_map: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut common_prefix_flags: BTreeMap<&str, u8> = BTreeMap::new();
+    let use_hoisted = items.len() >= 16;
+    if use_hoisted {
+        dict.lookup_full(norm_input, &mut sys_full_vec);
+        for e in &sys_full_vec {
+            sys_full_map.entry(e.word.as_str()).or_insert(e.freq);
+        }
+        dict.lookup_prefix(norm_input, &mut sys_prefix_vec);
+        for e in &sys_prefix_vec {
+            sys_prefix_map.entry(e.word.as_str()).or_insert(e.freq);
+        }
+        if is_complete_input {
+            dict.lookup_common_full(norm_input, &mut common_full_vec);
+            for e in &common_full_vec {
+                common_full_map.entry(e.word.as_str()).or_insert(e.freq);
+            }
+        }
+        if let Some(entries) = input_prefix_common {
+            for e in entries {
+                let bit = if e.pinyin_len == key_len { 1u8 } else { 2u8 };
+                *common_prefix_flags.entry(e.word.as_str()).or_insert(0) |= bit;
+            }
+        }
+    }
+
     let mut hint_user_buf: Vec<MemoryWordEntry> = Vec::new();
     let mut readings_buf: Vec<(String, u32, i64)> = Vec::new();
 
@@ -551,7 +580,12 @@ pub fn batch_word_facts(
 
             let is_common = dict.is_common_word(word);
             let common_key = py_hint.unwrap_or(norm_input);
-            let common_order = if pinyin::is_complete_pinyin(common_key) {
+            let common_order = if use_hoisted && common_key == norm_input && is_complete_input {
+                common_full_map
+                    .get(word)
+                    .copied()
+                    .or_else(|| dict.common_rank(word))
+            } else if pinyin::is_complete_pinyin(common_key) {
                 dict.common_full_rank(common_key, word)
                     .or_else(|| dict.common_rank(word))
             } else {
@@ -559,17 +593,36 @@ pub fn batch_word_facts(
             };
 
             let exact_key = py_hint.unwrap_or(norm_input);
-            let exact_freq = dict.exact_word_freq(exact_key, word);
+            let exact_freq = if use_hoisted && exact_key == norm_input {
+                sys_full_map.get(word).copied()
+            } else {
+                dict.exact_word_freq(exact_key, word)
+            };
             let sys_freq = exact_freq.or_else(|| {
                 if is_single_full_syl && py_hint == Some(norm_input) && word.chars().count() == 1 {
                     None
+                } else if use_hoisted {
+                    sys_prefix_map.get(word).copied()
                 } else {
                     dict.prefix_word_freq(norm_input, word)
                 }
             });
 
             let in_prefix_common = if is_single_full_syl && py_hint == Some(norm_input) {
-                dict.common_full_rank(norm_input, word).is_some()
+                if use_hoisted {
+                    common_full_map.contains_key(word)
+                } else {
+                    dict.common_full_rank(norm_input, word).is_some()
+                }
+            } else if use_hoisted {
+                common_prefix_flags
+                    .get(word)
+                    .copied()
+                    .is_some_and(|mask| match py_hint {
+                        Some(p) if p == norm_input => (mask & 1) != 0,
+                        None => (mask & 2) != 0,
+                        _ => mask != 0,
+                    })
             } else if let Some(entries) = input_prefix_common {
                 entries.iter().any(|e| {
                     e.word == word
@@ -589,8 +642,12 @@ pub fn batch_word_facts(
                 && word.chars().count() == 1
             {
                 let in_exact = |w: &str| {
-                    dict.exact_word_freq(norm_input, w).is_some()
-                        || dict.common_full_rank(norm_input, w).is_some()
+                    if use_hoisted {
+                        sys_full_map.contains_key(w) || common_full_map.contains_key(w)
+                    } else {
+                        dict.exact_word_freq(norm_input, w).is_some()
+                            || dict.common_full_rank(norm_input, w).is_some()
+                    }
                 };
                 in_exact(word) || {
                     let simp = trad::to_simplified(word);
@@ -828,31 +885,34 @@ pub fn query_short_meta(
     }
 
     let mut dom_entries: Vec<WordEntry> = Vec::new();
+    let mut dom_seen: BTreeSet<&str> = seen.iter().map(String::as_str).collect();
+    let mut dom_exact = Vec::new();
+    let mut dom_short = Vec::new();
     if key.len() >= 2 {
-        let mut dom_exact = Vec::new();
         dict.lookup_domain_exact_short(&key, &mut dom_exact);
         if !dom_exact.is_empty() {
             dom_exact.truncate(30);
+            let refs: Vec<&LexiconEntry> = dom_exact.iter().collect();
             push_domain_sorted_meta(
                 memory,
                 &mut dom_entries,
-                &mut seen,
-                &dom_exact,
+                &mut dom_seen,
+                &refs,
                 key_len,
                 None,
             );
         }
     }
     if key.len() != 2 {
-        let mut dom_short = Vec::new();
         dict.lookup_domain_short(&key, &mut dom_short);
         if !dom_short.is_empty() {
             dom_short.truncate(60);
+            let refs: Vec<&LexiconEntry> = dom_short.iter().collect();
             push_domain_sorted_meta(
                 memory,
                 &mut dom_entries,
-                &mut seen,
-                &dom_short,
+                &mut dom_seen,
+                &refs,
                 key_len,
                 None,
             );
@@ -882,7 +942,6 @@ pub fn query_abbrev_full_meta(
     }
     let mut result: Vec<ComboMetaEntry> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut sfx_buf: Vec<SuffixLexiconEntry> = Vec::new();
 
     for i in 1..input.len() {
         let prefix = &input[..i];
@@ -944,20 +1003,20 @@ pub fn query_abbrev_full_meta(
             },
         );
 
-        sfx_buf.clear();
-        dict.lookup_suffix(suffix, &mut sfx_buf);
-        for e in &sfx_buf {
-            if e.prefix_initials.starts_with(prefix) && !seen.contains(&e.word) {
-                seen.insert(e.word.clone());
+        dict.for_each_suffix(suffix, &mut |prefix_initials, word, freq| {
+            if prefix_initials.starts_with(prefix) && !seen.contains(word) {
+                let w = word.to_string();
+                seen.insert(w.clone());
                 result.push(ComboMetaEntry {
-                    word: e.word.clone(),
-                    freq: e.freq,
+                    word: w,
+                    freq,
                     is_common_for_key: false,
                     is_user_for_key: false,
                     is_domain: false,
                 });
             }
-        }
+            true
+        });
     }
     result
 }
@@ -1252,18 +1311,17 @@ fn user_word_matches_span_key(dict: &dyn LexiconSnapshot, key: &str, word: &str)
     })
 }
 
-fn span_prior_score_q20(
+fn span_prior_score_with_hint_q20(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
-    key: &str,
-    is_complete: bool,
     word: &str,
     freq: u32,
     layer: u8,
+    primary: bool,
+    rank_opt: Option<u32>,
 ) -> i64 {
     let sys_s = sys_uni_q20(freq);
     let char_len = word.chars().count();
-    let (primary, rank_opt) = dict.word_hints(key, is_complete, word, freq);
     let lm_u_nats = if primary {
         dict.lm_unigram_nats_q20(word)
     } else {
@@ -1307,6 +1365,10 @@ pub fn span_candidates(
     if key.len() == 1 && !matches!(key.as_str(), "a" | "o" | "e") {
         return Vec::new();
     }
+    let lex_hash = dict.content_hash128();
+    if let Some(cached) = memory.cached_span_candidates(lex_hash, &key, limit) {
+        return cached;
+    }
     let mut out: Vec<(String, u32, u8)> = Vec::with_capacity(limit * 2);
     let mut seen: BTreeSet<String> = BTreeSet::new();
 
@@ -1347,53 +1409,54 @@ pub fn span_candidates(
         out.push((word.clone(), scoring_freq, 2));
     }
 
-    let mut common_full = Vec::new();
-    dict.lookup_common_full(&key, &mut common_full);
-    for e in &common_full {
-        if !seen.insert(e.word.clone()) {
-            continue;
+    dict.for_each_common_full(&key, &mut |word, _| {
+        if !seen.contains(word) {
+            let owned = word.to_string();
+            seen.insert(owned.clone());
+            let scoring_freq = dict
+                .exact_word_freq(&key, word)
+                .unwrap_or(COMMON_UNKNOWN_FREQ);
+            out.push((owned, scoring_freq, 1));
         }
-        let scoring_freq = dict
-            .exact_word_freq(&key, &e.word)
-            .unwrap_or(COMMON_UNKNOWN_FREQ);
-        out.push((e.word.clone(), scoring_freq, 1));
-    }
+        true
+    });
 
-    let mut sys_full = Vec::new();
-    dict.lookup_full(&key, &mut sys_full);
-    for e in &sys_full {
-        if !seen.insert(e.word.clone()) {
-            continue;
+    dict.for_each_full(&key, &mut |word, freq| {
+        if !seen.contains(word) {
+            let owned = word.to_string();
+            seen.insert(owned.clone());
+            out.push((owned, freq, 0));
         }
-        out.push((e.word.clone(), e.freq, 0));
-    }
+        true
+    });
 
-    let mut dom_full = Vec::new();
-    dict.lookup_domain_full(&key, &mut dom_full);
-    for e in &dom_full {
-        if is_glue_domain_fragment(dict, &e.word) {
-            continue;
-        }
-        if !seen.insert(e.word.clone()) {
-            continue;
-        }
-        let scoring_freq = if e.freq == 0 {
-            if dict.lm_unigram_log10_q20(&e.word).is_some() {
-                2200
+    dict.for_each_domain_full(&key, &mut |word, freq| {
+        if !is_glue_domain_fragment(dict, word) && !seen.contains(word) {
+            let owned = word.to_string();
+            seen.insert(owned.clone());
+            let scoring_freq = if freq == 0 {
+                if dict.lm_unigram_log10_q20(word).is_some() {
+                    2200
+                } else {
+                    1200
+                }
             } else {
-                1200
-            }
-        } else {
-            e.freq
-        };
-        out.push((e.word.clone(), scoring_freq, 3));
-    }
+                freq
+            };
+            out.push((owned, scoring_freq, 3));
+        }
+        true
+    });
 
     let is_complete = pinyin::is_complete_pinyin(&key);
+    let hint_inputs: Vec<(&str, u32)> = out.iter().map(|(w, f, _)| (w.as_str(), *f)).collect();
+    let hints = dict.word_hints_batch(&key, is_complete, &hint_inputs);
     let mut scored: Vec<(i64, String, u32, u8)> = out
         .into_iter()
-        .map(|(word, freq, layer)| {
-            let s = span_prior_score_q20(dict, memory, &key, is_complete, &word, freq, layer);
+        .zip(hints)
+        .map(|((word, freq, layer), (primary, rank_opt))| {
+            let s =
+                span_prior_score_with_hint_q20(dict, memory, &word, freq, layer, primary, rank_opt);
             (s, word, freq, layer)
         })
         .collect();
@@ -1403,7 +1466,10 @@ pub fn span_candidates(
             .then_with(|| a.1.cmp(&b.1))
     });
     scored.truncate(limit);
-    scored.into_iter().map(|(_, w, f, l)| (w, f, l)).collect()
+    let final_out: Vec<(String, u32, u8)> =
+        scored.into_iter().map(|(_, w, f, l)| (w, f, l)).collect();
+    memory.store_span_candidates(lex_hash, &key, limit, &final_out);
+    final_out
 }
 
 fn sort_abbrev_candidates_with_mask(
@@ -1414,12 +1480,23 @@ fn sort_abbrev_candidates_with_mask(
     limit: usize,
 ) -> Vec<(String, u32, u8, u32)> {
     let is_complete = pinyin::is_complete_pinyin(key);
-    let mut scored: Vec<(i64, String, u32, u8, u32)> = best
+    let items: Vec<(String, u32, u8, u32)> = best
         .into_iter()
-        .map(|(word, (freq, layer, forbidden_mask))| {
-            let s = span_prior_score_q20(dict, memory, key, is_complete, &word, freq, layer);
-            (s, word, freq, layer, forbidden_mask)
-        })
+        .map(|(w, (f, l, m))| (w, f, l, m))
+        .collect();
+    let hint_inputs: Vec<(&str, u32)> = items.iter().map(|(w, f, _, _)| (w.as_str(), *f)).collect();
+    let hints = dict.word_hints_batch(key, is_complete, &hint_inputs);
+    let mut scored: Vec<(i64, String, u32, u8, u32)> = items
+        .into_iter()
+        .zip(hints)
+        .map(
+            |((word, freq, layer, forbidden_mask), (primary, rank_opt))| {
+                let s = span_prior_score_with_hint_q20(
+                    dict, memory, &word, freq, layer, primary, rank_opt,
+                );
+                (s, word, freq, layer, forbidden_mask)
+            },
+        )
         .collect();
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
@@ -1444,9 +1521,12 @@ fn collect_short_index_candidates(
             let word: &str = $word;
             let freq: u32 = $freq;
             let layer: u8 = $layer;
-            let entry = best.entry(word.to_string()).or_insert((freq, layer));
-            if freq > entry.0 {
-                *entry = (freq, layer);
+            if let Some(entry) = best.get_mut(word) {
+                if freq > entry.0 {
+                    *entry = (freq, layer);
+                }
+            } else {
+                best.insert(word.to_string(), (freq, layer));
             }
         }};
     }
@@ -1462,28 +1542,24 @@ fn collect_short_index_candidates(
                 note!(&e.word, e.freq.max(USER_LAYER_FREQ), 2);
             }
         }
-        let mut sys_raw = Vec::new();
-        dict.lookup_short(key, &mut sys_raw);
-        let sys_single: Vec<(String, u32)> = sys_raw
-            .into_iter()
-            .filter(|e| e.word.len() <= 4 && e.word.chars().count() == 1)
-            .map(|e| (e.word, e.freq))
-            .collect();
-        let sys_short_freq = |word: &str| -> Option<u32> {
-            sys_single.iter().find(|(w, _)| w == word).map(|(_, f)| *f)
-        };
-        let mut com_short = Vec::new();
-        dict.lookup_common_short(key, &mut com_short);
-        for e in &com_short {
-            if e.word.chars().count() == 1 {
-                let freq = sys_short_freq(&e.word).unwrap_or(if e.freq < 300 {
+        let mut sys_single: BTreeMap<String, u32> = BTreeMap::new();
+        dict.for_each_short(key, &mut |word, freq, _| {
+            if word.len() <= 4 && word.chars().count() == 1 {
+                sys_single.entry(word.to_string()).or_insert(freq);
+            }
+            true
+        });
+        dict.for_each_common_short(key, &mut |word, rank, _| {
+            if word.len() <= 4 && word.chars().count() == 1 {
+                let freq = sys_single.get(word).copied().unwrap_or(if rank < 300 {
                     3600
                 } else {
                     COMMON_UNKNOWN_FREQ
                 });
-                note!(&e.word, freq, 1);
+                note!(word, freq, 1);
             }
-        }
+            true
+        });
         for (word, freq) in &sys_single {
             note!(word, *freq, 0);
         }
@@ -1501,56 +1577,50 @@ fn collect_short_index_candidates(
         }
     }
 
-    let mut com_short_full = Vec::new();
-    dict.lookup_common_short_full(key, &mut com_short_full);
-    for e in &com_short_full {
-        if e.pinyin_len == key.len() {
+    dict.for_each_common_short_full(key, &mut |word, rank, py_len| {
+        if py_len == key.len() {
             let freq = dict
-                .short_full_word_freq(key, &e.word)
-                .or_else(|| dict.short_word_freq(key, &e.word))
-                .unwrap_or(if e.freq < 300 {
+                .short_full_word_freq(key, word)
+                .or_else(|| dict.short_word_freq(key, word))
+                .unwrap_or(if rank < 300 {
                     3600
                 } else {
                     COMMON_UNKNOWN_FREQ
                 });
-            note!(&e.word, freq, 1);
+            note!(word, freq, 1);
         }
-    }
-    let mut com_short = Vec::new();
-    dict.lookup_common_short(key, &mut com_short);
-    for e in &com_short {
-        if e.word.chars().count() == key.len() {
-            let freq = dict
-                .short_word_freq(key, &e.word)
-                .unwrap_or(if e.freq < 300 {
-                    3600
-                } else {
-                    COMMON_UNKNOWN_FREQ
-                });
-            note!(&e.word, freq, 1);
+        true
+    });
+    dict.for_each_common_short(key, &mut |word, rank, _| {
+        if word.chars().count() == key.len() {
+            let freq = dict.short_word_freq(key, word).unwrap_or(if rank < 300 {
+                3600
+            } else {
+                COMMON_UNKNOWN_FREQ
+            });
+            note!(word, freq, 1);
         }
-    }
+        true
+    });
 
-    let mut sys_sf = Vec::new();
-    dict.lookup_short_full(key, &mut sys_sf);
-    for e in &sys_sf {
-        if e.pinyin_len == key.len() {
-            let chars = e.word.chars().count();
+    dict.for_each_short_full(key, &mut |word, freq, py_len| {
+        if py_len == key.len() {
+            let chars = word.chars().count();
             if chars <= key.len() && chars * 2 >= key.len() {
-                note!(&e.word, e.freq, 0);
+                note!(word, freq, 0);
             }
         }
-    }
-    let mut sys_s = Vec::new();
-    dict.lookup_short(key, &mut sys_s);
-    for e in &sys_s {
-        if e.word.len() >= key.len()
-            && e.word.len() <= key.len() * 4
-            && e.word.chars().count() == key.len()
+        true
+    });
+    dict.for_each_short(key, &mut |word, freq, _| {
+        if word.len() >= key.len()
+            && word.len() <= key.len() * 4
+            && word.chars().count() == key.len()
         {
-            note!(&e.word, e.freq, 0);
+            note!(word, freq, 0);
         }
-    }
+        true
+    });
 }
 
 pub fn pure_initial_span_candidates(
@@ -1586,6 +1656,10 @@ pub fn abbrev_span_candidates_with_mask(
     {
         return Vec::new();
     }
+    let lex_hash = dict.content_hash128();
+    if let Some(cached) = memory.cached_abbrev_span_candidates(lex_hash, &key, limit) {
+        return cached;
+    }
     let mut short_best: BTreeMap<String, (u32, u8)> = BTreeMap::new();
     collect_short_index_candidates(dict, memory, &key, &mut short_best);
     let mut best: BTreeMap<String, (u32, u8, u32, bool)> = short_best
@@ -1597,7 +1671,9 @@ pub fn abbrev_span_candidates_with_mask(
             .into_iter()
             .map(|(w, (f, l, m, _))| (w, (f, l, m)))
             .collect();
-        return sort_abbrev_candidates_with_mask(dict, memory, &key, plain, limit);
+        let res = sort_abbrev_candidates_with_mask(dict, memory, &key, plain, limit);
+        memory.store_abbrev_span_candidates(lex_hash, &key, limit, &res);
+        return res;
     }
 
     macro_rules! note {
@@ -1738,7 +1814,9 @@ pub fn abbrev_span_candidates_with_mask(
         .into_iter()
         .map(|(w, (f, l, m, _))| (w, (f, l, m)))
         .collect();
-    sort_abbrev_candidates_with_mask(dict, memory, &key, plain, limit)
+    let res = sort_abbrev_candidates_with_mask(dict, memory, &key, plain, limit);
+    memory.store_abbrev_span_candidates(lex_hash, &key, limit, &res);
+    res
 }
 
 // ─── 前缀引导词 & 锚定拆组（供 pipeline 使用） ───

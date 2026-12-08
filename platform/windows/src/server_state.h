@@ -22,8 +22,8 @@
 #include "candidate_context_menu.h"
 #include "candidate_window.h"
 #include "config_reader.h"
-#include "engine_bridge.h"
 #include "render_ipc.h"
+#include "runtime_bridge.h"
 #include "server_toolbar_menu.h"
 
 namespace taishen {
@@ -98,7 +98,7 @@ struct ServerState {
 
     // IPC v4 吞键分类图缓存（独立于 engineMutex，保证 ping / classify 零阻塞词库加载）
     std::mutex classifyMutex;
-    ServerClassifyConfigC classifyCfg{};
+    taishen::rt::ClassifyConfigWire classifyCfg{};
     uint64_t classifyGraphGen = 0;
     uint16_t classifyGraphIsa = 1;
     std::string classifyGraphHash;
@@ -170,9 +170,10 @@ void SendVirtualKey(WORD vk);
 LONG WINAPI ServerCrashFilter(EXCEPTION_POINTERS* info);
 
 // ---- server_keyinput.cpp：按键语义与候选响应 ----
-void PopulateCandidateResponse(taishen::ipc::CandidateListResponse& resp);
-/// 将 `ImeConfig` 映射为 `ServerClassifyConfigC`（仅含 `affects_classify = true` 字段）
-ServerClassifyConfigC BuildServerClassifyConfig(const taishen::ImeConfig& cfg);
+void PopulateCandidateResponse(const taishen::rt::SessionSnapshot& snap,
+                               taishen::ipc::CandidateListResponse& resp);
+/// 将 `ImeConfig` 映射为 `ClassifyConfigWire`（仅含 `affects_classify = true` 字段）
+taishen::rt::ClassifyConfigWire BuildServerClassifyConfig(const taishen::ImeConfig& cfg);
 /// 按最新配置重新编译 Windows ISA v1 `classify.bin` 并刷新缓存代数（仅哈希变化时递增 `graphGen`）
 void RebuildServerClassifyGraph(ServerState& st, const taishen::ImeConfig& cfg);
 /// 为指定客户端协商下发的图（支持 N-1 降级及测试故障注入）

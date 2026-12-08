@@ -1,10 +1,10 @@
+use runtime::RuntimeHost;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use taishen_engine::Engine;
 
 #[derive(Deserialize)]
 struct ArticleFile {
@@ -136,7 +136,7 @@ fn bootstrap_ci95(per_sample_ed_and_len: &[(usize, usize)]) -> [f64; 2] {
     [(lo * 100.0).round() / 100.0, (hi * 100.0).round() / 100.0]
 }
 
-fn eval_pairs(engine: &mut Engine, pairs: &[(String, String)]) -> ModeMetrics {
+fn eval_pairs(host: &RuntimeHost, sid: u64, pairs: &[(String, String)]) -> ModeMetrics {
     let mut exact = 0usize;
     let mut total_ed = 0usize;
     let mut total_chars = 0usize;
@@ -145,16 +145,19 @@ fn eval_pairs(engine: &mut Engine, pairs: &[(String, String)]) -> ModeMetrics {
     let mut per_sample: Vec<(usize, usize)> = Vec::with_capacity(pairs.len());
 
     for (pinyin, expected) in pairs {
-        engine.reset();
+        host.reset(sid);
         let mut key_count = 0usize;
         for ch in pinyin.chars() {
             if ch.is_ascii_alphabetic() {
-                engine.process_key(ch.to_ascii_lowercase());
+                host.process_key(sid, ch.to_ascii_lowercase());
                 key_count += 1;
             }
         }
-        let cands: Vec<String> = (0..20)
-            .filter_map(|i| engine.candidate(i).map(str::to_string))
+        let cands: Vec<String> = host
+            .session_all_candidates(sid)
+            .into_iter()
+            .take(20)
+            .map(|c| c.text)
             .collect();
         let top1 = cands.first().map(|s| s.as_str()).unwrap_or("");
         let ref_len = expected.chars().count();
@@ -265,11 +268,12 @@ fn main() -> ExitCode {
         .parent()
         .unwrap();
 
+    let host = RuntimeHost::new();
     let dict = root.join("resources/system_dict.db");
-    taishen_engine::dictionary::init_blocking(Some(dict.as_path()));
+    host.store().init_blocking(Some(dict.as_path()));
     let bigram = root.join("resources/bigram.db");
     if bigram.exists() {
-        let _ = taishen_engine::dictionary::set_bigram(&bigram, 1, usize::MAX);
+        let _ = host.store().set_bigram_path(&bigram, 1, usize::MAX);
     }
 
     // 1. sentence-blind-500.tsv
@@ -304,12 +308,13 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut engine = Engine::new();
+    let sid = host.create_session();
     let report = CorpusReport {
-        full_pinyin: eval_pairs(&mut engine, &blind_pairs),
-        typo_injected: eval_pairs(&mut engine, &typo_pairs),
-        article_words: eval_pairs(&mut engine, &article_pairs),
+        full_pinyin: eval_pairs(&host, sid, &blind_pairs),
+        typo_injected: eval_pairs(&host, sid, &typo_pairs),
+        article_words: eval_pairs(&host, sid, &article_pairs),
     };
+    host.destroy_session(sid);
 
     let json = serde_json::to_string_pretty(&report).unwrap() + "\n";
     if let Some(path) = out_path {

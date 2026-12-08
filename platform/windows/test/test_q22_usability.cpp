@@ -12,8 +12,8 @@
 #include <vector>
 
 #include "candidate_window.h"
-#include "engine_bridge.h"
 #include "process_picker.h"
+#include "runtime_bridge.h"
 
 HMODULE g_hModule = nullptr;
 
@@ -170,46 +170,46 @@ bool TestUserDictFfiRoundtrip()
     const std::string inUtf8 = WideToUtf8Test(inPath);
     const std::string outUtf8 = WideToUtf8Test(outPath);
 
-    if (engine_init(nullptr) != 0) {
-        wprintf(L"FAIL: engine_init 失败\n");
+    if (!taishen::rt::InitDict(nullptr, true)) {
+        wprintf(L"FAIL: runtime InitDict 失败\n");
         cleanup();
         return false;
     }
-    const int imported = engine_import_user_dict(dbUtf8.c_str(), inUtf8.c_str());
+    const int64_t imported = taishen::rt::ImportUserDict(dbUtf8.c_str(), inUtf8.c_str());
     if (imported != 2) {
-        wprintf(L"FAIL: engine_import_user_dict expected 2 got=%d\n", imported);
-        engine_destroy();
+        wprintf(L"FAIL: ImportUserDict expected 2 got=%lld\n", imported);
+        taishen::rt::Shutdown();
         cleanup();
         return false;
     }
-    int words = -1;
-    int pairs = -1;
-    if (engine_user_dict_stats(dbUtf8.c_str(), &words, &pairs) != 0 || words != 2 || pairs != 0) {
-        wprintf(L"FAIL: engine_user_dict_stats expected (2,0) got=(%d,%d)\n", words, pairs);
-        engine_destroy();
+    uint64_t words = 0;
+    uint64_t pairs = 0;
+    if (!taishen::rt::UserDictStats(dbUtf8.c_str(), words, pairs) || words != 2 || pairs != 0) {
+        wprintf(L"FAIL: UserDictStats expected (2,0) got=(%llu,%llu)\n", words, pairs);
+        taishen::rt::Shutdown();
         cleanup();
         return false;
     }
-    const int exported = engine_export_user_dict(dbUtf8.c_str(), outUtf8.c_str());
+    const int64_t exported = taishen::rt::ExportUserDict(dbUtf8.c_str(), outUtf8.c_str());
     if (exported != 2) {
-        wprintf(L"FAIL: engine_export_user_dict expected 2 got=%d\n", exported);
-        engine_destroy();
+        wprintf(L"FAIL: ExportUserDict expected 2 got=%lld\n", exported);
+        taishen::rt::Shutdown();
         cleanup();
         return false;
     }
-    if (engine_clear_user_dict(dbUtf8.c_str()) != 0) {
-        wprintf(L"FAIL: engine_clear_user_dict 失败\n");
-        engine_destroy();
+    if (!taishen::rt::ClearUserDict(dbUtf8.c_str())) {
+        wprintf(L"FAIL: ClearUserDict 失败\n");
+        taishen::rt::Shutdown();
         cleanup();
         return false;
     }
-    if (engine_user_dict_stats(dbUtf8.c_str(), &words, &pairs) != 0 || words != 0 || pairs != 0) {
-        wprintf(L"FAIL: 清空后统计 expected (0,0) got=(%d,%d)\n", words, pairs);
-        engine_destroy();
+    if (!taishen::rt::UserDictStats(dbUtf8.c_str(), words, pairs) || words != 0 || pairs != 0) {
+        wprintf(L"FAIL: 清空后统计 expected (0,0) got=(%llu,%llu)\n", words, pairs);
+        taishen::rt::Shutdown();
         cleanup();
         return false;
     }
-    engine_destroy();
+    taishen::rt::Shutdown();
     cleanup();
     wprintf(L"STEP3 User Dict FFI Roundtrip OK\n");
     return true;

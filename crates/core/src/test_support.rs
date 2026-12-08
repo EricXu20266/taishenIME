@@ -7,13 +7,16 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use std::sync::Mutex;
 
 use dict::{
     LexiconEntry, LexiconSnapshot, PolyphoneEntry, RangeAction, SuffixLexiconEntry, WordEntry,
 };
 use protocol::{Hash128, LogProb};
 
-use crate::memory::{MemoryFullEntry, MemoryView, MemoryWordEntry, genesis_memory_hash};
+use crate::memory::{
+    DecodeOptions, MemoryFullEntry, MemoryView, MemoryWordEntry, StepMetadata, genesis_memory_hash,
+};
 use crate::pinyin;
 
 /// 内存只读知识库测试桩：自动维护 full/prefix/short/short_full/suffix 索引与常用/领域/Bigram/LM/神经重排表。
@@ -44,6 +47,7 @@ pub(crate) struct MockLexicon {
     pub neural_enabled: bool,
     pub neural_circuit_break: bool,
     pub neural_scores: BTreeMap<String, LogProb>,
+    pub radicals: BTreeMap<String, Vec<String>>,
     pub fake_full_key_count: Option<usize>,
 }
 
@@ -775,6 +779,12 @@ impl LexiconSnapshot for MockLexicon {
                 .collect(),
         )
     }
+
+    fn lookup_radical(&self, key: &str, out: &mut Vec<String>) {
+        if let Some(words) = self.radicals.get(key) {
+            out.extend(words.iter().cloned());
+        }
+    }
 }
 
 /// 内存只读用户记忆测试桩：覆盖短语/置顶/降权/编码级作用域/上下文/用户词/领域热度与前台应用加权。
@@ -797,6 +807,9 @@ pub(crate) struct MockMemory {
     pub domain_heats: BTreeMap<usize, i64>,
     pub active_domain_heat: bool,
     pub app_domain_bonuses_q20: BTreeMap<String, i64>,
+    pub decode_opts: DecodeOptions,
+    pub capture_meta: bool,
+    pub last_meta: Arc<Mutex<Option<StepMetadata>>>,
 }
 
 impl MockMemory {
@@ -995,6 +1008,22 @@ impl MemoryView for MockMemory {
             if !f(k, v) {
                 return;
             }
+        }
+    }
+
+    fn decode_options(&self) -> DecodeOptions {
+        self.decode_opts
+    }
+
+    fn wants_step_metadata(&self) -> bool {
+        self.capture_meta
+    }
+
+    fn observe_step(&self, meta: &StepMetadata) {
+        if self.capture_meta
+            && let Ok(mut guard) = self.last_meta.lock()
+        {
+            *guard = Some(meta.clone());
         }
     }
 }

@@ -5,6 +5,6 @@ edition = "2024"
 description = "泰深输入法语料反演裁判工具（S0-4：Top-1 字准确率、KSPC、首选位置分布与 bootstrap 置信区间）"
 
 [dependencies]
-taishen_engine = { path = "../../engine" }
+runtime = { path = "../../crates/runtime" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

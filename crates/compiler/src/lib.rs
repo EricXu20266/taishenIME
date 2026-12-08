@@ -242,8 +242,10 @@ mod tests {
         use protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, ModeBits, Mods};
 
         let bundle = SchemaBundle::load_default().unwrap();
-        let mut cfg = ClassifyConfig::default();
-        cfg.page_numpad = true;
+        let cfg = ClassifyConfig {
+            page_numpad: true,
+            ..ClassifyConfig::default()
+        };
         let compiled = compile_classify(&bundle, TargetPlatform::Windows, &cfg).unwrap();
         let graph = interp::load(&compiled.bytes).unwrap();
 

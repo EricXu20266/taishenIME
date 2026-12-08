@@ -17,28 +17,32 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use dict::{LexiconSnapshot, Sha256, sha256_trunc128};
+#[cfg(any(test, kani))]
+use protocol::KeyVerdict;
 use protocol::{
     BUFFER_CAPACITY, Badges, COMPOSE_STACK_CAPACITY, CandidateItem, CandidateKind, CandidateOpKind,
-    EditState, GridSpec, Hash128, HostTransaction, InputEvent, InputLattice, KeyIntent, KeyVerdict,
+    EditState, GridSpec, Hash128, HostTransaction, InputEvent, InputLattice, KeyIntent,
     MemoryDelta, ModeBits, Orientation, Preedit, PresentationModel, Provenance,
     ROLLING_CJK_CAPACITY, SpecialMode, StepOutput,
 };
 
+#[cfg(any(test, kani))]
 use crate::classify::{ClassifyConfig, ClassifyKeyEvent, classify_ref_impl};
-use crate::memory::MemoryView;
+use crate::memory::{CandidateDiag, DecodeOptions, MemoryView, StepMetadata};
+use crate::pinyin::split_first_syllable;
 use crate::pipeline::{
     DecodeConfig, decode_pinyin_candidates, decode_pinyin_candidates_with_compose,
-    split_compose_syllables_for, split_syllables_lenient_str,
+    decode_shuangpin_candidates, diag_tier, meta_tier_for_source, split_compose_syllables_for,
+    split_syllables_lenient_str,
 };
-use crate::ranking::{Source, reason};
+use crate::ranking::{Form, Source, reason};
+use crate::shuangpin;
 use crate::symbol;
 
-/// 默认逻辑页大小（与既有引擎 `Engine::new().page_size = 7` 对齐）。
-const DEFAULT_PAGE_SIZE: usize = 7;
 /// K4 溢出最长前缀探测上限（覆盖绝大多数多音节词条并保证确定性有界耗时）。
 const OVERFLOW_PREFIX_MAX_SCAN: usize = 32;
 
-/// 内部解码候选记录（供 `step` 分页、提交与 K4 溢出元数据使用）。
+/// 内部解码候选记录（供 `step` 分页、提交、K4 溢出与单遍元数据遥测使用）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DecodedCandidate {
     text: String,
@@ -46,9 +50,18 @@ struct DecodedCandidate {
     comment: Option<String>,
     kind: CandidateKind,
     source: Source,
+    tier: u8,
+    match_level: Option<u8>,
+    form: u8,
+    score: Option<i32>,
     learnable: bool,
     consumed_syllables: u8,
     reasons: u32,
+}
+
+#[inline]
+fn effective_page_size(opts: &DecodeOptions) -> usize {
+    usize::from(opts.page_size.clamp(1, 20))
 }
 
 /// 计算 `EditState` 的确定性 64 位状态哈希（域分离 SHA-256 截断前 8 字节，零 `RandomState`）。
@@ -103,7 +116,8 @@ fn core_decode_hash() -> Hash128 {
 /// 严格先仅凭 `(cfg, state, key_event)` 调用 [`classify_ref_impl`] 得出 `(verdict, intent)`，
 /// 绝不在吞键裁决前访问 `dict` 或 `memory`；仅当 `verdict == EatAndStep` 且存在 `intent` 时
 /// 调用 [`step`] 计算下一步状态。
-pub fn step_key(
+#[cfg(any(test, kani))]
+pub(crate) fn step_key(
     cfg: &ClassifyConfig,
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
@@ -140,6 +154,8 @@ pub fn step(
     let mut bump_view_rev = true;
     let mut composition_boundary = false;
 
+    let opts = memory.decode_options();
+    let page_size = effective_page_size(&opts);
     let was_empty = state.buffer.is_empty();
     let is_secure = state.mode.contains(ModeBits::SECURE);
 
@@ -215,7 +231,7 @@ pub fn step(
                 let clamped = usize::from(grapheme_index).min(next.buffer.len()) as u8;
                 next.cursor = clamped;
                 if !next.buffer.is_empty() {
-                    host_tx = Some(preedit_only_tx(&next));
+                    host_tx = Some(current_preedit_tx(dict, memory, &next, &opts));
                 }
             }
         }
@@ -224,8 +240,8 @@ pub fn step(
                 // 过期修订号或安全框一律丢弃（§3.1 / N11）
                 bump_view_rev = false;
             } else {
-                let cands = query_candidates(dict, memory, &next);
-                let page_start = usize::from(next.page_cursor) * DEFAULT_PAGE_SIZE;
+                let cands = query_candidates(dict, memory, &next, &opts);
+                let page_start = usize::from(next.page_cursor) * page_size;
                 let abs_idx = page_start.saturating_add(usize::from(index));
                 if let Some(cand) = cands.get(abs_idx) {
                     match op {
@@ -234,6 +250,7 @@ pub fn step(
                                 dict,
                                 memory,
                                 &mut next,
+                                &opts,
                                 cand,
                                 &mut host_tx,
                                 &mut memory_deltas,
@@ -312,6 +329,7 @@ pub fn step(
                     dict,
                     memory,
                     &mut next,
+                    &opts,
                     intent,
                     &mut host_tx,
                     &mut memory_deltas,
@@ -325,7 +343,7 @@ pub fn step(
         }
     }
 
-    // 重算特殊模式标志并更新组合边界 epoch（N9）
+    // 重算特殊模式标志、双拼分号位并更新组合边界 epoch（N9）
     next.special = detect_special_mode(&next.buffer);
     if next.buffer.is_empty() {
         next.in_compose = false;
@@ -336,8 +354,15 @@ pub fn step(
         if composition_boundary || !was_empty {
             next.memory_epoch = memory.epoch();
         }
-    } else if composition_boundary {
-        next.memory_epoch = memory.epoch();
+    } else {
+        let scheme = shuangpin::scheme_by_index(opts.shuangpin_scheme);
+        next.semicolon_active = opts.shuangpin_mode
+            && !next.mode.contains(ModeBits::ASCII)
+            && scheme.uses_semicolon()
+            && next.special == SpecialMode::None;
+        if composition_boundary {
+            next.memory_epoch = memory.epoch();
+        }
     }
 
     // N11 硬保险：安全模式下彻底清空一切记忆增量
@@ -349,13 +374,13 @@ pub fn step(
     let all_cands = if next.mode.contains(ModeBits::SECURE) || next.buffer.is_empty() {
         Vec::new()
     } else {
-        query_candidates(dict, memory, &next)
+        query_candidates(dict, memory, &next, &opts)
     };
 
     let total_pages = if all_cands.is_empty() {
         0usize
     } else {
-        all_cands.len().div_ceil(DEFAULT_PAGE_SIZE)
+        all_cands.len().div_ceil(page_size)
     };
     if total_pages == 0 {
         next.page_cursor = 0;
@@ -366,10 +391,8 @@ pub fn step(
         }
     }
 
-    let page_start = usize::from(next.page_cursor) * DEFAULT_PAGE_SIZE;
-    let page_end = page_start
-        .saturating_add(DEFAULT_PAGE_SIZE)
-        .min(all_cands.len());
+    let page_start = usize::from(next.page_cursor) * page_size;
+    let page_end = page_start.saturating_add(page_size).min(all_cands.len());
     let page_slice = if page_start < page_end {
         &all_cands[page_start..page_end]
     } else {
@@ -392,7 +415,20 @@ pub fn step(
         })
         .collect();
 
-    let preedit = build_current_preedit(dict, memory, &next);
+    let preedit = build_current_preedit(dict, memory, &next, &opts);
+
+    if memory.wants_step_metadata() {
+        let meta = build_step_metadata(
+            dict,
+            memory,
+            &next,
+            &opts,
+            preedit.as_ref(),
+            all_cands,
+            total_pages,
+        );
+        memory.observe_step(&meta);
+    }
 
     let view = PresentationModel {
         revision: next.view_rev,
@@ -402,7 +438,7 @@ pub fn step(
         grid: GridSpec {
             orientation: Orientation::Horizontal,
             expanded: false,
-            page_size: DEFAULT_PAGE_SIZE as u8,
+            page_size: page_size.min(usize::from(u8::MAX)) as u8,
             page_index: next.page_cursor,
             digit_slots: 0..usize::from(next.page_len),
         },
@@ -422,7 +458,7 @@ pub fn step(
         classify_graph: [0u8; 16],
         decode: core_decode_hash(),
         models: [0u8; 16],
-        config: [0u8; 16],
+        config: opts.config_hash128(),
     };
 
     StepOutput {
@@ -438,21 +474,25 @@ pub fn step(
 }
 
 /// 处理单个 `KeyIntent` 状态转移（含 K4 溢出语义）。
+#[allow(clippy::too_many_arguments)]
 fn handle_key_intent(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &mut EditState,
+    opts: &DecodeOptions,
     intent: KeyIntent,
     host_tx: &mut Option<HostTransaction>,
     memory_deltas: &mut Vec<MemoryDelta>,
     composition_boundary: &mut bool,
 ) {
+    let page_size = effective_page_size(opts);
     match intent {
         KeyIntent::Char(ch) => {
             handle_char_key(
                 dict,
                 memory,
                 state,
+                opts,
                 ch,
                 host_tx,
                 memory_deltas,
@@ -466,16 +506,18 @@ fn handle_key_intent(
                     state.in_compose = false;
                 }
                 state.page_cursor = 0;
-                *host_tx = Some(current_preedit_tx(dict, memory, state));
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             } else if state.cursor > 0 && !state.buffer.is_empty() {
                 let remove_idx = usize::from(state.cursor - 1);
                 remove_buffer_char(state, remove_idx);
                 state.cursor -= 1;
+                state.in_compose = false;
+                state.compose_stack.clear();
                 state.page_cursor = 0;
                 if state.buffer.is_empty() {
                     *composition_boundary = true;
                 }
-                *host_tx = Some(preedit_only_tx(state));
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
         KeyIntent::Delete => {
@@ -486,13 +528,13 @@ fn handle_key_intent(
                 if state.buffer.is_empty() {
                     *composition_boundary = true;
                 }
-                *host_tx = Some(preedit_only_tx(state));
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
         KeyIntent::MoveLeft => {
             state.cursor = state.cursor.saturating_sub(1);
             if !state.buffer.is_empty() {
-                *host_tx = Some(preedit_only_tx(state));
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
         KeyIntent::MoveRight => {
@@ -501,19 +543,19 @@ fn handle_key_intent(
                 state.cursor += 1;
             }
             if !state.buffer.is_empty() {
-                *host_tx = Some(preedit_only_tx(state));
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
         KeyIntent::MoveHome => {
             state.cursor = 0;
             if !state.buffer.is_empty() {
-                *host_tx = Some(preedit_only_tx(state));
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
         KeyIntent::MoveEnd => {
             state.cursor = state.buffer.len() as u8;
             if !state.buffer.is_empty() {
-                *host_tx = Some(preedit_only_tx(state));
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
         KeyIntent::PagePrev => {
@@ -538,6 +580,7 @@ fn handle_key_intent(
                 dict,
                 memory,
                 state,
+                opts,
                 page_slot,
                 host_tx,
                 memory_deltas,
@@ -549,6 +592,7 @@ fn handle_key_intent(
                 dict,
                 memory,
                 state,
+                opts,
                 0,
                 host_tx,
                 memory_deltas,
@@ -556,8 +600,8 @@ fn handle_key_intent(
             );
         }
         KeyIntent::SelectEdgeLeft | KeyIntent::SelectEdgeRight => {
-            let cands = query_candidates(dict, memory, state);
-            let page_start = usize::from(state.page_cursor) * DEFAULT_PAGE_SIZE;
+            let cands = query_candidates(dict, memory, state, opts);
+            let page_start = usize::from(state.page_cursor) * page_size;
             if let Some(first_cand) = cands.get(page_start) {
                 let picked = if intent == KeyIntent::SelectEdgeLeft {
                     first_cand.text.chars().next()
@@ -583,8 +627,8 @@ fn handle_key_intent(
             }
         }
         KeyIntent::DeleteCandidate => {
-            let cands = query_candidates(dict, memory, state);
-            let page_start = usize::from(state.page_cursor) * DEFAULT_PAGE_SIZE;
+            let cands = query_candidates(dict, memory, state, opts);
+            let page_start = usize::from(state.page_cursor) * page_size;
             if let Some(cand) = cands.get(page_start) {
                 memory_deltas.push(MemoryDelta::DeleteUserWord {
                     word: cand.text.clone(),
@@ -592,6 +636,25 @@ fn handle_key_intent(
             }
         }
         KeyIntent::CommitRaw => {
+            if state.in_compose && !state.compose_stack.is_empty() {
+                let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
+                if !frozen_prefix.is_empty() {
+                    clear_transient_buffer(state);
+                    append_rolling_cjk(state, &frozen_prefix);
+                    update_punct_from_text(&mut state.punct, &frozen_prefix);
+                    *composition_boundary = true;
+                    *host_tx = Some(HostTransaction {
+                        delete_before_caret: 0,
+                        commit_text: Some(frozen_prefix),
+                        preedit: Some(Preedit {
+                            text: String::new(),
+                            caret_grapheme: 0,
+                        }),
+                        caret_delta: 0,
+                    });
+                    return;
+                }
+            }
             if !state.buffer.is_empty() {
                 let raw: String = state.buffer.iter().collect();
                 clear_transient_buffer(state);
@@ -647,10 +710,12 @@ fn handle_key_intent(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_char_key(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &mut EditState,
+    opts: &DecodeOptions,
     ch: char,
     host_tx: &mut Option<HostTransaction>,
     memory_deltas: &mut Vec<MemoryDelta>,
@@ -674,12 +739,13 @@ fn handle_char_key(
     }
 
     // 判断该字符是否进入编辑缓冲
-    if should_insert_into_buffer(state, ch) {
+    if should_insert_into_buffer(state, opts, ch) {
         let mut overflow_commit: Option<String> = None;
 
         // K4 确定性缓冲区溢出语义：buffer 满（128）时原子自动上屏已确定最前段并腾出空间
         if state.buffer.len() >= BUFFER_CAPACITY {
-            let committed = overflow_commit_leading_segment(dict, memory, state, memory_deltas);
+            let committed =
+                overflow_commit_leading_segment(dict, memory, state, opts, memory_deltas);
             if !committed.is_empty() {
                 overflow_commit = Some(committed);
             }
@@ -699,10 +765,7 @@ fn handle_char_key(
         *host_tx = Some(HostTransaction {
             delete_before_caret: 0,
             commit_text: overflow_commit,
-            preedit: Some(Preedit {
-                text: state.buffer.iter().collect(),
-                caret_grapheme: u16::from(state.cursor),
-            }),
+            preedit: build_current_preedit(dict, memory, state, opts),
             caret_delta: 0,
         });
         return;
@@ -714,7 +777,7 @@ fn handle_char_key(
     let mut committed = String::new();
     let had_buf = !state.buffer.is_empty();
     if had_buf {
-        let cands = query_candidates(dict, memory, state);
+        let cands = query_candidates(dict, memory, state, opts);
         if let Some(first) = cands.first() {
             committed.push_str(&first.text);
             emit_commit_memory_deltas(dict, state, first, memory_deltas);
@@ -746,12 +809,19 @@ fn handle_char_key(
     });
 }
 
-/// 判断字符 `ch` 在当前 `EditState` 下是否应写入 `buffer`。
-fn should_insert_into_buffer(state: &EditState, ch: char) -> bool {
-    if ch == ';' && state.semicolon_active {
+/// 判断字符 `ch` 在当前 `EditState` 与解码配置下是否应写入 `buffer`。
+fn should_insert_into_buffer(state: &EditState, opts: &DecodeOptions, ch: char) -> bool {
+    if ch == ';'
+        && (state.semicolon_active
+            || (opts.shuangpin_mode
+                && !state.buffer.is_empty()
+                && shuangpin::scheme_by_index(opts.shuangpin_scheme).uses_semicolon()
+                && state.special == SpecialMode::None))
+    {
         return true;
     }
     if ch == '\''
+        && !opts.shuangpin_mode
         && !state.in_compose
         && state.special == SpecialMode::None
         && state.cursor > 0
@@ -765,7 +835,10 @@ fn should_insert_into_buffer(state: &EditState, ch: char) -> bool {
     if is_calc_continuation(&state.buffer, ch) {
         return true;
     }
-    if state.buffer.len() == 1 && state.buffer[0].eq_ignore_ascii_case(&'v') && ch.is_ascii_digit()
+    if !opts.shuangpin_mode
+        && state.buffer.len() == 1
+        && state.buffer[0].eq_ignore_ascii_case(&'v')
+        && ch.is_ascii_digit()
     {
         return true;
     }
@@ -787,6 +860,7 @@ fn overflow_commit_leading_segment(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &mut EditState,
+    opts: &DecodeOptions,
     memory_deltas: &mut Vec<MemoryDelta>,
 ) -> String {
     if state.buffer.is_empty() {
@@ -797,7 +871,7 @@ fn overflow_commit_leading_segment(
     if state.in_compose && !state.compose_stack.is_empty() {
         let seg_len = usize::from(state.compose_stack[0]).clamp(1, state.buffer.len());
         let (committed, maybe_cand) =
-            resolve_prefix_top1(dict, memory, state, &state.buffer[..seg_len]);
+            resolve_prefix_top1(dict, memory, state, opts, &state.buffer[..seg_len]);
         if let Some(cand) = maybe_cand {
             emit_commit_memory_deltas(dict, state, &cand, memory_deltas);
         }
@@ -814,7 +888,8 @@ fn overflow_commit_leading_segment(
     }
 
     // 分支 B：无已冻结组词段 → 取首选候选覆盖的最长前缀
-    let (consumed_len, committed, maybe_cand) = select_longest_covered_prefix(dict, memory, state);
+    let (consumed_len, committed, maybe_cand) =
+        select_longest_covered_prefix(dict, memory, state, opts);
     if let Some(cand) = maybe_cand {
         emit_commit_memory_deltas(dict, state, &cand, memory_deltas);
     }
@@ -842,6 +917,7 @@ fn consumed_chars_for_partial(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &EditState,
+    opts: &DecodeOptions,
     slice: &[char],
     cand: &DecodedCandidate,
 ) -> Option<usize> {
@@ -851,6 +927,20 @@ fn consumed_chars_for_partial(
         return None;
     }
     let raw_lower: String = slice.iter().map(|c| c.to_ascii_lowercase()).collect();
+    if opts.shuangpin_mode {
+        let scheme = shuangpin::scheme_by_index(opts.shuangpin_scheme);
+        let lat = scheme.decode_lattice(&raw_lower)?;
+        let advance = if cand.consumed_syllables > 0 {
+            usize::from(cand.consumed_syllables)
+        } else {
+            cand.raw_word.chars().count()
+        };
+        if advance == 0 || advance >= lat.slots.len() {
+            return None;
+        }
+        let matched = advance * 2;
+        return (matched >= 1 && matched < slice.len()).then_some(matched);
+    }
     let now_secs = (state.last_ts_ms / 1000) as i64;
     let syls = crate::pipeline::split_compose_syllables_for(dict, memory, now_secs, &raw_lower)?;
     let advance = if cand.consumed_syllables > 0 {
@@ -890,12 +980,14 @@ fn select_longest_covered_prefix(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &EditState,
+    opts: &DecodeOptions,
 ) -> (usize, String, Option<DecodedCandidate>) {
     let total_len = state.buffer.len();
     // 1. 若整串有首选非兜底候选，优先按其实际消费段提交
-    let full_cands = query_candidates_for_slice(dict, memory, &state.buffer, state);
+    let full_cands = query_candidates_for_slice(dict, memory, &state.buffer, state, opts);
     if let Some(top) = full_cands.into_iter().next() {
-        if let Some(consumed) = consumed_chars_for_partial(dict, memory, state, &state.buffer, &top)
+        if let Some(consumed) =
+            consumed_chars_for_partial(dict, memory, state, opts, &state.buffer, &top)
         {
             return (consumed, top.text.clone(), Some(top));
         }
@@ -909,7 +1001,7 @@ fn select_longest_covered_prefix(
     let mut best_fallback: Option<(usize, DecodedCandidate)> = None;
     for prefix_len in (1..=max_scan).rev() {
         let slice = &state.buffer[..prefix_len];
-        let cands = query_candidates_for_slice(dict, memory, slice, state);
+        let cands = query_candidates_for_slice(dict, memory, slice, state, opts);
         if let Some(top) = cands.into_iter().next() {
             if is_raw_english_fallback(&top, slice) {
                 continue;
@@ -973,9 +1065,10 @@ fn resolve_prefix_top1(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &EditState,
+    opts: &DecodeOptions,
     slice: &[char],
 ) -> (String, Option<DecodedCandidate>) {
-    let cands = query_candidates_for_slice(dict, memory, slice, state);
+    let cands = query_candidates_for_slice(dict, memory, slice, state, opts);
     if let Some(top) = cands.into_iter().next() {
         (top.text.clone(), Some(top))
     } else {
@@ -983,23 +1076,27 @@ fn resolve_prefix_top1(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_page_candidate(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &mut EditState,
+    opts: &DecodeOptions,
     page_slot: usize,
     host_tx: &mut Option<HostTransaction>,
     memory_deltas: &mut Vec<MemoryDelta>,
     composition_boundary: &mut bool,
 ) {
-    let cands = query_candidates(dict, memory, state);
-    let page_start = usize::from(state.page_cursor) * DEFAULT_PAGE_SIZE;
+    let cands = query_candidates(dict, memory, state, opts);
+    let page_size = effective_page_size(opts);
+    let page_start = usize::from(state.page_cursor) * page_size;
     let abs_idx = page_start.saturating_add(page_slot);
     if let Some(cand) = cands.get(abs_idx) {
         apply_candidate_selection(
             dict,
             memory,
             state,
+            opts,
             cand,
             host_tx,
             memory_deltas,
@@ -1050,6 +1147,7 @@ fn resolve_compose_prefix(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &EditState,
+    opts: &DecodeOptions,
 ) -> (String, Option<String>) {
     if !state.in_compose || state.compose_stack.is_empty() {
         return (String::new(), None);
@@ -1067,7 +1165,8 @@ fn resolve_compose_prefix(
             break;
         }
         let end = (pos + seg_len).min(state.buffer.len());
-        let (text, _) = resolve_prefix_top1(dict, memory, &non_compose, &state.buffer[pos..end]);
+        let (text, _) =
+            resolve_prefix_top1(dict, memory, &non_compose, opts, &state.buffer[pos..end]);
         prefix.push_str(&text);
         last_seg = Some(text);
         pos = end;
@@ -1080,11 +1179,29 @@ fn compose_remaining_syllables(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &EditState,
+    opts: &DecodeOptions,
     frozen_chars: usize,
 ) -> Vec<String> {
     let active_slice = &state.buffer[frozen_chars..];
     if active_slice.is_empty() {
         return Vec::new();
+    }
+    if opts.shuangpin_mode {
+        let rem_lower: String = active_slice
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let scheme = shuangpin::scheme_by_index(opts.shuangpin_scheme);
+        if let Some(lat) = scheme.decode_lattice(&rem_lower) {
+            let mut syls = lat.primary_syllables();
+            if let Some(tail) = lat.tail_initial {
+                syls.push(tail);
+            }
+            if !syls.is_empty() {
+                return syls;
+            }
+        }
+        return vec![rem_lower];
     }
     let now_secs = (state.last_ts_ms / 1000) as i64;
     let full_lower: String = state
@@ -1136,20 +1253,65 @@ fn compose_remaining_syllables(
     }
 }
 
+fn format_shuangpin_preedit(buf: &[char], opts: &DecodeOptions) -> String {
+    let raw: String = buf.iter().collect();
+    let lower = raw.to_lowercase();
+    let chars: Vec<char> = lower.chars().collect();
+    let pairs_len = chars.len() / 2 * 2;
+    if pairs_len == 0 {
+        return raw;
+    }
+    let head: String = chars[..pairs_len].iter().collect();
+    let tail: String = chars[pairs_len..].iter().collect();
+    let scheme = shuangpin::scheme_by_index(opts.shuangpin_scheme);
+    let mut out = String::new();
+    match scheme.decode_lattice(&head) {
+        Some(lat) => out.push_str(&lat.primary_joined()),
+        None => out.push_str(&head),
+    }
+    if tail.len() == 1 {
+        if let Some(ch) = tail.chars().next() {
+            out.push_str(&shuangpin::initial_key_to_prefix(ch));
+        }
+    } else {
+        out.push_str(&tail);
+    }
+    out
+}
+
 fn build_current_preedit(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &EditState,
+    opts: &DecodeOptions,
 ) -> Option<Preedit> {
     if state.buffer.is_empty() {
         return None;
     }
-    if state.in_compose && !state.compose_stack.is_empty() {
+    if state.in_compose {
         let frozen_chars = compose_frozen_chars(state);
-        let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state);
-        let remaining: String = state.buffer[frozen_chars..].iter().collect();
+        let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
+        let remaining: String = if opts.shuangpin_mode && opts.shuangpin_full_preedit {
+            format_shuangpin_preedit(&state.buffer[frozen_chars..], opts)
+        } else {
+            state.buffer[frozen_chars..].iter().collect()
+        };
         let text = format!("{frozen_prefix}{remaining}");
         let caret = text.chars().count().min(usize::from(u16::MAX)) as u16;
+        Some(Preedit {
+            text,
+            caret_grapheme: caret,
+        })
+    } else if opts.shuangpin_mode
+        && opts.shuangpin_full_preedit
+        && state.special == SpecialMode::None
+    {
+        let text = format_shuangpin_preedit(&state.buffer, opts);
+        let caret = if usize::from(state.cursor) >= state.buffer.len() {
+            text.chars().count().min(usize::from(u16::MAX)) as u16
+        } else {
+            u16::from(state.cursor)
+        };
         Some(Preedit {
             text,
             caret_grapheme: caret,
@@ -1166,31 +1328,34 @@ fn current_preedit_tx(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &EditState,
+    opts: &DecodeOptions,
 ) -> HostTransaction {
     HostTransaction {
         delete_before_caret: 0,
         commit_text: None,
-        preedit: build_current_preedit(dict, memory, state),
+        preedit: build_current_preedit(dict, memory, state, opts),
         caret_delta: 0,
     }
 }
 
 /// 统一候选选中处理：支持普通全串提交、原生部分选段切入增量组词态（`in_compose`）、
 /// 增量组词多段冻结推进与末段整词上屏（与 `Engine::select_candidate` 同口径）。
+#[allow(clippy::too_many_arguments)]
 fn apply_candidate_selection(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &mut EditState,
+    opts: &DecodeOptions,
     cand: &DecodedCandidate,
     host_tx: &mut Option<HostTransaction>,
     memory_deltas: &mut Vec<MemoryDelta>,
     composition_boundary: &mut bool,
 ) {
-    // 1. 已处于增量组词态：中间段继续推进 compose_stack，末段合并整词一次性上屏
-    if state.in_compose && !state.compose_stack.is_empty() {
+    // 1. 已处于增量组词态（含翻页 3 次进入的单字优先组词空栈态）：中间段推进 compose_stack，末段合并整词一次性上屏
+    if state.in_compose {
         let frozen_chars = compose_frozen_chars(state);
         let active_slice = &state.buffer[frozen_chars..];
-        let rem_syls = compose_remaining_syllables(dict, memory, state, frozen_chars);
+        let rem_syls = compose_remaining_syllables(dict, memory, state, opts, frozen_chars);
         let rem_len = rem_syls.len().max(1);
         let advance = if cand.consumed_syllables > 0 {
             usize::from(cand.consumed_syllables).min(rem_len)
@@ -1198,15 +1363,19 @@ fn apply_candidate_selection(
             cand.raw_word.chars().count().clamp(1, rem_len)
         };
         if advance < rem_len && state.compose_stack.len() < COMPOSE_STACK_CAPACITY {
-            let seg_chars = chars_matching_syllables(active_slice, &rem_syls[..advance]);
+            let seg_chars = if opts.shuangpin_mode {
+                (advance * 2).min(active_slice.len())
+            } else {
+                chars_matching_syllables(active_slice, &rem_syls[..advance])
+            };
             if seg_chars >= 1 && seg_chars < active_slice.len() {
                 let _ = state.compose_stack.push(seg_chars as u8);
                 state.page_cursor = 0;
-                *host_tx = Some(current_preedit_tx(dict, memory, state));
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
                 return;
             }
         }
-        let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state);
+        let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
         let full_text = format!("{frozen_prefix}{}", cand.text);
         let full_cand = DecodedCandidate {
             text: full_text.clone(),
@@ -1214,6 +1383,10 @@ fn apply_candidate_selection(
             comment: None,
             kind: CandidateKind::Normal,
             source: Source::Dictionary,
+            tier: diag_tier::EXACT,
+            match_level: None,
+            form: Form::Text.rank(),
+            score: None,
             learnable: !state.mode.contains(ModeBits::ASCII),
             consumed_syllables: 0,
             reasons: 0,
@@ -1227,28 +1400,50 @@ fn apply_candidate_selection(
     let is_prefix_word = (cand.reasons & reason::PREFIX_WORD) != 0;
     let is_partial = cand.consumed_syllables > 0 || is_prefix_word;
     if is_partial && !state.mode.contains(ModeBits::ASCII) {
-        let now_secs = (state.last_ts_ms / 1000) as i64;
         let raw_lower: String = state
             .buffer
             .iter()
             .map(|c| c.to_ascii_lowercase())
             .collect();
-        if let Some(syls) = split_compose_syllables_for(dict, memory, now_secs, &raw_lower) {
-            let advance = if cand.consumed_syllables > 0 {
-                usize::from(cand.consumed_syllables)
-            } else {
-                cand.raw_word.chars().count()
-            };
-            let is_dup_redup = syls.len() == 3 && syls[0] == syls[1] && syls[1] == syls[2];
-            if advance >= 1 && advance < syls.len() && !(is_prefix_word && is_dup_redup) {
-                let seg_chars = chars_matching_syllables(&state.buffer, &syls[..advance]);
-                if seg_chars >= 1 && seg_chars < state.buffer.len() {
-                    state.in_compose = true;
-                    state.compose_stack.clear();
-                    let _ = state.compose_stack.push(seg_chars as u8);
-                    state.page_cursor = 0;
-                    *host_tx = Some(current_preedit_tx(dict, memory, state));
-                    return;
+        if opts.shuangpin_mode {
+            let scheme = shuangpin::scheme_by_index(opts.shuangpin_scheme);
+            if let Some(lat) = scheme.decode_lattice(&raw_lower) {
+                let advance = if cand.consumed_syllables > 0 {
+                    usize::from(cand.consumed_syllables)
+                } else {
+                    cand.raw_word.chars().count()
+                };
+                if advance >= 1 && advance < lat.slots.len() {
+                    let seg_chars = advance * 2;
+                    if seg_chars >= 1 && seg_chars < state.buffer.len() {
+                        state.in_compose = true;
+                        state.compose_stack.clear();
+                        let _ = state.compose_stack.push(seg_chars as u8);
+                        state.page_cursor = 0;
+                        *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
+                        return;
+                    }
+                }
+            }
+        } else {
+            let now_secs = (state.last_ts_ms / 1000) as i64;
+            if let Some(syls) = split_compose_syllables_for(dict, memory, now_secs, &raw_lower) {
+                let advance = if cand.consumed_syllables > 0 {
+                    usize::from(cand.consumed_syllables)
+                } else {
+                    cand.raw_word.chars().count()
+                };
+                let is_dup_redup = syls.len() == 3 && syls[0] == syls[1] && syls[1] == syls[2];
+                if advance >= 1 && advance < syls.len() && !(is_prefix_word && is_dup_redup) {
+                    let seg_chars = chars_matching_syllables(&state.buffer, &syls[..advance]);
+                    if seg_chars >= 1 && seg_chars < state.buffer.len() {
+                        state.in_compose = true;
+                        state.compose_stack.clear();
+                        let _ = state.compose_stack.push(seg_chars as u8);
+                        state.page_cursor = 0;
+                        *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
+                        return;
+                    }
                 }
             }
         }
@@ -1320,6 +1515,7 @@ fn query_candidates(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &EditState,
+    opts: &DecodeOptions,
 ) -> Vec<DecodedCandidate> {
     if state.buffer.is_empty() || state.mode.contains(ModeBits::SECURE) {
         return Vec::new();
@@ -1329,33 +1525,54 @@ fn query_candidates(
     if active_slice.is_empty() {
         return Vec::new();
     }
-    if state.in_compose && frozen_chars > 0 {
-        let rem_syls = compose_remaining_syllables(dict, memory, state, frozen_chars);
-        let (_, last_frozen) = resolve_compose_prefix(dict, memory, state);
-        let cfg = DecodeConfig::default();
+    if state.in_compose {
+        let rem_syls = compose_remaining_syllables(dict, memory, state, opts, frozen_chars);
+        let (_, last_frozen) = if frozen_chars > 0 {
+            resolve_compose_prefix(dict, memory, state, opts)
+        } else {
+            (String::new(), None)
+        };
+        let cfg = DecodeConfig::from_options(opts);
+        let rem_joined: Vec<char> = if opts.shuangpin_mode {
+            rem_syls.concat().chars().collect()
+        } else {
+            active_slice.to_vec()
+        };
+        let char_first = frozen_chars == 0;
         return decode_pinyin_candidates_with_compose(
             dict,
             memory,
             state,
-            active_slice,
+            &rem_joined,
             Some(&rem_syls),
             last_frozen.as_deref(),
+            char_first,
+            char_first,
             &cfg,
         )
         .into_iter()
-        .map(|c| DecodedCandidate {
-            text: c.text,
-            raw_word: c.raw_word,
-            comment: c.comment,
-            kind: c.kind,
-            source: c.source,
-            learnable: c.learnable,
-            consumed_syllables: c.consumed_syllables,
-            reasons: c.reasons,
-        })
+        .map(pipeline_to_decoded)
         .collect();
     }
-    query_candidates_for_slice(dict, memory, active_slice, state)
+    query_candidates_for_slice(dict, memory, active_slice, state, opts)
+}
+
+#[inline]
+fn pipeline_to_decoded(c: crate::pipeline::PipelineCandidate) -> DecodedCandidate {
+    DecodedCandidate {
+        text: c.text,
+        raw_word: c.raw_word,
+        comment: c.comment,
+        kind: c.kind,
+        source: c.source,
+        tier: c.tier,
+        match_level: c.match_level,
+        form: c.form,
+        score: c.score,
+        learnable: c.learnable,
+        consumed_syllables: c.consumed_syllables,
+        reasons: c.reasons,
+    }
 }
 
 fn query_candidates_for_slice(
@@ -1363,12 +1580,38 @@ fn query_candidates_for_slice(
     memory: &dyn MemoryView,
     slice: &[char],
     state: &EditState,
+    opts: &DecodeOptions,
 ) -> Vec<DecodedCandidate> {
     if slice.is_empty() {
         return Vec::new();
     }
 
-    // 1. v 符号模式（单 v = 热门符号直选；v+分类码 = 分类符号查询，与 Engine::apply_mode 严格一致）
+    // 1. 特殊输入模式（纯 `#![no_std]` 定点/查表求值，优先于双拼/全拼）
+    match detect_special_mode(slice) {
+        SpecialMode::Unicode => return unicode_candidates(slice),
+        SpecialMode::NumberUpper => return number_upper_candidates(slice),
+        SpecialMode::Calculator => return calculator_candidates(slice),
+        SpecialMode::None => {}
+    }
+
+    let cfg = DecodeConfig::from_options(opts);
+
+    // 2. 双拼模式（v/u 在双拼中是声母，不走符号/拆字模式）
+    if opts.shuangpin_mode {
+        return decode_shuangpin_candidates(
+            dict,
+            memory,
+            state,
+            slice,
+            opts.shuangpin_scheme,
+            &cfg,
+        )
+        .into_iter()
+        .map(pipeline_to_decoded)
+        .collect();
+    }
+
+    // 3. v 符号模式（单 v = 热门符号直选；v+分类码 = 分类符号查询）
     if slice[0].eq_ignore_ascii_case(&'v') {
         if slice.len() == 1 {
             let mut out = Vec::new();
@@ -1378,6 +1621,10 @@ fn query_candidates_for_slice(
                 comment: None,
                 kind: CandidateKind::Symbol,
                 source: Source::Mode,
+                tier: meta_tier_for_source(Source::Mode),
+                match_level: None,
+                form: Form::Text.rank(),
+                score: None,
                 learnable: false,
                 consumed_syllables: 0,
                 reasons: 0,
@@ -1389,6 +1636,10 @@ fn query_candidates_for_slice(
                     comment: None,
                     kind: CandidateKind::Symbol,
                     source: Source::Mode,
+                    tier: meta_tier_for_source(Source::Mode),
+                    match_level: None,
+                    form: Form::Text.rank(),
+                    score: None,
                     learnable: false,
                     consumed_syllables: 0,
                     reasons: 0,
@@ -1405,6 +1656,10 @@ fn query_candidates_for_slice(
                 comment: None,
                 kind: CandidateKind::Symbol,
                 source: Source::Mode,
+                tier: meta_tier_for_source(Source::Mode),
+                match_level: None,
+                form: Form::Text.rank(),
+                score: None,
                 learnable: false,
                 consumed_syllables: 0,
                 reasons: 0,
@@ -1412,29 +1667,204 @@ fn query_candidates_for_slice(
             .collect();
     }
 
-    // 2. 特殊输入模式（纯 `#![no_std]` 定点/查表求值）
-    match detect_special_mode(slice) {
-        SpecialMode::Unicode => return unicode_candidates(slice),
-        SpecialMode::NumberUpper => return number_upper_candidates(slice),
-        SpecialMode::Calculator => return calculator_candidates(slice),
-        SpecialMode::None => {}
+    // 4. u 拆字反查模式（小写 u + 部件拼音，非双拼）
+    if slice[0] == 'u' && slice.len() > 1 && slice[1..].iter().all(|c| c.is_ascii_alphabetic()) {
+        let parts: String = slice[1..].iter().map(|c| c.to_ascii_lowercase()).collect();
+        let mut words = Vec::new();
+        dict.lookup_radical(&parts, &mut words);
+        return words
+            .into_iter()
+            .map(|w| DecodedCandidate {
+                raw_word: w.clone(),
+                text: w,
+                comment: None,
+                kind: CandidateKind::Normal,
+                source: Source::Mode,
+                tier: meta_tier_for_source(Source::Mode),
+                match_level: None,
+                form: Form::Text.rank(),
+                score: None,
+                learnable: false,
+                consumed_syllables: 0,
+                reasons: 0,
+            })
+            .collect();
     }
 
-    // 3. 生产对齐的纯 `#![no_std]` 全链路召回 + 整句解码 + ranking v2 + 首屏保护
-    let cfg = DecodeConfig::default();
+    // 5. 生产对齐的纯 `#![no_std]` 全链路召回 + 整句解码 + ranking v2 + 首屏保护
     decode_pinyin_candidates(dict, memory, state, slice, &cfg)
         .into_iter()
-        .map(|c| DecodedCandidate {
+        .map(pipeline_to_decoded)
+        .collect()
+}
+
+/// 计算单步只读遥测元数据（仅当 `memory.wants_step_metadata()` 时构造）。
+fn build_step_metadata(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    state: &EditState,
+    opts: &DecodeOptions,
+    preedit: Option<&Preedit>,
+    all_cands: Vec<DecodedCandidate>,
+    total_pages: usize,
+) -> StepMetadata {
+    let pinyin: String = state.buffer.iter().collect();
+    let preedit_str = preedit.map(|p| p.text.clone()).unwrap_or_default();
+
+    let (compose_prefix, compose_remaining) = if state.in_compose {
+        let frozen_chars = compose_frozen_chars(state);
+        let (prefix, _) = if frozen_chars > 0 {
+            resolve_compose_prefix(dict, memory, state, opts)
+        } else {
+            (String::new(), None)
+        };
+        let rem: String = if opts.shuangpin_mode && opts.shuangpin_full_preedit {
+            format_shuangpin_preedit(&state.buffer[frozen_chars..], opts)
+        } else {
+            state.buffer[frozen_chars..].iter().collect()
+        };
+        (prefix, rem)
+    } else {
+        (String::new(), String::new())
+    };
+
+    let (syllable_display, syllable_boundaries) =
+        compute_syllable_display_and_boundaries(dict, memory, state, opts);
+
+    let input_mode = match state.special {
+        SpecialMode::Calculator => 1,
+        SpecialMode::NumberUpper => 2,
+        SpecialMode::Unicode => 3,
+        SpecialMode::None => {
+            if !opts.shuangpin_mode && state.buffer.len() > 1 {
+                if state.buffer[0].eq_ignore_ascii_case(&'v') {
+                    4
+                } else if state.buffer[0] == 'u'
+                    && state.buffer[1..].iter().all(|c| c.is_ascii_alphabetic())
+                {
+                    5
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+    };
+    let symbol_prefix = !opts.shuangpin_mode
+        && state.buffer.len() == 1
+        && state.buffer[0].eq_ignore_ascii_case(&'v');
+
+    let total_candidates = all_cands.len();
+    let all_candidates: Vec<CandidateDiag> = all_cands
+        .into_iter()
+        .map(|c| CandidateDiag {
             text: c.text,
             raw_word: c.raw_word,
             comment: c.comment,
-            kind: c.kind,
-            source: c.source,
-            learnable: c.learnable,
-            consumed_syllables: c.consumed_syllables,
+            source_name: c.source.as_str(),
+            tier: c.tier,
+            match_level: c.match_level,
+            form: c.form,
             reasons: c.reasons,
+            score: c.score,
+            consumed_syllables: c.consumed_syllables,
         })
-        .collect()
+        .collect();
+
+    StepMetadata {
+        pinyin,
+        preedit: preedit_str,
+        syllable_display,
+        syllable_boundaries,
+        compose_prefix,
+        compose_remaining,
+        total_candidates,
+        total_pages,
+        input_mode,
+        symbol_prefix,
+        all_candidates,
+    }
+}
+
+fn compute_syllable_display_and_boundaries(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    state: &EditState,
+    opts: &DecodeOptions,
+) -> (String, Vec<u8>) {
+    if state.buffer.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    if state.in_compose {
+        let frozen_chars = compose_frozen_chars(state);
+        let rem = compose_remaining_syllables(dict, memory, state, opts, frozen_chars);
+        let mut bounds = vec![0u8];
+        if !state.buffer.is_empty() {
+            bounds.push(state.buffer.len() as u8);
+        }
+        return (rem.join("'"), bounds);
+    }
+    if opts.shuangpin_mode && opts.shuangpin_full_preedit && state.special == SpecialMode::None {
+        let full = format_shuangpin_preedit(&state.buffer, opts);
+        let mut parts: Vec<&str> = Vec::new();
+        let mut rest: &str = &full;
+        while !rest.is_empty() {
+            match split_first_syllable(rest) {
+                Some((syl, next)) => {
+                    parts.push(syl);
+                    rest = next;
+                }
+                None => {
+                    parts.push(rest);
+                    break;
+                }
+            }
+        }
+        let mut bounds = vec![0u8];
+        let mut pos = 2usize;
+        while pos < state.buffer.len() {
+            bounds.push(pos as u8);
+            pos += 2;
+        }
+        bounds.push(state.buffer.len() as u8);
+        return (parts.join("'"), bounds);
+    }
+
+    let raw: String = state.buffer.iter().collect();
+    let lower = raw.to_lowercase();
+    let syls = split_syllables_lenient_str(&lower);
+    let mut display = syls.join("'");
+    if lower.ends_with('\'') && !display.is_empty() {
+        display.push('\'');
+    }
+
+    let mut bounds = vec![0u8];
+    let mut buf_pos = 0usize;
+    for syl in &syls {
+        for expected in syl.chars() {
+            while buf_pos < state.buffer.len() && state.buffer[buf_pos] == '\'' {
+                buf_pos += 1;
+            }
+            if buf_pos < state.buffer.len()
+                && state.buffer[buf_pos].to_ascii_lowercase() == expected
+            {
+                buf_pos += 1;
+            }
+        }
+        while buf_pos < state.buffer.len() && state.buffer[buf_pos] == '\'' {
+            buf_pos += 1;
+        }
+        let b = buf_pos as u8;
+        if bounds.last().copied() != Some(b) {
+            bounds.push(b);
+        }
+    }
+    let end_u8 = state.buffer.len() as u8;
+    if bounds.last().copied() != Some(end_u8) {
+        bounds.push(end_u8);
+    }
+    (display, bounds)
 }
 
 /// 识别特殊输入模式（与 `Engine::is_calc_mode`/`is_number_mode`/`is_unicode_mode` 同口径）。
@@ -1502,42 +1932,145 @@ fn unicode_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         comment: Some(format!("U+{cp:04X}")),
         kind: CandidateKind::Symbol,
         source: Source::Mode,
+        tier: meta_tier_for_source(Source::Mode),
+        match_level: None,
+        form: Form::Text.rank(),
+        score: None,
         learnable: false,
         consumed_syllables: 0,
         reasons: 0,
     }]
+}
+
+const CN_UPPER_DIGITS: [&str; 10] = ["零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖"];
+
+fn section_to_cn_upper(mut num: u64) -> String {
+    if num == 0 {
+        return "零".to_string();
+    }
+    let q = num / 1000;
+    num %= 1000;
+    let b = num / 100;
+    num %= 100;
+    let s = num / 10;
+    let g = num % 10;
+
+    let mut out = String::new();
+    if q > 0 {
+        out.push_str(CN_UPPER_DIGITS[q as usize]);
+        out.push('仟');
+    }
+    if b > 0 {
+        out.push_str(CN_UPPER_DIGITS[b as usize]);
+        out.push('佰');
+    } else if q > 0 && (s > 0 || g > 0) {
+        out.push('零');
+    }
+    if s > 0 {
+        out.push_str(CN_UPPER_DIGITS[s as usize]);
+        out.push('拾');
+    } else if b > 0 && g > 0 {
+        out.push('零');
+    }
+    if g > 0 {
+        out.push_str(CN_UPPER_DIGITS[g as usize]);
+    }
+    out
+}
+
+fn int_to_cn_upper(num: u64) -> String {
+    if num == 0 {
+        return "零".to_string();
+    }
+    let yi = num / 100_000_000;
+    let wan = (num % 100_000_000) / 10_000;
+    let ge = num % 10_000;
+
+    let mut parts = Vec::new();
+    if yi > 0 {
+        parts.push(format!("{}亿", section_to_cn_upper(yi)));
+    }
+    if wan > 0 {
+        let s = section_to_cn_upper(wan);
+        if yi > 0 && wan < 1000 {
+            parts.push(format!("零{s}万"));
+        } else {
+            parts.push(format!("{s}万"));
+        }
+    }
+    if ge > 0 {
+        if (yi > 0 || wan > 0) && ge < 1000 {
+            parts.push(format!("零{}", section_to_cn_upper(ge)));
+        } else {
+            parts.push(section_to_cn_upper(ge));
+        }
+    }
+    parts.concat()
 }
 
 fn number_upper_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
-    let digits: String = slice[1..].iter().collect();
-    if digits.is_empty() {
+    let raw: String = slice[1..].iter().collect();
+    let input = raw.trim();
+    if input.is_empty() || !input.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return Vec::new();
     }
-    const UPPER_DIGITS: [char; 10] = ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖'];
-    let mut simple = String::new();
-    for ch in digits.chars() {
-        if let Some(d) = ch.to_digit(10) {
-            simple.push(UPPER_DIGITS[d as usize]);
-        } else if ch == '.' {
-            simple.push('点');
+    let mut parts = input.splitn(2, '.');
+    let int_part = parts.next().unwrap_or("0");
+    let dec_part = parts.next().unwrap_or("");
+    let Ok(int_val) = int_part.parse::<u64>() else {
+        return Vec::new();
+    };
+    if int_val > 999_999_999_999_999_999u64 {
+        return Vec::new();
+    }
+
+    let mut texts = Vec::with_capacity(2);
+    texts.push(int_to_cn_upper(int_val));
+    if !dec_part.is_empty() {
+        let mut dec_chars = dec_part.chars();
+        let jiao = dec_chars.next().and_then(|c| c.to_digit(10)).unwrap_or(0);
+        let fen = dec_chars.next().and_then(|c| c.to_digit(10)).unwrap_or(0);
+        let mut amount = String::new();
+        if int_val > 0 {
+            amount.push_str(&int_to_cn_upper(int_val));
+            amount.push('元');
         }
+        if jiao > 0 {
+            amount.push_str(CN_UPPER_DIGITS[jiao as usize]);
+            amount.push('角');
+        }
+        if fen > 0 {
+            amount.push_str(CN_UPPER_DIGITS[fen as usize]);
+            amount.push('分');
+        }
+        if amount.is_empty() {
+            amount.push_str("零元");
+        }
+        texts.push(amount);
+    } else {
+        texts.push(format!("{}元整", int_to_cn_upper(int_val)));
     }
-    if simple.is_empty() {
-        return Vec::new();
-    }
-    vec![DecodedCandidate {
-        raw_word: simple.clone(),
-        text: simple,
-        comment: None,
-        kind: CandidateKind::Normal,
-        source: Source::Mode,
-        learnable: false,
-        consumed_syllables: 0,
-        reasons: 0,
-    }]
+
+    texts
+        .into_iter()
+        .map(|t| DecodedCandidate {
+            raw_word: t.clone(),
+            text: t,
+            comment: None,
+            kind: CandidateKind::Normal,
+            source: Source::Mode,
+            tier: meta_tier_for_source(Source::Mode),
+            match_level: None,
+            form: Form::Text.rank(),
+            score: None,
+            learnable: false,
+            consumed_syllables: 0,
+            reasons: 0,
+        })
+        .collect()
 }
 
-/// 纯 `#![no_std]` 定点算术求值器（标度 10_000，零浮点、有界递归深度 ≤ 16）。
+/// 纯 `#![no_std]` 定点算术求值器（标度 10_000，支持 `+ - * / % ^ ()`，零浮点、有界递归深度 ≤ 16）。
 fn calculator_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
     let expr: Vec<u8> = slice[1..]
         .iter()
@@ -1561,6 +2094,10 @@ fn calculator_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         comment: None,
         kind: CandidateKind::Calculator,
         source: Source::Mode,
+        tier: meta_tier_for_source(Source::Mode),
+        match_level: None,
+        form: Form::Text.rank(),
+        score: None,
         learnable: false,
         consumed_syllables: 0,
         reasons: 0,
@@ -1597,26 +2134,66 @@ fn parse_mul_div(expr: &[u8], pos: &mut usize, depth: usize) -> Option<i128> {
     if depth > CALC_MAX_DEPTH {
         return None;
     }
-    let mut lhs = parse_unary(expr, pos, depth + 1)?;
+    let mut lhs = parse_power(expr, pos, depth + 1)?;
     while *pos < expr.len() {
         match expr[*pos] {
             b'*' => {
                 *pos += 1;
-                let rhs = parse_unary(expr, pos, depth + 1)?;
+                let rhs = parse_power(expr, pos, depth + 1)?;
                 lhs = lhs.checked_mul(rhs)?.checked_div(CALC_SCALE)?;
             }
             b'/' => {
                 *pos += 1;
-                let rhs = parse_unary(expr, pos, depth + 1)?;
+                let rhs = parse_power(expr, pos, depth + 1)?;
                 if rhs == 0 {
                     return None;
                 }
                 lhs = lhs.checked_mul(CALC_SCALE)?.checked_div(rhs)?;
             }
+            b'%' => {
+                *pos += 1;
+                let rhs = parse_power(expr, pos, depth + 1)?;
+                if rhs == 0 {
+                    return None;
+                }
+                lhs = lhs.checked_rem(rhs)?;
+            }
             _ => break,
         }
     }
     Some(lhs)
+}
+
+fn parse_power(expr: &[u8], pos: &mut usize, depth: usize) -> Option<i128> {
+    if depth > CALC_MAX_DEPTH {
+        return None;
+    }
+    let base = parse_unary(expr, pos, depth + 1)?;
+    if expr.get(*pos) == Some(&b'^') {
+        *pos += 1;
+        let exp_scaled = parse_power(expr, pos, depth + 1)?;
+        // 纯整数幂运算（仅支持整数指数 -30..=30，零浮点）
+        if exp_scaled % CALC_SCALE != 0 {
+            return None;
+        }
+        let exp = exp_scaled / CALC_SCALE;
+        if !(-30..=30).contains(&exp) {
+            return None;
+        }
+        let mut acc: i128 = CALC_SCALE;
+        let abs_exp = exp.unsigned_abs();
+        for _ in 0..abs_exp {
+            acc = acc.checked_mul(base)?.checked_div(CALC_SCALE)?;
+        }
+        if exp < 0 {
+            if acc == 0 {
+                return None;
+            }
+            acc = CALC_SCALE.checked_mul(CALC_SCALE)?.checked_div(acc)?;
+        }
+        return Some(acc);
+    }
+    Some(base)
 }
 
 fn parse_unary(expr: &[u8], pos: &mut usize, depth: usize) -> Option<i128> {
@@ -1734,18 +2311,6 @@ fn clear_transient_buffer(state: &mut EditState) {
     state.semicolon_active = false;
     state.page_cursor = 0;
     state.page_len = 0;
-}
-
-fn preedit_only_tx(state: &EditState) -> HostTransaction {
-    HostTransaction {
-        delete_before_caret: 0,
-        commit_text: None,
-        preedit: Some(Preedit {
-            text: state.buffer.iter().collect(),
-            caret_grapheme: u16::from(state.cursor),
-        }),
-        caret_delta: 0,
-    }
 }
 
 fn insert_buffer_char(state: &mut EditState, pos: usize, ch: char) {
@@ -2151,5 +2716,204 @@ mod tests {
                 .and_then(|tx| tx.commit_text.as_deref()),
             Some("中國")
         );
+    }
+
+    #[test]
+    fn decode_options_page_size_config_hash_and_step_metadata() {
+        let (mut lex, mut mem) = step_fixture();
+        lex.add_sys("ni", "泥", 2500);
+        lex.add_sys("ni", "拟", 2400);
+        lex.add_sys("ni", "逆", 2300);
+        lex.add_sys("ni", "尼", 2200);
+        lex.add_sys("ni", "腻", 2100);
+        lex.add_sys("ni", "霓", 2000);
+
+        mem.decode_opts.page_size = 3;
+        mem.capture_meta = true;
+
+        let mut st = EditState::default();
+        for ch in "ni".chars() {
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            st = out.next_state;
+            if ch == 'i' {
+                assert_eq!(out.view.items.len(), 3, "page_size=3 应每页返回 3 条候选");
+                assert_eq!(out.view.grid.page_size, 3);
+                assert_eq!(out.view.grid.page_index, 0);
+                let meta = mem
+                    .last_meta
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("wants_step_metadata=true 必须产出 StepMetadata");
+                assert_eq!(meta.pinyin, "ni");
+                assert_eq!(meta.preedit, "ni");
+                assert!(meta.total_candidates >= 6);
+                assert!(meta.total_pages >= 2);
+                assert!(meta.all_candidates.iter().any(|c| c.text == "你"));
+            }
+        }
+
+        let default_hash = DecodeOptions::default().config_hash128();
+        let custom_hash = mem.decode_opts.config_hash128();
+        assert_ne!(
+            default_hash, custom_hash,
+            "DecodeOptions 改动必须反映到 Provenance.config"
+        );
+        let out_page = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::PageNext,
+            },
+        );
+        assert_eq!(out_page.provenance.config, custom_hash);
+        assert_eq!(out_page.view.items.len(), 3);
+        assert_eq!(out_page.view.grid.page_index, 1);
+    }
+
+    #[test]
+    fn shuangpin_mode_semicolon_full_preedit_and_compose() {
+        let (mut lex, mut mem) = step_fixture();
+        lex.add_sys("xing", "行", 3900);
+        lex.add_sys("zhongguo", "中国", 3950);
+
+        mem.decode_opts.shuangpin_mode = true;
+        mem.decode_opts.shuangpin_scheme = 0; // mspy: vs -> zhong, x; -> xing
+        mem.decode_opts.shuangpin_full_preedit = true;
+        mem.capture_meta = true;
+
+        let mut st = EditState::default();
+        for ch in ['v', 's'] {
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            st = out.next_state;
+            if ch == 's' {
+                assert!(
+                    out.view.items.iter().any(|c| c.text == "中"),
+                    "mspy 双拼 vs 应解出「中」，实际: {:?}",
+                    out.view.items
+                );
+                assert_eq!(
+                    out.view.preedit.as_ref().map(|p| p.text.as_str()),
+                    Some("zhong"),
+                    "shuangpin_full_preedit=true 应展示全拼展开"
+                );
+            }
+        }
+
+        // mspy 中 `;` 在非空缓冲时作为韵母键（x; -> xing）
+        let mut st2 = EditState::default();
+        for ch in ['x', ';'] {
+            let out = step(
+                &lex,
+                &mem,
+                &st2,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            st2 = out.next_state;
+            if ch == ';' {
+                assert!(
+                    out.view.items.iter().any(|c| c.text == "行"),
+                    "mspy 双拼 x; 应解出「行」，实际: {:?}",
+                    out.view.items
+                );
+                assert_eq!(
+                    out.view.preedit.as_ref().map(|p| p.text.as_str()),
+                    Some("xing")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn radical_financial_uppercase_and_calculator_modes() {
+        let (mut lex, mem) = step_fixture();
+        lex.radicals
+            .insert("mumu".to_string(), vec!["林".to_string(), "森".to_string()]);
+
+        // u 拆字模式：umumu -> 林 / 森
+        let mut st = EditState::default();
+        for ch in "umumu".chars() {
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            st = out.next_state;
+            if ch == 'u' && st.buffer.len() == 5 {
+                assert_eq!(out.view.items[0].text, "林");
+                assert_eq!(out.view.items[1].text, "森");
+            }
+        }
+
+        // R 财务大写：R1234.56 -> ["壹仟贰佰叁拾肆", "壹仟贰佰叁拾肆元伍角陆分"]
+        let mut st_r = EditState::default();
+        for ch in "R1234.56".chars() {
+            let out = step(
+                &lex,
+                &mem,
+                &st_r,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            st_r = out.next_state;
+            if ch == '6' {
+                assert_eq!(out.view.items[0].text, "壹仟贰佰叁拾肆");
+                assert_eq!(out.view.items[1].text, "壹仟贰佰叁拾肆元伍角陆分");
+            }
+        }
+
+        // = 计算器：% 与 ^
+        let mut st_calc = EditState::default();
+        for ch in "=2^10".chars() {
+            let out = step(
+                &lex,
+                &mem,
+                &st_calc,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            st_calc = out.next_state;
+            if st_calc.buffer.len() == 5 {
+                assert!(out.view.items.iter().any(|c| c.text == "1024"));
+            }
+        }
+
+        let mut st_mod = EditState::default();
+        for ch in "=10%3".chars() {
+            let out = step(
+                &lex,
+                &mem,
+                &st_mod,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            st_mod = out.next_state;
+            if st_mod.buffer.len() == 5 {
+                assert!(out.view.items.iter().any(|c| c.text == "1"));
+            }
+        }
     }
 }

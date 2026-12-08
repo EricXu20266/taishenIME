@@ -5,14 +5,17 @@ use std::{
     io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    ptr,
     time::Duration,
 };
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use nsh_platform_macos::objc2_foundation::{NSBundle, NSString};
 
-use crate::{ffi::*, interface_language, preferences::taishen_preferences_apply_saved};
+use crate::{
+    engine_bridge::{self, host},
+    interface_language,
+    preferences::taishen_preferences_apply_saved,
+};
 
 #[derive(Default)]
 pub(crate) struct Session {
@@ -119,7 +122,7 @@ fn schedule_flush(generation: u64) {
     let delay = DispatchTime::try_from(Duration::from_secs(2)).unwrap();
     let _ = DispatchQueue::main().after(delay, move || {
         if FLUSH.get() == Some(generation) {
-            engine_flush_user_writes(0);
+            host().store().flush_user_writes(false);
             schedule_flush(generation);
         }
     });
@@ -143,7 +146,8 @@ fn localized(key: &str) -> String {
 impl Session {
     fn stop(&mut self) {
         if self.initialized {
-            engine_destroy();
+            host().reset(0);
+            host().store().shutdown();
         }
         *self = Self::default();
     }
@@ -166,9 +170,9 @@ impl Session {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.to_string()),
         }
-        if engine_set_user_dict_path(c_path.as_ptr()) != 0 || !writable(&c_path) {
-            let previous = self.dictionary_c_string();
-            engine_set_user_dict_path(previous.as_deref().map_or(ptr::null(), CStr::as_ptr));
+        host().store().set_user_dict_path(Some(target));
+        if !writable(&c_path) {
+            host().store().set_user_dict_path(self.dictionary());
             return Err(error());
         }
         self.dictionary = Some(target.to_owned());
@@ -178,10 +182,11 @@ impl Session {
     fn load_phrases(&mut self, phrases: Option<&Path>) -> Result<(), String> {
         if let Some(path) = phrases {
             fs::read_to_string(path).map_err(|err| err.to_string())?;
-            let c_path = string(path).map_err(|err| err.to_string())?;
-            if engine_set_phrase_path(c_path.as_ptr()) != 0 {
-                return Err(localized("status.phrasePathFailed"));
-            }
+            host()
+                .load_phrases_from_file(path)
+                .map_err(|_| localized("status.phrasePathFailed"))?;
+        } else {
+            host().set_phrases(Vec::new());
         }
         self.phrases = phrases.map(Path::to_owned);
         Ok(())
@@ -196,20 +201,12 @@ impl Session {
         if self.initialized {
             return true;
         }
-        let system = root
-            .as_ref()
-            .and_then(|root| string(&root.join("system_dict.db")).ok());
-        let status = engine_init(system.as_deref().map_or(ptr::null(), CStr::as_ptr));
-        if status != 0 {
-            self.error = Some(format!("engine_init failed with status {status}"));
-            return false;
-        }
+        let system = root.as_ref().map(|r| r.join("system_dict.db"));
+        host().store().init_async(system.as_deref());
         if let Some(root) = &root {
             let bigram = root.join("bigram.db");
-            if bigram.is_file()
-                && let Ok(path) = string(&bigram)
-            {
-                engine_set_bigram_path(path.as_ptr());
+            if bigram.is_file() {
+                host().store().set_bigram_path(&bigram, 1, usize::MAX);
             }
         }
         self.root = root;
@@ -241,7 +238,7 @@ impl Session {
         let root = self.root.clone();
         let previous_dictionary = self.dictionary.clone();
         let previous_phrases = self.phrases.clone();
-        let ascii = engine_get_ascii_mode();
+        let ascii = engine_bridge::ascii_mode();
         self.stop();
         if !self.start(root.clone(), dictionary, phrases) || self.error.is_some() {
             let error = self
@@ -254,15 +251,11 @@ impl Session {
                 previous_dictionary.as_deref(),
                 previous_phrases.as_deref(),
             );
-            engine_set_ascii_mode(ascii);
+            engine_bridge::set_ascii_mode(ascii);
             return Err(error);
         }
-        engine_set_ascii_mode(ascii);
+        engine_bridge::set_ascii_mode(ascii);
         Ok(())
-    }
-
-    fn dictionary_c_string(&self) -> Option<CString> {
-        string(self.dictionary()?).ok()
     }
 
     pub(crate) fn resource(&self) -> Option<&Path> {
@@ -274,46 +267,66 @@ impl Session {
     }
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_engine_session_ready(session: &Session) -> bool {
-    session.initialized && engine_dict_ready() != 0
+pub(crate) fn taishen_engine_session_ready(session: &Session) -> bool {
+    session.initialized && host().store().is_ready()
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_engine_session_stats(
+pub(crate) fn taishen_engine_session_stats(
     session: &Session,
     words: *mut i32,
     contexts: *mut i32,
 ) -> bool {
-    let Some(database) = session.dictionary_c_string() else {
+    let Some(database) = session.dictionary() else {
         return false;
     };
-    engine_flush_user_writes(1) == 0
-        && engine_user_dict_stats(database.as_ptr(), words, contexts) == 0
+    host().store().flush_user_writes(true);
+    match host().store().user_dict_stats(Some(database)) {
+        Ok((entry_count, context_count)) => {
+            if !words.is_null() {
+                unsafe { *words = entry_count.min(i32::MAX as usize) as i32 };
+            }
+            if !contexts.is_null() {
+                unsafe { *contexts = context_count.min(i32::MAX as usize) as i32 };
+            }
+            true
+        }
+        Err(_) => false,
+    }
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_engine_session_clear(session: &Session) -> bool {
+pub(crate) fn taishen_engine_session_clear(session: &Session) -> bool {
     session
-        .dictionary_c_string()
-        .is_some_and(|database| engine_clear_user_dict(database.as_ptr()) == 0)
+        .dictionary()
+        .is_some_and(|database| host().store().clear_user_dict(Some(database)).is_ok())
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_engine_session_transfer(
+pub(crate) fn taishen_engine_session_transfer(
     session: &Session,
     file: *const c_char,
     export: bool,
 ) -> i32 {
-    let Some(database) = session.dictionary_c_string() else {
+    let Some(database) = session.dictionary() else {
         return -1;
     };
+    if file.is_null() {
+        return -1;
+    }
+    let Ok(file_str) = unsafe { CStr::from_ptr(file) }.to_str() else {
+        return -1;
+    };
+    let target = Path::new(file_str);
     if export {
-        if engine_flush_user_writes(1) != 0 {
-            return -1;
-        }
-        engine_export_user_dict(database.as_ptr(), file)
+        host().store().flush_user_writes(true);
+        host()
+            .store()
+            .export_user_dict(Some(database), target)
+            .map(|n| n.min(i32::MAX as usize) as i32)
+            .unwrap_or(-1)
     } else {
-        engine_import_user_dict(database.as_ptr(), file)
+        host()
+            .store()
+            .import_user_dict(Some(database), target)
+            .map(|n| n.min(i32::MAX as usize) as i32)
+            .unwrap_or(-1)
     }
 }

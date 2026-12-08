@@ -537,7 +537,7 @@ fn wal_worker_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_engine::genesis_memory_hash;
+    use crate::genesis_memory_hash;
 
     fn temp_wal(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(name);

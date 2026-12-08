@@ -13,7 +13,9 @@
 extern crate alloc;
 
 pub mod hash;
+pub mod pinyin;
 pub mod snapshot;
+pub mod trad;
 
 #[cfg(feature = "std")]
 pub mod bigram;
@@ -37,8 +39,8 @@ pub mod system;
 pub use hash::{Sha256, combine_lexicon_provenance, sha256_trunc128};
 pub use snapshot::{
     ComboMetaEntry, EmptyLexicon, LM_Q_ONE, LM_Q_SHIFT, LexiconEntry, LexiconSnapshot,
-    LmContextKey, LmEdgeQ20, LmSmallIds, LmWordKey, NeuralScorer, PolyphoneEntry, RangeAction,
-    SuffixLexiconEntry, WordEntry, is_hot_domain,
+    LmContextKey, LmEdgeQ20, LmSmallIds, LmWordKey, NeuralScorer, PolyphoneEntry, RadicalLookup,
+    RangeAction, SuffixLexiconEntry, WordEntry, is_hot_domain,
 };
 
 #[cfg(feature = "std")]

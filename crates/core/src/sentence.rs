@@ -361,7 +361,7 @@ pub fn decode_meta_with_context(
 
 /// 双拼音节序列格直连整句解码 + 神经 LM 重排（纯 Q20 定点，零浮点，与 `decode_meta_with_context` 同源）。
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn decode_syllable_lattice(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
@@ -623,7 +623,7 @@ pub fn decode_syllable_lattice(
     out
 }
 
-#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+#[allow(dead_code)]
 fn backtrack_slot_spans(
     nodes: &[Vec<Node>],
     mut position: usize,

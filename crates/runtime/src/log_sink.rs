@@ -32,6 +32,18 @@ pub(crate) fn log_error(msg: &str) {
     emit(LogLevel::Error, msg);
 }
 
+pub fn info(msg: &str) {
+    emit(LogLevel::Info, msg);
+}
+
+pub fn warn(msg: &str) {
+    emit(LogLevel::Warn, msg);
+}
+
+pub fn error(msg: &str) {
+    emit(LogLevel::Error, msg);
+}
+
 fn emit(level: LogLevel, msg: &str) {
     let sink = LOG_SINK.read().ok().and_then(|g| *g);
     if let Some(f) = sink {

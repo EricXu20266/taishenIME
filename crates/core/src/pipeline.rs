@@ -18,17 +18,18 @@ use alloc::vec::Vec;
 use dict::{ComboMetaEntry, LexiconSnapshot, WordEntry};
 use protocol::{CandidateKind, EditState, ModeBits};
 
-use crate::memory::MemoryView;
+use crate::memory::{DecodeOptions, MemoryView};
 use crate::pinyin::{
-    complete_syllable_counts, is_hanzi, mixed_syllable_count, normalize_v, parse_delimited,
-    split_first_syllable, split_variants_with_boundaries, syllable_split_variants,
+    complete_syllable_counts, is_complete_pinyin, is_hanzi, is_valid_pinyin_prefix,
+    mixed_syllable_count, normalize_v, parse_delimited, split_first_syllable,
+    split_variants_with_boundaries, syllable_split_variants,
 };
 use crate::ranking::{
     self, CREDIBLE_EXACT_FREQ, Form, InputShape, Match, MatchInput, Source, reason,
 };
 use crate::recall::{self, Q_ONE, WordFact, scale_ratio_i64};
 use crate::sentence::{self, SentenceEntry, SentenceTuning, SentenceWordSpan};
-use crate::{context, correction, datetime, emoji, fuzzy, mistake, symbol, trad};
+use crate::{context, correction, datetime, emoji, fuzzy, mistake, shuangpin, symbol, trad};
 
 /// 纠错变体单变体补入上限（与 `Engine::CORR_TAKE` 对齐）。
 const CORR_TAKE: usize = 3;
@@ -124,7 +125,102 @@ impl Default for DecodeConfig {
     }
 }
 
-/// 管线输出的展示候选记录（供 `core::step` 分页、提交与 K4 溢出使用）。
+impl DecodeConfig {
+    /// 由只读 `DecodeOptions` 构造管线配置（零浮点，与 `DecodeConfig::default()` 完全一致）。
+    pub fn from_options(opts: &DecodeOptions) -> Self {
+        Self {
+            page_size: usize::from(opts.page_size.clamp(1, 20)),
+            max_pages: usize::from(opts.max_pages.clamp(1, 32)),
+            fuzzy_flags: opts.fuzzy_flags,
+            correction_enabled: opts.correction_enabled,
+            polyphone_correction_enabled: opts.polyphone_correction_enabled,
+            mix_mode_enabled: opts.mix_mode_enabled,
+            completion_enabled: opts.completion_enabled,
+            phrase_enabled: opts.phrase_enabled,
+            context_enabled: opts.context_enabled,
+            emoji_enabled: opts.emoji_enabled,
+            use_builtin_phrases: opts.use_builtin_phrases,
+            use_builtin_pins: opts.use_builtin_pins,
+            sort_mode: opts.sort_mode,
+            cluster_slot_limit: usize::from(opts.cluster_slot_limit.clamp(1, 5)),
+            credible_exact_freq: opts.credible_exact_freq,
+            context_weight_cap: opts.context_weight_cap,
+            context_builtin_weight: opts.context_builtin_weight,
+            english_prefix_demote_oov: opts.english_prefix_demote_oov,
+            sentence_delta_limit_q20: opts.sentence_delta_limit_q20,
+            sentence_abbrev_delta_limit_q20: opts.sentence_abbrev_delta_limit_q20,
+            sentence_lm_floor_q20: opts.sentence_lm_floor_q20,
+            neural_sentence_lm_floor_q20: opts.neural_sentence_lm_floor_q20,
+            sentence_tuning: SentenceTuning {
+                abbrev_penalty_q20: opts.abbrev_penalty_q20,
+                edit_cost_q20: opts.edit_cost_q20,
+                low_freq_cutoff: opts.low_freq_cutoff,
+                low_freq_penalty_q20: opts.low_freq_penalty_q20,
+                bigram_min_count: opts.bigram_min_count,
+                two_char_strong_score_q20: opts.two_char_strong_score_q20,
+                two_char_margin_score_q20: opts.two_char_margin_score_q20,
+                neural_lm_weight_milli: opts.neural_lm_weight_milli,
+                neural_rerank_top_n: usize::from(opts.neural_rerank_top_n.clamp(1, 64)),
+                neural_beam_width: usize::from(opts.neural_beam_width.clamp(4, 64)),
+            },
+        }
+    }
+}
+
+/// 候选诊断层级常量（对齐历史 `engine::tier` 与 Windows IPC `CandidateMeta.tier`）。
+pub(crate) mod diag_tier {
+    pub const EXPLICIT: u8 = 0;
+    pub const EXACT: u8 = 1;
+    pub const COMPLETION: u8 = 2;
+    pub const INFERRED: u8 = 3;
+    pub const COMPOSED: u8 = 4;
+    pub const ENGLISH: u8 = 5;
+}
+
+#[inline]
+pub(crate) fn meta_tier_for_source(source: Source) -> u8 {
+    match source {
+        Source::Datetime | Source::Phrase | Source::Mode | Source::Voice | Source::Symbol => {
+            diag_tier::EXPLICIT
+        }
+        Source::Dictionary => diag_tier::EXACT,
+        Source::Completion => diag_tier::COMPLETION,
+        Source::Correction | Source::Fuzzy => diag_tier::INFERRED,
+        Source::Combo | Source::Sentence => diag_tier::COMPOSED,
+        Source::English | Source::Emoji => diag_tier::ENGLISH,
+    }
+}
+
+#[inline]
+fn meta_tier_from_candidate(c: &Candidate) -> u8 {
+    if let Some(a) = c.attest {
+        if a.explicit_rank < ranking::explicit::NATURAL {
+            return diag_tier::EXPLICIT;
+        }
+        return match a.match_level {
+            Match::Exact | Match::Shape => {
+                if a.is_sentence {
+                    diag_tier::COMPOSED
+                } else {
+                    diag_tier::EXACT
+                }
+            }
+            Match::Extension => {
+                if a.is_completion {
+                    diag_tier::COMPLETION
+                } else {
+                    diag_tier::EXACT
+                }
+            }
+            Match::Truncation | Match::Inferred => diag_tier::INFERRED,
+            Match::Composed => diag_tier::COMPOSED,
+            Match::Foreign => diag_tier::ENGLISH,
+        };
+    }
+    meta_tier_for_source(c.source)
+}
+
+/// 管线输出的展示候选记录（供 `core::step` 分页、提交、K4 溢出与单遍遥测使用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineCandidate {
     /// 展示文本（已应用英文大小写或繁体输出转换）。
@@ -134,6 +230,10 @@ pub struct PipelineCandidate {
     pub comment: Option<String>,
     pub kind: CandidateKind,
     pub source: Source,
+    pub tier: u8,
+    pub match_level: Option<u8>,
+    pub form: u8,
+    pub score: Option<i32>,
     pub learnable: bool,
     pub consumed_syllables: u8,
     pub reasons: u32,
@@ -639,7 +739,7 @@ pub struct DecodeRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct PipelineOutput {
     pub candidates: Vec<Candidate>,
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub shadow_snapshot: Option<(InputShape, Vec<Candidate>)>,
 }
 
@@ -651,10 +751,13 @@ pub fn decode_pinyin_candidates(
     raw_slice: &[char],
     cfg: &DecodeConfig,
 ) -> Vec<PipelineCandidate> {
-    decode_pinyin_candidates_with_compose(dict, memory, state, raw_slice, None, None, cfg)
+    decode_pinyin_candidates_with_compose(
+        dict, memory, state, raw_slice, None, None, false, false, cfg,
+    )
 }
 
-/// 统一拼音候选解码入口（支持增量组词 `compose_syls` 与前段上文 `prev_override`）。
+/// 统一拼音候选解码入口（支持增量组词 `compose_syls`、单字优先组词与前段上文 `prev_override`）。
+#[allow(clippy::too_many_arguments)]
 pub fn decode_pinyin_candidates_with_compose(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
@@ -662,6 +765,8 @@ pub fn decode_pinyin_candidates_with_compose(
     raw_slice: &[char],
     compose_syls: Option<&[String]>,
     prev_override: Option<&str>,
+    compose_char_first: bool,
+    compose_chars_empty: bool,
     cfg: &DecodeConfig,
 ) -> Vec<PipelineCandidate> {
     if raw_slice.is_empty() || state.mode.contains(ModeBits::SECURE) {
@@ -715,8 +820,8 @@ pub fn decode_pinyin_candidates_with_compose(
         prev_word,
         neural_ctx,
         compose_syls,
-        compose_char_first: false,
-        compose_chars_empty: false,
+        compose_char_first,
+        compose_chars_empty,
         capture_shadow: false,
         cfg,
     };
@@ -745,12 +850,469 @@ pub fn decode_pinyin_candidates_with_compose(
                         | Source::Fuzzy
                         | Source::Sentence
                 );
+            let tier = meta_tier_from_candidate(&c);
+            let match_level = c.attest.map(|a| a.match_level.rank());
+            let form = c.form.rank();
+            let score = c.score;
             PipelineCandidate {
                 text: display,
                 raw_word: c.text,
                 comment: None,
                 kind,
                 source: c.source,
+                tier,
+                match_level,
+                form,
+                score,
+                learnable,
+                consumed_syllables: c.consumed_syllables,
+                reasons: c.reasons,
+            }
+        })
+        .collect()
+}
+
+/// 双拼模式全链路候选解码入口（纯 `#![no_std]`，与原 `Engine::query_all_shuangpin` 语义逐阶段一致）。
+pub fn decode_shuangpin_candidates(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    state: &EditState,
+    raw_slice: &[char],
+    scheme_idx: u8,
+    cfg: &DecodeConfig,
+) -> Vec<PipelineCandidate> {
+    if raw_slice.is_empty() || state.mode.contains(ModeBits::SECURE) {
+        return Vec::new();
+    }
+    let raw_input: String = raw_slice.iter().collect();
+    let code: String = raw_input.to_lowercase();
+    let cap_state = detect_cap_state(&raw_input);
+    let now_secs = (state.last_ts_ms / 1000) as i64;
+    let ascii_mode = state.mode.contains(ModeBits::ASCII);
+    let traditional_mode = state.mode.contains(ModeBits::TRADITIONAL);
+    let scheme = shuangpin::scheme_by_index(scheme_idx);
+
+    let rolling_str: String = if cfg.context_enabled && !ascii_mode && !state.rolling_cjk.is_empty()
+    {
+        state.rolling_cjk.iter().collect()
+    } else {
+        String::new()
+    };
+    let prev_word_owned: String = if !rolling_str.is_empty() {
+        let chars: Vec<char> = rolling_str.chars().collect();
+        let take = chars.len().min(2);
+        chars[chars.len() - take..].iter().collect()
+    } else {
+        String::new()
+    };
+    let prev_word: Option<&str> = (!prev_word_owned.is_empty()).then_some(prev_word_owned.as_str());
+    let neural_ctx_owned = if !rolling_str.is_empty() {
+        sentence::sanitize_neural_context(Some(&rolling_str))
+    } else {
+        String::new()
+    };
+    let neural_ctx: Option<&str> =
+        (!neural_ctx_owned.is_empty()).then_some(neural_ctx_owned.as_str());
+
+    let chars: Vec<char> = code.chars().collect();
+    let pairs_len = chars.len() / 2 * 2;
+    let tail_code: String = chars[pairs_len..].iter().collect();
+
+    let lattice = if pairs_len == 0 {
+        None
+    } else {
+        scheme.decode_lattice(&code)
+    };
+    let paths: Vec<(String, Vec<usize>, Vec<String>)> = lattice
+        .as_ref()
+        .map(|lat| lat.expand_paths(8))
+        .unwrap_or_default();
+    let primary_joined: Option<String> = lattice.as_ref().map(|lat| lat.primary_joined());
+    let primary_delimited: Option<String> = lattice.as_ref().map(|lat| lat.primary_delimited());
+    let primary_arc: Option<Arc<str>> = primary_joined.as_deref().map(Arc::from);
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut cand_seen: BTreeSet<String> = BTreeSet::new();
+    let credible_exact_freq = cfg.credible_exact_freq;
+    let mut exact_has_credible = false;
+
+    for (fp, _bounds, path_syls) in &paths {
+        let (mut entries, mut exact_len) =
+            recall::query_with_split_meta(dict, memory, now_secs, fp);
+        if path_syls.len() >= 2 {
+            let word_refs: Vec<&str> = entries.iter().map(|e| e.word.as_str()).collect();
+            let mask = recall::words_match_syllable_prefix(dict, &word_refs, path_syls, false);
+            let mut new_exact = 0usize;
+            let mut filtered = Vec::with_capacity(entries.len());
+            for (idx, (e, keep)) in entries.into_iter().zip(mask).enumerate() {
+                if keep {
+                    if idx < exact_len {
+                        new_exact += 1;
+                    }
+                    filtered.push(e);
+                }
+            }
+            entries = filtered;
+            exact_len = new_exact;
+        }
+        let exact_texts: Vec<&str> = entries
+            .iter()
+            .take(exact_len)
+            .map(|e| e.word.as_str())
+            .collect();
+        let norm_fp = normalize_v(fp);
+        let exact_freqs = dict.exact_word_freqs(&norm_fp, &exact_texts);
+        for (idx, e) in entries.into_iter().enumerate() {
+            if !cand_seen.insert(e.word.clone()) {
+                continue;
+            }
+            let is_exact = idx < exact_len;
+            let mut reasons = if is_exact {
+                reason::EXACT_PINYIN
+            } else {
+                reason::PREFIX_EXT
+            };
+            let py = if is_exact { primary_arc.clone() } else { None };
+            let mut c = Candidate::with_reason(e.word, Source::Dictionary, reasons)
+                .with_pinyin(py, e.pinyin_len);
+            c.dict_layer = Some(e.layer);
+            if e.freq > 0 {
+                c.dict_freq = Some(e.freq);
+            }
+            if is_exact {
+                let fopt = exact_freqs.get(idx).copied().flatten();
+                let is_user = memory.is_user_word(&c.text);
+                let is_common = dict.is_common_word(&c.text);
+                let is_high_freq = fopt.is_some_and(|f| f >= credible_exact_freq);
+                if is_user {
+                    reasons |= reason::USER_WORD;
+                }
+                if is_common {
+                    reasons |= reason::COMMON_WORD;
+                }
+                if is_high_freq {
+                    reasons |= reason::HIGH_FREQ;
+                }
+                if let Some(f) = fopt {
+                    c.score = Some(f as i32);
+                }
+                let is_pure_hanzi = !c.text.is_empty() && c.text.chars().all(is_hanzi);
+                if (is_user || is_common || is_high_freq) && is_pure_hanzi {
+                    reasons |= reason::CREDIBLE;
+                    exact_has_credible = true;
+                }
+                c.reasons = reasons;
+            }
+            candidates.push(c);
+        }
+    }
+
+    if candidates.is_empty() && cfg.fuzzy_flags != 0 {
+        for (fp, _, _) in &paths {
+            if fuzzy::may_have_fuzzy_with_flags(fp, cfg.fuzzy_flags) {
+                for variant in fuzzy::fuzzy_variants_with_flags(fp, cfg.fuzzy_flags) {
+                    let (entries, _) =
+                        recall::query_with_split_meta(dict, memory, now_secs, &variant);
+                    for e in entries {
+                        if !cand_seen.insert(e.word.clone()) {
+                            continue;
+                        }
+                        let mut c = Candidate::new(e.word, Source::Fuzzy)
+                            .with_pinyin(e.pinyin, e.pinyin_len);
+                        c.dict_layer = Some(e.layer);
+                        if e.freq > 0 {
+                            c.dict_freq = Some(e.freq);
+                        }
+                        candidates.push(c);
+                    }
+                }
+            }
+        }
+    }
+
+    if !tail_code.is_empty() {
+        if let (Some(lat), Some(pj)) = (&lattice, &primary_joined)
+            && let Some(ref tail_init) = lat.tail_initial
+        {
+            let mut prefix_syls = lat.primary_syllables();
+            prefix_syls.push(tail_init.clone());
+            let combined = format!("{pj}{tail_init}");
+            let (entries, _) = recall::query_with_split_meta(dict, memory, now_secs, &combined);
+            let word_refs: Vec<&str> = entries.iter().map(|e| e.word.as_str()).collect();
+            let mask = recall::words_match_syllable_prefix(dict, &word_refs, &prefix_syls, true);
+            for (e, keep) in entries.into_iter().zip(mask) {
+                if !keep || !cand_seen.insert(e.word.clone()) {
+                    continue;
+                }
+                let mut c = Candidate::with_reason(e.word, Source::Dictionary, reason::PREFIX_EXT)
+                    .with_pinyin(None, e.pinyin_len);
+                c.dict_layer = Some(e.layer);
+                if e.freq > 0 {
+                    c.dict_freq = Some(e.freq);
+                }
+                candidates.push(c);
+            }
+        }
+        let single_key_complete = primary_joined.is_none() && is_complete_pinyin(&code);
+        for fp in scheme.decode(&tail_code) {
+            let (entries, exact_len) = recall::query_with_split_meta(dict, memory, now_secs, &fp);
+            for (idx, e) in entries.into_iter().enumerate() {
+                if !cand_seen.insert(e.word.clone()) {
+                    continue;
+                }
+                let is_single_exact = single_key_complete && idx < exact_len && fp == code;
+                let reasons = if is_single_exact {
+                    reason::EXACT_PINYIN
+                } else {
+                    reason::PREFIX_EXT
+                };
+                let py = if is_single_exact { e.pinyin } else { None };
+                let mut c = Candidate::with_reason(e.word, Source::Dictionary, reasons)
+                    .with_pinyin(py, e.pinyin_len);
+                c.dict_layer = Some(e.layer);
+                if e.freq > 0 {
+                    c.dict_freq = Some(e.freq);
+                }
+                candidates.push(c);
+            }
+        }
+    }
+
+    let eng_raw = if cfg.mix_mode_enabled
+        && !ascii_mode
+        && !code.is_empty()
+        && code.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        dict.lookup_english(&code)
+    } else {
+        Vec::new()
+    };
+    let has_exact_eng =
+        code.chars().count() >= 3 && eng_raw.iter().any(|e| e.eq_ignore_ascii_case(&code));
+    let looks_like_pinyin_code = is_complete_pinyin(&code) || is_valid_pinyin_prefix(&code);
+    let suppress_sp_sentence = has_exact_eng && !looks_like_pinyin_code;
+
+    if !suppress_sp_sentence
+        && let Some(ref lat) = lattice
+        && lat.slots.len() >= 2
+    {
+        let poly_on = cfg.correction_enabled && cfg.polyphone_correction_enabled;
+        let pj = primary_joined.as_deref().unwrap_or("");
+        let is_long_sentence = lat.slots.len() >= 5;
+        let sp_sentence_limit = if is_long_sentence {
+            GEN_LONG_SENTENCE_LIMIT
+        } else {
+            GEN_SENTENCE_LIMIT
+        };
+        if tail_code.is_empty() {
+            let is_two_syl = lat.slots.len() == 2;
+            let sentences = sentence::decode_syllable_lattice(
+                dict,
+                memory,
+                &lat.slots,
+                prev_word,
+                neural_ctx,
+                sp_sentence_limit,
+                poly_on,
+                &cfg.sentence_tuning,
+            );
+            inject_sentence_entries(
+                dict,
+                cfg,
+                &mut candidates,
+                &mut cand_seen,
+                pj,
+                true,
+                exact_has_credible,
+                is_two_syl,
+                is_long_sentence,
+                sentences,
+            );
+        } else if let Some(ref tail_init) = lat.tail_initial {
+            let mut bounds = lat.primary_boundaries();
+            bounds.push(pj.len());
+            let mixed_py = format!("{pj}{tail_init}");
+            let mut sentences = sentence::decode_meta_with_context(
+                dict,
+                memory,
+                &mixed_py,
+                prev_word,
+                neural_ctx,
+                sp_sentence_limit,
+                &bounds,
+                false,
+                &cfg.sentence_tuning,
+            );
+            let is_complete_sent = if sentences.is_empty() && lat.slots.len() >= 3 {
+                sentences = sentence::decode_syllable_lattice(
+                    dict,
+                    memory,
+                    &lat.slots,
+                    prev_word,
+                    neural_ctx,
+                    sp_sentence_limit,
+                    poly_on,
+                    &cfg.sentence_tuning,
+                );
+                true
+            } else {
+                false
+            };
+            if !sentences.is_empty() {
+                inject_sentence_entries(
+                    dict,
+                    cfg,
+                    &mut candidates,
+                    &mut cand_seen,
+                    &mixed_py,
+                    is_complete_sent,
+                    exact_has_credible,
+                    false,
+                    is_long_sentence,
+                    sentences,
+                );
+            }
+        }
+    }
+
+    let mut cn_has_common_for_eng = false;
+    if cfg.mix_mode_enabled
+        && !ascii_mode
+        && !code.is_empty()
+        && code.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        if has_exact_eng && !looks_like_pinyin_code {
+            let mut eng_cands: Vec<String> = vec![code.clone()];
+            for e in &eng_raw {
+                if !eng_cands.iter().any(|c| c.eq_ignore_ascii_case(e)) {
+                    eng_cands.push(e.clone());
+                }
+            }
+            let cn_has_common = candidates
+                .iter()
+                .take(5)
+                .any(|c| dict.is_common_word(&c.text));
+            cn_has_common_for_eng = cn_has_common;
+            eng_cands.truncate(if cn_has_common { 2 } else { 3 });
+            for (i, e) in eng_cands.into_iter().enumerate() {
+                let mut c = Candidate::with_reason(e, Source::English, reason::ENG_EXACT_TOP);
+                c.explicit_promoted = true;
+                c.dict_freq = Some(100u32.saturating_sub(i as u32));
+                candidates.push(c);
+            }
+        } else if !eng_raw.is_empty() {
+            for (i, e) in eng_raw.into_iter().take(3).enumerate() {
+                let mut c = Candidate::new(e, Source::English);
+                c.dict_freq = Some(100u32.saturating_sub(i as u32));
+                candidates.push(c);
+            }
+        } else if candidates.is_empty() {
+            candidates.push(Candidate::new(code.clone(), Source::English));
+        }
+    }
+
+    if !suppress_sp_sentence
+        && tail_code.is_empty()
+        && let Some(ref lat) = lattice
+        && lat.slots.len() >= 2
+    {
+        let syls = lat.primary_syllables();
+        append_prefix_compose_candidates(
+            dict,
+            memory,
+            now_secs,
+            &mut candidates,
+            &mut cand_seen,
+            &syls,
+            primary_joined.as_deref().unwrap_or(""),
+            true,
+            false,
+            false,
+        );
+    }
+
+    if traditional_mode {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        candidates.retain(|c| {
+            let display = if trad::is_traditional(&c.text) {
+                c.text.clone()
+            } else {
+                trad::to_traditional(&c.text)
+            };
+            seen.insert(display)
+        });
+    }
+    if cfg.emoji_enabled {
+        attach_form_variants(&mut candidates);
+    }
+    candidates
+        .retain(|c| c.source == Source::Sentence || c.text.chars().count() <= MAX_CAND_WORD_LEN);
+
+    let shape_key: String = if tail_code.is_empty() {
+        primary_delimited.unwrap_or_else(|| code.clone())
+    } else if let (Some(pd), Some(ti)) = (
+        primary_delimited,
+        lattice.as_ref().and_then(|l| l.tail_initial.as_deref()),
+    ) {
+        format!("{pd}'{ti}")
+    } else {
+        code.clone()
+    };
+    let shape = InputShape::build(&shape_key);
+    rank_and_truncate(
+        dict,
+        memory,
+        now_secs,
+        cfg,
+        traditional_mode,
+        &mut candidates,
+        &shape,
+        prev_word,
+        true,
+    );
+    apply_first_page_protections(&mut candidates, cfg.page_size, exact_has_credible);
+    if cn_has_common_for_eng {
+        reposition_promoted_english(&mut candidates);
+    }
+
+    candidates
+        .into_iter()
+        .map(|c| {
+            let display = if c.source == Source::English {
+                apply_cap(&c.text, cap_state)
+            } else if traditional_mode && !trad::is_traditional(&c.text) {
+                trad::to_traditional(&c.text)
+            } else {
+                c.text.clone()
+            };
+            let kind = source_to_kind(c.source);
+            let learnable = !ascii_mode
+                && !matches!(
+                    c.source,
+                    Source::English
+                        | Source::Phrase
+                        | Source::Datetime
+                        | Source::Symbol
+                        | Source::Emoji
+                        | Source::Mode
+                        | Source::Correction
+                        | Source::Fuzzy
+                        | Source::Sentence
+                );
+            let tier = meta_tier_from_candidate(&c);
+            let match_level = c.attest.map(|a| a.match_level.rank());
+            let form = c.form.rank();
+            let score = c.score;
+            PipelineCandidate {
+                text: display,
+                raw_word: c.text,
+                comment: None,
+                kind,
+                source: c.source,
+                tier,
+                match_level,
+                form,
+                score,
                 learnable,
                 consumed_syllables: c.consumed_syllables,
                 reasons: c.reasons,

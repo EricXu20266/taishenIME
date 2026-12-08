@@ -19,8 +19,7 @@ use crate::{
     Surface, SurfaceKind,
     candidate_layout::{self, Cursor, taishen_candidate_move, taishen_candidate_page},
     candidate_view::CandidateMenu,
-    engine_bridge::{self, engine_text},
-    ffi::*,
+    engine_bridge::{self, host},
     input_key_state::{ShiftTap, taishen_shift_tap_changed},
     input_routing::{self, CompositionAction, Shortcut, enabled},
     interface_language,
@@ -89,11 +88,11 @@ enum VoiceCommand {
 }
 
 fn composing() -> bool {
-    engine_get_pinyin_str(ptr::null_mut(), 0) > 1
+    engine_bridge::composing()
 }
 
 fn ascii() -> bool {
-    engine_get_ascii_mode() != 0
+    engine_bridge::ascii_mode()
 }
 
 fn contains(items: &[String], index: i32) -> bool {
@@ -207,7 +206,7 @@ impl InputSession {
         self.candidates.clear();
         self.voice_candidate = false;
         self.hide_candidate();
-        engine_reset();
+        host().reset(0);
     }
 
     fn refresh_toolbar(&mut self, state: *const RefCell<Self>) {
@@ -234,7 +233,7 @@ impl InputSession {
     }
 
     fn toggle_mode(&mut self, state: *const RefCell<Self>, client: Option<&AnyObject>) {
-        engine_set_ascii_mode(i32::from(!ascii()));
+        engine_bridge::set_ascii_mode(!ascii());
         self.refresh_toolbar(state);
         if let Some(client) = client {
             let caret = unsafe { taishen_host_caret(client) };
@@ -274,7 +273,7 @@ impl InputSession {
                 self.change_preference(
                     state,
                     Id::Traditional,
-                    i32::from(engine_get_traditional() == 0),
+                    i32::from(!engine_bridge::traditional()),
                 );
                 if composing()
                     && let Some(client) = &client
@@ -285,7 +284,7 @@ impl InputSession {
             HostCommand::Punctuation => self.change_preference(
                 state,
                 Id::AsciiPunctuation,
-                i32::from(engine_get_ascii_punct() == 0),
+                i32::from(!engine_bridge::ascii_punct()),
             ),
             HostCommand::Toolbar => {
                 self.change_preference(state, Id::Toolbar, i32::from(!enabled(Id::Toolbar)))
@@ -354,7 +353,7 @@ impl InputSession {
             Shortcut::VimEscape => {
                 self.reset();
                 self.set_marked(client, String::new());
-                engine_set_ascii_mode(1);
+                engine_bridge::set_ascii_mode(true);
                 return false;
             }
             Shortcut::InputMode => {
@@ -434,7 +433,7 @@ impl InputSession {
             let punctuation = taishen_punctuation(
                 typed,
                 shifted && chars == raw,
-                engine_get_ascii_punct() == 1,
+                engine_bridge::ascii_punct(),
                 &mut self.double_quote,
                 &mut self.single_quote,
             );
@@ -458,7 +457,7 @@ impl InputSession {
         shifted: bool,
     ) -> bool {
         let count = self.candidates.len() as i32;
-        let page_size = engine_get_page_size();
+        let page_size = engine_bridge::page_size();
         let highlight = self.cursor.highlighted;
         let action = input_routing::taishen_composition_key(
             key,
@@ -470,7 +469,7 @@ impl InputSession {
         match action.kind {
             CompositionAction::None => return false,
             CompositionAction::Delete => {
-                engine_backspace();
+                host().backspace(0);
                 self.reload(state, client);
             }
             CompositionAction::Discard => {
@@ -502,7 +501,7 @@ impl InputSession {
                 } else {
                     chars.next_back()
                 } {
-                    let mut text = engine_text(engine_compose_prefix);
+                    let mut text = engine_bridge::compose_prefix();
                     text.push(glyph);
                     self.reset();
                     if let Ok(text) = CString::new(text) {
@@ -530,15 +529,15 @@ impl InputSession {
         let was_composing = composing();
         let prefix = if was_composing {
             self.cursor.expanded = false;
-            if engine_in_compose() == 0
+            if !engine_bridge::in_compose()
                 && contains(&self.candidates, self.cursor.highlighted)
                 && let Some(selected) = engine_bridge::select(self.cursor.highlighted)
-                && engine_in_compose() == 0
+                && !engine_bridge::in_compose()
             {
                 selected.to_string_lossy().into_owned()
             } else {
-                let prefix = engine_text(engine_compose_prefix);
-                engine_reset();
+                let prefix = engine_bridge::compose_prefix();
+                host().reset(0);
                 prefix
             }
         } else {
@@ -579,7 +578,7 @@ impl InputSession {
             if !paired && let Ok(text) = CString::new(text) {
                 self.insert(client, &text);
             }
-            engine_notify_punctuation(glyph as u32);
+            host().notify_punctuation(0, glyph);
         }
         if was_composing {
             self.reload(state, client);
@@ -591,7 +590,7 @@ impl InputSession {
             && let Some(text) = engine_bridge::select(index)
         {
             self.voice_candidate = false;
-            if engine_in_compose() == 0 {
+            if !engine_bridge::in_compose() {
                 self.insert(client, &text);
             }
             if enabled(Id::DebugLog) {
@@ -624,7 +623,7 @@ impl InputSession {
     }
 
     fn refresh(&mut self, state: *const RefCell<Self>, client: &AnyObject) {
-        let page_size = engine_get_page_size();
+        let page_size = engine_bridge::page_size();
         if page_size <= 0 || (self.candidates.is_empty() && !composing()) {
             self.hide_candidate();
             return;
@@ -655,7 +654,7 @@ impl InputSession {
         if taishen_candidate_page(
             &mut self.cursor,
             self.candidates.len() as i32,
-            engine_get_page_size(),
+            engine_bridge::page_size(),
             delta,
         ) {
             self.menu = None;
@@ -682,11 +681,10 @@ impl InputSession {
                 self.menu = self
                     .candidates
                     .get(value as usize)
-                    .and_then(|word| CString::new(word.as_str()).ok())
                     .map(|word| CandidateMenu {
                         index: value,
-                        pinned: engine_is_pinned_scoped(ptr::null(), word.as_ptr()) == 1,
-                        demoted: engine_is_demoted_scoped(ptr::null(), word.as_ptr()) == 1,
+                        pinned: host().is_pinned_scoped(0, "", word),
+                        demoted: host().is_demoted_scoped(0, "", word),
                     });
                 self.refresh(state, client);
             }
@@ -694,18 +692,17 @@ impl InputSession {
                 if let Some(menu) = &self.menu
                     && menu.index == value =>
             {
-                if let Ok(word) = CString::new(self.candidates[value as usize].as_str()) {
-                    let update = match (action, menu.pinned, menu.demoted) {
-                        (4, true, _) => engine_unpin_word_scoped,
-                        (4, false, _) => engine_pin_word_scoped,
-                        (_, _, true) => engine_undemote_word_scoped,
-                        _ => engine_demote_word_scoped,
-                    };
-                    if update(ptr::null(), word.as_ptr()) < 0 {
-                        eprintln!("[TaishenIME] Could not update candidate preference.");
-                    }
-                    self.reload(state, client);
+                let word = self.candidates[value as usize].as_str();
+                let updated = match (action, menu.pinned, menu.demoted) {
+                    (4, true, _) => host().unpin_word_scoped(0, "", word).0,
+                    (4, false, _) => host().pin_word_scoped(0, "", word).0,
+                    (_, _, true) => host().undemote_word_scoped(0, "", word).0,
+                    _ => host().demote_word_scoped(0, "", word).0,
+                };
+                if !updated {
+                    eprintln!("[TaishenIME] Could not update candidate preference.");
                 }
+                self.reload(state, client);
             }
             _ => {}
         }
@@ -850,8 +847,9 @@ fn voice_result(owner: usize, result: Result<CString, &'static str>) {
     if let Ok(mut session) = state.try_borrow_mut() {
         session.refresh_toolbar(state);
         if let Ok(text) = &result
+            && let Ok(text_str) = text.to_str()
             && let Some(client) = session.client()
-            && engine_voice_result(text.as_ptr()) == 1
+            && host().inject_voice_result(0, text_str).0
         {
             session.voice_candidate = true;
             session.reload(state, &client);
@@ -901,7 +899,7 @@ extern "C" fn taishen_session_menu(state: &RefCell<InputSession>) -> *mut NSMenu
     add(
         "preference.Traditional",
         sel!(toggleMenuTraditional:),
-        engine_get_traditional() != 0,
+        engine_bridge::traditional(),
     );
     add(
         "preference.shuangpin",
@@ -911,7 +909,7 @@ extern "C" fn taishen_session_menu(state: &RefCell<InputSession>) -> *mut NSMenu
     add(
         "action.englishPunctuation",
         sel!(toggleMenuPunctuation:),
-        engine_get_ascii_punct() != 0,
+        engine_bridge::ascii_punct(),
     );
     add(
         "preference.toolbar",

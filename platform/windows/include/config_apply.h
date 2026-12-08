@@ -8,7 +8,7 @@
 /// 这个测试目标不链接 banner_window.cpp，直接引用会链接失败。
 
 #include "config_reader.h"
-#include "engine_bridge.h"
+#include "runtime_bridge.h"
 
 namespace taishen {
 
@@ -39,19 +39,19 @@ inline void NotifyConfigChanged()
 /// 这些引擎 setter 都是幂等的，重复调用无害。
 inline void ApplyConfigToEngine(const ImeConfig& cfg)
 {
-    engine_set_candidate_count(cfg.candidate_count);
-    engine_set_sort_mode(cfg.sort_mode);
-    engine_set_context_assoc(cfg.context_assoc ? 1 : 0);
-    engine_set_completion(cfg.completion_enabled ? 1 : 0);
-    engine_set_fuzzy_flags(cfg.fuzzy_enabled ? cfg.FuzzyMask() : 0u);
-    engine_set_shuangpin(cfg.shuangpin_mode ? 1 : 0);
-    engine_set_shuangpin_scheme(cfg.shuangpin_scheme.c_str());
-    engine_set_shuangpin_full_preedit(cfg.shuangpin_full_preedit ? 1 : 0);
-    engine_set_correction(cfg.correction_enabled ? 1 : 0);
-    engine_set_mix_mode(cfg.mix_mode_enabled ? 1 : 0);
-    engine_set_traditional(cfg.traditional_enabled ? 1 : 0);
-    engine_set_ascii_punct(cfg.ascii_punct ? 1 : 0);
-    engine_set_emoji(cfg.emoji_enabled ? 1 : 0);
+    rt::SetOption(rt::kOptPageSize, static_cast<uint32_t>(cfg.candidate_count));
+    rt::SetOption(rt::kOptSortMode, static_cast<uint32_t>(cfg.sort_mode));
+    rt::SetOption(rt::kOptContextAssoc, cfg.context_assoc ? 1u : 0u);
+    rt::SetOption(rt::kOptCompletion, cfg.completion_enabled ? 1u : 0u);
+    rt::SetOption(rt::kOptFuzzyFlags, cfg.fuzzy_enabled ? cfg.FuzzyMask() : 0u);
+    rt::SetOption(rt::kOptShuangpin, cfg.shuangpin_mode ? 1u : 0u);
+    rt::SetShuangpinScheme(cfg.shuangpin_scheme.c_str());
+    rt::SetOption(rt::kOptShuangpinFullPreedit, cfg.shuangpin_full_preedit ? 1u : 0u);
+    rt::SetOption(rt::kOptCorrection, cfg.correction_enabled ? 1u : 0u);
+    rt::SetOption(rt::kOptMixMode, cfg.mix_mode_enabled ? 1u : 0u);
+    rt::SetOption(rt::kOptTraditional, cfg.traditional_enabled ? 1u : 0u);
+    rt::SetOption(rt::kOptAsciiPunct, cfg.ascii_punct ? 1u : 0u);
+    rt::SetOption(rt::kOptEmoji, cfg.emoji_enabled ? 1u : 0u);
 }
 
 } // namespace taishen

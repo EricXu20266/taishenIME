@@ -19,9 +19,9 @@
 #include <vector>
 
 #include "candidate_window.h"
-#include "engine_bridge.h"
 #include "ime_ids.h"
 #include "render_ipc.h"
+#include "runtime_bridge.h"
 #include "tsf_contracts.h"
 
 namespace {
@@ -1423,14 +1423,18 @@ void TestStep2And3ComContracts()
 
 void TestStep4EngineAndIpc()
 {
-    Check(engine_init(nullptr) == 0, "engine_init(nullptr)");
-    char pyBuf[64] = {0};
-    char candsBuf[1024] = {0};
-    const int n = engine_reconvert(
-        "\xE5\x86\x8D\xE8\xA7\x81", 9, pyBuf, sizeof(pyBuf), candsBuf, sizeof(candsBuf));
-    Check(n >= 1 && std::string(pyBuf) == "zaijian" &&
-              std::string(candsBuf).find("\xE5\x86\x8D\xE8\xA7\x81") != std::string::npos,
-          "engine_reconvert UTF-8 再见 roundtrip");
+    Check(taishen::rt::InitDict(nullptr, true), "rt::InitDict(nullptr)");
+    std::string py;
+    std::vector<std::string> cands;
+    const bool ok = taishen::rt::Reconvert("\xE5\x86\x8D\xE8\xA7\x81", 9, py, cands);
+    bool found = false;
+    for (const auto& c : cands) {
+        if (c == "\xE5\x86\x8D\xE8\xA7\x81") {
+            found = true;
+            break;
+        }
+    }
+    Check(ok && py == "zaijian" && found, "rt::Reconvert UTF-8 再见 roundtrip");
 
     taishen::ipc::ReconvertRequest req;
     req.sessionId = 42;
@@ -1450,7 +1454,7 @@ void TestStep4EngineAndIpc()
     Check(taishen::ipc::DecodeReconvertResponse(taishen::ipc::EncodeReconvertResponse(resp), decResp) &&
               decResp.ok && decResp.candidates.size() == 2,
           "IPC ReconvertResponse JSON roundtrip");
-    engine_destroy();
+    taishen::rt::Shutdown();
     std::printf("STEP4 Engine + IPC Reconvert OK\n");
 }
 

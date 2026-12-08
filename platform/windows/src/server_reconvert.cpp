@@ -5,8 +5,8 @@
 #include <vector>
 
 #include "debug_log.h"
-#include "engine_bridge.h"
 #include "render_ipc.h"
+#include "runtime_bridge.h"
 
 namespace taishen {
 
@@ -29,31 +29,15 @@ bool HandleServerReconvert(HANDLE hPipe,
     }
 
     ipc::ReconvertResponse resp;
-    if (engine_dict_ready() == 1 && !req.text.empty()) {
-        char pinyinBuf[128] = {0};
-        char candsBuf[4096] = {0};
-        const int count = engine_reconvert(
-            req.text.c_str(), req.maxCount,
-            pinyinBuf, static_cast<int>(sizeof(pinyinBuf)),
-            candsBuf, static_cast<int>(sizeof(candsBuf)));
-        if (count > 0) {
+    if (rt::QueryDictStatus().ready && !req.text.empty()) {
+        const uint8_t maxCount = static_cast<uint8_t>(
+            req.maxCount > 0 ? (req.maxCount > 255 ? 255 : req.maxCount) : 5);
+        std::string py;
+        std::vector<std::string> cands;
+        if (rt::Reconvert(req.text, maxCount, py, cands)) {
             resp.ok = true;
-            resp.pinyin = pinyinBuf;
-            const std::string raw(candsBuf);
-            size_t start = 0;
-            while (start <= raw.size()) {
-                const size_t nl = raw.find('\n', start);
-                const std::string item = (nl == std::string::npos)
-                                             ? raw.substr(start)
-                                             : raw.substr(start, nl - start);
-                if (!item.empty()) {
-                    resp.candidates.push_back(item);
-                }
-                if (nl == std::string::npos) {
-                    break;
-                }
-                start = nl + 1;
-            }
+            resp.pinyin = std::move(py);
+            resp.candidates = std::move(cands);
         }
     }
 

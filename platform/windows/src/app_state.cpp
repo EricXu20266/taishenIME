@@ -12,7 +12,7 @@
 #include "config_reader.h"
 #include "debug_log.h"
 #ifndef TAISHEN_THIN_DLL
-#include "engine_bridge.h"
+#include "runtime_bridge.h"
 #endif
 #include "tsf_keyevent.h"  // WideToUtf8
 
@@ -228,7 +228,7 @@ AppStateResult ApplyAppStateCore(const ImeConfig& cfg, bool& ioAscii, bool syncL
 
     const bool currentAscii =
 #ifndef TAISHEN_THIN_DLL
-        syncLocalEngine ? (engine_get_ascii_mode() == 1) :
+        syncLocalEngine ? rt::GetSettings().asciiMode :
 #endif
                         ioAscii;
     bool ascii = currentAscii;
@@ -270,8 +270,8 @@ AppStateResult ApplyAppStateCore(const ImeConfig& cfg, bool& ioAscii, bool syncL
         if (syncLocalEngine) {
             // V0.3.x：set_ascii_mode 不再清空拼音（用户 shift 切换保留已打内容），
             // 进程记忆恢复是全新环境 → 这里显式清空，避免残留拼音跨应用。
-            engine_reset();
-            engine_set_ascii_mode(ascii ? 1 : 0);
+            rt::Reset();
+            rt::SetOption(rt::kOptAsciiMode, ascii ? 1u : 0u);
         }
 #endif
         ioAscii = ascii;
@@ -314,9 +314,9 @@ void AppStateSetAscii(bool ascii)
 {
     // 中英文模式切换结束当前拼音事务，避免中文模式残留组合串在英文模式
     // 继续存在；同模式重复设置不应清空用户正在输入的内容。
-    if (ascii != (engine_get_ascii_mode() == 1)) {
-        engine_reset();
-        engine_set_ascii_mode(ascii ? 1 : 0);
+    if (ascii != rt::GetSettings().asciiMode) {
+        rt::Reset();
+        rt::SetOption(rt::kOptAsciiMode, ascii ? 1u : 0u);
     }
     UpdateProcAsciiMemory(ascii, "AppStateSetAscii");
 }

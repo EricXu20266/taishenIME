@@ -80,33 +80,36 @@ if (Test-Path $verFile) {
 & $python.Source (Join-Path $repoRoot "tools\verify_common_dict.py")
 if ($LASTEXITCODE -ne 0) { throw "常用词表校验失败（详见上面的问题清单）" }
 
-# ---- 2. Rust 引擎 Release 编译 ----
+# ---- 2. Rust 运行时 Release 编译（64 位 taishen_server.exe 单入口 taishen_step）----
 # 必须步骤：CMake 只链接 target/release 下现成的静态库，不会触发 cargo。
-# 漏掉本步会让新 C++ 协议链接到旧引擎（FFI 契约不匹配 → 选词静默失效）。
+# 漏掉本步会让新 C++ postcard 帧契约链接到旧 runtime.lib。
 Write-Host ""
-Write-Host "── 2/5 Rust 引擎 Release 编译 ──" -ForegroundColor Yellow
-$engineDir = Join-Path $repoRoot "engine"
-$engineLib = Join-Path $repoRoot "target\release\taishen_engine.lib"
+Write-Host "── 2/5 Rust 运行时 Release 编译 ──" -ForegroundColor Yellow
+$runtimeLib = Join-Path $repoRoot "target\release\runtime.lib"
 if (-not $SkipBuild) {
-    Push-Location $engineDir
+    Push-Location $repoRoot
     try {
-        & cargo build --release 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
-        Write-Host "[OK] 引擎静态库编译完成"
+        & cargo build --release -p runtime 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p runtime failed" }
+        Write-Host "[OK] runtime 静态库编译完成"
     } finally { Pop-Location }
 
-    # 防呆：静态库必须不早于 engine/src 下任一 .rs，否则说明 cargo 未真正重建
-    if (-not (Test-Path $engineLib)) {
-        Write-Host "[ERROR] 引擎静态库缺失: $engineLib" -ForegroundColor Red
+    # 防呆：静态库必须不早于 crates/{runtime,core,dict}/src 下任一 .rs，否则说明 cargo 未真正重建
+    if (-not (Test-Path $runtimeLib)) {
+        Write-Host "[ERROR] runtime 静态库缺失: $runtimeLib" -ForegroundColor Red
         exit 1
     }
-    $libTime = (Get-Item $engineLib).LastWriteTimeUtc
-    $staleSource = Get-ChildItem (Join-Path $engineDir "src") -Recurse -Filter *.rs |
+    $libTime = (Get-Item $runtimeLib).LastWriteTimeUtc
+    $staleSource = @(
+        (Join-Path $repoRoot "crates\runtime\src"),
+        (Join-Path $repoRoot "crates\core\src"),
+        (Join-Path $repoRoot "crates\dict\src")
+    ) | ForEach-Object { Get-ChildItem $_ -Recurse -Filter *.rs } |
         Where-Object { $_.FullName -notmatch '\\src\\bin\\' -and $_.LastWriteTimeUtc -gt $libTime } |
         Select-Object -First 1
     if ($staleSource) {
-        Write-Host "[ERROR] 引擎静态库早于源码: $($staleSource.Name)" -ForegroundColor Red
-        Write-Host "        cargo 未真正重建，拒绝打包（否则选词会静默失效）" -ForegroundColor Red
+        Write-Host "[ERROR] runtime 静态库早于源码: $($staleSource.FullName)" -ForegroundColor Red
+        Write-Host "        cargo 未真正重建，拒绝打包" -ForegroundColor Red
         exit 1
     }
     Write-Host "[OK] 静态库时间戳校验通过" -ForegroundColor Green
@@ -114,27 +117,9 @@ if (-not $SkipBuild) {
     Write-Host "[SKIP] -SkipBuild"
 }
 
-# ---- 2b. Rust 引擎 32 位静态库（32 位宿主进程用）----
-# 32 位 TSF DLL 必须链接 i686 目标的静态库，否则 32 位应用（战网等）加载不了。
-$engineLibX86 = Join-Path $repoRoot "target\i686-pc-windows-msvc\release\taishen_engine.lib"
-if (-not $SkipBuild) {
-    Push-Location $engineDir
-    try {
-        & cargo build --release --target i686-pc-windows-msvc 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "cargo build (i686-pc-windows-msvc) failed" }
-        Write-Host "[OK] 32 位引擎静态库编译完成"
-    } finally { Pop-Location }
-    if (-not (Test-Path $engineLibX86)) {
-        Write-Host "[ERROR] 32 位引擎静态库缺失: $engineLibX86" -ForegroundColor Red
-        exit 1
-    }
-} else {
-    Write-Host "[SKIP] -SkipBuild (32 位引擎)"
-}
-
-# ---- 2c. 冻结解释器 standalone no_std 静态库（64 + 32 位，S0.5-5）----
+# ---- 2b. 冻结解释器 standalone no_std 静态库（64 + 32 位，S0.5-5）----
 # 宿主 DLL（taishen_ime.dll / taishen_ime_imm32.ime 及 _x86 版）只链接纯 no_std interp.lib，
-# 严禁带入 Rust std 符号（零依赖门控）。
+# 严禁带入 Rust std 符号或 runtime.lib（零依赖门控）。
 if (-not $SkipBuild) {
     $prevRustFlags = $env:RUSTFLAGS
     $hadRustFlags = Test-Path Env:RUSTFLAGS
@@ -444,9 +429,9 @@ if (-not $needRebuildSysBin) {
 }
 if ($needRebuildSysBin) {
     Write-Host "[..] system_dict.db.bin 缺失/过期，部署期预生成（build_index）..." -ForegroundColor Yellow
-    Push-Location (Join-Path $repoRoot "engine")
+    Push-Location $repoRoot
     try {
-        & cargo run --release --bin build_index -- $sysDict $sysBin 2>&1
+        & cargo run --release -p runtime --bin build_index -- $sysDict $sysBin 2>&1
         if ($LASTEXITCODE -ne 0) { throw "build_index failed" }
         Write-Host "[OK] build_index 完成"
     } finally { Pop-Location }

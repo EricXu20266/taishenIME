@@ -65,7 +65,7 @@ fn month_days(year: i32, month: u32) -> u32 {
 }
 
 /// 紧凑时间戳（YYYYMMDD-HHMMSS，纯函数）。
-#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn compact_timestamp_at(unix_secs: i64) -> String {
     let (y, m, d, h, mi, s, _) = breakdown_unix_secs(unix_secs);
     format!("{y:04}{m:02}{d:02}-{h:02}{mi:02}{s:02}")

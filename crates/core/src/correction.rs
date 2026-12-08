@@ -42,7 +42,7 @@ pub fn nearby_keys_bytes(ch: char) -> &'static [u8] {
 }
 
 const MAX_VARIANTS: usize = 24;
-#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+#[allow(dead_code)]
 pub const MAX_INSERT_VARIANTS: usize = 24;
 
 fn illegal_boundary_window(input: &str) -> (usize, usize) {

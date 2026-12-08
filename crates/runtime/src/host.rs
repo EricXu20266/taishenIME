@@ -1,0 +1,2133 @@
+//! 宿主运行时状态机与会话表（`RuntimeHost` / `SessionMap`，S1-6）。
+//!
+//! 职责：
+//! - 维护多会话 `SessionMap<u64, RuntimeSession>`（支持 Windows `taishen_server`、macOS `nsh`、CLI 评测与并发单测）；
+//! - 全部语义状态转移 100% 委托 `core_engine::step`，单次解码同时通过 `SessionMemoryView` 捕获只读 `StepMetadata`（零二次解码）；
+//! - 落实组合期 `PinnedMemoryView`（N9）、安全模式丢弃全部 `MemoryDelta`（N11）、`Provenance` 补全（N6）与 N12 语音会话；
+//! - 向 `wire.rs` / `ffi.rs`（Windows `taishen_step`）与进程内 Rust 调用方（macOS `nsh`、`exam`、`lat_probe`、`corpus_invert`）提供统一真源接口。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use core_engine::{
+    CandidateDiag, ClassifyConfig, ClassifyKeyEvent, DecodeOptions, MemoryFullEntry, MemoryView,
+    MemoryWordEntry, StepMetadata, classify_ref, step,
+};
+use dict::LexiconSnapshot;
+use dict::pinyin;
+use protocol::{
+    CandidateKind, CandidateOpKind, EditState, Hash128, InputEvent, KeyIntent, KeyVerdict,
+    MemoryDelta, ModeBits, PresentationModel, Provenance,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::classify_builder;
+use crate::lexicon_store::{AppDomainProfile, LexiconStore, unix_now_ms, unix_now_secs};
+use crate::log_sink;
+use crate::neural_lm;
+use crate::tuning;
+use crate::user_memory::{CompositionEpochGuard, PinnedMemoryView, UserMemoryView};
+use crate::voice::{self, VoiceError, VoiceMode, VoiceSession};
+use crate::wal::MemoryOp;
+
+/// 宿主可配置的全局默认会话选项。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    pub page_size: u8,
+    pub fuzzy_enabled: bool,
+    pub fuzzy_flags: u32,
+    pub correction_enabled: bool,
+    pub mix_mode_enabled: bool,
+    pub completion_enabled: bool,
+    pub context_assoc_enabled: bool,
+    pub phrase_enabled: bool,
+    pub emoji_enabled: bool,
+    pub shuangpin_mode: bool,
+    pub shuangpin_scheme: u8,
+    pub shuangpin_full_preedit: bool,
+    pub sort_mode: u8,
+    pub auto_tick: bool,
+}
+
+/// 全 9 组模糊音位掩码（与 `core_engine::fuzzy::FUZZY_ALL` 一致）。
+pub const FUZZY_ALL_FLAGS: u32 = 0x1FF;
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            page_size: 7,
+            fuzzy_enabled: false,
+            fuzzy_flags: 0,
+            correction_enabled: true,
+            mix_mode_enabled: true,
+            completion_enabled: true,
+            context_assoc_enabled: true,
+            phrase_enabled: true,
+            emoji_enabled: false,
+            shuangpin_mode: false,
+            shuangpin_scheme: 0,
+            shuangpin_full_preedit: true,
+            sort_mode: 0,
+            auto_tick: false,
+        }
+    }
+}
+
+impl RuntimeConfig {
+    pub fn to_decode_options(&self) -> DecodeOptions {
+        let effective_fuzzy = if self.fuzzy_enabled {
+            if self.fuzzy_flags != 0 {
+                self.fuzzy_flags & FUZZY_ALL_FLAGS
+            } else {
+                FUZZY_ALL_FLAGS
+            }
+        } else {
+            self.fuzzy_flags & FUZZY_ALL_FLAGS
+        };
+        let base = DecodeOptions {
+            page_size: self.page_size.clamp(1, 9),
+            fuzzy_flags: effective_fuzzy,
+            correction_enabled: self.correction_enabled,
+            mix_mode_enabled: self.mix_mode_enabled,
+            completion_enabled: self.completion_enabled,
+            context_enabled: self.context_assoc_enabled,
+            phrase_enabled: self.phrase_enabled,
+            emoji_enabled: self.emoji_enabled,
+            shuangpin_mode: self.shuangpin_mode,
+            shuangpin_scheme: self.shuangpin_scheme,
+            shuangpin_full_preedit: self.shuangpin_full_preedit,
+            sort_mode: self.sort_mode,
+            ..DecodeOptions::default()
+        };
+        tuning::tuning().apply_to_decode_options(base)
+    }
+}
+
+/// 候选窗口单条呈现快照（用于单次 `taishen_step` 往返直接回传宿主渲染层）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateSnapshotItem {
+    pub text: String,
+    pub comment: Option<String>,
+    pub source_name: String,
+    pub kind: u8,
+    pub tier: u8,
+    pub match_level: Option<u8>,
+    pub form: u8,
+    pub reasons: u32,
+    pub score: Option<i32>,
+    pub word_source: i32,
+}
+
+/// 单个会话的完整只读呈现快照。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub session_id: u64,
+    pub pinyin: String,
+    pub preedit: String,
+    pub syllable_display: String,
+    pub cursor: u8,
+    pub current_page: u16,
+    pub total_pages: u16,
+    pub total_candidates: u32,
+    pub page_size: u8,
+    pub page_candidates: Vec<CandidateSnapshotItem>,
+    pub in_compose: bool,
+    pub compose_prefix: String,
+    pub compose_remaining: String,
+    pub mode_bits: u16,
+    pub input_mode: u8,
+    pub is_symbol_prefix: bool,
+    pub semicolon_active: bool,
+    pub view_rev: u64,
+    pub memory_epoch: u64,
+    pub edit_state_bytes: Vec<u8>,
+}
+
+/// 一次步进动作的完整回复（含上屏文本与最新会话呈现快照）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepReply {
+    pub committed_text: Option<String>,
+    pub consumed: bool,
+    pub snapshot: SessionSnapshot,
+}
+
+/// 会话全量配置快照（便于宿主双向同步设置面板）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSettings {
+    pub ascii_mode: bool,
+    pub ascii_punct: bool,
+    pub traditional: bool,
+    pub full_width: bool,
+    pub fuzzy: bool,
+    pub fuzzy_flags: u32,
+    pub correction: bool,
+    pub mix_mode: bool,
+    pub completion: bool,
+    pub context_assoc: bool,
+    pub phrase_enabled: bool,
+    pub emoji: bool,
+    pub shuangpin: bool,
+    pub shuangpin_scheme: u8,
+    pub shuangpin_full_preedit: bool,
+    pub sort_mode: u8,
+    pub page_size: u8,
+}
+
+/// 运行时会话（由 `SessionMap` 持有，单会话串行推进 `EditState`）。
+pub struct RuntimeSession {
+    pub id: u64,
+    pub state: EditState,
+    pub opts: DecodeOptions,
+    pub auto_tick: bool,
+    pub pinned_memory: Option<PinnedMemoryView>,
+    pub last_meta: Option<StepMetadata>,
+    pub last_view: PresentationModel,
+    pub last_provenance: Provenance,
+    pub last_commit_ms: Option<u64>,
+    pub voice_candidate: Option<String>,
+    pub page_advances: u8,
+}
+
+impl RuntimeSession {
+    fn new(id: u64, cfg: &RuntimeConfig, memory_epoch: u64) -> Self {
+        let state = EditState {
+            memory_epoch,
+            ..EditState::default()
+        };
+        Self {
+            id,
+            state,
+            opts: cfg.to_decode_options(),
+            auto_tick: cfg.auto_tick,
+            pinned_memory: None,
+            last_meta: None,
+            last_view: PresentationModel::default(),
+            last_provenance: Provenance::default(),
+            last_commit_ms: None,
+            voice_candidate: None,
+            page_advances: 0,
+        }
+    }
+
+    pub fn settings(&self) -> SessionSettings {
+        SessionSettings {
+            ascii_mode: self.state.mode.contains(ModeBits::ASCII),
+            ascii_punct: self.state.mode.contains(ModeBits::ASCII_PUNCT),
+            traditional: self.state.mode.contains(ModeBits::TRADITIONAL),
+            full_width: self.state.mode.contains(ModeBits::FULL_WIDTH),
+            fuzzy: self.opts.fuzzy_flags != 0,
+            fuzzy_flags: self.opts.fuzzy_flags,
+            correction: self.opts.correction_enabled,
+            mix_mode: self.opts.mix_mode_enabled,
+            completion: self.opts.completion_enabled,
+            context_assoc: self.opts.context_enabled,
+            phrase_enabled: self.opts.phrase_enabled,
+            emoji: self.opts.emoji_enabled,
+            shuangpin: self.opts.shuangpin_mode,
+            shuangpin_scheme: self.opts.shuangpin_scheme,
+            shuangpin_full_preedit: self.opts.shuangpin_full_preedit,
+            sort_mode: self.opts.sort_mode,
+            page_size: self.opts.page_size,
+        }
+    }
+}
+
+/// 跨按键纯函数整句词图格子只读记忆化缓存（严格按 `(lex_hash, mem_epoch, mem_hash, profile)` 自动失效，
+/// 与无缓存纯计算 100% 比特等价，零墙钟、零跨词库/跨记忆污染）。
+const SPAN_CACHE_CAPACITY: usize = 8192;
+
+type SpanCacheTag = (Hash128, u64, Hash128, AppDomainProfile);
+type SpanCacheEntry = Vec<(String, u32, u8)>;
+type AbbrevSpanCacheEntry = Vec<(String, u32, u8, u32)>;
+
+struct SpanCacheInner {
+    tag: SpanCacheTag,
+    span: HashMap<(String, usize), SpanCacheEntry>,
+    abbrev: HashMap<(String, usize), AbbrevSpanCacheEntry>,
+}
+
+impl Default for SpanCacheInner {
+    fn default() -> Self {
+        Self {
+            tag: ([0u8; 16], u64::MAX, [0u8; 16], AppDomainProfile::None),
+            span: HashMap::new(),
+            abbrev: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RuntimeSpanCache {
+    inner: RwLock<SpanCacheInner>,
+}
+
+impl RuntimeSpanCache {
+    fn get_span(&self, tag: SpanCacheTag, key: &str, limit: usize) -> Option<SpanCacheEntry> {
+        let g = self.inner.read().ok()?;
+        if g.tag != tag {
+            return None;
+        }
+        g.span.get(&(key.to_string(), limit)).cloned()
+    }
+
+    fn put_span(&self, tag: SpanCacheTag, key: &str, limit: usize, val: &[(String, u32, u8)]) {
+        if let Ok(mut g) = self.inner.write() {
+            if g.tag != tag {
+                g.span.clear();
+                g.abbrev.clear();
+                g.tag = tag;
+            } else if g.span.len() >= SPAN_CACHE_CAPACITY {
+                g.span.clear();
+            }
+            g.span.insert((key.to_string(), limit), val.to_vec());
+        }
+    }
+
+    fn get_abbrev(
+        &self,
+        tag: SpanCacheTag,
+        key: &str,
+        limit: usize,
+    ) -> Option<AbbrevSpanCacheEntry> {
+        let g = self.inner.read().ok()?;
+        if g.tag != tag {
+            return None;
+        }
+        g.abbrev.get(&(key.to_string(), limit)).cloned()
+    }
+
+    fn put_abbrev(
+        &self,
+        tag: SpanCacheTag,
+        key: &str,
+        limit: usize,
+        val: &[(String, u32, u8, u32)],
+    ) {
+        if let Ok(mut g) = self.inner.write() {
+            if g.tag != tag {
+                g.span.clear();
+                g.abbrev.clear();
+                g.tag = tag;
+            } else if g.abbrev.len() >= SPAN_CACHE_CAPACITY {
+                g.abbrev.clear();
+            }
+            g.abbrev.insert((key.to_string(), limit), val.to_vec());
+        }
+    }
+}
+
+/// 包装 `UserMemoryView` + `AppDomainProfile` + `DecodeOptions` + 单步只读元数据捕获槽的 `MemoryView`。
+struct SessionMemoryView<'a> {
+    base: &'a UserMemoryView,
+    profile: AppDomainProfile,
+    opts: DecodeOptions,
+    capture_meta: bool,
+    meta_slot: Mutex<Option<StepMetadata>>,
+    span_cache: &'a RuntimeSpanCache,
+}
+
+impl<'a> SessionMemoryView<'a> {
+    fn new(
+        base: &'a UserMemoryView,
+        profile: AppDomainProfile,
+        opts: DecodeOptions,
+        capture_meta: bool,
+        span_cache: &'a RuntimeSpanCache,
+    ) -> Self {
+        Self {
+            base,
+            profile,
+            opts,
+            capture_meta,
+            meta_slot: Mutex::new(None),
+            span_cache,
+        }
+    }
+
+    #[inline]
+    fn cache_tag(&self, lex_hash: Hash128) -> SpanCacheTag {
+        (
+            lex_hash,
+            MemoryView::epoch(self.base),
+            MemoryView::content_hash128(self.base),
+            self.profile,
+        )
+    }
+
+    fn take_meta(self) -> Option<StepMetadata> {
+        self.meta_slot.into_inner().ok().flatten()
+    }
+}
+
+impl MemoryView for SessionMemoryView<'_> {
+    fn epoch(&self) -> u64 {
+        MemoryView::epoch(self.base)
+    }
+
+    fn content_hash128(&self) -> Hash128 {
+        MemoryView::content_hash128(self.base)
+    }
+
+    fn lookup_phrase(&self, code: &str) -> Option<&str> {
+        MemoryView::lookup_phrase(self.base, code)
+    }
+
+    fn is_user_phrase(&self, code: &str) -> bool {
+        MemoryView::is_user_phrase(self.base, code)
+    }
+
+    fn context_prior(&self, prev: &str) -> &[(String, u32)] {
+        MemoryView::context_prior(self.base, prev)
+    }
+
+    fn learned_context(&self, prev: &str) -> &[(String, u32)] {
+        MemoryView::learned_context(self.base, prev)
+    }
+
+    fn is_pinned(&self, word: &str) -> bool {
+        MemoryView::is_pinned(self.base, word)
+    }
+
+    fn is_demoted(&self, word: &str) -> bool {
+        MemoryView::is_demoted(self.base, word)
+    }
+
+    fn is_pinned_for(&self, pinyin: &str, word: &str) -> bool {
+        MemoryView::is_pinned_for(self.base, pinyin, word)
+    }
+
+    fn is_scoped_pinned(&self, pinyin: &str, word: &str) -> bool {
+        MemoryView::is_scoped_pinned(self.base, pinyin, word)
+    }
+
+    fn is_demoted_for(&self, pinyin: &str, word: &str) -> bool {
+        MemoryView::is_demoted_for(self.base, pinyin, word)
+    }
+
+    fn is_user_word(&self, word: &str) -> bool {
+        MemoryView::is_user_word(self.base, word)
+    }
+
+    fn domain_heat(&self, domain_id: usize) -> i64 {
+        MemoryView::domain_heat(self.base, domain_id)
+    }
+
+    fn has_active_domain_heat(&self) -> bool {
+        MemoryView::has_active_domain_heat(self.base)
+    }
+
+    fn has_active_app_domain(&self) -> bool {
+        self.profile != AppDomainProfile::None
+    }
+
+    fn app_domain_bonus_q20(&self, domain_name: &str) -> i64 {
+        self.profile.domain_bonus_q20(domain_name)
+    }
+
+    fn user_prefix_entries(&self, prefix: &str, out: &mut Vec<MemoryWordEntry>) {
+        MemoryView::user_prefix_entries(self.base, prefix, out);
+    }
+
+    fn user_short_entries(&self, initials: &str, out: &mut Vec<MemoryWordEntry>) {
+        MemoryView::user_short_entries(self.base, initials, out);
+    }
+
+    fn user_short_full_entries(&self, initials: &str, out: &mut Vec<MemoryWordEntry>) {
+        MemoryView::user_short_full_entries(self.base, initials, out);
+    }
+
+    fn user_full_entries(&self, pinyin: &str, out: &mut Vec<MemoryFullEntry>) {
+        MemoryView::user_full_entries(self.base, pinyin, out);
+    }
+
+    fn user_word_readings(&self, word: &str, out: &mut Vec<(String, u32, i64)>) {
+        MemoryView::user_word_readings(self.base, word, out);
+    }
+
+    fn has_user_word_readings(&self, word: &str) -> bool {
+        MemoryView::has_user_word_readings(self.base, word)
+    }
+
+    fn for_each_user_full(&self, f: &mut dyn FnMut(&str, &[MemoryFullEntry]) -> bool) {
+        MemoryView::for_each_user_full(self.base, f);
+    }
+
+    fn for_each_user_full_range(
+        &self,
+        lo: &str,
+        hi: Option<&str>,
+        f: &mut dyn FnMut(&str, &[MemoryFullEntry]) -> bool,
+    ) {
+        MemoryView::for_each_user_full_range(self.base, lo, hi, f);
+    }
+
+    fn user_decay_eval(&self, raw_freq: u32, last_used: i64, now_secs: i64) -> (bool, u32) {
+        MemoryView::user_decay_eval(self.base, raw_freq, last_used, now_secs)
+    }
+
+    fn decode_options(&self) -> DecodeOptions {
+        self.opts
+    }
+
+    fn wants_step_metadata(&self) -> bool {
+        self.capture_meta
+    }
+
+    fn observe_step(&self, meta: &StepMetadata) {
+        if self.capture_meta
+            && let Ok(mut g) = self.meta_slot.lock()
+        {
+            *g = Some(meta.clone());
+        }
+    }
+
+    fn cached_span_candidates(
+        &self,
+        lex_hash: Hash128,
+        key: &str,
+        limit: usize,
+    ) -> Option<Vec<(String, u32, u8)>> {
+        self.span_cache
+            .get_span(self.cache_tag(lex_hash), key, limit)
+    }
+
+    fn store_span_candidates(
+        &self,
+        lex_hash: Hash128,
+        key: &str,
+        limit: usize,
+        entries: &[(String, u32, u8)],
+    ) {
+        self.span_cache
+            .put_span(self.cache_tag(lex_hash), key, limit, entries);
+    }
+
+    fn cached_abbrev_span_candidates(
+        &self,
+        lex_hash: Hash128,
+        key: &str,
+        limit: usize,
+    ) -> Option<Vec<(String, u32, u8, u32)>> {
+        self.span_cache
+            .get_abbrev(self.cache_tag(lex_hash), key, limit)
+    }
+
+    fn store_abbrev_span_candidates(
+        &self,
+        lex_hash: Hash128,
+        key: &str,
+        limit: usize,
+        entries: &[(String, u32, u8, u32)],
+    ) {
+        self.span_cache
+            .put_abbrev(self.cache_tag(lex_hash), key, limit, entries);
+    }
+}
+
+/// 权威 `EditState` 64 位确定性内容哈希（与 `StepOutput::state_hash` 域分离 SHA-256 前 8 字节完全一致，供事件流录制与溯源使用）。
+pub fn edit_state_hash(state: &EditState) -> u64 {
+    let mut h = dict::Sha256::new();
+    h.update(b"taishen.edit_state.v1");
+    h.update(&(state.buffer.len() as u32).to_le_bytes());
+    for &ch in &state.buffer {
+        h.update(&(ch as u32).to_le_bytes());
+    }
+    h.update(&[state.cursor]);
+    h.update(&(state.compose_stack.len() as u32).to_le_bytes());
+    h.update(&state.compose_stack);
+    h.update(&state.mode.0.to_le_bytes());
+    let special_byte = match state.special {
+        protocol::SpecialMode::None => 0u8,
+        protocol::SpecialMode::Calculator => 1u8,
+        protocol::SpecialMode::NumberUpper => 2u8,
+        protocol::SpecialMode::Unicode => 3u8,
+    };
+    h.update(&[
+        special_byte,
+        u8::from(state.semicolon_active),
+        u8::from(state.in_compose),
+        state.page_len,
+        u8::from(state.punct.double_quote_open),
+        u8::from(state.punct.single_quote_open),
+        u8::from(state.punct.after_digit),
+    ]);
+    h.update(&(state.rolling_cjk.len() as u32).to_le_bytes());
+    for &ch in &state.rolling_cjk {
+        h.update(&(ch as u32).to_le_bytes());
+    }
+    h.update(&state.page_cursor.to_le_bytes());
+    h.update(&state.memory_epoch.to_le_bytes());
+    h.update(&state.view_rev.to_le_bytes());
+    h.update(&state.last_ts_ms.to_le_bytes());
+    let digest = h.finalize();
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+/// 组合 `classify_ref` 与 `core_engine::step` 的宿主薄辅助（替代原 `core::step_key` 导出，严守 C4）。
+pub fn step_key(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    cfg: &ClassifyConfig,
+    state: &EditState,
+    key: ClassifyKeyEvent,
+) -> (KeyVerdict, Option<protocol::StepOutput>) {
+    let (verdict, intent) = classify_ref(cfg, state, key);
+    match (verdict, intent) {
+        (KeyVerdict::EatAndStep, Some(intent)) => {
+            let out = step(dict, memory, state, InputEvent::Key { intent });
+            (verdict, Some(out))
+        }
+        _ => (verdict, None),
+    }
+}
+
+/// 返回编译期构建标识（对齐原 `engine_build_id`）。
+pub fn build_id() -> &'static str {
+    concat!(
+        "taishen-runtime-",
+        env!("CARGO_PKG_VERSION"),
+        " (",
+        env!("CARGO_PKG_NAME"),
+        ")"
+    )
+}
+
+#[inline]
+fn candidate_kind_to_u8(kind: CandidateKind) -> u8 {
+    match kind {
+        CandidateKind::Normal => 0,
+        CandidateKind::Sentence => 1,
+        CandidateKind::English => 2,
+        CandidateKind::Phrase => 3,
+        CandidateKind::Symbol => 4,
+        CandidateKind::Emoji => 5,
+        CandidateKind::Calculator => 6,
+        _ => 0,
+    }
+}
+
+/// 进程/宿主级统一运行时（持有 `LexiconStore`、`SessionMap`、`VoiceSession` 与全局默认配置）。
+pub struct RuntimeHost {
+    store: Arc<LexiconStore>,
+    sessions: Mutex<HashMap<u64, RuntimeSession>>,
+    next_session_id: AtomicU64,
+    default_config: RwLock<RuntimeConfig>,
+    voice: Mutex<VoiceSession>,
+    span_cache: RuntimeSpanCache,
+}
+
+impl Default for RuntimeHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RuntimeHost {
+    /// 创建独立 `RuntimeHost` 实例（默认内置词库，不共享全局单例，适合单测与沙箱）。
+    pub fn new() -> Self {
+        Self::with_store(Arc::new(LexiconStore::new()))
+    }
+
+    /// 创建空词库 `RuntimeHost`（纯单测用）。
+    pub fn empty() -> Self {
+        Self::with_store(Arc::new(LexiconStore::empty()))
+    }
+
+    /// 使用指定的 `LexiconStore` 构造 `RuntimeHost`。
+    pub fn with_store(store: Arc<LexiconStore>) -> Self {
+        let host = Self {
+            store,
+            sessions: Mutex::new(HashMap::new()),
+            next_session_id: AtomicU64::new(1),
+            default_config: RwLock::new(RuntimeConfig::default()),
+            voice: Mutex::new(VoiceSession::default()),
+            span_cache: RuntimeSpanCache::default(),
+        };
+        // 预建默认会话 0，兼容单会话宿主直连（传 session_id = 0 即可开箱使用）
+        let cfg = host
+            .default_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let epoch = host.store.memory().current_epoch();
+        host.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(0, RuntimeSession::new(0, &cfg, epoch));
+        host
+    }
+
+    /// 进程默认单例（供 `taishen_step(null, ...)` 与 Windows `taishen_server` 使用，默认开启 `auto_tick`）。
+    pub fn global() -> &'static Self {
+        static GLOBAL: OnceLock<RuntimeHost> = OnceLock::new();
+        GLOBAL.get_or_init(|| {
+            let host = RuntimeHost::new();
+            host.set_auto_tick(true);
+            host
+        })
+    }
+
+    #[inline]
+    pub fn store(&self) -> &Arc<LexiconStore> {
+        &self.store
+    }
+
+    pub fn set_auto_tick(&self, enabled: bool) {
+        self.default_config
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .auto_tick = enabled;
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for s in map.values_mut() {
+            s.auto_tick = enabled;
+        }
+    }
+
+    /// 新建独立会话并返回唯一 `session_id`（`>= 1`）。
+    pub fn create_session(&self) -> u64 {
+        let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let cfg = self
+            .default_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let epoch = self.store.memory().current_epoch();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(id, RuntimeSession::new(id, &cfg, epoch));
+        id
+    }
+
+    /// 销毁指定会话（保留默认会话 0 仅重置其状态）。
+    pub fn destroy_session(&self, session_id: u64) {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if session_id == 0 {
+            let cfg = self
+                .default_config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let epoch = self.store.memory().current_epoch();
+            map.insert(0, RuntimeSession::new(0, &cfg, epoch));
+        } else {
+            map.remove(&session_id);
+        }
+    }
+
+    /// 确保目标会话存在并在闭锁中访问。
+    fn with_session_mut<R>(&self, session_id: u64, f: impl FnOnce(&mut RuntimeSession) -> R) -> R {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = map.entry(session_id).or_insert_with(|| {
+            let cfg = self
+                .default_config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let epoch = self.store.memory().current_epoch();
+            RuntimeSession::new(session_id, &cfg, epoch)
+        });
+        f(session)
+    }
+
+    /// 执行一次统一事件步进（核心单入口：100% 走 `core_engine::step`，含 N9 钉住、N11 安全边界与单次元数据捕获）。
+    pub fn step_event(&self, session_id: u64, event: InputEvent) -> StepReply {
+        let lex = self.store.snapshot();
+        let profile = self.store.foreground_profile();
+        let models_hash = self.store.models_provenance();
+        let mem = self.store.memory();
+
+        self.with_session_mut(session_id, |session| {
+            // 交互宿主模式：组合启动或按键时注入逻辑时钟 Tick（N9：时钟只在宿主边界注入）
+            if session.auto_tick
+                && matches!(
+                    event,
+                    InputEvent::Key {
+                        intent: KeyIntent::Char(_)
+                    }
+                )
+            {
+                let now_ms = unix_now_ms();
+                if session.state.buffer.is_empty()
+                    || now_ms.saturating_sub(session.state.last_ts_ms) >= 1000
+                {
+                    session.state.last_ts_ms = now_ms;
+                }
+            }
+
+            // N9 组合期钉住 UserMemory epoch；若组合尚未开始，先对齐最新 epoch
+            let was_empty = session.state.buffer.is_empty();
+            if was_empty && session.pinned_memory.is_none() {
+                session.state.memory_epoch = mem.current_epoch();
+            }
+            if !was_empty && session.pinned_memory.is_none() {
+                session.pinned_memory =
+                    Some(CompositionEpochGuard::pin_on_start(mem, &mut session.state));
+            }
+            let prev_input_for_learn = if session.opts.shuangpin_mode {
+                session
+                    .last_meta
+                    .as_ref()
+                    .map(|m| m.pinyin.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| session.state.buffer.iter().collect())
+            } else {
+                session.state.buffer.iter().collect()
+            };
+
+            let (mut out, meta) = {
+                let pinned_view_holder: UserMemoryView;
+                let mem_view_ref: &UserMemoryView = if let Some(ref pinned) = session.pinned_memory
+                {
+                    pinned.view()
+                } else {
+                    pinned_view_holder = mem.latest_view();
+                    &pinned_view_holder
+                };
+
+                let view_wrapper = SessionMemoryView::new(
+                    mem_view_ref,
+                    profile,
+                    session.opts,
+                    true,
+                    &self.span_cache,
+                );
+                let out = step(lex.as_ref(), &view_wrapper, &session.state, event.clone());
+                let meta = view_wrapper.take_meta();
+                (out, meta)
+            };
+
+            // 补全 `Provenance.models`（`lexicon`/`memory`/`config` 已由 `core::step` 填入）
+            out.provenance.models = models_hash;
+
+            let is_secure = out.next_state.mode.contains(ModeBits::SECURE)
+                || session.state.mode.contains(ModeBits::SECURE);
+            if is_secure {
+                neural_lm::clear_global_cache();
+            }
+
+            // 应用长期记忆增量（N11 安全模式严格丢弃全部增量）
+            if !is_secure && !out.memory.is_empty() {
+                let at_secs = if out.next_state.last_ts_ms > 0 {
+                    (out.next_state.last_ts_ms / 1000) as i64
+                } else {
+                    unix_now_secs()
+                };
+                self.apply_memory_deltas(&prev_input_for_learn, &out.memory, at_secs);
+            }
+
+            // 检查组合边界：空缓冲 → 释放钉住并推进 `memory_epoch`；非空缓冲 → 确保已钉住
+            let committed_text = out.host_tx.as_ref().and_then(|tx| tx.commit_text.clone());
+            let now_empty = out.next_state.buffer.is_empty();
+            session.state = out.next_state;
+            if now_empty {
+                session.pinned_memory = None;
+                CompositionEpochGuard::advance_on_boundary(mem, &mut session.state);
+                if committed_text.is_some() && session.state.last_ts_ms > 0 {
+                    session.last_commit_ms = Some(session.state.last_ts_ms);
+                }
+            } else if session.pinned_memory.is_none() {
+                session.pinned_memory =
+                    Some(CompositionEpochGuard::pin_on_start(mem, &mut session.state));
+            }
+
+            session.last_view = out.view;
+            session.last_meta = meta;
+            session.last_provenance = out.provenance;
+            if !matches!(
+                event,
+                InputEvent::Key {
+                    intent: KeyIntent::PageNext | KeyIntent::PagePrev
+                }
+            ) {
+                session.page_advances = 0;
+            }
+
+            let consumed = out.host_tx.is_some()
+                || !session.state.buffer.is_empty()
+                || committed_text.is_some();
+            let snap_view_holder: UserMemoryView;
+            let snap_mem_ref: &UserMemoryView = if let Some(ref pinned) = session.pinned_memory {
+                pinned.view()
+            } else {
+                snap_view_holder = mem.latest_view();
+                &snap_view_holder
+            };
+            let snapshot = self.build_snapshot_with(session, lex.as_ref(), snap_mem_ref);
+            StepReply {
+                committed_text,
+                consumed,
+                snapshot,
+            }
+        })
+    }
+
+    /// 无缓冲事件时刷新当前会话的候选与呈现快照（例如切换简繁/每页条数/置顶/降权后）。
+    fn refresh_session_locked(&self, session: &mut RuntimeSession) {
+        if session.state.buffer.is_empty() {
+            session.last_meta = None;
+            session.last_view = PresentationModel::default();
+            return;
+        }
+        let lex = self.store.snapshot();
+        let profile = self.store.foreground_profile();
+        let models_hash = self.store.models_provenance();
+        let mem = self.store.memory();
+        let pinned_view_holder: UserMemoryView;
+        let mem_view_ref: &UserMemoryView = if let Some(ref pinned) = session.pinned_memory {
+            pinned.view()
+        } else {
+            pinned_view_holder = mem.latest_view();
+            &pinned_view_holder
+        };
+        let view_wrapper =
+            SessionMemoryView::new(mem_view_ref, profile, session.opts, true, &self.span_cache);
+        let rev = session.state.view_rev;
+        let mut out = step(
+            lex.as_ref(),
+            &view_wrapper,
+            &session.state,
+            InputEvent::PreeditTap {
+                rev,
+                grapheme_index: u16::from(session.state.cursor),
+            },
+        );
+        out.provenance.models = models_hash;
+        session.state = out.next_state;
+        session.last_view = out.view;
+        session.last_meta = view_wrapper.take_meta();
+        session.last_provenance = out.provenance;
+    }
+
+    fn apply_memory_deltas(&self, input_pinyin: &str, deltas: &[MemoryDelta], at_secs: i64) {
+        let mem = self.store.memory();
+        let t = tuning::tuning();
+        let mut ops: Vec<MemoryOp> = Vec::with_capacity(deltas.len());
+        for d in deltas {
+            match d {
+                MemoryDelta::LearnWord { word, weight } => {
+                    if let Some(resolved_py) = self.store.resolve_learn_pinyin(input_pinyin, word) {
+                        ops.push(MemoryOp::LearnWord {
+                            pinyin: resolved_py,
+                            word: word.clone(),
+                            weight: *weight,
+                            ts_secs: at_secs,
+                        });
+                    }
+                }
+                MemoryDelta::RecordDomainHit { domain, word } => {
+                    ops.push(MemoryOp::RecordDomainHit {
+                        domain_id: u16::from(*domain),
+                        word: word.clone(),
+                    });
+                }
+                MemoryDelta::LearnContextPair { prev, next } => {
+                    ops.push(MemoryOp::LearnContextPair {
+                        prev: prev.clone(),
+                        next: next.clone(),
+                        weight_cap: t.context_weight_cap,
+                        per_prev_cap: t.learned_context_cap,
+                    });
+                }
+                MemoryDelta::PinWord { word } => {
+                    ops.push(MemoryOp::PinWord { word: word.clone() });
+                }
+                MemoryDelta::DemoteWord { word } => {
+                    ops.push(MemoryOp::DemoteWord { word: word.clone() });
+                }
+                MemoryDelta::DeleteUserWord { word } => {
+                    ops.push(MemoryOp::DeleteUserWord { word: word.clone() });
+                }
+                _ => {}
+            }
+        }
+        if !ops.is_empty() {
+            mem.apply_ops(&ops);
+        }
+    }
+
+    fn build_snapshot(&self, session: &RuntimeSession) -> SessionSnapshot {
+        let lex = self.store.snapshot();
+        let mem_view = self.store.memory().latest_view();
+        self.build_snapshot_with(session, lex.as_ref(), &mem_view)
+    }
+
+    fn build_snapshot_with(
+        &self,
+        session: &RuntimeSession,
+        lex: &dict::ReadOnlyLexicon,
+        mem_view: &UserMemoryView,
+    ) -> SessionSnapshot {
+        let page_size = session.opts.page_size.clamp(1, 9);
+        let page_index = session.state.page_cursor;
+        let offset = usize::from(page_index) * usize::from(page_size);
+
+        if let Some(ref vc) = session.voice_candidate {
+            let edit_state_bytes =
+                classify_builder::encode_edit_state(&session.state).unwrap_or_default();
+            return SessionSnapshot {
+                session_id: session.id,
+                pinyin: String::new(),
+                preedit: String::new(),
+                syllable_display: String::new(),
+                cursor: 0,
+                current_page: 0,
+                total_pages: 1,
+                total_candidates: 1,
+                page_size,
+                page_candidates: vec![CandidateSnapshotItem {
+                    text: vc.clone(),
+                    comment: None,
+                    source_name: "Voice".to_string(),
+                    kind: 0,
+                    tier: 0,
+                    match_level: None,
+                    form: 0,
+                    reasons: 0,
+                    score: None,
+                    word_source: 0,
+                }],
+                in_compose: false,
+                compose_prefix: String::new(),
+                compose_remaining: String::new(),
+                mode_bits: session.state.mode.0,
+                input_mode: 0,
+                is_symbol_prefix: false,
+                semicolon_active: false,
+                view_rev: session.state.view_rev,
+                memory_epoch: session.state.memory_epoch,
+                edit_state_bytes,
+            };
+        }
+
+        let (
+            pinyin,
+            preedit,
+            syllable_display,
+            total_candidates,
+            total_pages,
+            compose_prefix,
+            compose_remaining,
+            input_mode,
+            is_symbol_prefix,
+            all_cands,
+        ) = if let Some(ref meta) = session.last_meta {
+            (
+                meta.pinyin.clone(),
+                meta.preedit.clone(),
+                meta.syllable_display.clone(),
+                meta.total_candidates as u32,
+                meta.total_pages as u16,
+                meta.compose_prefix.clone(),
+                meta.compose_remaining.clone(),
+                meta.input_mode,
+                meta.symbol_prefix,
+                Some(meta.all_candidates.as_slice()),
+            )
+        } else {
+            let raw: String = session.state.buffer.iter().collect();
+            (
+                raw.clone(),
+                session
+                    .last_view
+                    .preedit
+                    .as_ref()
+                    .map(|p| p.text.clone())
+                    .unwrap_or(raw),
+                String::new(),
+                session.last_view.items.len() as u32,
+                if session.last_view.items.is_empty() {
+                    0
+                } else {
+                    1
+                },
+                String::new(),
+                String::new(),
+                0,
+                false,
+                None,
+            )
+        };
+
+        let mut page_candidates = Vec::with_capacity(session.last_view.items.len());
+        for (idx, item) in session.last_view.items.iter().enumerate() {
+            let diag = all_cands.and_then(|all| all.get(offset + idx));
+            let source_name = diag
+                .map(|d| d.source_name.to_string())
+                .unwrap_or_else(|| "Dictionary".to_string());
+            let tier = diag.map_or(0, |d| d.tier);
+            let match_level = diag.and_then(|d| d.match_level);
+            let form = diag.map_or(0, |d| d.form);
+            let reasons = diag.map_or(0, |d| d.reasons);
+            let score = diag.and_then(|d| d.score);
+            let word_source = if item.kind == CandidateKind::Normal {
+                if mem_view.has_user_word_readings(&item.text) {
+                    1
+                } else if lex.word_domain(&item.text).is_some() {
+                    2
+                } else {
+                    3
+                }
+            } else {
+                0
+            };
+            page_candidates.push(CandidateSnapshotItem {
+                text: item.text.clone(),
+                comment: item.comment.clone(),
+                source_name,
+                kind: candidate_kind_to_u8(item.kind),
+                tier,
+                match_level,
+                form,
+                reasons,
+                score,
+                word_source,
+            });
+        }
+
+        let edit_state_bytes =
+            classify_builder::encode_edit_state(&session.state).unwrap_or_default();
+
+        SessionSnapshot {
+            session_id: session.id,
+            pinyin,
+            preedit,
+            syllable_display,
+            cursor: session.state.cursor,
+            current_page: page_index,
+            total_pages,
+            total_candidates,
+            page_size,
+            page_candidates,
+            in_compose: session.state.in_compose,
+            compose_prefix,
+            compose_remaining,
+            mode_bits: session.state.mode.0,
+            input_mode,
+            is_symbol_prefix,
+            semicolon_active: session.state.semicolon_active,
+            view_rev: session.state.view_rev,
+            memory_epoch: session.state.memory_epoch,
+            edit_state_bytes,
+        }
+    }
+
+    // ─── 便捷高层会话操作（供 wire.rs、macOS nsh、CLI 工具与测试共用）───
+
+    pub fn session_snapshot(&self, session_id: u64) -> SessionSnapshot {
+        self.with_session_mut(session_id, |s| self.build_snapshot(s))
+    }
+
+    pub fn session_settings(&self, session_id: u64) -> SessionSettings {
+        self.with_session_mut(session_id, |s| s.settings())
+    }
+
+    pub fn session_all_candidates(&self, session_id: u64) -> Vec<CandidateDiag> {
+        self.with_session_mut(session_id, |s| {
+            s.last_meta
+                .as_ref()
+                .map(|m| m.all_candidates.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn session_provenance(&self, session_id: u64) -> Provenance {
+        self.with_session_mut(session_id, |s| s.last_provenance)
+    }
+
+    pub fn session_edit_state(&self, session_id: u64) -> EditState {
+        self.with_session_mut(session_id, |s| s.state.clone())
+    }
+
+    /// 检查字符 `ch` 是否可作为 `process_key` 编辑缓冲字符（与原 `Engine::process_key` 同口径，
+    /// 标点/非法字符返回 `false` 且保持当前组合与候选不清空；标点直通提交请用 `step_event(KeyIntent::Char)`）。
+    fn can_insert_key(state: &EditState, opts: &DecodeOptions, ch: char) -> bool {
+        if state.mode.contains(ModeBits::ASCII) {
+            return false;
+        }
+        if ch == ';'
+            && (state.semicolon_active
+                || (opts.shuangpin_mode
+                    && !state.buffer.is_empty()
+                    && matches!(opts.shuangpin_scheme, 0 | 2 | 4 | 5)
+                    && state.special == protocol::SpecialMode::None))
+        {
+            return true;
+        }
+        if ch == '\''
+            && !opts.shuangpin_mode
+            && !state.in_compose
+            && state.special == protocol::SpecialMode::None
+            && state.cursor > 0
+            && state.buffer.get(usize::from(state.cursor - 1)).copied() != Some('\'')
+        {
+            return true;
+        }
+        if ch.is_ascii_alphabetic() {
+            return true;
+        }
+        if !state.buffer.is_empty()
+            && (state.buffer[0] == 'c' || state.buffer[0] == '=')
+            && (ch.is_ascii_digit() || "+-*/()%^.".contains(ch))
+        {
+            return true;
+        }
+        if !opts.shuangpin_mode
+            && state.buffer.len() == 1
+            && state.buffer[0].eq_ignore_ascii_case(&'v')
+            && ch.is_ascii_digit()
+        {
+            return true;
+        }
+        if !state.buffer.is_empty()
+            && state.buffer[0] == 'R'
+            && (ch.is_ascii_digit() || ch == '.')
+            && state.buffer[1..]
+                .iter()
+                .all(|c| c.is_ascii_digit() || *c == '.')
+        {
+            return true;
+        }
+        if !state.buffer.is_empty()
+            && state.buffer[0] == 'U'
+            && ch.is_ascii_hexdigit()
+            && state.buffer[1..].iter().all(|c| c.is_ascii_hexdigit())
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn process_key(&self, session_id: u64, ch: char) -> StepReply {
+        let accepted = self.with_session_mut(session_id, |s| {
+            let ok = Self::can_insert_key(&s.state, &s.opts, ch);
+            if ok {
+                s.voice_candidate = None;
+            }
+            ok
+        });
+        if !accepted {
+            return StepReply {
+                committed_text: None,
+                consumed: false,
+                snapshot: self.session_snapshot(session_id),
+            };
+        }
+        self.step_event(
+            session_id,
+            InputEvent::Key {
+                intent: KeyIntent::Char(ch),
+            },
+        )
+    }
+
+    pub fn backspace(&self, session_id: u64) -> StepReply {
+        let had_voice = self.with_session_mut(session_id, |s| s.voice_candidate.take().is_some());
+        if had_voice {
+            return StepReply {
+                committed_text: None,
+                consumed: true,
+                snapshot: self.session_snapshot(session_id),
+            };
+        }
+        self.step_event(
+            session_id,
+            InputEvent::Key {
+                intent: KeyIntent::Backspace,
+            },
+        )
+    }
+
+    /// 按音节退格（`Ctrl+BackSpace`）：组词态撤销上段；否则退回上一音节边界。
+    pub fn backspace_syllable(&self, session_id: u64) -> StepReply {
+        let (in_compose, cursor, buf_len, target_boundary) =
+            self.with_session_mut(session_id, |s| {
+                let cursor = usize::from(s.state.cursor);
+                let buf_len = s.state.buffer.len();
+                let boundary = s
+                    .last_meta
+                    .as_ref()
+                    .and_then(|m| {
+                        m.syllable_boundaries
+                            .iter()
+                            .map(|&b| usize::from(b))
+                            .filter(|&b| b < cursor)
+                            .max()
+                    })
+                    .unwrap_or(0);
+                (s.state.in_compose, cursor, buf_len, boundary)
+            });
+        if in_compose || cursor == 0 {
+            return self.backspace(session_id);
+        }
+        if target_boundary == 0 && cursor == buf_len {
+            return self.reset(session_id);
+        }
+        let steps = cursor.saturating_sub(target_boundary).max(1);
+        let mut reply = self.backspace(session_id);
+        for _ in 1..steps {
+            reply = self.backspace(session_id);
+        }
+        reply
+    }
+
+    /// 移动光标：`±1` 按音节、`±2` 按字符、`-3`/`+3` 跳至首/尾（对齐 `render_ipc.h::CursorDeltaForNavKey`）。
+    pub fn move_cursor(&self, session_id: u64, delta: i32) -> StepReply {
+        match delta {
+            -3 => self.step_event(
+                session_id,
+                InputEvent::Key {
+                    intent: KeyIntent::MoveHome,
+                },
+            ),
+            3 => self.step_event(
+                session_id,
+                InputEvent::Key {
+                    intent: KeyIntent::MoveEnd,
+                },
+            ),
+            -2 => self.step_event(
+                session_id,
+                InputEvent::Key {
+                    intent: KeyIntent::MoveLeft,
+                },
+            ),
+            2 => self.step_event(
+                session_id,
+                InputEvent::Key {
+                    intent: KeyIntent::MoveRight,
+                },
+            ),
+            -1 | 1 => {
+                let (rev, target) = self.with_session_mut(session_id, |s| {
+                    let cur = usize::from(s.state.cursor);
+                    let len = s.state.buffer.len();
+                    let bounds = s
+                        .last_meta
+                        .as_ref()
+                        .map(|m| m.syllable_boundaries.as_slice())
+                        .unwrap_or(&[]);
+                    let next_pos = if delta < 0 {
+                        bounds
+                            .iter()
+                            .map(|&b| usize::from(b))
+                            .filter(|&b| b < cur)
+                            .max()
+                            .unwrap_or(0)
+                    } else {
+                        bounds
+                            .iter()
+                            .map(|&b| usize::from(b))
+                            .find(|&b| b > cur)
+                            .unwrap_or(len)
+                    };
+                    (s.state.view_rev, next_pos as u16)
+                });
+                self.step_event(
+                    session_id,
+                    InputEvent::PreeditTap {
+                        rev,
+                        grapheme_index: target,
+                    },
+                )
+            }
+            _ => StepReply {
+                committed_text: None,
+                consumed: false,
+                snapshot: self.session_snapshot(session_id),
+            },
+        }
+    }
+
+    pub fn page(&self, session_id: u64, delta: i32) -> StepReply {
+        if delta > 0 {
+            let entered_compose = self.with_session_mut(session_id, |s| {
+                if s.state.in_compose
+                    || s.state.buffer.is_empty()
+                    || s.state.special != protocol::SpecialMode::None
+                    || s.state.mode.contains(ModeBits::ASCII)
+                {
+                    return None;
+                }
+                s.page_advances = s.page_advances.saturating_add(1);
+                if s.page_advances < 3 {
+                    return None;
+                }
+                let raw_lower: String = s
+                    .state
+                    .buffer
+                    .iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let can_compose = if s.opts.shuangpin_mode {
+                    raw_lower.len() >= 3
+                } else {
+                    let norm = pinyin::normalize_v(&raw_lower);
+                    pinyin::split_first_syllable(&norm).is_some_and(|(_, rest)| !rest.is_empty())
+                };
+                if !can_compose {
+                    return None;
+                }
+                s.state.in_compose = true;
+                s.state.compose_stack.clear();
+                s.state.page_cursor = 0;
+                s.page_advances = 0;
+                self.refresh_session_locked(s);
+                Some(StepReply {
+                    committed_text: None,
+                    consumed: true,
+                    snapshot: self.build_snapshot(s),
+                })
+            });
+            if let Some(reply) = entered_compose {
+                return reply;
+            }
+        }
+        let intent = if delta > 0 {
+            KeyIntent::PageNext
+        } else {
+            KeyIntent::PagePrev
+        };
+        self.step_event(session_id, InputEvent::Key { intent })
+    }
+
+    pub fn select_candidate(&self, session_id: u64, page_index: u8) -> StepReply {
+        let voice_commit = self.with_session_mut(session_id, |s| {
+            if page_index == 0 {
+                s.voice_candidate.take()
+            } else {
+                None
+            }
+        });
+        if let Some(text) = voice_commit {
+            let snap = self.commit_word(session_id, "", &text);
+            return StepReply {
+                committed_text: Some(text),
+                consumed: true,
+                snapshot: snap,
+            };
+        }
+        let rev = self.with_session_mut(session_id, |s| s.state.view_rev);
+        self.step_event(
+            session_id,
+            InputEvent::CandidateOp {
+                rev,
+                index: u16::from(page_index),
+                op: CandidateOpKind::Click,
+            },
+        )
+    }
+
+    pub fn select_global_candidate(&self, session_id: u64, global_index: usize) -> StepReply {
+        if global_index == 0 {
+            let voice_commit = self.with_session_mut(session_id, |s| s.voice_candidate.take());
+            if let Some(text) = voice_commit {
+                let snap = self.commit_word(session_id, "", &text);
+                return StepReply {
+                    committed_text: Some(text),
+                    consumed: true,
+                    snapshot: snap,
+                };
+            }
+        }
+        let page_size =
+            self.with_session_mut(session_id, |s| usize::from(s.opts.page_size.clamp(1, 9)));
+        let target_page = (global_index / page_size) as u16;
+        let slot = (global_index % page_size) as u16;
+        let rev = self.with_session_mut(session_id, |s| {
+            s.state.page_cursor = target_page;
+            s.state.view_rev
+        });
+        self.step_event(
+            session_id,
+            InputEvent::CandidateOp {
+                rev,
+                index: slot,
+                op: CandidateOpKind::Click,
+            },
+        )
+    }
+
+    pub fn confirm(&self, session_id: u64) -> StepReply {
+        let voice_commit = self.with_session_mut(session_id, |s| s.voice_candidate.take());
+        if let Some(text) = voice_commit {
+            let snap = self.commit_word(session_id, "", &text);
+            return StepReply {
+                committed_text: Some(text),
+                consumed: true,
+                snapshot: snap,
+            };
+        }
+        self.step_event(
+            session_id,
+            InputEvent::Key {
+                intent: KeyIntent::Confirm,
+            },
+        )
+    }
+
+    /// 以词定字（`[` 首字 / `]` 末字）。
+    pub fn take_char(&self, session_id: u64, first: bool) -> StepReply {
+        let intent = if first {
+            KeyIntent::SelectEdgeLeft
+        } else {
+            KeyIntent::SelectEdgeRight
+        };
+        self.step_event(session_id, InputEvent::Key { intent })
+    }
+
+    /// 注入语音转写文本为当前会话的唯一候选（对齐原 `engine_voice_result(text)`）。
+    pub fn inject_voice_result(&self, session_id: u64, text: &str) -> (bool, SessionSnapshot) {
+        if text.is_empty() {
+            return (false, self.session_snapshot(session_id));
+        }
+        let _ = self.reset(session_id);
+        let snap = self.with_session_mut(session_id, |s| {
+            s.voice_candidate = Some(text.to_string());
+            s.state.page_len = 1;
+            s.state.view_rev = s.state.view_rev.saturating_add(1);
+            self.build_snapshot(s)
+        });
+        (true, snap)
+    }
+
+    pub fn commit_raw(&self, session_id: u64) -> StepReply {
+        self.step_event(
+            session_id,
+            InputEvent::Key {
+                intent: KeyIntent::CommitRaw,
+            },
+        )
+    }
+
+    pub fn compose_undo(&self, session_id: u64) -> StepReply {
+        let in_compose = self.with_session_mut(session_id, |s| s.state.in_compose);
+        if !in_compose {
+            return StepReply {
+                committed_text: None,
+                consumed: false,
+                snapshot: self.session_snapshot(session_id),
+            };
+        }
+        self.backspace(session_id)
+    }
+
+    pub fn reset(&self, session_id: u64) -> StepReply {
+        self.with_session_mut(session_id, |s| {
+            s.voice_candidate = None;
+        });
+        self.step_event(
+            session_id,
+            InputEvent::Key {
+                intent: KeyIntent::Cancel,
+            },
+        )
+    }
+
+    pub fn clear_context(&self, session_id: u64) -> SessionSnapshot {
+        neural_lm::clear_global_cache();
+        self.with_session_mut(session_id, |s| {
+            s.state.rolling_cjk.clear();
+            s.last_commit_ms = None;
+            self.build_snapshot(s)
+        })
+    }
+
+    pub fn notify_punctuation(&self, session_id: u64, ch: char) -> SessionSnapshot {
+        self.with_session_mut(session_id, |s| {
+            match ch {
+                '“' => s.state.punct.double_quote_open = true,
+                '”' => s.state.punct.double_quote_open = false,
+                '‘' => s.state.punct.single_quote_open = true,
+                '’' => s.state.punct.single_quote_open = false,
+                _ => {}
+            }
+            s.state.punct.after_digit = ch.is_ascii_digit();
+            if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n' | '\r') {
+                s.state.rolling_cjk.clear();
+            }
+            self.build_snapshot(s)
+        })
+    }
+
+    /// 直接上屏词条并学习（供语音输入/外部直接提交路径调用，遵循 N11 安全边界）。
+    pub fn commit_word(&self, session_id: u64, pinyin_str: &str, word: &str) -> SessionSnapshot {
+        let lex = self.store.snapshot();
+        let mem = self.store.memory();
+        let t = tuning::tuning();
+
+        self.with_session_mut(session_id, |s| {
+            let secure = s.state.mode.contains(ModeBits::SECURE);
+            let ascii = s.state.mode.contains(ModeBits::ASCII);
+            if !secure && !ascii && !word.is_empty() {
+                let at_secs = if s.state.last_ts_ms > 0 {
+                    (s.state.last_ts_ms / 1000) as i64
+                } else {
+                    unix_now_secs()
+                };
+                let mut ops = Vec::new();
+                if let Some(resolved_py) = self.store.resolve_learn_pinyin(pinyin_str, word) {
+                    ops.push(MemoryOp::LearnWord {
+                        pinyin: resolved_py,
+                        word: word.to_string(),
+                        weight: 1,
+                        ts_secs: at_secs,
+                    });
+                }
+                if let Some(dom_id) = lex.word_domain(word)
+                    && let Ok(dom_u16) = u16::try_from(dom_id)
+                {
+                    ops.push(MemoryOp::RecordDomainHit {
+                        domain_id: dom_u16,
+                        word: word.to_string(),
+                    });
+                }
+                if !s.state.rolling_cjk.is_empty() {
+                    let take = s.state.rolling_cjk.len().min(2);
+                    let prev: String = s.state.rolling_cjk[s.state.rolling_cjk.len() - take..]
+                        .iter()
+                        .collect();
+                    if !prev.is_empty() && prev != word {
+                        ops.push(MemoryOp::LearnContextPair {
+                            prev,
+                            next: word.to_string(),
+                            weight_cap: t.context_weight_cap,
+                            per_prev_cap: t.learned_context_cap,
+                        });
+                    }
+                }
+                if !ops.is_empty() {
+                    mem.apply_ops(&ops);
+                }
+            }
+            for ch in word.chars() {
+                if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n' | '\r') {
+                    s.state.rolling_cjk.clear();
+                } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                    if s.state.rolling_cjk.len() >= protocol::ROLLING_CJK_CAPACITY {
+                        for i in 0..(s.state.rolling_cjk.len() - 1) {
+                            s.state.rolling_cjk[i] = s.state.rolling_cjk[i + 1];
+                        }
+                        let _ = s.state.rolling_cjk.pop();
+                    }
+                    let _ = s.state.rolling_cjk.push(ch);
+                }
+            }
+            s.state.punct.after_digit =
+                word.chars().next_back().is_some_and(|c| c.is_ascii_digit());
+            if s.state.buffer.is_empty() {
+                s.pinned_memory = None;
+                CompositionEpochGuard::advance_on_boundary(mem, &mut s.state);
+            }
+            self.build_snapshot(s)
+        })
+    }
+
+    /// 批量设置会话选项与模式位（同步更新 `default_config` 使后续新会话继承）。
+    pub fn apply_session_config(
+        &self,
+        session_id: u64,
+        update: impl FnOnce(&mut EditState, &mut DecodeOptions, &mut RuntimeConfig),
+    ) -> SessionSnapshot {
+        let mut def = self
+            .default_config
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.with_session_mut(session_id, |s| {
+            let old_opts = s.opts;
+            let old_mode = s.state.mode;
+            update(&mut s.state, &mut s.opts, &mut def);
+            s.opts.page_size = s.opts.page_size.clamp(1, 9);
+            if s.state.mode.contains(ModeBits::ASCII) && !old_mode.contains(ModeBits::ASCII) {
+                s.state.buffer.clear();
+                s.state.cursor = 0;
+                s.state.in_compose = false;
+                s.state.compose_stack.clear();
+                s.state.page_cursor = 0;
+                s.state.page_len = 0;
+                s.pinned_memory = None;
+                s.last_meta = None;
+                s.last_view = PresentationModel::default();
+            } else if !s.state.buffer.is_empty() && (s.opts != old_opts || s.state.mode != old_mode)
+            {
+                self.refresh_session_locked(s);
+            }
+            self.build_snapshot(s)
+        })
+    }
+
+    // ─── 置顶 / 降权 / 删词（含全局词级与编码级）───
+
+    fn apply_memory_op_and_refresh(&self, session_id: u64, op: MemoryOp) -> SessionSnapshot {
+        let mem = self.store.memory();
+        mem.apply_op(op);
+        self.with_session_mut(session_id, |s| {
+            // 用户显式置顶/降权/删词需在当前候选列表立即可见，重钉最新 epoch 并刷新视图
+            s.pinned_memory = if s.state.buffer.is_empty() {
+                s.state.memory_epoch = mem.current_epoch();
+                None
+            } else {
+                Some(CompositionEpochGuard::pin_on_start(mem, &mut s.state))
+            };
+            self.refresh_session_locked(s);
+            self.build_snapshot(s)
+        })
+    }
+
+    pub fn pin_word(&self, session_id: u64, word: &str) -> (bool, SessionSnapshot) {
+        if word.is_empty() {
+            return (false, self.session_snapshot(session_id));
+        }
+        let already = self.store.memory().latest_view().is_pinned(word);
+        let snap = self.apply_memory_op_and_refresh(
+            session_id,
+            MemoryOp::PinWord {
+                word: word.to_string(),
+            },
+        );
+        (!already, snap)
+    }
+
+    pub fn unpin_word(&self, session_id: u64, word: &str) -> (bool, SessionSnapshot) {
+        if word.is_empty() {
+            return (false, self.session_snapshot(session_id));
+        }
+        let was = self.store.memory().latest_view().is_pinned(word);
+        let snap = self.apply_memory_op_and_refresh(
+            session_id,
+            MemoryOp::UnpinWord {
+                word: word.to_string(),
+            },
+        );
+        (was, snap)
+    }
+
+    pub fn demote_word(&self, session_id: u64, word: &str) -> (bool, SessionSnapshot) {
+        if word.is_empty() {
+            return (false, self.session_snapshot(session_id));
+        }
+        let already = self.store.memory().latest_view().is_demoted(word);
+        let snap = self.apply_memory_op_and_refresh(
+            session_id,
+            MemoryOp::DemoteWord {
+                word: word.to_string(),
+            },
+        );
+        (!already, snap)
+    }
+
+    pub fn undemote_word(&self, session_id: u64, word: &str) -> (bool, SessionSnapshot) {
+        if word.is_empty() {
+            return (false, self.session_snapshot(session_id));
+        }
+        let was = self.store.memory().latest_view().is_demoted(word);
+        let snap = self.apply_memory_op_and_refresh(
+            session_id,
+            MemoryOp::UndemoteWord {
+                word: word.to_string(),
+            },
+        );
+        (was, snap)
+    }
+
+    fn normalize_scope_key(raw: &str) -> String {
+        let (stripped, _) = pinyin::parse_delimited(raw);
+        pinyin::normalize_v(&stripped.to_lowercase())
+    }
+
+    /// 解析编码级作用域键：若传入 `raw` 为空，自动取指定会话当前活跃编码键（对齐 `engine_*_scoped(NULL, word)`）。
+    fn resolve_scope_key(&self, session_id: u64, raw: &str) -> String {
+        let explicit = Self::normalize_scope_key(raw);
+        if !explicit.is_empty() {
+            return explicit;
+        }
+        let active = self.with_session_mut(session_id, |s| {
+            if s.state.in_compose
+                && let Some(ref m) = s.last_meta
+                && !m.compose_remaining.is_empty()
+            {
+                return m.compose_remaining.clone();
+            }
+            if let Some(ref m) = s.last_meta
+                && !m.pinyin.is_empty()
+            {
+                return m.pinyin.clone();
+            }
+            s.state.buffer.iter().collect::<String>()
+        });
+        Self::normalize_scope_key(&active)
+    }
+
+    pub fn pin_word_scoped(
+        &self,
+        session_id: u64,
+        pinyin_str: &str,
+        word: &str,
+    ) -> (bool, SessionSnapshot) {
+        let key = self.resolve_scope_key(session_id, pinyin_str);
+        if key.is_empty() || word.is_empty() {
+            return (false, self.session_snapshot(session_id));
+        }
+        let already = self
+            .store
+            .memory()
+            .latest_view()
+            .is_scoped_pinned(&key, word);
+        let snap = self.apply_memory_op_and_refresh(
+            session_id,
+            MemoryOp::ScopedPin {
+                pinyin: key,
+                word: word.to_string(),
+            },
+        );
+        (!already, snap)
+    }
+
+    pub fn unpin_word_scoped(
+        &self,
+        session_id: u64,
+        pinyin_str: &str,
+        word: &str,
+    ) -> (bool, SessionSnapshot) {
+        let key = self.resolve_scope_key(session_id, pinyin_str);
+        if key.is_empty() || word.is_empty() {
+            return (false, self.session_snapshot(session_id));
+        }
+        let was = self.store.memory().latest_view().is_pinned_for(&key, word);
+        let snap = self.apply_memory_op_and_refresh(
+            session_id,
+            MemoryOp::ScopedUnpin {
+                pinyin: key,
+                word: word.to_string(),
+            },
+        );
+        (was, snap)
+    }
+
+    pub fn demote_word_scoped(
+        &self,
+        session_id: u64,
+        pinyin_str: &str,
+        word: &str,
+    ) -> (bool, SessionSnapshot) {
+        let key = self.resolve_scope_key(session_id, pinyin_str);
+        if key.is_empty() || word.is_empty() {
+            return (false, self.session_snapshot(session_id));
+        }
+        let already = self.store.memory().latest_view().is_demoted_for(&key, word);
+        let snap = self.apply_memory_op_and_refresh(
+            session_id,
+            MemoryOp::ScopedDemote {
+                pinyin: key,
+                word: word.to_string(),
+            },
+        );
+        (!already, snap)
+    }
+
+    pub fn undemote_word_scoped(
+        &self,
+        session_id: u64,
+        pinyin_str: &str,
+        word: &str,
+    ) -> (bool, SessionSnapshot) {
+        let key = self.resolve_scope_key(session_id, pinyin_str);
+        if key.is_empty() || word.is_empty() {
+            return (false, self.session_snapshot(session_id));
+        }
+        let was = self.store.memory().latest_view().is_demoted_for(&key, word);
+        let snap = self.apply_memory_op_and_refresh(
+            session_id,
+            MemoryOp::ScopedUndemote {
+                pinyin: key,
+                word: word.to_string(),
+            },
+        );
+        (was, snap)
+    }
+
+    pub fn delete_candidate(&self, session_id: u64, page_index: u8) -> (bool, SessionSnapshot) {
+        let word = self.with_session_mut(session_id, |s| {
+            s.last_view
+                .items
+                .get(usize::from(page_index))
+                .map(|c| c.text.clone())
+        });
+        let Some(w) = word else {
+            return (false, self.session_snapshot(session_id));
+        };
+        let had = self.store.memory().latest_view().has_user_word_readings(&w);
+        if !had {
+            return (false, self.session_snapshot(session_id));
+        }
+        let snap =
+            self.apply_memory_op_and_refresh(session_id, MemoryOp::DeleteUserWord { word: w });
+        (true, snap)
+    }
+
+    pub fn is_pinned(&self, word: &str) -> bool {
+        self.store.memory().latest_view().is_pinned(word)
+    }
+
+    pub fn is_demoted(&self, word: &str) -> bool {
+        self.store.memory().latest_view().is_demoted(word)
+    }
+
+    pub fn is_pinned_scoped(&self, session_id: u64, pinyin_str: &str, word: &str) -> bool {
+        let key = self.resolve_scope_key(session_id, pinyin_str);
+        if key.is_empty() {
+            return self.is_pinned(word);
+        }
+        self.store.memory().latest_view().is_pinned_for(&key, word)
+    }
+
+    pub fn is_demoted_scoped(&self, session_id: u64, pinyin_str: &str, word: &str) -> bool {
+        let key = self.resolve_scope_key(session_id, pinyin_str);
+        if key.is_empty() {
+            return self.is_demoted(word);
+        }
+        self.store.memory().latest_view().is_demoted_for(&key, word)
+    }
+
+    /// 跨页全局索引查询候选显示文本（对齐 `engine_get_candidate_at`）。
+    pub fn candidate_at(&self, session_id: u64, global_index: usize) -> Option<String> {
+        self.with_session_mut(session_id, |s| {
+            if let Some(ref vc) = s.voice_candidate {
+                return (global_index == 0).then(|| vc.clone());
+            }
+            let c = s.last_meta.as_ref()?.all_candidates.get(global_index)?;
+            Some(match &c.comment {
+                Some(cmt) if !cmt.is_empty() => format!("{}\t{cmt}", c.text),
+                _ => c.text.clone(),
+            })
+        })
+    }
+
+    /// 组词模式当前待选音节提示串（对齐 `engine_compose_info`）。
+    pub fn compose_info(&self, session_id: u64) -> String {
+        self.with_session_mut(session_id, |s| {
+            if !s.state.in_compose {
+                return String::new();
+            }
+            let rem = s
+                .last_meta
+                .as_ref()
+                .map(|m| m.compose_remaining.as_str())
+                .unwrap_or("");
+            if rem.is_empty() {
+                return String::new();
+            }
+            let norm = pinyin::normalize_v(&rem.to_lowercase());
+            pinyin::split_first_syllable(&norm)
+                .map(|(first, _)| first.to_string())
+                .unwrap_or_else(|| rem.to_string())
+        })
+    }
+
+    // ─── 短语加载 ───
+
+    pub fn load_phrases_from_file(&self, path: &Path) -> Result<usize, String> {
+        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut ops = Vec::new();
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(eq) = line.find('=') {
+                let code = line[..eq].trim().to_lowercase();
+                let text = line[eq + 1..].trim().to_string();
+                if !code.is_empty() && !text.is_empty() {
+                    ops.push(MemoryOp::SetPhrase {
+                        code,
+                        text,
+                        is_user_explicit: true,
+                    });
+                }
+            }
+        }
+        let count = ops.len();
+        if !ops.is_empty() {
+            self.store.memory().apply_ops(&ops);
+        }
+        Ok(count)
+    }
+
+    pub fn set_phrases(&self, entries: Vec<(String, String)>) {
+        let ops: Vec<MemoryOp> = entries
+            .into_iter()
+            .filter_map(|(code, text)| {
+                let c = code.trim().to_lowercase();
+                if c.is_empty() || text.is_empty() {
+                    None
+                } else {
+                    Some(MemoryOp::SetPhrase {
+                        code: c,
+                        text,
+                        is_user_explicit: true,
+                    })
+                }
+            })
+            .collect();
+        if !ops.is_empty() {
+            self.store.memory().apply_ops(&ops);
+        }
+    }
+
+    // ─── 再转换（Q3.1 ITfFnReconversion）───
+
+    pub fn reconvert(&self, text: &str, max_count: usize) -> (String, Vec<String>) {
+        let is_cjk = |c: char| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        };
+        if text.is_empty() || text.chars().count() > 16 || !text.chars().any(is_cjk) {
+            return (String::new(), Vec::new());
+        }
+        let raw_pinyin = if let Some(full) = self.store.canonical_pinyin_for_word(text) {
+            full
+        } else {
+            let mut joined = String::new();
+            let mut char_buf = [0u8; 4];
+            let mut any_resolved = false;
+            for ch in text.chars() {
+                if !is_cjk(ch) {
+                    continue;
+                }
+                let s = ch.encode_utf8(&mut char_buf);
+                let Some(syl) = self.store.canonical_pinyin_for_word(s) else {
+                    return (String::new(), Vec::new());
+                };
+                joined.push_str(&syl);
+                any_resolved = true;
+            }
+            if !any_resolved {
+                return (String::new(), Vec::new());
+            }
+            joined
+        };
+        let py: String = raw_pinyin
+            .chars()
+            .map(|c| c.to_ascii_lowercase())
+            .filter(|c| c.is_ascii_lowercase())
+            .collect();
+        if py.is_empty() {
+            return (String::new(), Vec::new());
+        }
+
+        let limit = max_count.clamp(1, 20);
+        let lex = self.store.snapshot();
+        let mem_view = self.store.memory().latest_view();
+        let profile = self.store.foreground_profile();
+        let opts = tuning::tuning().apply_to_decode_options(DecodeOptions::default());
+
+        let mut st = EditState::default();
+        let mut last_meta = None;
+        for ch in py.chars() {
+            let mv = SessionMemoryView::new(&mem_view, profile, opts, true, &self.span_cache);
+            let out = step(
+                lex.as_ref(),
+                &mv,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            st = out.next_state;
+            last_meta = mv.take_meta();
+        }
+
+        let mut out = Vec::with_capacity(limit);
+        if let Some(meta) = last_meta {
+            for c in meta.all_candidates {
+                if out.len() >= limit {
+                    break;
+                }
+                if !out.iter().any(|existing| existing == &c.text) {
+                    out.push(c.text);
+                }
+            }
+        }
+        if !out.iter().any(|existing| existing == text) {
+            if out.len() < limit {
+                out.push(text.to_string());
+            } else if let Some(last) = out.last_mut() {
+                *last = text.to_string();
+            }
+        }
+        (py, out)
+    }
+
+    // ─── 语音会话（严格 N12 回环边界）───
+
+    pub fn voice_start(&self, server_url: &str, language: &str) -> Result<(), VoiceError> {
+        let mut v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+        v.start_with(server_url, language)
+    }
+
+    pub fn voice_stop(&self) {
+        let mut v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+        v.stop();
+    }
+
+    pub fn voice_resume(&self) {
+        let mut v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+        v.resume();
+    }
+
+    pub fn voice_state(&self) -> VoiceMode {
+        let v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+        v.mode()
+    }
+
+    pub fn voice_set_vad_config(&self, threshold: f32, silence_sec: f32, min_speech_sec: f32) {
+        let mut v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+        v.set_vad_config(threshold, silence_sec, min_speech_sec);
+    }
+
+    pub fn voice_vad_process(&self, samples: &[f32]) -> i32 {
+        let mut v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+        v.process_frame(samples)
+    }
+
+    pub fn voice_flush(&self) -> bool {
+        let mut v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+        v.flush_remaining_segment()
+    }
+
+    pub fn voice_transcribe(&self, wav: &[u8]) -> Result<String, VoiceError> {
+        let (url, lang) = {
+            let v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+            (v.server_url().to_string(), v.language().to_string())
+        };
+        if url.is_empty() {
+            return Err(VoiceError::NonLoopbackBlocked(
+                "voice server URL 未配置".to_string(),
+            ));
+        }
+        match voice::transcribe(wav, &url, &lang) {
+            Ok(text) => {
+                let mut v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+                v.set_last_result(text.clone());
+                v.on_transcribe_done();
+                Ok(text)
+            }
+            Err(err) => {
+                log_sink::error(&format!("voice transcribe 失败: {err}"));
+                let mut v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+                v.on_transcribe_error();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn voice_result(&self) -> String {
+        let v = self.voice.lock().unwrap_or_else(|e| e.into_inner());
+        v.last_result().to_string()
+    }
+
+    pub fn detect_taishen(&self, taishen_bin: Option<&Path>, port: i32) -> i32 {
+        voice::detect_taishen(taishen_bin, port)
+    }
+}

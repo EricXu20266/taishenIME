@@ -41,8 +41,8 @@ NON_PINYIN_SAMPLES = 40
 
 
 def load_syllables() -> set[str]:
-    """从核心单真源解析音节表，保证校验口径与运行时完全一致。"""
-    source = REPO / "crates" / "core" / "src" / "pinyin.rs"
+    """从词库纯只读单真源解析音节表，保证校验口径与运行时完全一致。"""
+    source = REPO / "crates" / "dict" / "src" / "pinyin.rs"
     text = source.read_text(encoding="utf-8")
     match = re.search(r"(?:pub\s+)?const VALID_SYLLABLES: &\[&str\] = &\[(.*?)\];", text, re.S)
     if not match:

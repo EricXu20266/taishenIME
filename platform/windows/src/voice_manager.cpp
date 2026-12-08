@@ -13,7 +13,7 @@
 
 #include "config_reader.h"
 #include "debug_log.h"
-#include "engine_bridge.h"
+#include "runtime_bridge.h"
 
 namespace taishen {
 
@@ -136,7 +136,7 @@ TaishenDetection VoiceManager::DetectTaishen(int port)
         return s;
     }();
 
-    const int code = engine_detect_taishen(
+    const int code = rt::DetectTaishen(
         binUtf8.empty() ? nullptr : binUtf8.c_str(), port);
     d.server_running = (code == 1);
     // ② 返回 2 = exe 存在但未启动；installed 仍为 true（可尝试自启）
@@ -197,18 +197,18 @@ std::wstring VoiceManager::Start()
                             static_cast<int>(m_language.size()), &s[0], len, nullptr, nullptr);
         return s;
     }();
-    const int startRc = engine_voice_start(urlUtf8.c_str(), langUtf8.c_str());
-    // M6 修复：检查 voice_start 返回值（引擎未初始化 → 失败回滚）
+    const int startRc = rt::VoiceStart(urlUtf8.c_str(), langUtf8.c_str());
+    // M6 修复：检查 voice_start 返回值（引擎未初始化 / N12 非回环拦截 → 失败回滚）
     if (startRc != 0) {
-        DebugLog("VoiceManager: engine_voice_start failed rc=" + std::to_string(startRc));
-        return L"语音引擎未就绪（engine_voice_start=" + std::to_wstring(startRc) + L"）";
+        DebugLog("VoiceManager: rt::VoiceStart failed rc=" + std::to_string(startRc));
+        return L"语音引擎未就绪（VoiceStart=" + std::to_wstring(startRc) + L"）";
     }
     // M1 修复：VAD 参数注入引擎（config.ini voice_vad_* 值生效）
     {
         char vadBuf[64] = {0};
         snprintf(vadBuf, sizeof(vadBuf), "%.3f %.3f %.3f",
                  m_vadThreshold, m_vadSilenceSec, m_vadMinSpeechSec);
-        engine_voice_set_vad_config(m_vadThreshold, m_vadSilenceSec, m_vadMinSpeechSec);
+        rt::VoiceSetVadConfig(m_vadThreshold, m_vadSilenceSec, m_vadMinSpeechSec);
         DebugLog(std::string("VoiceManager: VAD config=") + vadBuf);
     }
 
@@ -253,7 +253,7 @@ void VoiceManager::Stop()
     m_capture.Stop();
 
     // VAD flush：剩余语音段（用户说话中途停止）
-    const int flush = engine_voice_flush();
+    const int flush = rt::VoiceFlush();
     {
         std::lock_guard<std::mutex> lk(m_segMutex);
         if (flush == 1 && !m_segment.empty()) {
@@ -273,7 +273,7 @@ void VoiceManager::Stop()
 
     m_uiState = VoiceUiState::Idle;
     NotifyState(m_uiState);
-    engine_voice_stop();
+    rt::VoiceStop();
 
     // S2 修复：停止转写线程（置标志 → 唤醒 → join）
     {
@@ -293,7 +293,7 @@ void VoiceManager::OnAudio(const float* samples, int count)
         return;
     }
     // ① VAD 状态码（引擎侧状态机，阈值/静音超时参数取 config）
-    const int code = engine_vad_process(samples, count);
+    const int code = rt::VoiceVadProcess(samples, count > 0 ? static_cast<size_t>(count) : 0u);
     // ② 段缓冲管理（m_segMutex 只保护 m_segment/m_inSpeech）
     // 队列 push 用 m_queueMutex（S1 修复：m_queue 只归 m_queueMutex 管）
     std::vector<float> pending; // 待转写段（移出锁后入队）
@@ -358,21 +358,20 @@ void VoiceManager::TranscribeLoop()
         // WAV 编码（16kHz mono 16bit）
         const std::vector<uint8_t> wav = EncodeWav(segment, 16000);
 
-        // 阻塞 HTTP 转写
-        char result[4096] = {0};
-        const int rc = engine_voice_transcribe(
-            wav.data(), static_cast<int>(wav.size()), result, sizeof(result));
+        // 阻塞 HTTP 转写（仅本机回环，N12）
+        std::string result;
+        const int rc = rt::VoiceTranscribe(wav.data(), wav.size(), result);
 
         if (rc == 0) {
-            // 注入候选（引擎侧 engine_voice_result）
-            engine_voice_result(result);
-            NotifyResult(std::string(result));
+            // 注入候选（rt::VoiceInjectResult）
+            rt::VoiceInjectResult(result.c_str());
+            NotifyResult(result);
             m_uiState = VoiceUiState::Listening;
         } else {
             // S4 修复：转写失败 → 引擎恢复 Listening（引擎错误态会导致后续识别
             // 永久失效），UI 短暂提示 Error 后回 Listening 继续可用
             DebugLog("VoiceManager: transcribe failed rc=" + std::to_string(rc));
-            engine_voice_resume();
+            rt::VoiceResume();
             m_uiState = VoiceUiState::Error;
             NotifyState(m_uiState);
             m_uiState = VoiceUiState::Listening;

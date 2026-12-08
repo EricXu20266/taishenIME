@@ -24,6 +24,171 @@ pub struct MemoryWordEntry {
     pub pinyin_len: usize,
 }
 
+/// 纯整数解码配置快照（非吞键设置项，经 `MemoryView::decode_options` 传入 `core::step`）。
+///
+/// 零浮点、零 `std`，默认值与生产基线（`page_size=7`、全拼、纠错/混输/补全/联想开启）逐位一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeOptions {
+    pub page_size: u8,
+    pub max_pages: u8,
+    pub fuzzy_flags: u32,
+    pub shuangpin_mode: bool,
+    /// 双拼方案索引：`0=mspy`, `1=flypy`, `2=sogou`, `3=zrm`, `4=ziguang(→mspy)`, `5=jiajia(→mspy)`
+    pub shuangpin_scheme: u8,
+    pub shuangpin_full_preedit: bool,
+    pub correction_enabled: bool,
+    pub polyphone_correction_enabled: bool,
+    pub mix_mode_enabled: bool,
+    pub completion_enabled: bool,
+    pub phrase_enabled: bool,
+    pub context_enabled: bool,
+    pub emoji_enabled: bool,
+    pub use_builtin_phrases: bool,
+    pub use_builtin_pins: bool,
+    /// 候选排序模式：`0=默认`, `1=单字优先`, `2=长词优先`
+    pub sort_mode: u8,
+    pub cluster_slot_limit: u8,
+    pub credible_exact_freq: u32,
+    pub context_weight_cap: u32,
+    pub context_builtin_weight: u32,
+    pub english_prefix_demote_oov: u32,
+    pub sentence_delta_limit_q20: i64,
+    pub sentence_abbrev_delta_limit_q20: i64,
+    pub sentence_lm_floor_q20: i64,
+    pub neural_sentence_lm_floor_q20: i64,
+    pub abbrev_penalty_q20: i64,
+    pub edit_cost_q20: i64,
+    pub low_freq_cutoff: u32,
+    pub low_freq_penalty_q20: i64,
+    pub bigram_min_count: u32,
+    pub two_char_strong_score_q20: i64,
+    pub two_char_margin_score_q20: i64,
+    pub neural_lm_weight_milli: i64,
+    pub neural_rerank_top_n: u16,
+    pub neural_beam_width: u16,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self {
+            page_size: 7,
+            max_pages: 8,
+            fuzzy_flags: 0,
+            shuangpin_mode: false,
+            shuangpin_scheme: 0,
+            shuangpin_full_preedit: true,
+            correction_enabled: true,
+            polyphone_correction_enabled: true,
+            mix_mode_enabled: true,
+            completion_enabled: true,
+            phrase_enabled: true,
+            context_enabled: true,
+            emoji_enabled: false,
+            use_builtin_phrases: true,
+            use_builtin_pins: true,
+            sort_mode: 0,
+            cluster_slot_limit: 2,
+            credible_exact_freq: 1600,
+            context_weight_cap: 20,
+            context_builtin_weight: 32,
+            english_prefix_demote_oov: 2,
+            sentence_delta_limit_q20: 2 * (1i64 << 20),
+            sentence_abbrev_delta_limit_q20: 2_936_013,
+            sentence_lm_floor_q20: -6_815_744,
+            neural_sentence_lm_floor_q20: -12_792_627,
+            abbrev_penalty_q20: 4 * (1i64 << 20),
+            edit_cost_q20: 8 * (1i64 << 20),
+            low_freq_cutoff: 260,
+            low_freq_penalty_q20: 1i64 << 20,
+            bigram_min_count: 2,
+            two_char_strong_score_q20: -16_357_786,
+            two_char_margin_score_q20: -18_454_938,
+            neural_lm_weight_milli: 1200,
+            neural_rerank_top_n: 16,
+            neural_beam_width: 12,
+        }
+    }
+}
+
+impl DecodeOptions {
+    /// 计算非吞键配置的 128 位确定性内容哈希（填入 `Provenance.config`，N6）。
+    pub fn config_hash128(&self) -> Hash128 {
+        let mut h = Sha256::new();
+        h.update(b"taishen.decode_options.v1");
+        h.update(&[
+            self.page_size,
+            self.max_pages,
+            u8::from(self.shuangpin_mode),
+            self.shuangpin_scheme,
+            u8::from(self.shuangpin_full_preedit),
+            u8::from(self.correction_enabled),
+            u8::from(self.polyphone_correction_enabled),
+            u8::from(self.mix_mode_enabled),
+            u8::from(self.completion_enabled),
+            u8::from(self.phrase_enabled),
+            u8::from(self.context_enabled),
+            u8::from(self.emoji_enabled),
+            u8::from(self.use_builtin_phrases),
+            u8::from(self.use_builtin_pins),
+            self.sort_mode,
+            self.cluster_slot_limit,
+        ]);
+        h.update(&self.fuzzy_flags.to_le_bytes());
+        h.update(&self.credible_exact_freq.to_le_bytes());
+        h.update(&self.context_weight_cap.to_le_bytes());
+        h.update(&self.context_builtin_weight.to_le_bytes());
+        h.update(&self.english_prefix_demote_oov.to_le_bytes());
+        h.update(&self.sentence_delta_limit_q20.to_le_bytes());
+        h.update(&self.sentence_abbrev_delta_limit_q20.to_le_bytes());
+        h.update(&self.sentence_lm_floor_q20.to_le_bytes());
+        h.update(&self.neural_sentence_lm_floor_q20.to_le_bytes());
+        h.update(&self.abbrev_penalty_q20.to_le_bytes());
+        h.update(&self.edit_cost_q20.to_le_bytes());
+        h.update(&self.low_freq_cutoff.to_le_bytes());
+        h.update(&self.low_freq_penalty_q20.to_le_bytes());
+        h.update(&self.bigram_min_count.to_le_bytes());
+        h.update(&self.two_char_strong_score_q20.to_le_bytes());
+        h.update(&self.two_char_margin_score_q20.to_le_bytes());
+        h.update(&self.neural_lm_weight_milli.to_le_bytes());
+        h.update(&self.neural_rerank_top_n.to_le_bytes());
+        h.update(&self.neural_beam_width.to_le_bytes());
+        h.finalize_trunc128()
+    }
+}
+
+/// 单条候选的只读诊断与排序元数据（纯 `#![no_std]`，单遍产出供 runtime/exam/Windows IPC 消费）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateDiag {
+    pub text: String,
+    pub raw_word: String,
+    pub comment: Option<String>,
+    pub source_name: &'static str,
+    pub tier: u8,
+    pub match_level: Option<u8>,
+    pub form: u8,
+    pub reasons: u32,
+    pub score: Option<i32>,
+    pub consumed_syllables: u8,
+}
+
+/// 单步 `core::step` 输出的只读辅助元数据（纯输出型遥测，绝不回流影响确定性计算）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepMetadata {
+    pub pinyin: String,
+    pub preedit: String,
+    pub syllable_display: String,
+    /// `buffer` 中各音节切分边界的字符偏移（用于 `Tab`/`Ctrl+左右`/`Ctrl+BackSpace`）。
+    pub syllable_boundaries: Vec<u8>,
+    pub compose_prefix: String,
+    pub compose_remaining: String,
+    pub total_candidates: usize,
+    pub total_pages: usize,
+    /// 0=拼音, 1=计算器c, 2=数字大写R, 3=Unicode U, 4=符号v, 5=拆字u
+    pub input_mode: u8,
+    pub symbol_prefix: bool,
+    pub all_candidates: Vec<CandidateDiag>,
+}
+
 /// 空用户记忆（epoch = 0）的创世 128 位哈希链头（域分离 SHA-256 截断 128 位）。
 pub fn genesis_memory_hash() -> Hash128 {
     let mut h = Sha256::new();
@@ -166,6 +331,59 @@ pub trait MemoryView: Send + Sync {
         }
         let active = last_used <= 0 || now_secs.saturating_sub(last_used) <= 7 * 24 * 3600;
         (active, raw_freq.saturating_mul(100))
+    }
+
+    /// 读取当前会话的非吞键解码配置快照（只读纯值，默认生产基线）。
+    fn decode_options(&self) -> DecodeOptions {
+        DecodeOptions::default()
+    }
+
+    /// 是否需要 `core::step` 在单遍计算末尾产出只读 [`StepMetadata`] 辅助遥测（默认关闭，零开销）。
+    fn wants_step_metadata(&self) -> bool {
+        false
+    }
+
+    /// 接收单步只读 [`StepMetadata`] 遥测（纯输出型观察者，绝不回流影响 `core::step` 计算）。
+    fn observe_step(&self, _meta: &StepMetadata) {}
+
+    /// 纯函数整句词图格子只读记忆化缓存读取（按 `(lex_hash, key, limit)` 键控，缓存未命中返回 `None`，绝不改变确定性输出）。
+    fn cached_span_candidates(
+        &self,
+        _lex_hash: Hash128,
+        _key: &str,
+        _limit: usize,
+    ) -> Option<Vec<(String, u32, u8)>> {
+        None
+    }
+
+    /// 纯函数整句词图格子只读记忆化缓存回填。
+    fn store_span_candidates(
+        &self,
+        _lex_hash: Hash128,
+        _key: &str,
+        _limit: usize,
+        _entries: &[(String, u32, u8)],
+    ) {
+    }
+
+    /// 纯函数混拼/缩写格子只读记忆化缓存读取。
+    fn cached_abbrev_span_candidates(
+        &self,
+        _lex_hash: Hash128,
+        _key: &str,
+        _limit: usize,
+    ) -> Option<Vec<(String, u32, u8, u32)>> {
+        None
+    }
+
+    /// 纯函数混拼/缩写格子只读记忆化缓存回填。
+    fn store_abbrev_span_candidates(
+        &self,
+        _lex_hash: Hash128,
+        _key: &str,
+        _limit: usize,
+        _entries: &[(String, u32, u8, u32)],
+    ) {
     }
 }
 

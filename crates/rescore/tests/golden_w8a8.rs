@@ -189,8 +189,7 @@ fn load_w8a8_fixture(raw: &[u8]) -> LoadedW8A8Fixture {
 fn test_w8a8_ci_fixture_bit_exact_against_golden_json() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
-        .join("..")
-        .join("engine")
+        .join("runtime")
         .join("tests")
         .join("fixtures")
         .join("neural_lm");

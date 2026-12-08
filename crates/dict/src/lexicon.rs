@@ -18,7 +18,7 @@ use crate::mapped::MappedIndex;
 use crate::polyphone::PolyphoneMisreadTable;
 use crate::snapshot::{
     LexiconEntry, LexiconSnapshot, LmContextKey, LmEdgeQ20, LmWordKey, NeuralScorer,
-    PolyphoneEntry, RangeAction, SuffixLexiconEntry, WordEntry,
+    PolyphoneEntry, RadicalLookup, RangeAction, SuffixLexiconEntry, WordEntry,
 };
 use crate::system::{FullMapRef, SystemLexicon};
 
@@ -32,6 +32,7 @@ pub struct ReadOnlyLexicon {
     polyphone: Arc<PolyphoneMisreadTable>,
     lm: Option<Arc<NgramLm>>,
     neural: Option<Arc<dyn NeuralScorer>>,
+    radical: Option<Arc<dyn RadicalLookup>>,
     hash: OnceLock<Hash128>,
 }
 
@@ -83,6 +84,7 @@ impl ReadOnlyLexicon {
             polyphone,
             lm: None,
             neural: None,
+            radical: None,
             hash: OnceLock::new(),
         }
     }
@@ -96,6 +98,12 @@ impl ReadOnlyLexicon {
     /// 挂载只读神经语言模型打分钩子（值语义消耗构造，严格遵守 H2 零 `&mut self`）。
     pub fn with_neural_scorer(mut self, neural: Option<Arc<dyn NeuralScorer>>) -> Self {
         self.neural = neural;
+        self
+    }
+
+    /// 挂载只读拆字反查钩子（值语义消耗构造，严格遵守 H2 零 `&mut self`）。
+    pub fn with_radical_lookup(mut self, radical: Option<Arc<dyn RadicalLookup>>) -> Self {
+        self.radical = radical;
         self
     }
 
@@ -294,12 +302,42 @@ impl LexiconSnapshot for ReadOnlyLexicon {
         push_mapped_entries(self.system.full_index(), pinyin, out);
     }
 
+    fn for_each_full(&self, pinyin: &str, f: &mut dyn FnMut(&str, u32) -> bool) {
+        if let Some(entries) = self.system.full_index().get(pinyin) {
+            for e in entries.iter() {
+                if !f(e.word, e.freq) {
+                    break;
+                }
+            }
+        }
+    }
+
     fn lookup_short(&self, initials: &str, out: &mut Vec<LexiconEntry>) {
         push_mapped_entries(self.system.short_index(), initials, out);
     }
 
+    fn for_each_short(&self, initials: &str, f: &mut dyn FnMut(&str, u32, usize) -> bool) {
+        if let Some(entries) = self.system.short_index().get(initials) {
+            for e in entries.iter() {
+                if !f(e.word, e.freq, e.pinyin_len) {
+                    break;
+                }
+            }
+        }
+    }
+
     fn lookup_short_full(&self, initials: &str, out: &mut Vec<LexiconEntry>) {
         push_mapped_entries(self.system.short_index_full(), initials, out);
+    }
+
+    fn for_each_short_full(&self, initials: &str, f: &mut dyn FnMut(&str, u32, usize) -> bool) {
+        if let Some(entries) = self.system.short_index_full().get(initials) {
+            for e in entries.iter() {
+                if !f(e.word, e.freq, e.pinyin_len) {
+                    break;
+                }
+            }
+        }
     }
 
     fn lookup_suffix(&self, suffix: &str, out: &mut Vec<SuffixLexiconEntry>) {
@@ -309,6 +347,16 @@ impl LexiconSnapshot for ReadOnlyLexicon {
                 word: e.word.to_string(),
                 freq: e.freq,
             }));
+        }
+    }
+
+    fn for_each_suffix(&self, suffix: &str, f: &mut dyn FnMut(&str, &str, u32) -> bool) {
+        if let Some(entries) = self.system.suffix_index().get(suffix) {
+            for e in entries.iter() {
+                if !f(e.prefix_initials, e.word, e.freq) {
+                    break;
+                }
+            }
         }
     }
 
@@ -375,6 +423,16 @@ impl LexiconSnapshot for ReadOnlyLexicon {
         }
     }
 
+    fn for_each_common_short(&self, initials: &str, f: &mut dyn FnMut(&str, u32, usize) -> bool) {
+        if let Some(entries) = self.common.short_index().get(initials) {
+            for (w, rank, py_len) in entries {
+                if !f(w.as_str(), *rank, *py_len) {
+                    break;
+                }
+            }
+        }
+    }
+
     fn lookup_common_short_full(&self, initials: &str, out: &mut Vec<LexiconEntry>) {
         if let Some(entries) = self.common.short_full_index().get(initials) {
             out.extend(entries.iter().map(|(w, rank, py_len)| LexiconEntry {
@@ -382,6 +440,20 @@ impl LexiconSnapshot for ReadOnlyLexicon {
                 freq: *rank,
                 pinyin_len: *py_len,
             }));
+        }
+    }
+
+    fn for_each_common_short_full(
+        &self,
+        initials: &str,
+        f: &mut dyn FnMut(&str, u32, usize) -> bool,
+    ) {
+        if let Some(entries) = self.common.short_full_index().get(initials) {
+            for (w, rank, py_len) in entries {
+                if !f(w.as_str(), *rank, *py_len) {
+                    break;
+                }
+            }
         }
     }
 
@@ -393,6 +465,16 @@ impl LexiconSnapshot for ReadOnlyLexicon {
                 freq: *rank,
                 pinyin_len: py_len,
             }));
+        }
+    }
+
+    fn for_each_common_full(&self, pinyin: &str, f: &mut dyn FnMut(&str, u32) -> bool) {
+        if let Some(entries) = self.common.full_index().get(pinyin) {
+            for (w, rank) in entries {
+                if !f(w.as_str(), *rank) {
+                    break;
+                }
+            }
         }
     }
 
@@ -414,6 +496,16 @@ impl LexiconSnapshot for ReadOnlyLexicon {
 
     fn lookup_domain_full(&self, pinyin: &str, out: &mut Vec<LexiconEntry>) {
         push_mapped_entries(self.domain.full_index(), pinyin, out);
+    }
+
+    fn for_each_domain_full(&self, pinyin: &str, f: &mut dyn FnMut(&str, u32) -> bool) {
+        if let Some(entries) = self.domain.full_index().get(pinyin) {
+            for e in entries.iter() {
+                if !f(e.word, e.freq) {
+                    break;
+                }
+            }
+        }
     }
 
     fn lookup_domain_short(&self, initials: &str, out: &mut Vec<LexiconEntry>) {
@@ -491,6 +583,81 @@ impl LexiconSnapshot for ReadOnlyLexicon {
             None
         };
         (primary, rank)
+    }
+
+    fn word_hints_batch(
+        &self,
+        key: &str,
+        is_complete: bool,
+        items: &[(&str, u32)],
+    ) -> Vec<(bool, Option<u32>)> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        if !is_complete {
+            return items
+                .iter()
+                .map(|&(word, _)| (true, self.common.common_rank(word)))
+                .collect();
+        }
+        let common_for_key = self.common.full_index().get(key);
+        let full_for_key = self.system.full_index().get(key);
+        // O(N) 预计算该拼音下词频最高的两个词（用于 O(1) 判定是否存在其他词频更高的同音词）
+        let mut top1: Option<(&str, u32)> = None;
+        let mut top2_freq: u32 = 0;
+        if let Some(ref entries) = full_for_key {
+            for e in entries.iter() {
+                if top1.is_none_or(|(_, f)| e.freq > f) {
+                    if let Some((_, prev_f)) = top1 {
+                        top2_freq = top2_freq.max(prev_f);
+                    }
+                    top1 = Some((e.word, e.freq));
+                } else if top1.is_some_and(|(w, _)| w != e.word) {
+                    top2_freq = top2_freq.max(e.freq);
+                }
+            }
+        }
+        let max_other_freq = |word: &str| -> u32 {
+            match top1 {
+                Some((w1, f1)) if w1 != word => f1,
+                _ => top2_freq,
+            }
+        };
+
+        items
+            .iter()
+            .map(|&(word, freq)| {
+                let char_len = word.chars().count();
+                let primary = if char_len >= 2 {
+                    let in_common_here =
+                        common_for_key.is_some_and(|es| es.iter().any(|(w, _)| w == word));
+                    !(freq > 0 && freq < 200 && !in_common_here && max_other_freq(word) >= 1500)
+                } else if char_len == 1 {
+                    if key == "de" && word == "地" {
+                        true
+                    } else if let Some(best_rank) = self.common.common_rank(word)
+                        && best_rank < 150
+                    {
+                        let rank_here = common_for_key
+                            .and_then(|es| es.iter().find(|(w, _)| w == word).map(|(_, r)| *r));
+                        !(rank_here.is_none_or(|r| r >= 600)
+                            && freq < 3600
+                            && max_other_freq(word) > freq + 150)
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                let rank = if primary {
+                    self.common
+                        .common_rank_for_pinyin_norm(true, word, common_for_key)
+                } else {
+                    None
+                };
+                (primary, rank)
+            })
+            .collect()
     }
 
     fn canonical_pinyin_for_word(&self, word: &str) -> Option<String> {
@@ -709,6 +876,12 @@ impl LexiconSnapshot for ReadOnlyLexicon {
         self.neural
             .as_ref()?
             .score_candidates(context, candidates, max_trie_nodes)
+    }
+
+    fn lookup_radical(&self, key: &str, out: &mut Vec<String>) {
+        if let Some(rad) = self.radical.as_ref() {
+            rad.lookup_radical(key, out);
+        }
     }
 }
 

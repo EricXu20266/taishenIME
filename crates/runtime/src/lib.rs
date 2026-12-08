@@ -1,14 +1,26 @@
-//! 宿主运行时（S0.5-5 落地 classify.bin 推送、EditState 编解码与同步 classify 回退；
-//! S1-4 落地多版本 `UserMemory`、异步 WAL、128 位增量哈希链与 SQLite `write_back`/`user_io`；
-//! S1-6 落地完整 `SessionMap`、`taishen_step` 导出与 N12 语音回环校验）。
+//! 宿主运行时（`crates/runtime`，L4 Host）。
+//!
+//! - **S0.5-5**：`classify.bin` 编译器桥接、`EditState` postcard 编解码与同步 classify 回退；
+//! - **S1-4**：多版本 `UserMemory`、异步 WAL、128 位增量哈希链与 SQLite `write_back` / `user_io`；
+//! - **S1-6**：完整 `LexiconStore`、`RuntimeHost`（`SessionMap`）、`neural_lm`、`radical`、`tuning`、
+//!   N12 严格回环语音模块 `voice` 以及全仓唯一服务端 C FFI 入口 `taishen_step`（§4.1）。
 
+pub mod cache_io;
 mod classify_builder;
 pub mod event_recorder;
+pub mod ffi;
 mod generated_classify_tables;
+pub mod host;
+pub mod lexicon_store;
 pub mod log_sink;
+pub mod neural_lm;
+pub mod radical;
+pub mod tuning;
 pub mod user_io;
 pub mod user_memory;
+pub mod voice;
 pub mod wal;
+pub mod wire;
 pub mod write_back;
 
 pub use classify_builder::{
@@ -17,10 +29,22 @@ pub use classify_builder::{
 };
 pub use core_engine;
 pub use core_engine::{
-    ClassifyConfig, ClassifyKeyEvent, EmptyMemoryView, LogicalKey, MemoryView, classify_ref,
-    edit_state_hash, genesis_memory_hash, step, step_key,
+    CandidateDiag, ClassifyConfig, ClassifyKeyEvent, DecodeOptions, EmptyMemoryView, LogicalKey,
+    MemoryView, StepMetadata, classify_ref, step,
 };
+pub use dict;
 pub use event_recorder::{EventRecord, EventStreamRecorder, outcome_from_step};
+pub use ffi::{RuntimeHandle, taishen_step};
+pub use host::{
+    CandidateSnapshotItem, FUZZY_ALL_FLAGS, RuntimeConfig, RuntimeHost, RuntimeSession,
+    SessionSettings, SessionSnapshot, StepReply, build_id, edit_state_hash, step_key,
+};
+pub use lexicon_store::{
+    AppDomainProfile, DEFAULT_USER_DICT_MAX_ENTRIES, LOAD_STATUS_ACCESS_DENIED,
+    LOAD_STATUS_FILE_NOT_FOUND, LOAD_STATUS_LOAD_FAILED, LOAD_STATUS_LOADING, LOAD_STATUS_NO_PATH,
+    LOAD_STATUS_READY, LexiconStore, build_index, input_matches_reading, pinyin_initial_extractors,
+    unix_now_ms, unix_now_secs,
+};
 pub use log_sink::{LogLevel, set_log_sink};
 pub use protocol;
 pub use user_memory::{
@@ -28,10 +52,22 @@ pub use user_memory::{
     UserMemoryView, UserWordEntry, effective_user_decay, is_recent, is_user_active,
     memory_delta_to_op, sort_by_exact_then_freq_user,
 };
+pub use voice::{
+    VadConfig, VadResult, VadState, VoiceActivityDetector, VoiceError, VoiceMode, VoiceSession,
+};
 pub use wal::{
     AsyncWalWriter, AutoPolicyKind, MemoryOp, WAL_HEADER_LEN, WAL_MAGIC, WAL_VERSION, WalEntry,
     WalReplayReport, advance_memory_hash, crc32_ieee, replay_wal, wal_path_for_db,
 };
+pub use wire::{
+    ClassifyConfigWire, ExplicitEditStateWire, RuntimeRequest, RuntimeResponse, handle_request,
+};
+
+/// 初始空用户记忆的 128 位内容哈希（委托 `EmptyMemoryView::content_hash128`，零重复定义）。
+#[inline]
+pub fn genesis_memory_hash() -> protocol::Hash128 {
+    EmptyMemoryView.content_hash128()
+}
 
 fn is_valid_port(port: &str) -> bool {
     !port.is_empty()

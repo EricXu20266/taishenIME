@@ -29,7 +29,7 @@ pub enum Source {
 
 impl Source {
     /// 来源的稳定字符串名（考试/诊断断言用，对外契约不可改名）。
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub const fn as_str(self) -> &'static str {
         match self {
             Source::Dictionary => "Dictionary",
@@ -96,13 +96,13 @@ pub enum Match {
 
 impl Match {
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub const fn rank(self) -> u8 {
         self as u8
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub const fn from_rank(r: u8) -> Option<Self> {
         match r {
             0 => Some(Match::Exact),
@@ -147,7 +147,7 @@ impl Form {
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub const fn from_rank(r: u8) -> Option<Self> {
         match r {
             0 => Some(Form::Text),
@@ -158,7 +158,7 @@ impl Form {
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub const fn as_str(self) -> &'static str {
         match self {
             Form::Text => "Text",
@@ -180,14 +180,14 @@ pub mod explicit {
 /// 输入形态特征：一次性构造，全部阶段只读。
 #[derive(Debug, Clone)]
 pub struct InputShape {
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub raw: String,
     pub norm: String,
     pub splits_clean: bool,
     pub best_split: Vec<String>,
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub tail: String,
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub all_splits: Vec<Vec<String>>,
     pub target_lens: Vec<usize>,
     pub syllable_count: usize,
@@ -259,13 +259,13 @@ impl InputShape {
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn split_eq(&self, cand: &[String]) -> bool {
         self.splits_clean && self.all_splits.iter().any(|s| s.as_slice() == cand)
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn is_prefix_of(&self, cand: &[String]) -> bool {
         self.splits_clean
             && self
@@ -275,7 +275,7 @@ impl InputShape {
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn starts_with(&self, cand: &[String]) -> bool {
         !cand.is_empty()
             && cand.len() < self.best_split.len()
@@ -656,7 +656,7 @@ impl Default for Attestation {
 
 impl Attestation {
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn credible(&self) -> bool {
         self.credible_with(CREDIBLE_EXACT_FREQ)
     }
@@ -670,7 +670,7 @@ impl Attestation {
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn effective_match_tier(&self, exact_has_credible: bool) -> u8 {
         self.effective_match_tier_with(exact_has_credible, CREDIBLE_EXACT_FREQ)
     }
@@ -824,7 +824,7 @@ impl Attestation {
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn rank_key(&self, pref_rank: u8, form: Form, exact_has_credible: bool) -> RankKey {
         self.rank_key_with(pref_rank, form, exact_has_credible, CREDIBLE_EXACT_FREQ)
     }
@@ -969,7 +969,7 @@ pub fn explain_pair(
 
 /// 影子模式产物：新旧两套顺序 + 逐条差异归因。
 #[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+#[allow(dead_code)]
 pub struct RankDiff {
     pub input: String,
     pub old_order: Vec<String>,
@@ -978,7 +978,7 @@ pub struct RankDiff {
     pub explanation: Vec<String>,
 }
 
-#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+#[allow(dead_code)]
 impl RankDiff {
     #[inline]
     pub fn top1_changed(&self) -> bool {

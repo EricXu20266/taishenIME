@@ -170,7 +170,8 @@ impl EventStreamRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_engine::{EmptyMemoryView, edit_state_hash, step};
+    use crate::edit_state_hash;
+    use core_engine::{EmptyMemoryView, step};
     use dict::EmptyLexicon;
     use protocol::{ContextSignal, EditState, KeyIntent};
 

@@ -161,4 +161,7 @@ engine 其余 14 套集成测试未跑完：两次全量尝试都在 release 重
 - `corpus_invert`：`96.15% / 74.90% / 66.67%`（KSPC `3.089 / 3.089 / 2.719`），全 PASS 零漂移
 - 5 进程确定性：`35bb37cc83e2c1da`（5/5 同哈希，与重构前逐比特一致）
 
-**复审结论**：全部 P1/P2 项已闭环，**S1-6 前置门禁正式解锁**；待推送至远端触发 GitHub `ci-verify` / `engine-arm64` 并手动触发 `kani-verify` 完成云端留档。
+**复审结论**：全部 P1/P2 项已闭环，**S1-6 前置门禁正式解锁**。远端 GitHub Actions 验收结果（提交 `30b11bb`，分支 `feature/omniplatform-p0-s0-s05`）：
+- `ci-verify`（Run `47980972921`）：**PASS**（`22m58s`），含 298 条全量 `core_engine_diff`、零浮点门禁、结构检查、`exam` 与 `corpus_invert` 全绿；
+- `engine-arm64`（Run `47980972910`）：**PASS**（`1m27s`），QEMU aarch64 NEON 逐位一致与零浮点产物全绿；
+- `kani-verify`：因 workflow 文件尚未合入默认分支 `master`，待开 PR 或合入 `master` 后自动触发。

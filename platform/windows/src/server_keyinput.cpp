@@ -12,10 +12,9 @@
 #include <vector>
 
 #include "debug_log.h"
-#include "engine_bridge.h"
-#include "engine_text.h"
 #include "interp_host.h"
 #include "render_ipc.h"
+#include "runtime_bridge.h"
 
 namespace taishen {
 namespace server {
@@ -47,47 +46,35 @@ bool ServerKeypadShiftEquivalent(uint32_t rawVk)
 
 } // namespace
 
-void PopulateCandidateResponse(taishen::ipc::CandidateListResponse& resp)
+void PopulateCandidateResponse(const taishen::rt::SessionSnapshot& snap,
+                               taishen::ipc::CandidateListResponse& resp)
 {
-    taishen::ReadEngineUtf8(
-        [](char* buf, int cap) { return engine_get_preedit_str(buf, cap); },
-        resp.preedit);
-    taishen::ReadEnginePinyin(resp.pinyin);
-    taishen::ReadEngineSyllableDisplay(resp.syllable);
+    resp.preedit = snap.preedit;
+    resp.pinyin = snap.pinyin;
+    resp.syllable = snap.syllableDisplay;
 
-    resp.inCompose = (engine_in_compose() == 1);
-    if (resp.inCompose) {
-        taishen::ReadEngineUtf8(
-            [](char* buf, int cap) { return engine_compose_prefix(buf, cap); },
-            resp.composePrefix);
-    } else {
-        resp.composePrefix.clear();
-    }
+    resp.inCompose = snap.inCompose;
+    resp.composePrefix = snap.inCompose ? snap.composePrefix : std::string();
 
-    resp.page = engine_get_current_page();
-    resp.totalPages = engine_get_total_pages();
-    resp.totalCandidates = engine_get_total_candidate_count();
-    resp.pageSize = engine_get_page_size();
+    resp.page = static_cast<int>(snap.currentPage);
+    resp.totalPages = static_cast<int>(snap.totalPages);
+    resp.totalCandidates = static_cast<int>(snap.totalCandidates);
+    resp.pageSize = static_cast<int>(snap.pageSize);
     resp.selectedIndex = 0;
-    resp.cursor = engine_get_cursor();
-    resp.inputMode = engine_input_mode();
-    resp.symbolPrefix = (engine_is_symbol_prefix() == 1);
-    resp.semicolonActive = (engine_semicolon_key_active() == 1);
+    resp.cursor = static_cast<int>(snap.cursor);
+    resp.inputMode = static_cast<int>(snap.inputMode);
+    resp.symbolPrefix = snap.isSymbolPrefix;
+    resp.semicolonActive = snap.semicolonActive;
 
     resp.candidates.clear();
-    const int count = engine_get_candidate_count();
-    for (int i = 0; i < count; ++i) {
+    resp.candidates.reserve(snap.pageCandidates.size());
+    for (const auto& src : snap.pageCandidates) {
         taishen::ipc::CandidateItem item;
-        if (!taishen::ReadEngineCandidate(i, item.text)) {
-            continue;
-        }
-        EngineCandidateMeta meta{};
-        if (engine_get_candidate_meta(i, &meta) == 0) {
-            item.tier = meta.tier;
-            item.reasons = meta.reasons;
-            item.hasScore = (meta.has_score != 0);
-            item.score = meta.score;
-        }
+        item.text = src.DisplayText();
+        item.tier = src.tier;
+        item.reasons = src.reasons;
+        item.hasScore = src.hasScore;
+        item.score = src.score;
         resp.candidates.push_back(std::move(item));
     }
 }
@@ -100,30 +87,33 @@ void ProcessServerKeyInputLocked(ServerState& st,
     resp.seq = req.seq;
     resp.sessionId = req.sessionId;
 
+    taishen::rt::SessionSnapshot snap = taishen::rt::GetSnapshot();
+
     // 切换活跃会话或客户端无未完成拼音时重置，杜绝跨会话拼音串串扰；
     // 保留 last_committed / context_map / pin_words / demoted_words，确保跨宿主排序一致。
     if (st.activeInputSessionId != req.sessionId) {
-        engine_reset();
+        snap = taishen::rt::Reset().snapshot;
         st.activeInputSessionId = req.sessionId;
-    } else if (req.fresh &&
-               (engine_in_compose() == 1 || engine_get_pinyin_str(nullptr, 0) > 1)) {
-        engine_reset();
+    } else if (req.fresh && (snap.inCompose || !snap.pinyin.empty())) {
+        snap = taishen::rt::Reset().snapshot;
     }
 
-    engine_set_ascii_mode(req.asciiMode ? 1 : 0);
+    if (snap.IsAscii() != req.asciiMode) {
+        snap = taishen::rt::SetOption(taishen::rt::kOptAsciiMode, req.asciiMode ? 1u : 0u);
+    }
     if ((req.flags & taishen::ipc::kFlagHasTraditional) != 0) {
         const bool targetTrad = (req.flags & taishen::ipc::kFlagTraditional) != 0;
-        if ((engine_get_traditional() == 1) != targetTrad) {
-            engine_set_traditional(targetTrad ? 1 : 0);
+        if (snap.IsTraditional() != targetTrad) {
+            snap = taishen::rt::SetOption(taishen::rt::kOptTraditional, targetTrad ? 1u : 0u);
         }
-        st.curTraditional.store(engine_get_traditional() == 1);
+        st.curTraditional.store(snap.IsTraditional());
     }
     if ((req.flags & taishen::ipc::kFlagHasShuangpin) != 0) {
         const bool targetSp = (req.flags & taishen::ipc::kFlagShuangpin) != 0;
-        if ((engine_get_shuangpin() == 1) != targetSp) {
-            engine_set_shuangpin(targetSp ? 1 : 0);
+        if (st.curShuangpin.load() != targetSp) {
+            snap = taishen::rt::SetOption(taishen::rt::kOptShuangpin, targetSp ? 1u : 0u);
+            st.curShuangpin.store(targetSp);
         }
-        st.curShuangpin.store(engine_get_shuangpin() == 1);
     }
 
     const uint32_t effVk = req.vk;
@@ -140,30 +130,21 @@ void ProcessServerKeyInputLocked(ServerState& st,
     bool eaten = false;
 
     // 1. 组词中间态回车 / 退格优先接管
-    if (effVk == VK_RETURN && engine_in_compose() == 1) {
-        std::string prefix;
-        taishen::ReadEngineComposePrefix(prefix);
-        if (!prefix.empty()) {
-            engine_reset();
-            resp.committed = std::move(prefix);
-            eaten = true;
-            handled = true;
-        }
+    if (effVk == VK_RETURN && snap.inCompose && !snap.composePrefix.empty()) {
+        resp.committed = snap.composePrefix;
+        snap = taishen::rt::Reset().snapshot;
+        eaten = true;
+        handled = true;
     }
-    if (!handled && effVk == VK_BACK && !ctrl && engine_in_compose() == 1) {
-        std::string prefix;
-        taishen::ReadEngineComposePrefix(prefix);
-        if (!prefix.empty()) {
-            std::string undone;
-            taishen::ReadEngineComposeUndo(undone);
-            eaten = true;
-            handled = true;
-        }
+    if (!handled && effVk == VK_BACK && !ctrl && snap.inCompose && !snap.composePrefix.empty()) {
+        snap = taishen::rt::ComposeUndo().snapshot;
+        eaten = true;
+        handled = true;
     }
 
     // 2. 特殊模式（计算器 c / 数字大写 R / Unicode U）
     if (!handled) {
-        const int mode = engine_input_mode();
+        const int mode = static_cast<int>(snap.inputMode);
         if (mode == 1 || mode == 2 || mode == 3) {
             if (keypad && (mode == 1 || mode == 2)) {
                 char kp = 0;
@@ -177,7 +158,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
                 default: break;
                 }
                 if (kp != 0) {
-                    engine_process_key(kp);
+                    snap = taishen::rt::ProcessKey(static_cast<uint32_t>(kp)).snapshot;
                     eaten = true;
                     handled = true;
                 }
@@ -190,7 +171,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
                 else if (shift && effVk == '0') ch = ')';
                 else if (shift) badShift = true;
                 if (!badShift) {
-                    engine_process_key(ch);
+                    snap = taishen::rt::ProcessKey(static_cast<uint32_t>(ch)).snapshot;
                     eaten = true;
                 }
                 handled = true;
@@ -204,7 +185,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
                 else if (effVk == VK_OEM_5 && !shift) ch = '%';
                 else if (effVk == '6' && shift) ch = '^';
                 if (ch != 0) {
-                    engine_process_key(ch);
+                    snap = taishen::rt::ProcessKey(static_cast<uint32_t>(ch)).snapshot;
                     eaten = true;
                     handled = true;
                 }
@@ -213,7 +194,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     }
 
     // 3. 翻页（优先于标点语义）
-    if (!handled && engine_get_candidate_count() > 0) {
+    if (!handled && snap.CandidateCount() > 0) {
         const bool plusMinus =
             (effVk == VK_OEM_PLUS || effVk == VK_OEM_MINUS) &&
             (keypad ? keys.page_numpad : keys.page_minus_equal);
@@ -223,7 +204,9 @@ void ProcessServerKeyInputLocked(ServerState& st,
         if (effVk == VK_PRIOR || effVk == VK_NEXT || plusMinus || commaPeriod) {
             const bool forward =
                 (effVk == VK_NEXT || effVk == VK_OEM_PLUS || effVk == VK_OEM_PERIOD);
-            if (engine_page(forward ? 1 : -1) > 0) {
+            const auto reply = taishen::rt::Page(forward ? 1 : -1);
+            snap = reply.snapshot;
+            if (snap.CandidateCount() > 0) {
                 eaten = true;
             }
             handled = true;
@@ -232,31 +215,28 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     // 4. 以词定字（[ 首字 / ] 末字）
     if (!handled && (effVk == VK_OEM_4 || effVk == VK_OEM_6) && !shiftDown &&
-        keys.page_brackets && engine_get_candidate_count() > 0) {
-        std::string selected;
-        if (taishen::ReadEngineTakenChar(effVk == VK_OEM_4, selected)) {
-            resp.committed = std::move(selected);
+        keys.page_brackets && snap.CandidateCount() > 0) {
+        const auto reply = taishen::rt::TakeChar(effVk == VK_OEM_4);
+        snap = reply.snapshot;
+        if (reply.hasCommitted && !reply.committedText.empty()) {
+            resp.committed = reply.committedText;
             eaten = true;
             handled = true;
         }
     }
 
     // 5. 双拼分号编码键
-    if (!handled && effVk == VK_OEM_1 && !shift &&
-        engine_semicolon_key_active() == 1) {
-        engine_process_key(';');
+    if (!handled && effVk == VK_OEM_1 && !shift && snap.semicolonActive) {
+        snap = taishen::rt::ProcessKey(static_cast<uint32_t>(';')).snapshot;
         eaten = true;
         handled = true;
     }
 
     // 5b. 全拼显式隔音符 '（xi'an / fan'gan）：普通中文全拼输入非空时送入引擎
-    // engine_process_key 返回候选数而非 1/0 布尔码，此处无条件吞键（与字母分支一致），
-    // 防止候选数 >1 或连按两次 ' 时漏键回文档导致组合串状态分叉。
     if (!handled && effVk == VK_OEM_7 && !shift && !ctrl && !alt &&
         !req.asciiMode && !st.curShuangpin.load() &&
-        engine_in_compose() == 0 && engine_input_mode() == 0 &&
-        engine_get_pinyin_str(nullptr, 0) > 1) {
-        engine_process_key('\'');
+        !snap.inCompose && snap.inputMode == 0 && !snap.pinyin.empty()) {
+        snap = taishen::rt::ProcessKey(static_cast<uint32_t>('\'')).snapshot;
         eaten = true;
         handled = true;
     }
@@ -264,8 +244,8 @@ void ProcessServerKeyInputLocked(ServerState& st,
     // 6. 字母 A-Z
     if (!handled && effVk >= 'A' && effVk <= 'Z') {
         if (!ctrl && !alt && !req.asciiMode && !capsLock && !shift) {
-            const char ch = static_cast<char>(effVk + ('a' - 'A'));
-            engine_process_key(static_cast<int>(ch));
+            const uint32_t ch = static_cast<uint32_t>(effVk + ('a' - 'A'));
+            snap = taishen::rt::ProcessKey(ch).snapshot;
             eaten = true;
         }
         handled = true;
@@ -273,8 +253,8 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     // 7. Ctrl+BackSpace 删音节
     if (!handled && effVk == VK_BACK && ctrl) {
-        if (engine_get_pinyin_str(nullptr, 0) > 1) {
-            engine_backspace_syllable();
+        if (!snap.pinyin.empty()) {
+            snap = taishen::rt::BackspaceSyllable().snapshot;
             eaten = true;
         }
         handled = true;
@@ -282,8 +262,8 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     // 8. Tab / Shift+Tab 移光标
     if (!handled && effVk == VK_TAB) {
-        if (engine_get_pinyin_str(nullptr, 0) > 1) {
-            engine_move_cursor(shift ? -1 : 1);
+        if (!snap.pinyin.empty()) {
+            snap = taishen::rt::MoveCursor(shift ? -1 : 1).snapshot;
             eaten = true;
         }
         handled = true;
@@ -292,8 +272,8 @@ void ProcessServerKeyInputLocked(ServerState& st,
     // 8b. ←/→/Home/End 移光标（S2.1：逐字符 ±2 / Ctrl 音节 ±1 / 首尾 ∓3）
     if (!handled && (effVk == VK_LEFT || effVk == VK_RIGHT ||
                      effVk == VK_HOME || effVk == VK_END)) {
-        if (!alt && engine_get_pinyin_str(nullptr, 0) > 1) {
-            engine_move_cursor(taishen::ipc::CursorDeltaForNavKey(effVk, ctrl));
+        if (!alt && !snap.pinyin.empty()) {
+            snap = taishen::rt::MoveCursor(taishen::ipc::CursorDeltaForNavKey(effVk, ctrl)).snapshot;
             eaten = true;
         }
         handled = true;
@@ -301,8 +281,9 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     // 9. Ctrl+Delete 删候选
     if (!handled && effVk == VK_DELETE && ctrl) {
-        if (engine_get_candidate_count() > 0) {
-            engine_delete_candidate(0);
+        if (snap.CandidateCount() > 0) {
+            taishen::rt::CandidateMemoryOp(
+                taishen::rt::kMemOpDeleteCandidate, nullptr, "", 0, &snap);
             eaten = true;
         }
         handled = true;
@@ -310,8 +291,8 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     // 10. 退格
     if (!handled && effVk == VK_BACK) {
-        if (engine_get_pinyin_str(nullptr, 0) > 1) {
-            engine_backspace();
+        if (!snap.pinyin.empty()) {
+            snap = taishen::rt::Backspace().snapshot;
             eaten = true;
         }
         handled = true;
@@ -319,12 +300,12 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     // 11. 空格选第 0 候选（组词态中间音节继续留组词，末音节返回整词 committed）
     if (!handled && effVk == VK_SPACE) {
-        if (engine_get_candidate_count() > 0) {
-            std::string selected;
-            const bool selectedOk = taishen::ReadEngineSelectedCandidate(0, selected);
-            if (selectedOk || engine_in_compose() == 1) {
-                if (engine_in_compose() != 1 && selectedOk) {
-                    resp.committed = std::move(selected);
+        if (snap.CandidateCount() > 0) {
+            const auto reply = taishen::rt::SelectCandidate(0);
+            snap = reply.snapshot;
+            if ((reply.hasCommitted && !reply.committedText.empty()) || snap.inCompose) {
+                if (!snap.inCompose && reply.hasCommitted && !reply.committedText.empty()) {
+                    resp.committed = reply.committedText;
                 }
                 eaten = true;
             }
@@ -333,9 +314,8 @@ void ProcessServerKeyInputLocked(ServerState& st,
     }
 
     // 12. v 前缀数字分类别名（v1-v9）
-    if (!handled && !keypad && effVk >= '1' && effVk <= '9' &&
-        engine_is_symbol_prefix() == 1) {
-        engine_process_key(static_cast<int>(effVk));
+    if (!handled && !keypad && effVk >= '1' && effVk <= '9' && snap.isSymbolPrefix) {
+        snap = taishen::rt::ProcessKey(effVk).snapshot;
         eaten = true;
         handled = true;
     }
@@ -343,35 +323,32 @@ void ProcessServerKeyInputLocked(ServerState& st,
     // 13. 数字键 1-9 选词
     if (!handled && !keypad && effVk >= '1' && effVk <= '9') {
         const int index = static_cast<int>(effVk - '1');
-        if (engine_get_candidate_count() > index) {
-            std::string selected;
-            const bool selectedOk = taishen::ReadEngineSelectedCandidate(index, selected);
-            if (selectedOk || engine_in_compose() == 1) {
-                if (engine_in_compose() != 1 && selectedOk) {
-                    resp.committed = std::move(selected);
+        if (snap.CandidateCount() > index) {
+            const auto reply = taishen::rt::SelectCandidate(static_cast<uint8_t>(index));
+            snap = reply.snapshot;
+            if ((reply.hasCommitted && !reply.committedText.empty()) || snap.inCompose) {
+                if (!snap.inCompose && reply.hasCommitted && !reply.committedText.empty()) {
+                    resp.committed = reply.committedText;
                 }
                 eaten = true;
             }
-        } else if (engine_in_compose() == 1 || engine_get_pinyin_str(nullptr, 0) > 1) {
+        } else if (snap.inCompose || !snap.pinyin.empty()) {
             eaten = true;
         }
         handled = true;
     }
 
     // 14. 输入进行中按 0 或小键盘数字
-    if (!handled && effVk >= '0' && effVk <= '9' &&
-        (engine_in_compose() == 1 || engine_get_pinyin_str(nullptr, 0) > 1)) {
+    if (!handled && effVk >= '0' && effVk <= '9' && (snap.inCompose || !snap.pinyin.empty())) {
         eaten = true;
         handled = true;
     }
 
     // 15. 回车提交原拼音串
     if (!handled && effVk == VK_RETURN) {
-        if (engine_get_pinyin_str(nullptr, 0) > 1) {
-            std::string py;
-            taishen::ReadEnginePinyin(py);
-            engine_reset();
-            resp.committed = std::move(py);
+        if (!snap.pinyin.empty()) {
+            resp.committed = snap.pinyin;
+            snap = taishen::rt::Reset().snapshot;
             eaten = true;
         }
         handled = true;
@@ -379,15 +356,15 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     // 16. Esc 取消
     if (!handled && effVk == VK_ESCAPE) {
-        if (engine_in_compose() == 1 || engine_get_pinyin_str(nullptr, 0) > 1) {
-            engine_reset();
+        if (snap.inCompose || !snap.pinyin.empty()) {
+            snap = taishen::rt::Reset().snapshot;
         }
         eaten = false;
         handled = true;
     }
 
     resp.eaten = eaten;
-    PopulateCandidateResponse(resp);
+    PopulateCandidateResponse(snap, resp);
     resp.stateB64 = BuildServerEditStateB64Locked(
         st,
         req.asciiMode,
@@ -400,42 +377,35 @@ void ProcessServerKeyInputLocked(ServerState& st,
         resp.page);
 }
 
-ServerClassifyConfigC BuildServerClassifyConfig(const taishen::ImeConfig& cfg)
+taishen::rt::ClassifyConfigWire BuildServerClassifyConfig(const taishen::ImeConfig& cfg)
 {
-    ServerClassifyConfigC out{};
-    out.key_toggle_ascii_ctrl_space = cfg.keys.toggle_ascii_ctrl_space ? 1u : 0u;
-    out.key_toggle_ascii_shift = cfg.keys.toggle_ascii_shift ? 1u : 0u;
-    out.key_toggle_fullwidth = static_cast<uint8_t>(cfg.keys.toggle_fullwidth & 0xFF);
-    out.key_toggle_punct = static_cast<uint8_t>(cfg.keys.toggle_punct & 0xFF);
-    out.key_toggle_traditional = static_cast<uint8_t>(cfg.keys.toggle_traditional_key & 0xFF);
-    out.page_comma_period = cfg.keys.page_comma_period ? 1u : 0u;
-    out.page_minus_equal = cfg.keys.page_minus_equal ? 1u : 0u;
-    out.page_brackets = cfg.keys.page_brackets ? 1u : 0u;
-    out.page_numpad = cfg.keys.page_numpad ? 1u : 0u;
-    out.pair_punct = cfg.pair_punct ? 1u : 0u;
+    taishen::rt::ClassifyConfigWire out{};
+    out.keyToggleAsciiCtrlSpace = cfg.keys.toggle_ascii_ctrl_space;
+    out.keyToggleAsciiShift = cfg.keys.toggle_ascii_shift ? 1u : 0u;
+    out.keyToggleFullwidth = static_cast<uint8_t>(cfg.keys.toggle_fullwidth & 0xFF);
+    out.keyTogglePunct = static_cast<uint8_t>(cfg.keys.toggle_punct & 0xFF);
+    out.keyToggleTraditional = static_cast<uint8_t>(cfg.keys.toggle_traditional_key & 0xFF);
+    out.pageCommaPeriod = cfg.keys.page_comma_period;
+    out.pageMinusEqual = cfg.keys.page_minus_equal;
+    out.pageBrackets = cfg.keys.page_brackets;
+    out.pageNumpad = cfg.keys.page_numpad;
+    out.pairPunct = cfg.pair_punct;
     return out;
 }
 
 void RebuildServerClassifyGraph(ServerState& st, const taishen::ImeConfig& cfg)
 {
-    const ServerClassifyConfigC nextCfg = BuildServerClassifyConfig(cfg);
-    uint8_t* ptr = nullptr;
-    size_t len = 0;
-    const int32_t rc = taishen_server_build_classify_graph(&nextCfg, &ptr, &len);
-    if (rc != 0 || ptr == nullptr || len < 0x3C) {
-        if (ptr != nullptr) {
-            taishen_server_free_bytes(ptr, len);
-        }
-        taishen::ForceLog("taishen_server: failed to compile classify.bin rc=" +
-                          std::to_string(rc));
+    const auto nextCfg = BuildServerClassifyConfig(cfg);
+    std::vector<uint8_t> rawBytes;
+    if (!taishen::rt::BuildClassifyGraph(nextCfg, rawBytes) || rawBytes.size() < 0x3C) {
+        taishen::ForceLog("taishen_server: failed to compile classify.bin via taishen_step");
         return;
     }
 
     // TSCG 头部 0x0C..0x1C 为 16 字节 content_hash（docs/modules/interp/ISA-v1.md §二）
-    const std::string newHash = taishen::HexEncode16(ptr + 0x0C);
-    const std::string newB64 = taishen::Base64Encode(ptr, len);
-    std::vector<uint8_t> rawCopy(ptr, ptr + len);
-    taishen_server_free_bytes(ptr, len);
+    const std::string newHash = taishen::HexEncode16(rawBytes.data() + 0x0C);
+    const std::string newB64 = taishen::Base64Encode(rawBytes.data(), rawBytes.size());
+    const size_t len = rawBytes.size();
 
     uint64_t newGen = 0;
     bool changed = false;
@@ -447,7 +417,7 @@ void RebuildServerClassifyGraph(ServerState& st, const taishen::ImeConfig& cfg)
             st.classifyGraphIsa = taishen::kSupportedInterpIsa;
             st.classifyGraphHash = newHash;
             st.classifyGraphB64 = newB64;
-            st.classifyGraphRaw = std::move(rawCopy);
+            st.classifyGraphRaw = std::move(rawBytes);
             changed = true;
         }
         newGen = st.classifyGraphGen;
@@ -526,19 +496,13 @@ void SelectGraphForClient(ServerState& st,
     outGraphB64 = st.classifyGraphB64;
 }
 
-static std::string EncodeServerEditStateC(const ServerEditStateC& cState)
+static std::string EncodeExplicitEditStateB64(const taishen::rt::ExplicitEditStateWire& stWire)
 {
-    uint8_t* ptr = nullptr;
-    size_t len = 0;
-    if (taishen_server_encode_edit_state(&cState, &ptr, &len) != 0 || ptr == nullptr) {
-        if (ptr != nullptr) {
-            taishen_server_free_bytes(ptr, len);
-        }
+    std::vector<uint8_t> bytes;
+    if (!taishen::rt::EncodeExplicitEditState(stWire, bytes) || bytes.empty()) {
         return std::string();
     }
-    const std::string b64 = taishen::Base64Encode(ptr, len);
-    taishen_server_free_bytes(ptr, len);
-    return b64;
+    return taishen::Base64Encode(bytes.data(), bytes.size());
 }
 
 std::string BuildServerEditStateB64Locked(ServerState& st,
@@ -551,15 +515,12 @@ std::string BuildServerEditStateB64Locked(ServerState& st,
                                           size_t pageLen,
                                           int32_t page)
 {
-    ServerEditStateC cState{};
-    cState.buffer_utf8 = rawPinyin.empty()
-                             ? nullptr
-                             : reinterpret_cast<const uint8_t*>(rawPinyin.data());
-    cState.buffer_utf8_len = rawPinyin.size();
+    taishen::rt::ExplicitEditStateWire wire{};
+    wire.bufferUtf8 = rawPinyin;
     const size_t clampedCursor =
         (cursor >= 0) ? (std::min)(static_cast<size_t>(cursor), taishen::kEditStateBufferCap)
                       : (std::min)(rawPinyin.size(), taishen::kEditStateBufferCap);
-    cState.cursor = static_cast<uint8_t>(clampedCursor);
+    wire.cursor = static_cast<uint8_t>(clampedCursor);
 
     uint16_t modeBits = 0;
     if (asciiMode) {
@@ -571,22 +532,22 @@ std::string BuildServerEditStateB64Locked(ServerState& st,
     if (st.curTraditional.load()) {
         modeBits |= taishen::kModeBitTraditional;
     }
-    cState.mode_bits = modeBits;
-    cState.special = (inputMode >= 1 && inputMode <= 3)
-                         ? static_cast<uint8_t>(inputMode)
-                         : taishen::kSpecialModeNone;
-    cState.semicolon_active = semicolonActive ? 1u : 0u;
-    cState.in_compose = inCompose ? 1u : 0u;
-    cState.page_len = static_cast<uint8_t>((std::min)(pageLen, static_cast<size_t>(10)));
-    cState.page_cursor = (page > 0) ? static_cast<uint16_t>((std::min)(page, 65535)) : 0u;
-    cState.view_rev = st.stateViewRev.fetch_add(1) + 1;
-    cState.last_ts_ms = static_cast<uint64_t>(GetTickCount64());
-    return EncodeServerEditStateC(cState);
+    wire.modeBits = modeBits;
+    wire.special = (inputMode >= 1 && inputMode <= 3)
+                       ? static_cast<uint8_t>(inputMode)
+                       : taishen::kSpecialModeNone;
+    wire.semicolonActive = semicolonActive;
+    wire.inCompose = inCompose;
+    wire.pageLen = static_cast<uint8_t>((std::min)(pageLen, static_cast<size_t>(10)));
+    wire.pageCursor = (page > 0) ? static_cast<uint16_t>((std::min)(page, 65535)) : 0u;
+    wire.viewRev = st.stateViewRev.fetch_add(1) + 1;
+    wire.lastTsMs = static_cast<uint64_t>(GetTickCount64());
+    return EncodeExplicitEditStateB64(wire);
 }
 
 std::string BuildInitialEditStateB64(ServerState& st)
 {
-    ServerEditStateC cState{};
+    taishen::rt::ExplicitEditStateWire wire{};
     uint16_t modeBits = 0;
     if (st.curAsciiPunct.load()) {
         modeBits |= taishen::kModeBitAsciiPunct;
@@ -594,10 +555,10 @@ std::string BuildInitialEditStateB64(ServerState& st)
     if (st.curTraditional.load()) {
         modeBits |= taishen::kModeBitTraditional;
     }
-    cState.mode_bits = modeBits;
-    cState.view_rev = st.stateViewRev.load();
-    cState.last_ts_ms = static_cast<uint64_t>(GetTickCount64());
-    return EncodeServerEditStateC(cState);
+    wire.modeBits = modeBits;
+    wire.viewRev = st.stateViewRev.load();
+    wire.lastTsMs = static_cast<uint64_t>(GetTickCount64());
+    return EncodeExplicitEditStateB64(wire);
 }
 
 bool HandleServerClassify(ServerState& st,
@@ -617,29 +578,26 @@ bool HandleServerClassify(ServerState& st,
         return true;
     }
 
-    ServerClassifyConfigC cfgCopy{};
+    taishen::rt::ClassifyConfigWire cfgCopy{};
     {
         std::lock_guard<std::mutex> lock(st.classifyMutex);
         cfgCopy = st.classifyCfg;
     }
 
-    uint8_t intentBuf[256] = {0};
-    size_t intentLen = 0;
-    const uint8_t verdict = taishen_server_classify_sync(
-        &cfgCopy,
+    std::vector<uint8_t> intentBytes;
+    const uint8_t verdict = taishen::rt::ClassifySync(
+        cfgCopy,
         stateBytes.data(),
         stateBytes.size(),
         req.code,
-        req.mods,
-        req.caps,
-        intentBuf,
-        sizeof(intentBuf),
-        &intentLen);
+        static_cast<uint16_t>(req.mods & 0xFFFFu),
+        static_cast<uint8_t>(req.caps & 0xFFu),
+        &intentBytes);
 
     resp.ok = true;
     resp.verdict = verdict;
-    if (intentLen > 0 && intentLen <= sizeof(intentBuf)) {
-        resp.intentB64 = taishen::Base64Encode(intentBuf, intentLen);
+    if (!intentBytes.empty()) {
+        resp.intentB64 = taishen::Base64Encode(intentBytes.data(), intentBytes.size());
     }
     return true;
 }
@@ -649,22 +607,20 @@ void HandleServerCommit(ServerState& st, const taishen::ipc::CommitRequest& req)
     std::lock_guard<std::mutex> lock(st.engineMutex);
     if (req.word.empty()) {
         if (st.activeInputSessionId == req.sessionId) {
-            engine_reset();
+            taishen::rt::Reset();
         }
         return;
     }
     if (st.activeInputSessionId == req.sessionId && req.index >= 0) {
-        std::string curPy;
-        std::string curWord;
-        taishen::ReadEnginePinyin(curPy);
-        const bool gotCand = taishen::ReadEngineCandidate(req.index, curWord);
-        if (curPy == req.pinyin && gotCand && curWord == req.word) {
-            std::string dummy;
-            taishen::ReadEngineSelectedCandidate(req.index, dummy);
+        const auto snap = taishen::rt::GetSnapshot();
+        if (snap.pinyin == req.pinyin &&
+            req.index < snap.CandidateCount() &&
+            snap.pageCandidates[static_cast<size_t>(req.index)].DisplayText() == req.word) {
+            taishen::rt::SelectCandidate(static_cast<uint8_t>(req.index));
             return;
         }
     }
-    engine_commit_word(req.pinyin.c_str(), req.word.c_str());
+    taishen::rt::CommitWord(req.pinyin, req.word);
 }
 
 } // namespace server

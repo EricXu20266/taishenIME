@@ -114,6 +114,12 @@ pub trait NeuralScorer: Send + Sync {
     ) -> Option<Vec<LogProb>>;
 }
 
+/// 只读拆字反查钩子（进程级不可变只读契约，供 `u` 拆字模式经 `LexiconSnapshot::lookup_radical` 查询）。
+pub trait RadicalLookup: Send + Sync {
+    /// 按已归一化（去 `'`、小写）的部件拼音串反查汉字列表。
+    fn lookup_radical(&self, key: &str, out: &mut Vec<String>);
+}
+
 /// 带元数据的词库查询条目（只读查询输出，供排序与候选归约消费）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordEntry {
@@ -179,14 +185,58 @@ pub trait LexiconSnapshot: Send + Sync {
     /// 系统词库：完整拼音精确查询（词频降序）。
     fn lookup_full(&self, pinyin: &str, out: &mut Vec<LexiconEntry>);
 
+    /// 零分配系统词库完整拼音遍历（回调 `(word, freq)`，返回 `false` 提前终止）。
+    fn for_each_full(&self, pinyin: &str, f: &mut dyn FnMut(&str, u32) -> bool) {
+        let mut buf = Vec::new();
+        self.lookup_full(pinyin, &mut buf);
+        for e in &buf {
+            if !f(&e.word, e.freq) {
+                break;
+            }
+        }
+    }
+
     /// 系统词库：紧凑声母简拼查询（zh/ch/sh 归一为 z/c/s）。
     fn lookup_short(&self, initials: &str, out: &mut Vec<LexiconEntry>);
+
+    /// 零分配系统词库紧凑声母遍历（回调 `(word, freq, pinyin_len)`）。
+    fn for_each_short(&self, initials: &str, f: &mut dyn FnMut(&str, u32, usize) -> bool) {
+        let mut buf = Vec::new();
+        self.lookup_short(initials, &mut buf);
+        for e in &buf {
+            if !f(&e.word, e.freq, e.pinyin_len) {
+                break;
+            }
+        }
+    }
 
     /// 系统词库：完整声母简拼查询（保留 zh/ch/sh）。
     fn lookup_short_full(&self, initials: &str, out: &mut Vec<LexiconEntry>);
 
+    /// 零分配系统词库完整声母遍历（回调 `(word, freq, pinyin_len)`）。
+    fn for_each_short_full(&self, initials: &str, f: &mut dyn FnMut(&str, u32, usize) -> bool) {
+        let mut buf = Vec::new();
+        self.lookup_short_full(initials, &mut buf);
+        for e in &buf {
+            if !f(&e.word, e.freq, e.pinyin_len) {
+                break;
+            }
+        }
+    }
+
     /// 系统词库：混合简拼后缀查询。
     fn lookup_suffix(&self, suffix: &str, out: &mut Vec<SuffixLexiconEntry>);
+
+    /// 零分配混合简拼后缀遍历（回调 `(prefix_initials, word, freq)`，返回 `false` 提前终止）。
+    fn for_each_suffix(&self, suffix: &str, f: &mut dyn FnMut(&str, &str, u32) -> bool) {
+        let mut buf = Vec::new();
+        self.lookup_suffix(suffix, &mut buf);
+        for e in &buf {
+            if !f(&e.prefix_initials, &e.word, e.freq) {
+                break;
+            }
+        }
+    }
 
     /// 系统 + 领域繁体词库：全拼前缀查询（系统优先）。
     fn lookup_trad(&self, prefix: &str, out: &mut Vec<LexiconEntry>);
@@ -208,8 +258,39 @@ pub trait LexiconSnapshot: Send + Sync {
     fn common_rank_for_pinyin(&self, pinyin: &str, is_complete: bool, word: &str) -> Option<u32>;
     fn lookup_common_prefix(&self, prefix: &str, out: &mut Vec<LexiconEntry>);
     fn lookup_common_short(&self, initials: &str, out: &mut Vec<LexiconEntry>);
+    fn for_each_common_short(&self, initials: &str, f: &mut dyn FnMut(&str, u32, usize) -> bool) {
+        let mut buf = Vec::new();
+        self.lookup_common_short(initials, &mut buf);
+        for e in &buf {
+            if !f(&e.word, e.freq, e.pinyin_len) {
+                break;
+            }
+        }
+    }
     fn lookup_common_short_full(&self, initials: &str, out: &mut Vec<LexiconEntry>);
+    fn for_each_common_short_full(
+        &self,
+        initials: &str,
+        f: &mut dyn FnMut(&str, u32, usize) -> bool,
+    ) {
+        let mut buf = Vec::new();
+        self.lookup_common_short_full(initials, &mut buf);
+        for e in &buf {
+            if !f(&e.word, e.freq, e.pinyin_len) {
+                break;
+            }
+        }
+    }
     fn lookup_common_full(&self, pinyin: &str, out: &mut Vec<LexiconEntry>);
+    fn for_each_common_full(&self, pinyin: &str, f: &mut dyn FnMut(&str, u32) -> bool) {
+        let mut buf = Vec::new();
+        self.lookup_common_full(pinyin, &mut buf);
+        for e in &buf {
+            if !f(&e.word, e.freq) {
+                break;
+            }
+        }
+    }
 
     /// 领域静态词库只读查询（不含可变运行期热度）。
     fn word_domain(&self, word: &str) -> Option<usize>;
@@ -217,6 +298,15 @@ pub trait LexiconSnapshot: Send + Sync {
     fn domain_count(&self) -> usize;
     fn lookup_domain_prefix(&self, prefix: &str, out: &mut Vec<LexiconEntry>);
     fn lookup_domain_full(&self, pinyin: &str, out: &mut Vec<LexiconEntry>);
+    fn for_each_domain_full(&self, pinyin: &str, f: &mut dyn FnMut(&str, u32) -> bool) {
+        let mut buf = Vec::new();
+        self.lookup_domain_full(pinyin, &mut buf);
+        for e in &buf {
+            if !f(&e.word, e.freq) {
+                break;
+            }
+        }
+    }
     fn lookup_domain_short(&self, initials: &str, out: &mut Vec<LexiconEntry>);
     fn lookup_domain_exact_short(&self, initials: &str, out: &mut Vec<LexiconEntry>);
 
@@ -243,6 +333,19 @@ pub trait LexiconSnapshot: Send + Sync {
         word: &str,
         freq: u32,
     ) -> (bool, Option<u32>);
+
+    /// 批量读音主次判定与常用词排名提示（对同一 `key` 一次性查索引并 O(1) 判定主读音，避免 O(N²) 扫描）。
+    fn word_hints_batch(
+        &self,
+        key: &str,
+        is_complete: bool,
+        items: &[(&str, u32)],
+    ) -> Vec<(bool, Option<u32>)> {
+        items
+            .iter()
+            .map(|&(w, f)| self.word_hints(key, is_complete, w, f))
+            .collect()
+    }
 
     /// 按词反查静态词库中的规范全拼（常用 → 领域 → 系统）。
     fn canonical_pinyin_for_word(&self, word: &str) -> Option<String>;
@@ -345,6 +448,11 @@ pub trait LexiconSnapshot: Send + Sync {
     fn lookup_english(&self, prefix: &str) -> Vec<String> {
         let _ = prefix;
         Vec::new()
+    }
+
+    /// 拆字反查词库只读查询（`u + 部件拼音`，按频次降序返回汉字列表；默认空实现）。
+    fn lookup_radical(&self, key: &str, out: &mut Vec<String>) {
+        let _ = (key, out);
     }
 
     /// 只读英文强前缀判定（整数比例：`len(input) * min_den >= len(word) * min_num`）。

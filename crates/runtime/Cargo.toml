@@ -2,12 +2,21 @@
 name = "runtime"
 version = "0.1.0"
 edition = "2024"
-description = "泰深输入法宿主运行时（SessionMap、UserMemory WAL、EventLog、N12 回环边界）"
+description = "泰深输入法宿主运行时（SessionMap、UserMemory WAL、LexiconStore、EventLog、N12 回环语音与单一 taishen_step FFI）"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+# S1-2 过渡回滚门控：保留旧版浮点神经 LM 推理路径（默认关闭，仅用于定点对照验证）
+legacy_float_neural_lm = []
 
 [dependencies]
 protocol = { path = "../protocol" }
 core_engine = { path = "../core" }
-dict = { path = "../dict" }
+dict = { path = "../dict", features = ["sqlite"] }
+rescore = { path = "../rescore" }
 interp = { path = "../interp" }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }

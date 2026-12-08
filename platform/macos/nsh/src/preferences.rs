@@ -1,5 +1,5 @@
 use objc2_foundation::{NSString, NSUserDefaults};
-use taishen_engine::ffi::*;
+use runtime::{FUZZY_ALL_FLAGS, RuntimeHost, protocol::ModeBits};
 
 pub(crate) struct Preference {
     id: Id,
@@ -125,24 +125,101 @@ pub(crate) extern "C" fn taishen_preference_apply(id: i32, value: i32) -> bool {
     if !preference.accepts(value) {
         return false;
     }
+    let enabled = value != 0;
+    let host = RuntimeHost::global();
     match preference.id {
-        Id::CandidateCount => engine_set_candidate_count(value) == 0,
-        Id::Correction => engine_set_correction(value) == 0,
-        Id::Mix => engine_set_mix_mode(value) == 0,
-        Id::Traditional => engine_set_traditional(value) == 0,
-        Id::AsciiPunctuation => engine_set_ascii_punct(value) == 0,
-        Id::Emoji => engine_set_emoji(value) == 0,
-        Id::Context => engine_set_context_assoc(value) == 0,
-        Id::Completion => engine_set_completion(value) == 0,
-        Id::Sort => engine_set_sort_mode(value) == 0,
-        Id::Shuangpin => engine_set_shuangpin(value) == 0,
-        Id::ShuangpinScheme => {
-            let scheme =
-                [c"mspy", c"flypy", c"sogou", c"zrm", c"ziguang", c"jiajia"][value as usize];
-            engine_set_shuangpin_scheme(scheme.as_ptr()) == 1
+        Id::CandidateCount => {
+            let ps = (value as u8).clamp(1, 9);
+            host.apply_session_config(0, |_, opts, def| {
+                opts.page_size = ps;
+                def.page_size = ps;
+            });
+            true
         }
-        Id::ShuangpinFullPreedit => engine_set_shuangpin_full_preedit(value) == 0,
-        Id::Phrase => engine_set_phrase_enabled(value) == 0,
+        Id::Correction => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.correction_enabled = enabled;
+                def.correction_enabled = enabled;
+            });
+            true
+        }
+        Id::Mix => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.mix_mode_enabled = enabled;
+                def.mix_mode_enabled = enabled;
+            });
+            true
+        }
+        Id::Traditional => {
+            host.apply_session_config(0, |state, _, _| {
+                state.mode.set(ModeBits::TRADITIONAL, enabled);
+            });
+            true
+        }
+        Id::AsciiPunctuation => {
+            host.apply_session_config(0, |state, _, _| {
+                state.mode.set(ModeBits::ASCII_PUNCT, enabled);
+            });
+            true
+        }
+        Id::Emoji => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.emoji_enabled = enabled;
+                def.emoji_enabled = enabled;
+            });
+            true
+        }
+        Id::Context => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.context_enabled = enabled;
+                def.context_assoc_enabled = enabled;
+            });
+            true
+        }
+        Id::Completion => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.completion_enabled = enabled;
+                def.completion_enabled = enabled;
+            });
+            true
+        }
+        Id::Sort => {
+            let mode = (value as u8).min(2);
+            host.apply_session_config(0, |_, opts, def| {
+                opts.sort_mode = mode;
+                def.sort_mode = mode;
+            });
+            true
+        }
+        Id::Shuangpin => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.shuangpin_mode = enabled;
+                def.shuangpin_mode = enabled;
+            });
+            true
+        }
+        Id::ShuangpinScheme => {
+            let scheme = value as u8;
+            host.apply_session_config(0, |_, opts, def| {
+                opts.shuangpin_scheme = scheme;
+                def.shuangpin_scheme = scheme;
+            });
+            true
+        }
+        Id::ShuangpinFullPreedit => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.shuangpin_full_preedit = enabled;
+                def.shuangpin_full_preedit = enabled;
+            });
+            true
+        }
+        Id::Phrase => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.phrase_enabled = enabled;
+                def.phrase_enabled = enabled;
+            });
+            true
+        }
         _ => true,
     }
 }
@@ -164,13 +241,17 @@ pub(crate) extern "C" fn taishen_preferences_apply_saved() {
     let mask = if PREFERENCES[Id::Fuzzy as usize].read(&defaults) == 0 {
         0
     } else if legacy_fuzzy(&defaults) {
-        0x1ff
+        FUZZY_ALL_FLAGS
     } else {
         FUZZY_GROUPS.enumerate().fold(0, |mask, (shift, index)| {
             mask | ((PREFERENCES[index].read(&defaults) as u32) << shift)
         })
-    };
-    engine_set_fuzzy_flags(mask);
+    } & FUZZY_ALL_FLAGS;
+    RuntimeHost::global().apply_session_config(0, |_, opts, def| {
+        opts.fuzzy_flags = mask;
+        def.fuzzy_enabled = mask != 0;
+        def.fuzzy_flags = mask;
+    });
 }
 
 pub(crate) fn open(values: &mut [i32]) {

@@ -19,7 +19,8 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use core_engine::{MemoryFullEntry, MemoryView, MemoryWordEntry, genesis_memory_hash};
+use crate::genesis_memory_hash;
+use core_engine::{MemoryFullEntry, MemoryView, MemoryWordEntry};
 use dict::Sha256;
 use protocol::{EditState, Hash128, MemoryDelta};
 

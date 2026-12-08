@@ -5,8 +5,7 @@ use std::{
 };
 
 use crate::{
-    engine_bridge::engine_text,
-    ffi::*,
+    engine_bridge::{self, host},
     preferences::{Id, taishen_preference_read},
 };
 
@@ -156,10 +155,8 @@ pub(crate) extern "C" fn taishen_input_letter(scalar: u32, shifted: bool, caps_l
     } else {
         letter.to_ascii_lowercase()
     };
-    i32::from(
-        engine_process_key(letter as i32) >= 0
-            && engine_get_pinyin_str(std::ptr::null_mut(), 0) > 1,
-    )
+    let reply = host().process_key(0, letter);
+    i32::from(reply.consumed && !reply.snapshot.pinyin.is_empty())
 }
 
 #[unsafe(no_mangle)]
@@ -167,23 +164,23 @@ pub(crate) extern "C" fn taishen_input_composition_character(scalar: u32) -> boo
     let Some(glyph) = char::from_u32(scalar).filter(char::is_ascii) else {
         return false;
     };
-    let mode = engine_input_mode();
-    let symbols = || engine_is_symbol_prefix() == 1;
+    let snap = host().session_snapshot(0);
+    let mode = snap.input_mode;
+    let symbols = snap.is_symbol_prefix;
     let allowed = match glyph {
-        ';' => engine_semicolon_key_active() == 1,
-        '\'' => mode == 0 && engine_in_compose() == 0 && !symbols() && !enabled(Id::Shuangpin),
-        '0'..='9' => symbols() || (1..=3).contains(&mode),
+        ';' => snap.semicolon_active,
+        '\'' => mode == 0 && !snap.in_compose && !symbols && !enabled(Id::Shuangpin),
+        '0'..='9' => symbols || (1..=3).contains(&mode),
         '+' | '-' | '*' | '/' | '(' | ')' | '%' | '^' | '.' => {
-            mode == 1 || (glyph == '.' && mode == 2) || engine_text(engine_get_pinyin_str) == "c"
+            mode == 1 || (glyph == '.' && mode == 2) || snap.pinyin == "c"
         }
         _ => false,
     };
     if !allowed {
         return false;
     }
-    let before = engine_text(engine_get_pinyin_str);
-    engine_process_key(glyph as i32);
-    engine_text(engine_get_pinyin_str) != before
+    let reply = host().process_key(0, glyph);
+    reply.snapshot.pinyin != snap.pinyin
 }
 
 #[derive(Default)]
@@ -218,15 +215,15 @@ pub(crate) unsafe extern "C" fn taishen_input_activate(app: *const c_char, mode:
             .copied()
             .unwrap_or(mode == 1)
     };
-    engine_set_ascii_mode(i32::from(ascii));
-    engine_clear_context();
-    engine_set_foreground_app(app);
+    engine_bridge::set_ascii_mode(ascii);
+    host().clear_context(0);
+    host().store().set_foreground_app(&id);
 }
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn taishen_input_deactivate(app: *const c_char, mode: i32) {
     let mut modes = modes().lock().unwrap();
-    let ascii = engine_get_ascii_mode() != 0;
+    let ascii = engine_bridge::ascii_mode();
     if mode == 0 {
         modes.global = ascii;
     } else {

@@ -4,74 +4,33 @@
 extern crate alloc;
 
 mod classify;
-#[cfg(not(feature = "engine-compat"))]
 mod context;
-#[cfg(feature = "engine-compat")]
-pub mod context;
-#[cfg(not(feature = "engine-compat"))]
 mod correction;
-#[cfg(feature = "engine-compat")]
-pub mod correction;
-#[cfg(not(feature = "engine-compat"))]
 mod datetime;
-#[cfg(feature = "engine-compat")]
-pub mod datetime;
-#[cfg(not(feature = "engine-compat"))]
 mod emoji;
-#[cfg(feature = "engine-compat")]
-pub mod emoji;
-#[cfg(not(feature = "engine-compat"))]
 mod fuzzy;
-#[cfg(feature = "engine-compat")]
-pub mod fuzzy;
 #[cfg(kani)]
 mod kani_proofs;
 mod memory;
-#[cfg(not(feature = "engine-compat"))]
 mod mistake;
-#[cfg(feature = "engine-compat")]
-pub mod mistake;
-#[cfg(not(feature = "engine-compat"))]
-mod pinyin;
-#[cfg(feature = "engine-compat")]
-pub mod pinyin;
-#[cfg(not(feature = "engine-compat"))]
+use dict::pinyin;
 mod pipeline;
-#[cfg(feature = "engine-compat")]
-pub mod pipeline;
-#[cfg(not(feature = "engine-compat"))]
 mod ranking;
-#[cfg(feature = "engine-compat")]
-pub mod ranking;
-#[cfg(not(feature = "engine-compat"))]
 mod recall;
-#[cfg(feature = "engine-compat")]
-pub mod recall;
-#[cfg(not(feature = "engine-compat"))]
 mod sentence;
-#[cfg(feature = "engine-compat")]
-pub mod sentence;
+mod shuangpin;
 mod step;
-#[cfg(not(feature = "engine-compat"))]
 mod symbol;
-#[cfg(feature = "engine-compat")]
-pub mod symbol;
-#[cfg(not(feature = "engine-compat"))]
-mod trad;
-#[cfg(feature = "engine-compat")]
-pub mod trad;
-
-#[cfg(test)]
-pub(crate) mod test_support;
+use dict::trad;
 
 use dict::LexiconSnapshot;
 use protocol::{EditState, InputEvent, KeyIntent, KeyVerdict, StepOutput};
 
 pub use classify::{ClassifyConfig, ClassifyKeyEvent, LogicalKey};
 pub use memory::{
-    EmptyMemoryView, MemoryFullEntry, MemoryView, MemoryWordEntry, genesis_memory_hash,
+    CandidateDiag, DecodeOptions, EmptyMemoryView, MemoryFullEntry, MemoryView, MemoryWordEntry,
+    StepMetadata,
 };
-pub use step::{edit_state_hash, step_key};
 
 /// 吞键裁决与标点 Mealy 参考实现（仅用于 `compiler` 翻译验证与 Kani 证明，不进入宿主 DLL，C4）。
 ///
@@ -97,6 +56,12 @@ pub fn step(
 ) -> StepOutput {
     step::step(dict, memory, state, event)
 }
+
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -421,6 +386,8 @@ mod tests {
 
     mod step_tests {
         use super::*;
+        use crate::memory::genesis_memory_hash;
+        use crate::step::{edit_state_hash, step_key};
         use alloc::collections::BTreeMap;
         use alloc::string::{String, ToString};
         use alloc::vec;

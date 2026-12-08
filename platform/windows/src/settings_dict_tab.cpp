@@ -3,7 +3,7 @@
 /// 提供系统/扩展/用户词库状态查看、目录快捷打开、UTF-8 词表导出/导入与学习记录清空。
 
 #include "settings_window.h"
-#include "engine_bridge.h"
+#include "runtime_bridge.h"
 #include "settings_ui_helpers.h"
 
 #include <commdlg.h>
@@ -221,7 +221,7 @@ void CSettingsWindow::RefreshDictStats()
     }
     ULONGLONG sysBytes = 0;
     if (!sysPath.empty() && TryGetFileBytes(sysPath, sysBytes)) {
-        const int entries = engine_dict_entry_count();
+        const uint64_t entries = rt::QueryDictStatus().entryCount;
         std::wstring text = L"已就绪（" + FormatSizeText(sysBytes);
         if (entries > 0) {
             text += L"，" + std::to_wstring(entries) + L" 条";
@@ -254,14 +254,14 @@ void CSettingsWindow::RefreshDictStats()
     const std::wstring userDb = ResolveUserDictPath(tmpCfg, m_dllDir);
     m_lblUserDictPath->SetText(userDb.empty() ? L"未配置" : userDb);
 
-    int wordCount = 0;
-    int pairCount = 0;
+    uint64_t wordCount = 0;
+    uint64_t pairCount = 0;
     const std::string userDbUtf8 = ToUtf8(userDb);
-    const int rc = engine_user_dict_stats(
-        userDbUtf8.empty() ? nullptr : userDbUtf8.c_str(), &wordCount, &pairCount);
+    const bool statsOk = rt::UserDictStats(
+        userDbUtf8.empty() ? nullptr : userDbUtf8.c_str(), wordCount, pairCount);
     ULONGLONG userBytes = 0;
     const bool exists = !userDb.empty() && TryGetFileBytes(userDb, userBytes);
-    if (rc == 0) {
+    if (statsOk) {
         std::wstring msg = std::to_wstring(wordCount) + L" 条用户词 · " +
                            std::to_wstring(pairCount) + L" 条搭配";
         if (exists) {
@@ -307,7 +307,7 @@ void CSettingsWindow::OnExportUserDict()
     const std::wstring userDb = ResolveUserDictPath(tmpCfg, m_dllDir);
     const std::string dbUtf8 = ToUtf8(userDb);
     const std::string outUtf8 = ToUtf8(outPath);
-    const int exported = engine_export_user_dict(
+    const int64_t exported = rt::ExportUserDict(
         dbUtf8.empty() ? nullptr : dbUtf8.c_str(), outUtf8.c_str());
     if (exported >= 0) {
         const std::wstring msg = L"已导出 " + std::to_wstring(exported) + L" 条用户词到：\n" + outPath;
@@ -331,7 +331,7 @@ void CSettingsWindow::OnImportUserDict()
     const std::wstring userDb = ResolveUserDictPath(tmpCfg, m_dllDir);
     const std::string dbUtf8 = ToUtf8(userDb);
     const std::string inUtf8 = ToUtf8(inPath);
-    const int imported = engine_import_user_dict(
+    const int64_t imported = rt::ImportUserDict(
         dbUtf8.empty() ? nullptr : dbUtf8.c_str(), inUtf8.c_str());
     RefreshDictStats();
     if (imported >= 0) {
@@ -359,9 +359,9 @@ void CSettingsWindow::OnClearUserDict()
     }
     const std::wstring userDb = ResolveUserDictPath(tmpCfg, m_dllDir);
     const std::string dbUtf8 = ToUtf8(userDb);
-    const int rc = engine_clear_user_dict(dbUtf8.empty() ? nullptr : dbUtf8.c_str());
+    const bool cleared = rt::ClearUserDict(dbUtf8.empty() ? nullptr : dbUtf8.c_str());
     RefreshDictStats();
-    if (rc == 0) {
+    if (cleared) {
         MessageBoxW(Hwnd(), L"已清空全部用户学习记录。", L"泰深输入法", MB_OK | MB_ICONINFORMATION);
     } else {
         MessageBoxW(Hwnd(), L"清空用户词库失败。", L"泰深输入法", MB_OK | MB_ICONWARNING);

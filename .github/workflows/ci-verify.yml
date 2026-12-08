@@ -118,8 +118,7 @@ jobs:
       - name: Rust clippy (-D warnings)
         shell: pwsh
         run: |
-          cargo clippy --manifest-path engine/Cargo.toml -- -D warnings
-          cargo clippy -p protocol -p core_engine -p rescore -p interp -p dict -p runtime -p compiler -p trace -p xtask -p corpus_invert -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p dict --no-default-features -- -D warnings
           cargo clippy -p dict --all-features -- -D warnings
 
@@ -129,16 +128,16 @@ jobs:
 
       - name: Rust i686 target check
         shell: pwsh
-        run: cargo check --manifest-path engine/Cargo.toml --target i686-pc-windows-msvc
+        run: cargo check -p runtime --target i686-pc-windows-msvc
 
-      - name: Omniplatform contract & invariant tests (S0-2 / S1-3 / S1-4 N9 / S1-5)
+      - name: Omniplatform contract & invariant tests (S0-2 / S1-3 / S1-4 N9 / S1-5 / S1-6)
         shell: pwsh
         run: |
           cargo check -p dict --no-default-features
-          cargo test -p protocol -p dict -p core_engine -p rescore -p interp -p runtime
+          cargo test --workspace
           cargo test --release -p core_engine
           cargo test --release -p dict --all-features
-          cargo test --release -p runtime
+          cargo test --release -p runtime -- --test-threads=1
 
       - name: Rescore release parity & zero-float artifact gate (S1-2 N5)
         shell: pwsh
@@ -184,20 +183,15 @@ jobs:
           cargo test --release -p compiler
           cargo run --release -p compiler -- classify --platform all --max-seconds 10
 
-      - name: Rust unit and integration tests
-        shell: pwsh
-        run: cargo test --release --lib --tests --manifest-path engine/Cargo.toml -- --test-threads=1
-
-      - name: Architecture boundary check (S0-3)
+      - name: Architecture boundary check (S0-3 / S1-6 C4 & FFI=4)
         shell: pwsh
         run: pwsh -NoProfile -File tools/check-structure.ps1
 
-      - name: Exam baseline gate (S0-4)
+      - name: Exam baseline gate (S0-4 / S1-6)
         shell: pwsh
         run: |
           python -m pip install --quiet psutil
-          # 只构建门禁实际用到的两个 example：--examples 会编译全部 54 个，实测多耗 10+ 分钟
-          cargo build --release --manifest-path engine/Cargo.toml --example exam --example lat_probe
+          cargo build --release -p runtime --example exam --example lat_probe
           # determinism 由默认 2 次提到 5 次：单进程约 3 秒，成本可忽略，但 2 次碰巧一致的概率不低
           python tools/baseline/collect_baseline.py --out docs/baseline/ci-latest --determinism-runs 5
           python tools/baseline/collect_baseline.py --diff tools/baseline/2026-12/baseline.json --cur docs/baseline/ci-latest/baseline.json

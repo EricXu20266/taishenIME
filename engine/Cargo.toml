@@ -1,34 +1,7 @@
+# 注：S1-6 起旧 `taishen_engine` crate 已退役并由 `crates/runtime` + `crates/core` 接管；
+# 本文件暂按 P0-2 仅作为全仓产品版本号（version）唯一真源保留，S1 结束后迁入根 Cargo.toml [workspace.package]。
 [package]
 name = "taishen_engine"
 version = "0.2.4"
 edition = "2024"
-description = "泰深输入法核心引擎 — 拼音处理与词库查询"
-
-[lib]
-crate-type = ["cdylib", "staticlib", "rlib"]
-name = "taishen_engine"
-
-[features]
-default = []
-sentence_legacy = []
-# S1-2 过渡对照/回滚开关：默认关闭；开启后恢复旧的 FP32/F16/W8A32 浮点神经推理路径
-legacy_float_neural_lm = []
-
-[dependencies]
-rusqlite = { version = "0.31", features = ["bundled"] }
-# 0.2.29 词库预编译索引：部署期把系统词库序列化为 .bin，运行时秒加载
-serde = { version = "1", features = ["derive"] }
-bincode = "1.3"
-# V0.5 语音输入 JSON 解析（HTTP 请求直接使用标准库 std::net::TcpStream）
-serde_json = "1"
-# 词库索引零拷贝加载：把 .bin 直接映射进地址空间，查询时用 &str 指向映射区
-memmap2 = "0.9"
-# S0.5-5 过渡桥接：taishen_server.exe 单一静态库导出 runtime 的 classify.bin 构建与 EditState 编解码（S1-6 拆除 taishen_engine）
-runtime = { path = "../crates/runtime" }
-# S1-2 全链路零浮点定点神经重排引擎（N5 跨内核逐位一致；S1-6 随 core_engine 收拢）
-rescore = { path = "../crates/rescore" }
-# S1-3 只读知识层 LexiconSnapshot（TSDICT06/TSDOM003/TSBGRAM3/常用/多音字误读；S1-6 随 core_engine 收拢）
-dict = { path = "../crates/dict", features = ["sqlite"] }
-# S1-6 前置单真源：Engine 直接消费 core_engine 唯一召回/整句/排序管线，消除双实现漂移
-core_engine = { path = "../crates/core", features = ["engine-compat"] }
-# [profile.release] 统一在仓库根 Cargo.toml 中配置（workspace 成员级 profile 会被 Cargo 忽略）
+description = "泰深输入法版本号真源哨兵（S1-6 已退役旧实现，S1-7 迁入 workspace.package）"

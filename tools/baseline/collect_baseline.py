@@ -35,7 +35,7 @@ BINARIES = [
     "platform/windows/out/taishen_ime.dll",
     "platform/windows/out/taishen_ime_x86.dll",
     "platform/windows/out/taishen_server.exe",
-    "target/release/taishen_engine.dll",
+    "target/release/runtime.lib",
 ]
 
 # 前 6 个是链接依赖（DLL 名），后 3 个是内嵌标记（crate/库字符串），用于识别「引擎被静态链进来」
@@ -126,14 +126,14 @@ def count_scale():
         return {"files": n, "lines": lines}
 
     tests = 0
-    for dp, _, fn in os.walk(os.path.join(ROOT, "engine/src")):
+    for dp, _, fn in os.walk(os.path.join(ROOT, "crates")):
         for f in fn:
             if f.endswith(".rs"):
                 with open(os.path.join(dp, f), encoding="utf-8", errors="ignore") as fh:
                     tests += fh.read().count("#[test]")
     return {
-        "engine_src_rs": walk("engine/src", (".rs",)),
-        "engine_all_rs": walk("engine", (".rs",)),
+        "engine_src_rs": walk("crates", (".rs",)),
+        "engine_all_rs": walk("crates", (".rs",)),
         "win_src_cpp_h": walk("platform/windows/src", (".cpp", ".h")),
         "win_all_cpp_h": walk("platform/windows", (".cpp", ".h")),
         "rust_test_fns": tests,
@@ -191,7 +191,7 @@ def collect_v4_state():
         "ipc_version": grep("platform/windows/include/render_ipc.h",
                             r"constexpr uint32_t k\w*IpcVersion\s*=", limit=2),
         "container_force": grep(tsf_entry_rel, r"m_useServerEngine\s*=|IsAppContainerProcess\(\)"),
-        "ime_link_engine": grep("platform/windows/CMakeLists.txt", r"target_link_libraries\(taishen_ime(_imm32)? PRIVATE taishen_engine"),
+        "ime_link_engine": grep("platform/windows/CMakeLists.txt", r"target_link_libraries\(taishen_ime(_imm32)? PRIVATE (taishen_engine|runtime)"),
         "ime_link_d2d": grep("platform/windows/CMakeLists.txt", r"^\s*(d2d1|dwrite)\s*$"),
     }
 
@@ -306,7 +306,7 @@ def run_determinism(runs=2, top_n=9):
         return {"error": f"determinism_runs 必须 >= 2（实得 {runs}）"}
     exe = os.path.join(ROOT, "target/release/examples/exam.exe")
     if not os.path.exists(exe):
-        return {"error": "exam.exe 未构建（先跑 cargo build --release --manifest-path engine/Cargo.toml --example exam）"}
+        return {"error": "exam.exe 未构建（先跑 cargo build --release -p runtime --example exam）"}
 
     hashes = []
     baseline_lines = None
@@ -372,7 +372,7 @@ def run_determinism(runs=2, top_n=9):
 
 
 def run_cargo_test():
-    r = run(["cargo", "test", "--release", "--manifest-path", "engine/Cargo.toml",
+    r = run(["cargo", "test", "--release", "-p", "runtime",
              "--", "--test-threads=1"], timeout=1800)
     text = r["out"] + r["err"]
     summary = {}
@@ -507,7 +507,7 @@ def to_md(d):
     L.append("## 10. 复测方法")
     L.append("")
     L.append("```")
-    L.append("cargo build --release --examples --manifest-path engine/Cargo.toml")
+    L.append("cargo build --release -p runtime --example exam --example lat_probe")
     L.append("python tools/baseline/collect_baseline.py --out docs/baseline/v<新版本>")
     L.append("```")
     L.append("")
@@ -538,14 +538,20 @@ def diff_baselines(old, cur, old_label, cur_label):
         if cur_b.get("missing"):
             print(f"  [SKIP] {path}: 当前基线未构建（missing）")
             continue
-        old_b = old_bins.get(path) or old_bins_by_name.get(os.path.basename(path).lower(), {})
+        base_name = os.path.basename(path).lower()
+        old_b = (
+            old_bins.get(path)
+            or old_bins_by_name.get(base_name)
+            or (old_bins_by_name.get("taishen_engine.dll") if base_name == "runtime.lib" else None)
+            or {}
+        )
         old_deps = set(old_b.get("deps") or [])
         cur_deps = set(cur_b.get("deps") or [])
         added = sorted(cur_deps - old_deps)
         old_mb = old_b.get("mb")
         cur_mb = cur_b.get("mb")
         mb_delta = f" ({cur_mb - old_mb:+.2f} MB)" if old_mb is not None and cur_mb is not None else ""
-        is_server_target = os.path.basename(path).lower() == "taishen_server.exe"
+        is_server_target = base_name in ("taishen_server.exe", "runtime.lib")
         if added and is_server_target:
             truly_new = sorted(set(added) - old_all_deps)
             migrated = sorted(set(added) & old_all_deps)

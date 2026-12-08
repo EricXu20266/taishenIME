@@ -121,14 +121,14 @@ jobs:
         run: |
           python3 tools/check_rescore_no_float.py --target aarch64-unknown-linux-gnu
 
-      - name: Check engine for aarch64 (default fixed-point + legacy feature gate)
+      - name: Check runtime for aarch64 (default fixed-point + legacy feature gate)
         env:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo check --manifest-path engine/Cargo.toml \
+          cargo check -p runtime \
             --target aarch64-unknown-linux-gnu --lib
-          cargo check --manifest-path engine/Cargo.toml \
+          cargo check -p runtime \
             --features legacy_float_neural_lm \
             --target aarch64-unknown-linux-gnu --lib

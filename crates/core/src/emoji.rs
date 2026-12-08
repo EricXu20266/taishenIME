@@ -209,7 +209,7 @@ pub const EMOJI_TABLE: &[(&str, &str)] = &[
 ];
 
 /// 查询候选词的 emoji（词 → emoji 字符串）。无命中返回 None。
-#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn lookup(word: &str) -> Option<&'static str> {
     EMOJI_TABLE
         .iter()

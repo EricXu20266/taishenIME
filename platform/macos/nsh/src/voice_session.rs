@@ -9,7 +9,7 @@ use std::{
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
 
 use crate::{
-    ffi::*,
+    engine_bridge::host,
     preferences::{Id, taishen_preference_read},
 };
 
@@ -342,21 +342,25 @@ pub(crate) extern "C" fn taishen_voice_server_stop() {
 extern "C" fn taishen_voice_start(buffer: &mut VoiceBuffer) -> bool {
     let saved = |id: Id| taishen_preference_read(id as i32);
     let language = if saved(Id::VoiceLanguage) == 0 {
-        c"zh"
+        "zh"
     } else {
-        c"auto"
+        "auto"
     };
-    if engine_voice_start(c"http://127.0.0.1:9080".as_ptr(), language.as_ptr()) != 0 {
+    if host()
+        .voice_start("http://127.0.0.1:9080", language)
+        .is_err()
+    {
         return false;
     }
     buffer.listening = true;
     buffer.samples.clear();
     buffer.listened = 0;
-    engine_voice_set_vad_config(
+    host().voice_set_vad_config(
         saved(Id::VoiceThreshold) as f32 / 1000.0,
         saved(Id::VoiceSilence) as f32 / 10.0,
         saved(Id::VoiceMinimum) as f32 / 10.0,
-    ) == 0
+    );
+    true
 }
 
 #[unsafe(no_mangle)]
@@ -369,12 +373,11 @@ unsafe extern "C" fn taishen_voice_consume(
         return -1;
     }
     buffer.listened += count;
-    let state = engine_vad_process(samples, count as i32);
+    let frame = unsafe { std::slice::from_raw_parts(samples, count) };
+    let state = host().voice_vad_process(frame);
     match state {
         0 => buffer.samples.clear(),
-        1 | 2 => buffer
-            .samples
-            .extend_from_slice(unsafe { std::slice::from_raw_parts(samples, count) }),
+        1 | 2 => buffer.samples.extend_from_slice(frame),
         _ => return -1,
     }
     if state == 2 {
@@ -388,13 +391,13 @@ unsafe extern "C" fn taishen_voice_consume(
 
 #[unsafe(no_mangle)]
 extern "C" fn taishen_voice_flush(buffer: &VoiceBuffer) -> bool {
-    engine_voice_flush() == 1 && !buffer.samples.is_empty()
+    host().voice_flush() && !buffer.samples.is_empty()
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn taishen_voice_cancel(buffer: &mut VoiceBuffer) {
     if buffer.listening {
-        engine_voice_stop();
+        host().voice_stop();
         buffer.listening = false;
     }
     buffer.samples.clear();
@@ -423,20 +426,10 @@ fn wav(samples: &[f32]) -> Vec<u8> {
 
 fn recognition(samples: &[f32]) -> Option<CString> {
     let audio = wav(samples);
-    let mut result = vec![0u8; 32_768];
-    let status = engine_voice_transcribe(
-        audio.as_ptr(),
-        audio.len() as i32,
-        result.as_mut_ptr().cast(),
-        result.len() as i32,
-    );
-    engine_voice_stop();
-    if status == 0
-        && let Ok(text) = CStr::from_bytes_until_nul(&result)
-        && !text.is_empty()
-    {
-        Some(text.to_owned())
-    } else {
-        None
+    let result = host().voice_transcribe(&audio);
+    host().voice_stop();
+    match result {
+        Ok(text) if !text.is_empty() => CString::new(text).ok(),
+        _ => None,
     }
 }

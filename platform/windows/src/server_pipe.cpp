@@ -19,8 +19,8 @@
 #include <vector>
 
 #include "debug_log.h"
-#include "engine_bridge.h"
 #include "render_ipc.h"
+#include "runtime_bridge.h"
 #include "server_reconvert.h"
 #include "settings_dialog.h"
 #include "voice_manager.h"
@@ -238,8 +238,7 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                                   " actual=" + std::to_string(clientPid));
                 break;
             }
-            char buildBuf[128] = {0};
-            engine_build_id(buildBuf, static_cast<int>(sizeof(buildBuf)));
+            const auto ds = taishen::rt::QueryDictStatus();
             uint16_t serverIsa = 0;
             uint16_t graphIsa = 0;
             uint64_t graphGen = 0;
@@ -253,9 +252,9 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 stateB64 = BuildInitialEditStateB64(*st);
             }
             const std::string reply = taishen::ipc::EncodePongReply(
-                engine_dict_ready() == 1,
-                engine_dict_entry_count(),
-                buildBuf[0] != '\0' ? std::string(buildBuf) : std::string("unknown"),
+                ds.ready,
+                static_cast<int>(ds.entryCount),
+                !ds.buildId.empty() ? ds.buildId : std::string("unknown"),
                 IsCurrentProcessUiAccess(),
                 st->windowBand.load(),
                 st->curTraditional.load(),
@@ -313,11 +312,12 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
             }
             connLastSid = req.sessionId;
             taishen::ipc::CandidateListResponse resp;
-            if (engine_dict_ready() != 1) {
+            const auto ds = taishen::rt::QueryDictStatus();
+            if (!ds.ready) {
                 LogRateLimited(
                     st->lastDictNotReadyLogTick,
                     "taishen_server: key_input passthrough (dict not ready, 未就绪放行, status=" +
-                        std::to_string(engine_dict_load_status()) + ")");
+                        std::to_string(ds.loadStatus) + ")");
                 resp.seq = req.seq;
                 resp.sessionId = req.sessionId;
                 resp.eaten = false;
@@ -537,12 +537,7 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 st->cfg = reloadedCfg;
                 st->curAsciiPunct.store(reloadedCfg.ascii_punct);
                 st->curToolbarEnabled.store(reloadedCfg.toolbar_enabled);
-                if (st->engineReady.load() || engine_get_ascii_mode() >= 0) {
-                    ApplyServerEngineConfig(*st, reloadedCfg);
-                } else {
-                    st->curTraditional.store(reloadedCfg.traditional_enabled);
-                    st->curShuangpin.store(reloadedCfg.shuangpin_mode);
-                }
+                ApplyServerEngineConfig(*st, reloadedCfg);
             }
             RebuildServerClassifyGraph(*st, reloadedCfg);
         } else if (cmd->op == taishen::ipc::RenderOp::Show) {
@@ -572,7 +567,7 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
         {
             std::lock_guard<std::mutex> lock(st->engineMutex);
             if (st->activeInputSessionId == connLastSid) {
-                engine_reset();
+                taishen::rt::Reset();
                 st->activeInputSessionId = 0;
             }
         }

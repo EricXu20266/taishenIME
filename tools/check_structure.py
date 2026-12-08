@@ -27,12 +27,10 @@ ALLOWED_INTERNAL_DEPS = {
     "core_engine": {"protocol", "dict", "rescore"},
     "interp": {"protocol"},
     "compiler": {"protocol", "core_engine", "interp", "dict", "rescore"},
-    "runtime": {"protocol", "core_engine", "dict", "interp"},
+    "runtime": {"protocol", "core_engine", "dict", "interp", "rescore"},
     "trace": {"protocol"},
     "xtask": set(),
-    "corpus_invert": {"taishen_engine"},
-    # S0.5-5 / S1-2 / S1-3 / S1-6 过渡单真源：taishen_server.exe 复用 runtime，neural_lm 接入 rescore，词库只读层消费 dict，候选管线消费 core_engine（S1-6 拆除 taishen_engine）
-    "taishen_engine": {"runtime", "rescore", "dict", "core_engine"},
+    "corpus_invert": {"runtime"},
 }
 
 # N2: protocol 源码禁用平台键码标识符
@@ -593,6 +591,205 @@ def check_s1_5_core_step():
     return failed
 
 
+def check_s1_6_c4_and_ffi_gates():
+    """S1-6 硬门禁（C4 + 全仓 FFI=4 + 旧 Engine/108 FFI 彻底退役）：
+    1. crates/core/Cargo.toml 不得残留 `engine-compat` 特性；
+    2. crates/core/src/lib.rs 生产区零 `pub mod`，仅公开 `classify_ref` 与 `step` 两个 `pub fn`；
+    3. crates/interp/src/lib.rs 生产区零 `pub mod`，仅公开 `load` / `key` / `spec_match` 三个 `pub fn`；
+    4. 全仓 `crates/*/src/**/*.rs` 导出的 `extern "C" fn` 严格等于 4 个：
+       `taishen_interp_load`, `taishen_interp_key`, `taishen_interp_spec_match`, `taishen_step`；
+    5. 旧 `engine/src/lib.rs` 与 `engine/src/ffi.rs` 必须已删除。
+    """
+    failed = 0
+
+    core_toml = ROOT / "crates/core/Cargo.toml"
+    if core_toml.exists() and "engine-compat" in core_toml.read_text(encoding="utf-8", errors="ignore"):
+        print("[FAIL] S1-6 C4 违规: crates/core/Cargo.toml 仍保留过渡特性 `engine-compat`")
+        failed += 1
+
+    # 检查 crates/core/src/lib.rs 公开函数与 pub mod
+    core_lib = ROOT / "crates/core/src/lib.rs"
+    core_prod = _strip_rust_comments(_prod_portion(core_lib.read_text(encoding="utf-8", errors="ignore")))
+    if re.search(r"^\s*pub\s+mod\b", core_prod, re.M):
+        print("[FAIL] S1-6 C4 违规: crates/core/src/lib.rs 禁止出现 `pub mod`")
+        failed += 1
+    core_pub_fns = set(re.findall(r"^\s*pub\s+(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z0-9_]+)\b", core_prod, re.M))
+    expected_core_fns = {"classify_ref", "step"}
+    if core_pub_fns != expected_core_fns:
+        print(
+            f"[FAIL] S1-6 C4 违规: crates/core 公开函数必须严格等于 {sorted(expected_core_fns)}，"
+            f"实际为 {sorted(core_pub_fns)}"
+        )
+        failed += 1
+
+    # 检查 crates/interp/src/lib.rs 公开函数与 pub mod
+    interp_lib = ROOT / "crates/interp/src/lib.rs"
+    interp_prod = _strip_rust_comments(_prod_portion(interp_lib.read_text(encoding="utf-8", errors="ignore")))
+    if re.search(r"^\s*pub\s+mod\b", interp_prod, re.M):
+        print("[FAIL] S1-6 C4 违规: crates/interp/src/lib.rs 禁止出现 `pub mod`")
+        failed += 1
+    interp_pub_fns = set(re.findall(r"^\s*pub\s+(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z0-9_]+)\b", interp_prod, re.M))
+    expected_interp_fns = {"load", "key", "spec_match"}
+    if interp_pub_fns != expected_interp_fns:
+        print(
+            f"[FAIL] S1-6 C4 违规: crates/interp 公开函数必须严格等于 {sorted(expected_interp_fns)}，"
+            f"实际为 {sorted(interp_pub_fns)}"
+        )
+        failed += 1
+
+    # 全仓 FFI = 4 门禁：扫描 crates/*/src/**/*.rs 的 no_mangle extern "C" fn
+    ffi_pat = re.compile(
+        r'#\[(?:unsafe\()?no_mangle\)?\]\s*(?:#\[[^\]]+\]\s*)*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([A-Za-z0-9_]+)\b',
+        re.S,
+    )
+    exported_ffis = set()
+    for p in sorted((ROOT / "crates").glob("*/src/**/*.rs")):
+        prod = _strip_rust_comments(_prod_portion(p.read_text(encoding="utf-8", errors="ignore")))
+        for m in ffi_pat.finditer(prod):
+            exported_ffis.add(m.group(1))
+    expected_ffis = {
+        "taishen_interp_load",
+        "taishen_interp_key",
+        "taishen_interp_spec_match",
+        "taishen_step",
+    }
+    if exported_ffis != expected_ffis:
+        print(
+            f"[FAIL] S1-6 FFI 违规: 全仓导出 C FFI 必须严格等于 4 个 {sorted(expected_ffis)}，"
+            f"实际为 {sorted(exported_ffis)}"
+        )
+        failed += 1
+
+    # 旧 Engine 与 108 FFI 彻底退役
+    for retired in ("engine/src/lib.rs", "engine/src/ffi.rs", "engine/src/runtime_bridge.rs"):
+        if (ROOT / retired).exists():
+            print(f"[FAIL] S1-6 违规: 旧引擎源码 `{retired}` 仍存在，必须彻底拆除")
+            failed += 1
+
+    if failed == 0:
+        print(
+            "[OK]   S1-6: C4 极简导出（core=2 fn, interp=3 fn）、全仓 FFI=4 与旧 Engine/108 FFI 退役检查通过"
+        )
+    return failed
+
+
+def _parse_rust_enum_variants(text: str, enum_name: str):
+    """解析 Rust 枚举的真实变体序：`[(index, name, note_n)]`。
+
+    `index` 来自源码出现顺序（唯一真源），`note_n` 来自变体前 `// N:` 注释（仅作交叉校验）。
+    返回 `None` 表示未找到该枚举；属性行（`#[...]`）与非编号注释行被跳过。
+    """
+    head = re.search(rf"pub\s+enum\s+{re.escape(enum_name)}\s*\{{", text)
+    if not head:
+        return None
+    start = head.end()
+    depth = 1
+    i = start
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        i += 1
+    body = text[start : i - 1]
+
+    variants = []
+    pending_note = None
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        note = re.match(r"//\s*(\d+)\s*:", line)
+        if note:
+            pending_note = int(note.group(1))
+            continue
+        if line.startswith("#") or line.startswith("//"):
+            continue
+        vm = re.match(r"([A-Z][A-Za-z0-9_]*)\s*(?:[({,]|$)", line)
+        if vm:
+            variants.append((len(variants), vm.group(1), pending_note))
+            pending_note = None
+    return variants
+
+
+def check_s1_6_wire_abi_sync():
+    """S1-6 wire 契约门禁：C++ 手写 postcard 判别值必须等于 Rust 枚举的真实变体序。
+
+    `crates/runtime/src/wire.rs` 是协议单真源；`platform/windows/src/runtime_bridge.cpp`
+    手写 `kReq*` / `kResp*` 常量。Rust 枚举中途插入或重排变体会让 C++ 判别值**静默错位**
+    （编译不报错，只覆盖已用路径的用例也可能全绿），故加此静态门禁：
+    1. `// N:` 注释必须与真实变体序一致（注释是维护者的主要线索）；
+    2. 每个 `kReq*` / `kResp*` 常量必须指向同名的 Rust 变体，且数值等于其真实序号。
+    """
+    failed = 0
+    wire_path = ROOT / "crates/runtime/src/wire.rs"
+    bridge_path = ROOT / "platform/windows/src/runtime_bridge.cpp"
+    for p in (wire_path, bridge_path):
+        if not p.exists():
+            print(f"[FAIL] S1-6 wire 契约: 缺少 `{p.relative_to(ROOT)}`")
+            return 1
+
+    wire_text = wire_path.read_text(encoding="utf-8", errors="ignore")
+    bridge_text = _strip_rust_comments(bridge_path.read_text(encoding="utf-8", errors="ignore"))
+
+    enum_names = {"Req": "RuntimeRequest", "Resp": "RuntimeResponse"}
+    rust_enums = {k: _parse_rust_enum_variants(wire_text, v) for k, v in enum_names.items()}
+    for kind, variants in rust_enums.items():
+        if not variants:
+            print(f"[FAIL] S1-6 wire 契约: 无法解析 `{enum_names[kind]}` 的变体序")
+            failed += 1
+    if failed:
+        return failed
+
+    for kind, variants in rust_enums.items():
+        for idx, name, note in variants:
+            if note is not None and note != idx:
+                print(
+                    f"[FAIL] S1-6 wire 契约: `{enum_names[kind]}::{name}` 注释标注 {note}，"
+                    f"但真实变体序为 {idx}（注释会误导维护者）"
+                )
+                failed += 1
+
+    rust_index = {k: {name: idx for idx, name, _ in v} for k, v in rust_enums.items()}
+    cpp: dict[str, dict[str, int]] = {"Req": {}, "Resp": {}}
+    cpp_pat = re.compile(r"constexpr\s+uint32_t\s+k(Req|Resp)([A-Za-z0-9_]*)\s*=\s*(\d+)\s*;")
+    for m in cpp_pat.finditer(bridge_text):
+        cpp[m.group(1)][m.group(2)] = int(m.group(3))
+
+    for kind in ("Req", "Resp"):
+        if not cpp[kind]:
+            print(f"[FAIL] S1-6 wire 契约: runtime_bridge.cpp 未找到任何 `k{kind}*` 判别值常量")
+            failed += 1
+            continue
+        for name, value in sorted(cpp[kind].items()):
+            if name not in rust_index[kind]:
+                print(
+                    f"[FAIL] S1-6 wire 契约: C++ `k{kind}{name}` 在 "
+                    f"`{enum_names[kind]}` 中不存在对应变体"
+                )
+                failed += 1
+            elif rust_index[kind][name] != value:
+                print(
+                    f"[FAIL] S1-6 wire 契约: C++ `k{kind}{name}={value}` 与 "
+                    f"`{enum_names[kind]}::{name}` 的真实变体序 {rust_index[kind][name]} 不符"
+                    f"（枚举插入/重排后未同步）"
+                )
+                failed += 1
+
+    if failed == 0:
+        print(
+            f"[OK]   S1-6: wire 契约对齐（Req {len(cpp['Req'])}/{len(rust_index['Req'])} 项、"
+            f"Resp {len(cpp['Resp'])}/{len(rust_index['Resp'])} 项判别值均与 Rust 变体序一致）"
+        )
+    return failed
+
+
 def main():
     failed = 0
     failed += check_cargo_metadata()
@@ -601,6 +798,8 @@ def main():
     failed += check_h2_dict()
     failed += check_s1_4_user_memory()
     failed += check_s1_5_core_step()
+    failed += check_s1_6_c4_and_ffi_gates()
+    failed += check_s1_6_wire_abi_sync()
     failed += check_protocol_ipc_sync()
     failed += check_c1_registered_red_list()
     failed += check_interp_standalone_gate()

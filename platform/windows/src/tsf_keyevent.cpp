@@ -9,8 +9,7 @@
 
 #include "tsf_keyevent.h"
 #ifndef TAISHEN_THIN_DLL
-#include "engine_bridge.h"
-#include "engine_text.h"
+#include "runtime_bridge.h"
 #include "interp_host.h"
 #endif
 #include "app_state.h"
@@ -240,7 +239,7 @@ bool IsVimModeKey(int vk)
 
 #ifndef TAISHEN_THIN_DLL
 /// 仅非薄 DLL 测试目标使用的按键预测试包装：直接委托 Rust `core_engine::classify_ref`
-/// （通过 `taishen_server_classify_sync`），C++ 侧零吞键规则（S0.5-5 / C1）。
+/// （通过 `taishen_step` / `ClassifySync`），C++ 侧零吞键规则（S0.5-5 / C1）。
 bool ShouldEatKey(int vk, bool vimPassthrough, int rawVk) {
     const uint32_t code = static_cast<uint32_t>(rawVk != 0 ? rawVk : vk);
     const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -256,23 +255,22 @@ bool ShouldEatKey(int vk, bool vimPassthrough, int rawVk) {
     BuildInterpModsAndCaps(shiftDown, ctrlDown, altDown, superDown,
                            keypad, capsLock, mods, caps);
 
+    const auto snap = rt::GetSnapshot();
     EditStateCache st;
-    ReadEnginePinyin(st.bufferUtf8);
-    const int cur = engine_get_cursor();
-    st.cursor = static_cast<uint8_t>((cur >= 0)
-        ? (std::min)(static_cast<size_t>(cur), kEditStateBufferCap)
-        : (std::min)(st.bufferUtf8.size(), kEditStateBufferCap));
-    st.SetAscii(engine_get_ascii_mode() == 1);
-    st.SetAsciiPunct(engine_get_ascii_punct() == 1);
+    st.bufferUtf8 = snap.pinyin;
+    st.cursor = static_cast<uint8_t>(
+        (std::min)(static_cast<size_t>(snap.cursor), kEditStateBufferCap));
+    st.SetAscii(snap.IsAscii());
+    st.SetAsciiPunct(snap.IsAsciiPunct());
     st.SetFullWidth(IsFullWidthMode());
-    st.SetTraditional(engine_get_traditional() == 1);
+    st.SetTraditional(snap.IsTraditional());
     st.SetVimApp(vimPassthrough);
-    const int mode = engine_input_mode();
-    st.special = (mode >= 1 && mode <= 3) ? static_cast<uint8_t>(mode) : kSpecialModeNone;
-    st.semicolonActive = (engine_semicolon_key_active() == 1);
-    st.inCompose = (engine_in_compose() == 1);
-    const int cands = engine_get_candidate_count();
-    st.pageLen = static_cast<uint8_t>(cands > 0 ? (std::min)(cands, 10) : 0);
+    st.special = (snap.inputMode >= 1 && snap.inputMode <= 3)
+                     ? snap.inputMode
+                     : kSpecialModeNone;
+    st.semicolonActive = snap.semicolonActive;
+    st.inCompose = snap.inCompose;
+    st.pageLen = static_cast<uint8_t>((std::min)(snap.CandidateCount(), 10));
     st.afterDigit = g_lastCommitEndsWithDigit;
 
     uint8_t stateBuf[kEditStateMaxBytes];
@@ -281,20 +279,22 @@ bool ShouldEatKey(int vk, bool vimPassthrough, int rawVk) {
         return false;
     }
 
-    ServerClassifyConfigC cfg{};
-    cfg.key_toggle_ascii_ctrl_space = g_keyBindings.toggleAsciiCtrlSpace ? 1u : 0u;
-    cfg.key_toggle_ascii_shift = g_keyBindings.toggleAsciiShift ? 1u : 0u;
-    cfg.key_toggle_fullwidth = static_cast<uint8_t>(g_keyBindings.toggleFullwidth & 0xFF);
-    cfg.key_toggle_punct = static_cast<uint8_t>(g_keyBindings.togglePunct & 0xFF);
-    cfg.key_toggle_traditional = static_cast<uint8_t>(g_keyBindings.toggleTraditionalKey & 0xFF);
-    cfg.page_comma_period = g_keyBindings.pageCommaPeriod ? 1u : 0u;
-    cfg.page_minus_equal = g_keyBindings.pageMinusEqual ? 1u : 0u;
-    cfg.page_brackets = g_keyBindings.pageBrackets ? 1u : 0u;
-    cfg.page_numpad = g_keyBindings.pageNumpad ? 1u : 0u;
-    cfg.pair_punct = IsPairPunctEnabled() ? 1u : 0u;
+    rt::ClassifyConfigWire cfg{};
+    cfg.keyToggleAsciiCtrlSpace = g_keyBindings.toggleAsciiCtrlSpace;
+    cfg.keyToggleAsciiShift = g_keyBindings.toggleAsciiShift ? 1u : 0u;
+    cfg.keyToggleFullwidth = static_cast<uint8_t>(g_keyBindings.toggleFullwidth & 0xFF);
+    cfg.keyTogglePunct = static_cast<uint8_t>(g_keyBindings.togglePunct & 0xFF);
+    cfg.keyToggleTraditional = static_cast<uint8_t>(g_keyBindings.toggleTraditionalKey & 0xFF);
+    cfg.pageCommaPeriod = g_keyBindings.pageCommaPeriod;
+    cfg.pageMinusEqual = g_keyBindings.pageMinusEqual;
+    cfg.pageBrackets = g_keyBindings.pageBrackets;
+    cfg.pageNumpad = g_keyBindings.pageNumpad;
+    cfg.pairPunct = IsPairPunctEnabled();
 
-    const uint8_t verdict = taishen_server_classify_sync(
-        &cfg, stateBuf, stateLen, code, mods, caps, nullptr, 0, nullptr);
+    const uint8_t verdict = rt::ClassifySync(
+        cfg, stateBuf, stateLen, code,
+        static_cast<uint16_t>(mods & 0xFFFFu),
+        static_cast<uint8_t>(caps & 0xFFu));
     return verdict != kKeyVerdictPass;
 }
 #endif // !TAISHEN_THIN_DLL
@@ -302,23 +302,22 @@ bool ShouldEatKey(int vk, bool vimPassthrough, int rawVk) {
 #ifndef TAISHEN_THIN_DLL
 bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
     const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    // 小键盘语义（0.1.52 修复）：+ / * 在主键盘上需要 Shift 才产出同一字符，
-    // 归一化成 OEM_PLUS / '8' 后必须补回该语义——否则小键盘 + 输出 '='。
-    // 小键盘符号键另外不参与候选选择与 +/- 翻页（见下方 !keypad 判定）。
     const bool keypad = IsKeypadKey(rawVk);
     const bool shiftDown =
         ((GetKeyState(VK_SHIFT) & 0x8000) != 0) || KeypadShiftEquivalent(rawVk);
 
-    // Ctrl+Space：切换中英文模式（0.1.49：可在设置页「按键」关闭）
+    const auto snap = rt::GetSnapshot();
+    const auto settings = rt::GetSettings();
+
+    // Ctrl+Space：切换中英文模式
     if (vk == VK_SPACE && ctrlDown && g_keyBindings.toggleAsciiCtrlSpace) {
-        const int cur = engine_get_ascii_mode();
-        taishen::AppStateSetAscii(cur ? false : true);
+        taishen::AppStateSetAscii(!snap.IsAscii());
         out.eaten = true;
-        out.state_changed = true; // 触发候选窗口刷新（模式变化）
+        out.state_changed = true;
         return true;
     }
 
-    // Shift+Space：全/半角切换（0.1.49）
+    // Shift+Space：全/半角切换
     if (vk == VK_SPACE && shiftDown && !ctrlDown &&
         g_keyBindings.toggleFullwidth == 1) {
         SetFullWidthMode(!IsFullWidthMode());
@@ -326,34 +325,29 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
         return true;
     }
 
-    // Ctrl+.：中英标点切换（0.1.49，替代旧 Ctrl+Shift+3）
+    // Ctrl+.：中英标点切换
     if (vk == VK_OEM_PERIOD && ctrlDown && !shiftDown &&
         g_keyBindings.togglePunct == 1) {
-        const int cur = engine_get_ascii_punct();
-        engine_set_ascii_punct(cur ? 0 : 1);
+        rt::SetOption(rt::kOptAsciiPunct, snap.IsAsciiPunct() ? 0u : 1u);
         out.eaten = true;
         out.state_changed = true;
         return true;
     }
 
-    // Ctrl+Shift+<字母>：简繁切换（0.1.49，字母可配）
+    // Ctrl+Shift+<字母>：简繁切换
     if (g_keyBindings.toggleTraditionalKey != 0 &&
         vk == g_keyBindings.toggleTraditionalKey && ctrlDown && shiftDown) {
-        const int cur = engine_get_traditional();
-        engine_set_traditional(cur ? 0 : 1);
+        rt::SetOption(rt::kOptTraditional, snap.IsTraditional() ? 0u : 1u);
         out.eaten = true;
         out.state_changed = true;
         return true;
     }
 
-    // P1-4 特殊输入模式（计算器 c / 数字大写 R / Unicode U）：
-    // 数字与运算符进引擎累积（平台层透传会截断模式输入，计算器此前从未接通）
+    // P1-4 特殊输入模式（计算器 c / 数字大写 R / Unicode U）
     {
-        const int mode = engine_input_mode();
+        const int mode = static_cast<int>(snap.inputMode);
         if (mode == 1 || mode == 2 || mode == 3) {
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            // 小键盘符号优先（0.1.52）：按原始键码直取字符。归一化把
-            // VK_MULTIPLY 变成 '8'，若落到数字分支计算器会得到 "8" 而不是 "*"。
             if (keypad && (mode == 1 || mode == 2)) {
                 char kp = 0;
                 switch (rawVk) {
@@ -366,27 +360,25 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
                 default: break;
                 }
                 if (kp != 0) {
-                    const int count = engine_process_key(kp);
+                    const auto reply = rt::ProcessKey(static_cast<uint32_t>(kp));
                     out.eaten = true;
                     out.state_changed = true;
-                    out.candidate_count = count;
+                    out.candidate_count = reply.snapshot.CandidateCount();
                     return true;
                 }
             }
-            // 数字 0-9（calc 模式 Shift 出 * ( )）
             if (vk >= '0' && vk <= '9') {
                 char ch = static_cast<char>(vk);
                 if (shift && vk == '8') { ch = '*'; }
                 else if (shift && vk == '9') { ch = '('; }
                 else if (shift && vk == '0') { ch = ')'; }
-                else if (shift) { return false; } // !@# 等不进引擎
-                const int count = engine_process_key(ch);
+                else if (shift) { return false; }
+                const auto reply = rt::ProcessKey(static_cast<uint32_t>(ch));
                 out.eaten = true;
                 out.state_changed = true;
-                out.candidate_count = count;
+                out.candidate_count = reply.snapshot.CandidateCount();
                 return true;
             }
-            // 运算符与小数点（calc/number 模式）
             if (mode == 1 || mode == 2) {
                 char ch = 0;
                 if (vk == VK_OEM_PERIOD && !shift) { ch = '.'; }
@@ -396,18 +388,17 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
                 else if (vk == VK_OEM_5 && !shift) { ch = '%'; }
                 else if (vk == '6' && shift) { ch = '^'; }
                 if (ch != 0) {
-                    const int count = engine_process_key(ch);
+                    const auto reply = rt::ProcessKey(static_cast<uint32_t>(ch));
                     out.eaten = true;
                     out.state_changed = true;
-                    out.candidate_count = count;
+                    out.candidate_count = reply.snapshot.CandidateCount();
                     return true;
                 }
             }
         }
     }
 
-    // 翻页键（0.1.13 / 0.1.52 可配置）：PgUp/PgDn 固定生效；主键盘 +/−、小键盘 +/−、
-    // 逗号/句号由设置页勾选。必须放在中文标点映射之前——否则先被当成标点上屏。
+    // 翻页键
     {
         const bool plusMinus =
             (vk == VK_OEM_PLUS || vk == VK_OEM_MINUS) &&
@@ -416,99 +407,83 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
             (vk == VK_OEM_COMMA || vk == VK_OEM_PERIOD) && !keypad &&
             !shiftDown && g_keyBindings.pageCommaPeriod;
         if ((vk == VK_PRIOR || vk == VK_NEXT || plusMinus || commaPeriod) &&
-            engine_get_candidate_count() > 0) {
+            snap.CandidateCount() > 0) {
             const bool forward =
                 (vk == VK_NEXT || vk == VK_OEM_PLUS || vk == VK_OEM_PERIOD);
-            const int count = engine_page(forward ? 1 : -1);
-            if (count > 0) {
+            const auto reply = rt::Page(forward ? 1 : -1);
+            if (reply.snapshot.CandidateCount() > 0) {
                 out.eaten = true;
                 out.state_changed = true;
-                out.candidate_count = count;
+                out.candidate_count = reply.snapshot.CandidateCount();
                 return true;
             }
-            // 无更多页：继续往下（主键盘 +/− / , . 出标点，小键盘透传）
         }
     }
 
-    // 以词定字（0.2.24）：[ 取当前候选首字，] 取末字。
-    // 必须放在中文标点映射之前——否则默认中文标点模式下会被 MapFullWidthPunct 提前截胡为【/】。
+    // 以词定字（0.2.24）：[ 取首字，] 取末字
     if ((vk == VK_OEM_4 || vk == VK_OEM_6) && !shiftDown &&
-        g_keyBindings.pageBrackets && engine_get_candidate_count() > 0) {
-        const bool first = (vk == VK_OEM_4); // [ = 首字
-        std::string selected;
-        if (ReadEngineTakenChar(first, selected)) {
-            out.committed = Utf8ToWide(selected);
+        g_keyBindings.pageBrackets && snap.CandidateCount() > 0) {
+        const auto reply = rt::TakeChar(vk == VK_OEM_4);
+        if (reply.hasCommitted && !reply.committedText.empty()) {
+            out.committed = Utf8ToWide(reply.committedText);
             out.eaten = true;
             out.state_changed = true;
             return true;
         }
     }
 
-    // 双拼 ing 键（微软/搜狗把 ing 放在分号上）：判据与 ShouldEatKey 同源，
-    // 由引擎的 semicolon_key_active 统一给出，避免「吞了但引擎不收 → 按键丢失」。
-    if (vk == VK_OEM_1 && (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
-        engine_semicolon_key_active() == 1) {
-        const int count = engine_process_key(';');
+    // 双拼分号编码键
+    if (vk == VK_OEM_1 && (GetKeyState(VK_SHIFT) & 0x8000) == 0 && snap.semicolonActive) {
+        const auto reply = rt::ProcessKey(static_cast<uint32_t>(';'));
         out.eaten = true;
         out.state_changed = true;
-        out.candidate_count = count;
+        out.candidate_count = reply.snapshot.CandidateCount();
         return true;
     }
-    // 全拼显式隔音符 '（xi'an / fan'gan）：普通中文全拼输入非空时直入引擎
+    // 全拼显式隔音符 '
     if (vk == VK_OEM_7 && !shiftDown &&
         (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
         (GetKeyState(VK_MENU) & 0x8000) == 0 &&
-        engine_get_ascii_mode() == 0 && engine_get_shuangpin() == 0 &&
-        engine_in_compose() == 0 && engine_input_mode() == 0 &&
-        engine_get_pinyin_str(nullptr, 0) > 1) {
-        const int count = engine_process_key('\'');
+        !snap.IsAscii() && !settings.shuangpin &&
+        !snap.inCompose && snap.inputMode == 0 && !snap.pinyin.empty()) {
+        const auto reply = rt::ProcessKey(static_cast<uint32_t>('\''));
         out.eaten = true;
         out.state_changed = true;
-        out.candidate_count = count;
+        out.candidate_count = reply.snapshot.CandidateCount();
         return true;
     }
-    // 中文模式：标点键全角化（V0.3.x：无论有无候选都处理。
-    // 有候选时先上屏默认候选再打标点——微软拼音行为，如 zhong + ，→ "中，"）
-    // 放置于引擎逻辑之前——有候选时（翻页/选词/以词定字）不进入此分支
-    // P0-2：ascii_punct=1 时标点透传英文（中英标点独立开关）
-    if (engine_get_ascii_mode() == 0 && engine_get_ascii_punct() == 0) {
-        // 复用顶部 shiftDown（已含小键盘 +/* 的 Shift 等价语义）
+
+    // 中文模式：标点键全角化
+    if (!snap.IsAscii() && !snap.IsAsciiPunct()) {
         const bool shift = shiftDown;
         const bool hadDigitBefore = g_lastCommitEndsWithDigit;
-        const bool hasActiveInput = (engine_in_compose() == 1) ||
-                                    (engine_get_candidate_count() > 0) ||
-                                    (engine_get_pinyin_str(nullptr, 0) > 1);
-        // 配对引号（0.2.28）：' 单引号（‘’）/" 双引号（“”），开闭交替
+        const bool hasActiveInput = snap.inCompose ||
+                                    (snap.CandidateCount() > 0) ||
+                                    !snap.pinyin.empty();
         if (vk == VK_OEM_7) {
             g_lastCommitEndsWithDigit = false;
-            // 组词态（B-22 修复）：不消费候选——按引号是想结束当前词，
-            // 不是要选掉第 0 个候选。提交已选前缀后结束组词，剩余拼音丢弃。
-            if (engine_in_compose() == 1) {
-                std::string prefix;
-                ReadEngineComposePrefix(prefix);
-                if (!prefix.empty()) {
-                    out.committed = Utf8ToWide(prefix);
+            if (snap.inCompose) {
+                if (!snap.composePrefix.empty()) {
+                    out.committed = Utf8ToWide(snap.composePrefix);
                 }
-                engine_reset();
-            } else if (engine_get_candidate_count() > 0) {
-                std::string selected;
-                if (ReadEngineSelectedCandidate(0, selected)) {
-                    out.committed = Utf8ToWide(selected);
+                rt::Reset();
+            } else if (snap.CandidateCount() > 0) {
+                const auto sel = rt::SelectCandidate(0);
+                if (sel.hasCommitted && !sel.committedText.empty()) {
+                    out.committed = Utf8ToWide(sel.committedText);
                 }
-            } else if (engine_get_pinyin_str(nullptr, 0) > 1) {
-                engine_reset();
+            } else if (!snap.pinyin.empty()) {
+                rt::Reset();
             }
             out.punct_quote = shift ? 2 : 1;
             out.eaten = true;
             out.state_changed = true;
             return true;
         }
-        // 单值标点：有候选 → 先上屏默认候选，再接标点；数字紧跟后仅 '.' 保半角
         const wchar_t* punct = MapFullWidthPunct(vk, shift);
         if (punct != nullptr) {
             const char* digitHalfPunct = DigitFollowHalfWidthPunct(vk, shift);
             if (!hasActiveInput && hadDigitBefore && digitHalfPunct != nullptr) {
-                // 只跟随一个标点：原子提交半角符号并清除状态，随后连续标点恢复全角
                 g_lastCommitEndsWithDigit = false;
                 out.committed = Utf8ToWide(digitHalfPunct);
                 out.eaten = true;
@@ -516,21 +491,16 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
                 return true;
             }
             std::wstring commit;
-            // 组词态（B-22 修复）：不消费候选，提交已选前缀 + 本标点并结束组词。
-            // 原实现会先选掉第 0 个候选，平台层再按「组词中间态」吞掉标点，
-            // 结果用户按逗号时标点消失、候选被莫名选中。
-            if (engine_in_compose() == 1) {
-                std::string prefix;
-                ReadEngineComposePrefix(prefix);
-                commit += Utf8ToWide(prefix);
-                engine_reset();
-            } else if (engine_get_candidate_count() > 0) {
-                std::string selected;
-                if (ReadEngineSelectedCandidate(0, selected)) {
-                    commit += Utf8ToWide(selected);
+            if (snap.inCompose) {
+                commit += Utf8ToWide(snap.composePrefix);
+                rt::Reset();
+            } else if (snap.CandidateCount() > 0) {
+                const auto sel = rt::SelectCandidate(0);
+                if (sel.hasCommitted && !sel.committedText.empty()) {
+                    commit += Utf8ToWide(sel.committedText);
                 }
-            } else if (engine_get_pinyin_str(nullptr, 0) > 1) {
-                engine_reset(); // 丢弃未完成拼音（与 Enter 行为一致）
+            } else if (!snap.pinyin.empty()) {
+                rt::Reset();
             }
             if (digitHalfPunct != nullptr && !commit.empty() &&
                 commit.back() >= L'0' && commit.back() <= L'9') {
@@ -542,18 +512,12 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
                 return true;
             }
             g_lastCommitEndsWithDigit = false;
-            // V0.4.x 配对符号成对上屏：开符号补闭符号 + 光标居中偏移。
-            // caret_offset 是从提交末尾向左移动的 UTF-16 单元数，不能传入
-            // 候选文本开头到光标的绝对偏移。
             if (IsPairPunctEnabled()) {
                 const wchar_t close = PairCloseFor(punct[0]);
                 if (close != 0) {
                     commit += punct;
                     commit += close;
-                    // caret_offset is the number of UTF-16 characters to move
-                    // left from the end of the committed pair, not an absolute
-                    // offset from the beginning of the committed text.
-                    out.caret_offset = 1; // all configured pair symbols are one UTF-16 code unit
+                    out.caret_offset = 1;
                 } else {
                     commit += punct;
                 }
@@ -567,110 +531,87 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
         }
     }
 
-    // 英文字母：A-Z（0x41-0x5A）
+    // 英文字母 A-Z
     if (vk >= 'A' && vk <= 'Z') {
-        const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        // Ctrl/Alt 组合键：透传应用（Ctrl+C 复制 / Ctrl+V 粘贴 / Ctrl+R 刷新，问题 2）
-        if (ctrlDown || altDown) {
+        const bool ctrlNow = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool altNow = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        const bool shiftNow = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (ctrlNow || altNow) {
             return false;
         }
-        // 英文模式：字母透传给应用（0.1.15）
-        // 修复：之前走 committed 提交，但无组合时 CommitComposition 不写文本
-        // → 字母被吞但不上屏。透传是输入法英文模式的业界标准做法。
-        if (engine_get_ascii_mode() == 1) {
+        if (snap.IsAscii()) {
             return false;
         }
-        // V0.5.10 CapsLock（Eric）：中文模式下 CapsLock 开启 → 字母直接上屏
-        // （微软拼音行为：CapsLock 时输入法退让，不累积拼音）。
-        // 有候选 → 先上屏默认候选（xin + CapsLock+A → "心A"）；有拼音无候选 → 丢弃。
-        // CapsLock 开 + Shift 按下 = 输出小写（Windows 标准反相）。
         const bool capsLock = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
         if (capsLock) {
             std::wstring commit;
-            // 组词态（B-22 修复）：提交已选前缀 + 大写字母并结束组词，不消费候选。
-            if (engine_in_compose() == 1) {
-                std::string prefix;
-                ReadEngineComposePrefix(prefix);
-                commit += Utf8ToWide(prefix);
-                engine_reset();
-            } else {
-                const int count = engine_get_candidate_count();
-                if (count > 0) {
-                    std::string selected;
-                    if (ReadEngineSelectedCandidate(0, selected)) {
-                        commit += Utf8ToWide(selected);
-                    }
-                } else if (engine_get_pinyin_str(nullptr, 0) > 1) {
-                    engine_reset(); // 丢弃未完成拼音
+            if (snap.inCompose) {
+                commit += Utf8ToWide(snap.composePrefix);
+                rt::Reset();
+            } else if (snap.CandidateCount() > 0) {
+                const auto sel = rt::SelectCandidate(0);
+                if (sel.hasCommitted && !sel.committedText.empty()) {
+                    commit += Utf8ToWide(sel.committedText);
                 }
+            } else if (!snap.pinyin.empty()) {
+                rt::Reset();
             }
-            commit += static_cast<wchar_t>(shiftDown ? (vk + ('a' - 'A')) : vk);
+            commit += static_cast<wchar_t>(shiftNow ? (vk + ('a' - 'A')) : vk);
             out.committed = commit;
             out.eaten = true;
             out.state_changed = true;
-            out.multirow_collapse = true; // 提交大写 → 复位多行
+            out.multirow_collapse = true;
             return true;
         }
-        // 中文模式 + Shift：输出大写字母（问题 10，微软拼音行为）。
-        // 有候选 → 先上屏默认候选（zhong + Shift+Z → "中Z"）；无候选但有拼音 → 丢弃。
-        if (shiftDown) {
+        if (shiftNow) {
             std::wstring commit;
-            // 组词态（B-22 修复）：提交已选前缀 + 大写字母并结束组词，不消费候选。
-            if (engine_in_compose() == 1) {
-                std::string prefix;
-                ReadEngineComposePrefix(prefix);
-                commit += Utf8ToWide(prefix);
-                engine_reset();
-            } else {
-                const int count = engine_get_candidate_count();
-                if (count > 0) {
-                    std::string selected;
-                    if (ReadEngineSelectedCandidate(0, selected)) {
-                        commit += Utf8ToWide(selected);
-                    }
-                } else if (engine_get_pinyin_str(nullptr, 0) > 1) {
-                    engine_reset(); // 丢弃未完成拼音
+            if (snap.inCompose) {
+                commit += Utf8ToWide(snap.composePrefix);
+                rt::Reset();
+            } else if (snap.CandidateCount() > 0) {
+                const auto sel = rt::SelectCandidate(0);
+                if (sel.hasCommitted && !sel.committedText.empty()) {
+                    commit += Utf8ToWide(sel.committedText);
                 }
+            } else if (!snap.pinyin.empty()) {
+                rt::Reset();
             }
-            commit += static_cast<wchar_t>(vk); // 大写字母（vk 即大写）
+            commit += static_cast<wchar_t>(vk);
             g_lastCommitEndsWithDigit = false;
             out.committed = commit;
             out.eaten = true;
             out.state_changed = true;
-            out.multirow_collapse = true; // 提交大写 → 复位多行
+            out.multirow_collapse = true;
             return true;
         }
-        // 中文模式：累积拼音
         g_lastCommitEndsWithDigit = false;
-        const char ch = static_cast<char>(vk + ('a' - 'A')); // 转小写
-        const int count = engine_process_key(static_cast<int>(ch));
+        const uint32_t ch = static_cast<uint32_t>(vk + ('a' - 'A'));
+        const auto reply = rt::ProcessKey(ch);
         out.eaten = true;
         out.state_changed = true;
-        out.candidate_count = count;
-        out.multirow_collapse = true; // 新拼音 → 复位多行（问题：输入新词仍维持多列）
+        out.candidate_count = reply.snapshot.CandidateCount();
+        out.multirow_collapse = true;
         return true;
     }
 
-    // P2-1 Ctrl+BackSpace：删除一个音节（对标 rime back_syllable）
+    // Ctrl+BackSpace：按音节退格
     if (vk == VK_BACK && (GetKeyState(VK_CONTROL) & 0x8000)) {
-        if (engine_get_pinyin_str(nullptr, 0) > 1) {
-            const int count = engine_backspace_syllable();
+        if (!snap.pinyin.empty()) {
+            const auto reply = rt::BackspaceSyllable();
             out.eaten = true;
             out.state_changed = true;
-            out.candidate_count = count;
-            out.multirow_collapse = true; // 拼音变化 → 复位多行
+            out.candidate_count = reply.snapshot.CandidateCount();
+            out.multirow_collapse = true;
             return true;
         }
         return false;
     }
 
-    // P2-1 Tab/Shift+Tab：移动光标到相邻音节边界（对标 rime Tab/Shift+Tab）
+    // Tab/Shift+Tab：按音节移动光标
     if (vk == VK_TAB) {
-        if (engine_get_pinyin_str(nullptr, 0) > 1) {
-            const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            engine_move_cursor(shiftDown ? -1 : 1);
+        if (!snap.pinyin.empty()) {
+            const bool shiftNow = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            rt::MoveCursor(shiftNow ? -1 : 1);
             out.eaten = true;
             out.state_changed = true;
             return true;
@@ -678,10 +619,10 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
         return false;
     }
 
-    // S2.1 ←/→/Home/End：移动拼音光标（字符级 ±2 / Ctrl 音节级 ±1 / 首尾 ∓3）
+    // ←/→/Home/End：移动光标
     if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END) {
-        if (!(GetKeyState(VK_MENU) & 0x8000) && engine_get_pinyin_str(nullptr, 0) > 1) {
-            engine_move_cursor(ipc::CursorDeltaForNavKey(static_cast<uint32_t>(vk), ctrlDown));
+        if (!(GetKeyState(VK_MENU) & 0x8000) && !snap.pinyin.empty()) {
+            rt::MoveCursor(ipc::CursorDeltaForNavKey(static_cast<uint32_t>(vk), ctrlDown));
             out.eaten = true;
             out.state_changed = true;
             return true;
@@ -689,107 +630,96 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
         return false;
     }
 
-    // P2-1 Ctrl+Delete：删除当前页首个候选（从用户词库移除，对标 rime delete_candidate）
+    // Ctrl+Delete：删除当前页首候选
     if (vk == VK_DELETE && (GetKeyState(VK_CONTROL) & 0x8000)) {
-        if (engine_get_candidate_count() > 0) {
-            const int count = engine_delete_candidate(0);
+        if (snap.CandidateCount() > 0) {
+            rt::SessionSnapshot updated;
+            rt::CandidateMemoryOp(rt::kMemOpDeleteCandidate, nullptr, "", 0, &updated);
             out.eaten = true;
             out.state_changed = true;
-            out.candidate_count = count;
-            out.multirow_collapse = true; // 候选列表变化 → 复位多行
+            out.candidate_count = updated.CandidateCount();
+            out.multirow_collapse = true;
             return true;
         }
         return false;
     }
 
-    // 退格：删除拼音串最后一个字符（无拼音时透传，让应用正常删除文字）
+    // Backspace
     if (vk == VK_BACK) {
-        // 无拼音时不吞键——交给应用处理删除
-        // 注意：engine_get_pinyin_str 返回 len+1（空串=1），无拼音是 <=1
-        if (engine_get_pinyin_str(nullptr, 0) <= 1) {
+        if (snap.pinyin.empty()) {
             return false;
         }
-        const int count = engine_backspace();
+        const auto reply = rt::Backspace();
         out.eaten = true;
         out.state_changed = true;
-        out.candidate_count = count;
-        out.multirow_collapse = true; // 拼音变化 → 复位多行
+        out.candidate_count = reply.snapshot.CandidateCount();
+        out.multirow_collapse = true;
         return true;
     }
 
-    // 空格：选第 0 个候选（默认候选）
+    // Space：选第 0 个候选
     if (vk == VK_SPACE) {
-        const int count = engine_get_candidate_count();
-        if (count > 0) {
-            std::string selected;
-            const bool selectedOk = ReadEngineSelectedCandidate(0, selected);
-            // V0.5 组词模式：中间音节选字无文本提交（selectedOk=false），但必须吞键并
-            // 刷新候选（候选切到下一音节单字）——否则空格透传给应用、
-            // 候选窗永远停留在第一个音节的候选（对齐数字键处理）。
-            if (selectedOk || engine_in_compose() == 1) {
-                out.committed = Utf8ToWide(selected);
+        if (snap.CandidateCount() > 0) {
+            const auto reply = rt::SelectCandidate(0);
+            if ((reply.hasCommitted && !reply.committedText.empty()) || reply.snapshot.inCompose) {
+                if (reply.hasCommitted) {
+                    out.committed = Utf8ToWide(reply.committedText);
+                } else if (reply.snapshot.inCompose && !snap.pageCandidates.empty()) {
+                    out.committed = Utf8ToWide(snap.pageCandidates[0].DisplayText());
+                }
                 out.eaten = true;
                 out.state_changed = true;
                 return true;
             }
         }
-        // 无候选时透传空格给应用
         return false;
     }
 
-    // v 前缀数字别名（0.2.32，对标 QQ v1-v9）：v 前缀（拼音串恰为 v）时数字键
-    // 送进引擎 → v1/v2... 触发数字分类符号查询，而非选择热门符号候选。
-    // 符号分类候选出现后（v1/vbd 模式）数字键恢复正常选词。
-    if (!keypad && vk >= '1' && vk <= '9' && engine_is_symbol_prefix() == 1) {
-        const int count = engine_process_key(vk);
+    // v 前缀数字分类别名
+    if (!keypad && vk >= '1' && vk <= '9' && snap.isSymbolPrefix) {
+        const auto reply = rt::ProcessKey(static_cast<uint32_t>(vk));
         out.eaten = true;
         out.state_changed = true;
-        out.candidate_count = count;
+        out.candidate_count = reply.snapshot.CandidateCount();
         return true;
     }
 
-    // 数字键 1-9：选择对应候选（索引 0-8）；小键盘数字不选词（应用直接输出数字）
+    // 数字键 1-9：选词
     if (!keypad && vk >= '1' && vk <= '9') {
         const int index = vk - '1';
-        const int count = engine_get_candidate_count();
-        if (count > index) {
-            std::string selected;
-            const bool selectedOk = ReadEngineSelectedCandidate(index, selected);
-            // V0.5 组词模式：中间音节选字无文本提交（selectedOk=false），但必须吞键并
-            // 刷新候选（候选切到下一音节单字）——否则数字键透传给应用。
-            if (selectedOk || engine_in_compose() == 1) {
-                out.committed = Utf8ToWide(selected);
+        if (snap.CandidateCount() > index) {
+            const auto reply = rt::SelectCandidate(static_cast<uint8_t>(index));
+            if ((reply.hasCommitted && !reply.committedText.empty()) || reply.snapshot.inCompose) {
+                if (reply.hasCommitted) {
+                    out.committed = Utf8ToWide(reply.committedText);
+                } else if (reply.snapshot.inCompose &&
+                           static_cast<size_t>(index) < snap.pageCandidates.size()) {
+                    out.committed = Utf8ToWide(
+                        snap.pageCandidates[static_cast<size_t>(index)].DisplayText());
+                }
                 out.eaten = true;
                 out.state_changed = true;
                 return true;
             }
         }
-        // 输入进行中（拼音/组词）但该序号没有候选：必须吞键，不能透传。
-        // 透传后宿主把数字直接写进组合串，且与 ShouldEatKey 的吞键判定保持同源。
-        if (engine_in_compose() == 1 || engine_get_pinyin_str(nullptr, 0) > 1) {
+        if (snap.inCompose || !snap.pinyin.empty()) {
             out.eaten = true;
             return true;
         }
         return false;
     }
 
-    // 输入进行中按 0 或小键盘数字：不参与选词（产品设计），但必须吞键——
-    // 透传就会落进宿主正文。小键盘数字经 NormalizeKeypad 归一为 '0'-'9'，
-    // 上面的选词分支带 !keypad 会跳过，这里兜住（审计 a75b2c7 发现）。
-    if (vk >= '0' && vk <= '9' &&
-        (engine_in_compose() == 1 || engine_get_pinyin_str(nullptr, 0) > 1)) {
+    // 输入进行中按 0 或小键盘数字
+    if (vk >= '0' && vk <= '9' && (snap.inCompose || !snap.pinyin.empty())) {
         out.eaten = true;
         return true;
     }
 
-    // 翻页键已在上方（标点映射之前）统一处理，见「翻页键（0.1.13 / 0.1.52）」块
-
-    // 多行展开/收起（0.2.14）：↓ 展开 / ↑ 收起（候选存在时）
+    // 多行展开/收起
     if (vk == VK_DOWN || vk == VK_UP) {
-        if (engine_get_candidate_count() > 0) {
+        if (snap.CandidateCount() > 0) {
             out.eaten = true;
             out.state_changed = true;
-            // ↓ 展开多行，↑ 收起（请求由平台层应用）
             out.multirow_requested = (vk == VK_DOWN);
             out.multirow_collapse = (vk == VK_UP);
             return true;
@@ -797,41 +727,25 @@ bool HandleKeyDown(int vk, LPARAM /*lparam*/, KeyEventResult& out, int rawVk) {
         return false;
     }
 
-    // 以词定字（[ / ]）已在上方中文标点映射之前统一处理
-
-    // 回车（V0.4.3 修正语义）：
-    // 中文模式下有拼音串 → 不选词，拼音串作为英文提交上屏，关闭候选窗。
-    // 无拼音 → 透传回车给应用。吞回车（不额外发送/换行）。
+    // 回车
     if (vk == VK_RETURN) {
-        // 组词态（B-22 修复，IMM32 通道依赖这里）：提交已选前缀、丢弃剩余拼音。
-        // TSF 在 OnKeyDown 有同语义的前置分支；IMM32 直接走 HandleKeyDown，
-        // 原实现会把 pinyin_buf 全量当英文输出（选完「你」回车 → nihao）。
-        if (engine_in_compose() == 1) {
-            std::string prefix;
-            ReadEngineComposePrefix(prefix);
-            if (!prefix.empty()) {
-                engine_reset();
-                out.state_changed = true;
-                out.eaten = true;
-                out.committed = Utf8ToWide(prefix);
-                return true;
-            }
-        }
-        if (engine_get_pinyin_str(nullptr, 0) > 1) {
-            std::string pinyin;
-            ReadEnginePinyin(pinyin);
-            engine_reset();
+        if (snap.inCompose && !snap.composePrefix.empty()) {
+            rt::Reset();
             out.state_changed = true;
-            out.eaten = true;  // 吞回车
-            if (!pinyin.empty()) {
-                out.committed = Utf8ToWide(pinyin);
-            }
+            out.eaten = true;
+            out.committed = Utf8ToWide(snap.composePrefix);
             return true;
         }
-        return false;  // 无拼音：透传回车给应用
+        if (!snap.pinyin.empty()) {
+            rt::Reset();
+            out.state_changed = true;
+            out.eaten = true;
+            out.committed = Utf8ToWide(snap.pinyin);
+            return true;
+        }
+        return false;
     }
 
-    // 其他键：透传
     return false;
 }
 #endif // !TAISHEN_THIN_DLL
