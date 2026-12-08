@@ -98,4 +98,30 @@ fn contract_snapshot_roundtrip() {
         ctx_json,
         r#"{"app_class":"Ide","field":"Normal","code_zone":true,"secure":true}"#
     );
+
+    // KeyIntent::PunctPair 零堆分配栈编码（postcard varint 判别值 = 23）与 JSON 往返
+    let pair = KeyIntent::PunctPair {
+        open: '（',
+        close: '）',
+        caret_delta: -1,
+    };
+    let mut stack_buf = [0u8; 32];
+    let encoded = postcard::to_slice(&pair, &mut stack_buf).expect("postcard encode PunctPair");
+    assert_eq!(encoded[0], 23, "PunctPair 判别值必须追加在末尾 = 23");
+    assert!(encoded.len() <= 16);
+    let decoded: KeyIntent = postcard::from_bytes(encoded).expect("postcard decode PunctPair");
+    assert_eq!(decoded, pair);
+
+    let pair_json = serde_json::to_string(&pair).unwrap();
+    let pair_back: KeyIntent = serde_json::from_str(&pair_json).unwrap();
+    assert_eq!(pair_back, pair);
+
+    let dash = KeyIntent::PunctPair {
+        open: '—',
+        close: '—',
+        caret_delta: 0,
+    };
+    let dash_enc = postcard::to_slice(&dash, &mut stack_buf).expect("postcard encode dash");
+    assert_eq!(dash_enc[0], 23);
+    assert_eq!(postcard::from_bytes::<KeyIntent>(dash_enc).unwrap(), dash);
 }

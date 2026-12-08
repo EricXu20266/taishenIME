@@ -112,6 +112,14 @@ pub enum KeyIntent {
     CommitRaw,
     Cancel,
     VimEscape,
+    /// 双字符标点或配对标点输出（来自 `punct_fst.toml` Mealy 转移，零堆分配）
+    /// - 配对符号（如 `“”`/`（）`/`《》`/`【】`/`｛｝`）：`caret_delta = -1`
+    /// - 双字符标点（如 `——`/`……`）：`caret_delta = 0`
+    PunctPair {
+        open: char,
+        close: char,
+        caret_delta: i8,
+    },
 }
 
 /// 吞键裁决
