@@ -111,6 +111,10 @@ jobs:
         run: |
           cargo build --release -p runtime
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # interp standalone 必须 panic=abort：no_std 不支持 unwind。
+          # 注意 RUSTFLAGS 会覆盖 .cargo/config.toml 的 target.rustflags，
+          # 所以 +crt-static 必须在这里显式带上（与 ci-verify 的步骤一致）。
+          $env:RUSTFLAGS = '-C panic=abort -C target-feature=+crt-static'
           cargo build -p interp --release --features standalone-nostd --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo build -p interp --release --features standalone-nostd --target i686-pc-windows-msvc
