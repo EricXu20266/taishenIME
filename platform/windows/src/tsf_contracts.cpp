@@ -452,11 +452,10 @@ void CTextService::InitCompartments()
         if (m_hasConvModeSnapshot) {
             taishen::ConversionState st{};
             st.asciiMode = m_editState.IsAscii();
-            st.fullWidth = taishen::IsFullWidthMode();
+            st.fullWidth = m_editState.IsFullWidth();
             st.asciiPunct = m_editState.IsAsciiPunct();
             st = taishen::ApplyExternalConversionMode(m_convModeSnapshot, st);
             m_editState.SetAscii(st.asciiMode);
-            taishen::SetFullWidthMode(st.fullWidth);
             m_editState.SetFullWidth(st.fullWidth);
             m_editState.SetAsciiPunct(st.asciiPunct);
             if (holdingFocus) {
@@ -467,7 +466,7 @@ void CTextService::InitCompartments()
 
     taishen::ConversionState syncSt{};
     syncSt.asciiMode = m_editState.IsAscii() || IsSecureMode();
-    syncSt.fullWidth = taishen::IsFullWidthMode();
+    syncSt.fullWidth = m_editState.IsFullWidth();
     syncSt.asciiPunct = m_editState.IsAsciiPunct();
     WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
                         syncSt.asciiMode ? 0 : 1, "InitCompartments");
@@ -547,7 +546,7 @@ void CTextService::SyncCompartmentsFromState(const char* source)
     ScopedBoolFlag guard(m_updatingCompartments);
     taishen::ConversionState st{};
     st.asciiMode = m_editState.IsAscii() || IsSecureMode();
-    st.fullWidth = taishen::IsFullWidthMode();
+    st.fullWidth = m_editState.IsFullWidth();
     st.asciiPunct = m_editState.IsAsciiPunct();
     WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
                         st.asciiMode ? 0 : 1, source);
@@ -581,7 +580,7 @@ void CTextService::ApplyExternalAsciiMode(bool wantAscii,
             ScopedBoolFlag guard(m_updatingCompartments);
             taishen::ConversionState st{};
             st.asciiMode = m_editState.IsAscii() || IsSecureMode();
-            st.fullWidth = taishen::IsFullWidthMode();
+            st.fullWidth = m_editState.IsFullWidth();
             st.asciiPunct = m_editState.IsAsciiPunct();
             if (syncOpenClose) {
                 WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
@@ -638,11 +637,10 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
         if (hasVal) {
             taishen::ConversionState cur{};
             cur.asciiMode = m_editState.IsAscii();
-            cur.fullWidth = taishen::IsFullWidthMode();
+            cur.fullWidth = m_editState.IsFullWidth();
             cur.asciiPunct = m_editState.IsAsciiPunct();
             const taishen::ConversionState next =
                 taishen::ApplyExternalConversionMode(incomingVal, cur);
-            taishen::SetFullWidthMode(next.fullWidth);
             m_editState.SetFullWidth(next.fullWidth);
             m_editState.SetAsciiPunct(next.asciiPunct);
             m_appCfg.ascii_punct = next.asciiPunct;

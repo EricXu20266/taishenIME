@@ -34,15 +34,18 @@ struct KeyEventResult {
     /// 多行收起请求（V0.3.x）：true 收起（↑）/ 拼音变化自动复位——
     /// 与 multirow_requested 分离，修复"↑ 收不起 + 输入新词仍维持多行"
     bool multirow_collapse = false;
-    /// 配对引号（0.2.28）：1=单引号(' → ‘’) 2=双引号(" → “”)，0=无。
-    /// 平台层按开闭状态交替上屏（V0.4.x 成对开启时直接成对输出）
-    int punct_quote = 0;
 };
 
 #ifndef TAISHEN_THIN_DLL
-/// 仅测试目标（链接 Rust `taishen_engine`）使用的按键预测试包装：直接经由
-/// `taishen_server_classify_sync`（`core_engine::classify_ref`）求值，零 C++ 吞键规则。
+/// 仅测试目标（链接 Rust `runtime`）使用的按键预测试包装：直接经由
+/// `rt::ClassifySync`（`core_engine::classify_ref`）求值，零 C++ 吞键/标点规则。
 bool ShouldEatKey(int vk, bool vimPassthrough = false, int rawVk = 0);
+
+/// 仅测试目标使用的标点状态辅助（对应 `EditState.punct` 与 `ClassifyConfig.pair_punct`）
+void ResetTestPunctState();
+void SetTestPairPunct(bool enabled);
+void SetTestAfterDigit(bool afterDigit);
+bool GetTestAfterDigit();
 #endif
 
 /// 纯 UI 展示视图缓存（S0.5-5）：与语义状态 `EditStateCache` 解耦，仅承载候选渲染、
@@ -75,22 +78,14 @@ struct PresentationViewCache {
     }
 };
 
-/// 查询中文全角标点映射（供远程模式复用同一标点表，返回 nullptr 表示无映射）。
-const wchar_t* MapFullWidthPunctForKey(int vk, bool shift);
-
 /// V0.2.36 vim_mode 键判定：Esc / Ctrl+C / Ctrl+[（vim 中等价 Esc）。
 /// 只读判断（读 GetKeyState），无副作用。
 bool IsVimModeKey(int vk);
 
-/// 处理一次按键（虚拟键码 + lParam），填充结果。
-/// 有副作用——只在 OnKeyDown 中调用，绝不能在 OnTestKeyDown 中调用。
-/// @param vk      虚拟键码（VK_*）——已由 NormalizeKeypad 归一为等价键
-/// @param lparam  TSF OnKeyDown 传入的 lParam（当前仅用于功能判断，可扩展）
-/// @param out     处理结果
-/// @param rawVk   原始虚拟键码（未归一），默认 0 = 未知。小键盘 + / * 需借它
-///                补回 Shift 语义（否则 + 会变 =、* 会被当成数字 8）
-/// @return        true 吞键 / false 透传（与 out.eaten 一致）
+#ifndef TAISHEN_THIN_DLL
+/// 仅测试目标使用的按键处理包装（标点与吞键均委托 Rust `classify_ref` / `runtime`）。
 bool HandleKeyDown(int vk, LPARAM lparam, KeyEventResult& out, int rawVk = 0);
+#endif
 
 /// 将 UTF-8 字节串转换为宽字符串（候选窗口显示用）
 std::wstring Utf8ToWide(const std::string& utf8);
@@ -113,25 +108,13 @@ bool IsKeypadKey(int rawVk);
 /// 否则小键盘 + 会被当成 '='（原 bug）、小键盘 * 会被当成数字 8。
 bool KeypadShiftEquivalent(int rawVk);
 
-/// P1-2 / S2.3 数字小数点状态：最近一次输入/提交以数字结尾 → 仅 '.' 保持半角。
-/// 定义于 tsf_keyevent.cpp，提交文本及数字/非数字透传后由 tsf_module 更新。
-extern bool g_lastCommitEndsWithDigit;
-
-/// P1-2 若键位属于「数字后应保半角」的小数点（主键盘 VK_OEM_PERIOD / 小键盘 VK_DECIMAL），
-/// 返回 "."，其余标点（含 , : ! ?）返回 nullptr
-const char* DigitFollowHalfWidthPunct(int vk, bool shift);
-
-/// P1-2 当前键是否为「数字后应保半角」的小数点（.）
-bool IsDigitFollowPunctKey(int vk, bool shift);
-
-/// S2.3 透传键经 OnTestKeyDown 放行后更新数字尾随状态（纯修饰键保持状态不变）
-void UpdateDigitFollowOnPassthrough(int effVk, int rawVk, bool shiftDown,
-                                    bool ctrlDown, bool altDown);
-
-/// V0.4.x 配对符号成对上屏开关（由 tsf_module 从 config.ini 同步）。
-/// true=开符号成对输出+光标居中；false=单符号输出。
-void SetPairPunctEnabled(bool enabled);
-bool IsPairPunctEnabled();
+/// S2-3 透传键经放行后更新宿主 `EditStateCache.afterDigit`（纯修饰/系统键保持原值不变；无全局状态）
+void UpdateAfterDigitOnPassthrough(bool& afterDigit,
+                                   int effVk,
+                                   int rawVk,
+                                   bool shiftDown,
+                                   bool ctrlDown,
+                                   bool altDown);
 
 /// 键位绑定运行时状态（0.1.49）：由 tsf_module 在 ApplyConfig 时从
 /// config.ini 注入，tsf_keyevent 只读不改。
@@ -151,20 +134,8 @@ struct KeyBindingState {
 void SetKeyBindings(const KeyBindingState& st);
 const KeyBindingState& GetKeyBindings();
 
-/// 全/半角状态（0.1.49）：false=半角（默认），true=全角
-void SetFullWidthMode(bool on);
-bool IsFullWidthMode();
-
 /// 提交文本全角化（全角模式下调用）：ASCII 字母/数字/符号 → 全角。
 /// 中文与其他非 ASCII 字符原样保留。
 std::wstring ToFullWidth(const std::wstring& text);
-
-/// V0.4.x 配对符号扩展（复选标点/引号共用）：若 sel 是开符号且开关开启，
-/// 输出 sel+闭符号 并给出光标偏移；否则原样输出、光标不动。
-/// @param sel          选中的符号（宽字符）
-/// @param committed    输出：最终提交文本
-/// @param caretOffset  输出：光标偏移（-1=不定位）
-void ExpandPairPunct(const std::wstring& sel, std::wstring& committed,
-                     int& caretOffset);
 
 } // namespace taishen

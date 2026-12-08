@@ -115,8 +115,9 @@ STDMETHODIMP CTextService::CEditSessionComposition::DoEditSession(TfEditCookie e
         return m_pComp->UpdateComposition(ec, m_pic, m_text,
                                           m_convertedChars, m_cursorChars);
     case Op::Commit:
-        return m_pComp->CommitComposition(ec, m_pic, m_text, m_caretOffset,
-                                          m_digitFollowText);
+        return m_pComp->CommitComposition(
+            ec, m_pic, m_text, m_caretOffset, m_digitFollowText,
+            m_pOwner != nullptr && m_pOwner->m_editState.IsFullWidth());
     }
     return E_FAIL;
 }

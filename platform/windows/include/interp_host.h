@@ -197,6 +197,39 @@ inline bool WritePostcardByte(uint8_t b, uint8_t* out, size_t cap, size_t& pos)
     return true;
 }
 
+inline bool ReadPostcardVarintU64(const uint8_t* data, size_t len, size_t& pos, uint64_t& out)
+{
+    out = 0;
+    unsigned shift = 0;
+    while (pos < len && shift < 64u) {
+        const uint8_t b = data[pos++];
+        out |= static_cast<uint64_t>(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0) {
+            return true;
+        }
+        shift += 7u;
+    }
+    return false;
+}
+
+inline bool ReadPostcardCharUtf8(const uint8_t* data,
+                                 size_t len,
+                                 size_t& pos,
+                                 char outUtf8[8],
+                                 uint8_t& outLen)
+{
+    uint64_t byteLen = 0;
+    if (!ReadPostcardVarintU64(data, len, pos, byteLen) || byteLen == 0 || byteLen > 4 ||
+        pos + static_cast<size_t>(byteLen) > len) {
+        return false;
+    }
+    outLen = static_cast<uint8_t>(byteLen);
+    std::memcpy(outUtf8, data + pos, outLen);
+    outUtf8[outLen] = '\0';
+    pos += outLen;
+    return true;
+}
+
 inline size_t Utf8CharSpan(const std::string& s, size_t idx)
 {
     if (idx >= s.size()) {
@@ -431,6 +464,110 @@ inline uint16_t PeekTscgIsaVersion(const uint8_t* data, size_t len)
         return 0;
     }
     return static_cast<uint16_t>(data[4]) | (static_cast<uint16_t>(data[5]) << 8);
+}
+
+/// `protocol::KeyIntent` 判别值（对齐 `crates/protocol/src/lib.rs`）
+constexpr uint32_t kKeyIntentTagChar = 0;
+constexpr uint32_t kKeyIntentTagPunctPair = 23;
+
+/// 从 `taishen_interp_key` / `ClassifySync` 返回的 postcard 意图字节流零堆分配解码结果（S2-3）。
+struct DecodedKeyIntent {
+    enum class Kind : uint8_t {
+        None = 0,
+        Char,
+        PunctPair,
+        Other,
+    };
+    Kind kind = Kind::None;
+    uint32_t variant = 0;
+    char openUtf8[8] = {0};
+    uint8_t openLen = 0;
+    char closeUtf8[8] = {0};
+    uint8_t closeLen = 0;
+    int8_t caretDelta = 0;
+
+    bool IsTextOutput() const
+    {
+        return kind == Kind::Char || kind == Kind::PunctPair;
+    }
+
+    std::string TextUtf8() const
+    {
+        std::string s;
+        if (openLen > 0) {
+            s.append(openUtf8, openLen);
+        }
+        if (kind == Kind::PunctPair && closeLen > 0) {
+            s.append(closeUtf8, closeLen);
+        }
+        return s;
+    }
+
+    /// 供 TSF `CommitComposition` 使用的光标回退字符数（-1 = 不回退，1 = 左移 1 格落在配对符之间）
+    int CaretOffset() const
+    {
+        return (kind == Kind::PunctPair && caretDelta < 0)
+                   ? static_cast<int>(-caretDelta)
+                   : -1;
+    }
+};
+
+/// 零堆分配解码 `protocol::KeyIntent` postcard 字节流（Char=0、PunctPair=23、其余控制意图归为 Other）。
+inline bool DecodeKeyIntentPostcard(const uint8_t* data, size_t len, DecodedKeyIntent& out)
+{
+    out = DecodedKeyIntent{};
+    if (data == nullptr || len == 0) {
+        return false;
+    }
+    size_t pos = 0;
+    uint64_t tag = 0;
+    if (!detail::ReadPostcardVarintU64(data, len, pos, tag) || tag > 0xFFFFu) {
+        return false;
+    }
+    out.variant = static_cast<uint32_t>(tag);
+    if (tag == kKeyIntentTagChar) {
+        if (!detail::ReadPostcardCharUtf8(data, len, pos, out.openUtf8, out.openLen)) {
+            out = DecodedKeyIntent{};
+            return false;
+        }
+        out.kind = DecodedKeyIntent::Kind::Char;
+        return true;
+    }
+    if (tag == kKeyIntentTagPunctPair) {
+        if (!detail::ReadPostcardCharUtf8(data, len, pos, out.openUtf8, out.openLen) ||
+            !detail::ReadPostcardCharUtf8(data, len, pos, out.closeUtf8, out.closeLen) ||
+            pos >= len) {
+            out = DecodedKeyIntent{};
+            return false;
+        }
+        out.caretDelta = static_cast<int8_t>(data[pos++]);
+        out.kind = DecodedKeyIntent::Kind::PunctPair;
+        return true;
+    }
+    out.kind = DecodedKeyIntent::Kind::Other;
+    return true;
+}
+
+/// 根据 `interp` 解码出的标点意图同步 `EditStateCache` 中的标点子状态（严格对齐 `punct_fst.toml`）：
+/// - 单字符引号 `“`/`”`/`‘`/`’` 更新对应开闭位；
+/// - 配对标点 `PunctPair` 不翻转引号开闭位；
+/// - 标点输出统一清空 `afterDigit = false`。
+inline void UpdatePunctStateFromDecodedIntent(EditStateCache& st, const DecodedKeyIntent& intent)
+{
+    if (intent.kind == DecodedKeyIntent::Kind::Char && intent.openLen == 3) {
+        if (std::memcmp(intent.openUtf8, "\xE2\x80\x9C", 3) == 0) {
+            st.doubleQuoteOpen = true;
+        } else if (std::memcmp(intent.openUtf8, "\xE2\x80\x9D", 3) == 0) {
+            st.doubleQuoteOpen = false;
+        } else if (std::memcmp(intent.openUtf8, "\xE2\x80\x98", 3) == 0) {
+            st.singleQuoteOpen = true;
+        } else if (std::memcmp(intent.openUtf8, "\xE2\x80\x99", 3) == 0) {
+            st.singleQuoteOpen = false;
+        }
+    }
+    if (intent.IsTextOutput()) {
+        st.afterDigit = false;
+    }
 }
 
 } // namespace taishen

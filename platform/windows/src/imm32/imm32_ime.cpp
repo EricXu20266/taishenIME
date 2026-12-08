@@ -207,19 +207,15 @@ BOOL WINAPI ImeProcessKey(HIMC /*hIMC*/, UINT uVirKey, LPARAM /*lParam*/,
     }
 
     taishen::EditStateCache snap = g_editState;
-    snap.SetFullWidth(taishen::IsFullWidthMode());
     snap.SetVimApp(taishen::AppStateIsVimForeground(g_appCfg));
-    snap.doubleQuoteOpen = g_dquoteOpen;
-    snap.singleQuoteOpen = g_quoteOpen;
-    snap.afterDigit = taishen::g_lastCommitEndsWithDigit;
 
     const uint8_t verdict = Client().ClassifyKey(
         snap, static_cast<uint32_t>(rawVk), mods, caps, g_renderSessionId);
     const bool eat = (verdict != taishen::kKeyVerdictPass);
     const bool shiftDown = shiftRaw || taishen::KeypadShiftEquivalent(rawVk);
     if (!eat) {
-        taishen::UpdateDigitFollowOnPassthrough(effVk, rawVk, shiftDown,
-                                                ctrlDown, altDown);
+        taishen::UpdateAfterDigitOnPassthrough(
+            g_editState.afterDigit, effVk, rawVk, shiftDown, ctrlDown, altDown);
     }
     return eat ? TRUE : FALSE;
 }
@@ -309,6 +305,8 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
     const bool keypad = taishen::IsKeypadKey(rawVk);
     const bool ctrlDown = KeyDownInState(VK_CONTROL, lpbKeyState);
     const bool altDown = KeyDownInState(VK_MENU, lpbKeyState);
+    const bool superDown = KeyDownInState(VK_LWIN, lpbKeyState) ||
+                           KeyDownInState(VK_RWIN, lpbKeyState);
     const bool shiftRaw = KeyDownInState(VK_SHIFT, lpbKeyState);
     const bool shiftDown = shiftRaw || taishen::KeypadShiftEquivalent(rawVk);
     const bool capsLock = CapsLockInState(lpbKeyState);
@@ -321,6 +319,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
     bool needUiHide = false;
     bool notifyOpen = g_candidateNotified;
     std::wstring commitText;
+    bool commitFullWidth = false;
     bool hasCommit = false;
 
     {
@@ -345,7 +344,13 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
 
         auto scheduleCommit = [&](const std::wstring& text) {
             commitText = text;
+            commitFullWidth = g_editState.IsFullWidth();
             hasCommit = true;
+            const std::wstring effective =
+                commitFullWidth ? taishen::ToFullWidth(text) : text;
+            g_editState.afterDigit =
+                !effective.empty() &&
+                effective.back() >= L'0' && effective.back() <= L'9';
             needSyncComp = true;
             compText.clear();
             needUiHide = true;
@@ -364,9 +369,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
             scheduleClearUi();
         } else if (effVk == VK_SPACE && shiftDown && !ctrlDown &&
                    kb.toggleFullwidth == 1) {
-            const bool nextFw = !taishen::IsFullWidthMode();
-            taishen::SetFullWidthMode(nextFw);
-            g_editState.SetFullWidth(nextFw);
+            g_editState.SetFullWidth(!g_editState.IsFullWidth());
         } else if (effVk == VK_OEM_PERIOD && ctrlDown && !shiftDown &&
                    kb.togglePunct == 1) {
             g_editState.SetAsciiPunct(!g_editState.IsAsciiPunct());
@@ -466,61 +469,61 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
 
             auto tryPunct = [&]() -> bool {
                 if (g_editState.IsAscii() || g_editState.IsAsciiPunct() ||
-                    ctrlDown || altDown) {
+                    ctrlDown || altDown || (effVk >= 'A' && effVk <= 'Z')) {
                     return false;
                 }
-                const bool hadDigitBefore = taishen::g_lastCommitEndsWithDigit;
+                uint32_t mods = 0;
+                uint32_t caps = taishen::kInterpCapsLower;
+                taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown,
+                                                superDown, keypad, capsLock,
+                                                mods, caps);
+
+                auto evalPunct = [&](bool afterDigitFlag,
+                                     taishen::DecodedKeyIntent& decoded) -> bool {
+                    taishen::EditStateCache probe = g_editState;
+                    probe.ClearComposition();
+                    probe.SetVimApp(false);
+                    probe.SetSecure(false);
+                    probe.afterDigit = afterDigitFlag;
+                    std::vector<uint8_t> intentBytes;
+                    const uint8_t verdict = Client().ClassifyKey(
+                        probe, static_cast<uint32_t>(rawVk), mods, caps,
+                        g_renderSessionId, &intentBytes);
+                    return verdict == taishen::kKeyVerdictEatAndStep &&
+                           taishen::DecodeKeyIntentPostcard(
+                               intentBytes.data(), intentBytes.size(),
+                               decoded) &&
+                           decoded.IsTextOutput();
+                };
+
+                const bool hadDigitBefore = g_editState.afterDigit;
                 const bool hasActiveInput = g_editState.HasBuffer() ||
                                             g_editState.inCompose ||
                                             !g_viewCache.candidates.empty();
-                if (effVk == VK_OEM_7) {
-                    taishen::g_lastCommitEndsWithDigit = false;
-                    std::string prefix;
-                    ConsumePrefixForPunctLocked(prefix);
-                    std::wstring pair;
-                    int caretOffset = -1;
-                    if (taishen::IsPairPunctEnabled()) {
-                        taishen::ExpandPairPunct(shiftDown ? L"“" : L"‘", pair,
-                                                 caretOffset);
-                    } else if (shiftDown) {
-                        pair = g_dquoteOpen ? L"”" : L"“";
-                        g_dquoteOpen = !g_dquoteOpen;
-                    } else {
-                        pair = g_quoteOpen ? L"’" : L"‘";
-                        g_quoteOpen = !g_quoteOpen;
-                    }
-                    scheduleCommit(taishen::Utf8ToWide(prefix) + pair);
-                    return true;
+                taishen::DecodedKeyIntent probeIntent;
+                if (!evalPunct(hadDigitBefore, probeIntent)) {
+                    return false;
                 }
-                const wchar_t* punct =
-                    taishen::MapFullWidthPunctForKey(effVk, shiftDown);
-                if (punct != nullptr) {
-                    const char* digitHalfPunct =
-                        taishen::DigitFollowHalfWidthPunct(effVk, shiftDown);
-                    if (!hasActiveInput && hadDigitBefore &&
-                        digitHalfPunct != nullptr) {
-                        taishen::g_lastCommitEndsWithDigit = false;
-                        scheduleCommit(taishen::Utf8ToWide(digitHalfPunct));
-                        return true;
-                    }
-                    std::string prefix;
+
+                std::string prefix;
+                if (hasActiveInput) {
                     ConsumePrefixForPunctLocked(prefix);
-                    if (digitHalfPunct != nullptr && !prefix.empty() &&
-                        prefix.back() >= '0' && prefix.back() <= '9') {
-                        taishen::g_lastCommitEndsWithDigit = false;
-                        scheduleCommit(taishen::Utf8ToWide(prefix) +
-                                       taishen::Utf8ToWide(digitHalfPunct));
-                        return true;
-                    }
-                    taishen::g_lastCommitEndsWithDigit = false;
-                    std::wstring pair;
-                    int caretOffset = -1;
-                    taishen::ExpandPairPunct(std::wstring(punct), pair,
-                                             caretOffset);
-                    scheduleCommit(taishen::Utf8ToWide(prefix) + pair);
-                    return true;
                 }
-                return false;
+                const bool evalAfterDigit =
+                    hasActiveInput
+                        ? (!prefix.empty() && prefix.back() >= '0' &&
+                           prefix.back() <= '9')
+                        : hadDigitBefore;
+                taishen::DecodedKeyIntent finalIntent = probeIntent;
+                if (evalAfterDigit != hadDigitBefore) {
+                    evalPunct(evalAfterDigit, finalIntent);
+                }
+
+                taishen::UpdatePunctStateFromDecodedIntent(g_editState,
+                                                           finalIntent);
+                scheduleCommit(taishen::Utf8ToWide(prefix) +
+                               taishen::Utf8ToWide(finalIntent.TextUtf8()));
+                return true;
             };
 
             bool doneLocally = false;
@@ -540,7 +543,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                             scheduleCommit(out);
                             doneLocally = true;
                         } else {
-                            taishen::g_lastCommitEndsWithDigit = false;
+                            g_editState.afterDigit = false;
                             routeToServer = true;
                             collapseMultiRow = true;
                         }
@@ -645,7 +648,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
     }
 
     if (hasCommit) {
-        CommitFinalText(hIMC, commitText, msgs);
+        CommitFinalText(hIMC, commitText, msgs, commitFullWidth);
     } else {
         if (needSyncComp) {
             SyncComposition(hIMC, compText, msgs);

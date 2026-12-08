@@ -388,6 +388,4 @@ private:
     bool m_shiftComboUsed;
     bool m_shiftActive;
     DWORD m_shiftDownTick;
-    bool m_quoteOpen;
-    bool m_dquoteOpen;
 };

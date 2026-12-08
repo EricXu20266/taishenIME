@@ -58,8 +58,6 @@ taishen::EditStateCache g_editState;
 taishen::PresentationViewCache g_viewCache;
 bool g_inlinePreedit = true;
 bool g_multiRowExpanded = false;
-bool g_quoteOpen = false;
-bool g_dquoteOpen = false;
 
 /// 组合与消息状态
 HIMC g_activeHimc = nullptr;
@@ -165,7 +163,6 @@ void ApplyConfigToLocalStateLocked(const taishen::ImeConfig& cfg)
     g_appCfg = cfg;
     g_inlinePreedit =
         taishen::AppStateInlinePreeditForProcess(cfg, GetSelfProcessName());
-    taishen::SetPairPunctEnabled(cfg.pair_punct);
     taishen::SetDebugLogEnabled(cfg.debug_log);
 
     taishen::KeyBindingState kb;
@@ -463,15 +460,13 @@ void SyncCandidateNotify(bool open, std::vector<TRANSMSG>& msgs)
 }
 
 void CommitFinalText(HIMC himc, const std::wstring& rawText,
-                     std::vector<TRANSMSG>& msgs)
+                     std::vector<TRANSMSG>& msgs, bool fullWidth)
 {
     std::wstring text = rawText;
-    if (taishen::IsFullWidthMode()) {
+    if (fullWidth) {
         text = taishen::ToFullWidth(text);
     }
     if (!text.empty()) {
-        const wchar_t last = text.back();
-        taishen::g_lastCommitEndsWithDigit = (last >= L'0' && last <= L'9');
         AppendCommitMessages(text, msgs);
     }
     SyncComposition(himc, L"", msgs);

@@ -216,7 +216,8 @@ bool IsCharBeforeCaretAsciiDigit(TfEditCookie ec, ITfContext* pic)
 HRESULT CTsfComposition::CommitComposition(TfEditCookie ec, ITfContext* pic,
                                            const std::string& text,
                                            int caretOffset,
-                                           const std::string& digitFollowText)
+                                           const std::string& digitFollowText,
+                                           bool fullWidth)
 {
     std::string effectiveText = text;
     if (!digitFollowText.empty() && m_pComposition == nullptr &&
@@ -225,7 +226,7 @@ HRESULT CTsfComposition::CommitComposition(TfEditCookie ec, ITfContext* pic,
     }
     // 0.1.49 全/半角：全角模式把 ASCII 提交文本转全角（中文原样）
     const std::string outText =
-        taishen::IsFullWidthMode()
+        fullWidth
             ? taishen::WideToUtf8(taishen::ToFullWidth(Utf8ToWide(effectiveText)))
             : effectiveText;
     if (m_pComposition == nullptr) {

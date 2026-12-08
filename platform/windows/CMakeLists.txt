@@ -293,6 +293,16 @@ target_link_libraries(test_ascii_mode PRIVATE
 )
 set_target_properties(test_ascii_mode PROPERTIES LINK_DEPENDS "${RUNTIME_LIB_FILE}")
 
+# S2-3 标点与配对 FST 综合回归测试（interp + classify.bin + HandleKeyDown）
+add_executable(test_punctuation test/test_punctuation.cpp ${ENGINE_SRC_FOR_TESTS})
+target_include_directories(test_punctuation PRIVATE ${ENGINE_INCLUDE_DIR})
+target_link_directories(test_punctuation PRIVATE ${RUNTIME_LIB_DIR})
+target_link_libraries(test_punctuation PRIVATE
+    runtime
+    advapi32 ole32 user32 gdi32 comctl32 ${TAISHEN_RUST_WIN_LIBS}
+)
+set_target_properties(test_punctuation PROPERTIES LINK_DEPENDS "${RUNTIME_LIB_FILE}")
+
 # 配置读取冒烟测试
 # debug_log.cpp：config_reader 在 AppContainer 降级路径里记日志（阶段 1）
 add_executable(test_config_reader test/test_config_reader.cpp src/config_reader.cpp src/debug_log.cpp)
@@ -492,13 +502,13 @@ target_link_libraries(test_ui_controls PRIVATE
         advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32
     )
 
-foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
+foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
     set_target_properties(${t} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     )
 endforeach()
 
-foreach(t test_tsf_load test_ascii_mode test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
+foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
     add_test(NAME ${t}
         COMMAND "${CMAKE_SOURCE_DIR}/out/${t}.exe"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/out"

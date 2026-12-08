@@ -650,7 +650,15 @@ int wmain(int argc, wchar_t** argv)
         taishen::rt::Reset();
         taishen::rt::SetOption(taishen::rt::kOptAsciiMode, 0);
         taishen::rt::SetOption(taishen::rt::kOptAsciiPunct, 0);
-        taishen::g_lastCommitEndsWithDigit = false;
+        taishen::ResetTestPunctState();
+
+        auto updateTestAfterDigit = [](int effVk, int rawVk, bool shiftDown,
+                                       bool ctrlDown, bool altDown) {
+            bool flag = taishen::GetTestAfterDigit();
+            taishen::UpdateAfterDigitOnPassthrough(
+                flag, effVk, rawVk, shiftDown, ctrlDown, altDown);
+            taishen::SetTestAfterDigit(flag);
+        };
 
         // 模拟宿主 OnTestKeyDown -> OnKeyDown 流程（含 OnTestKeyDown 重复 3 次探测幂等）
         auto pressDotCommaColon = [&](int vk, bool shift, std::wstring& committed) -> bool {
@@ -670,25 +678,24 @@ int wmain(int argc, wchar_t** argv)
         };
 
         // 重复 ShouldEatKey 不得过早清掉尾随数字状态（Chromium msctf 重入根因回归）
-        taishen::UpdateDigitFollowOnPassthrough('3', '3', false, false, false);
-        if (!taishen::g_lastCommitEndsWithDigit ||
+        updateTestAfterDigit('3', '3', false, false, false);
+        if (!taishen::GetTestAfterDigit() ||
             !taishen::ShouldEatKey(VK_OEM_PERIOD, false, VK_OEM_PERIOD) ||
             !taishen::ShouldEatKey(VK_OEM_PERIOD, false, VK_OEM_PERIOD) ||
             !taishen::ShouldEatKey(VK_OEM_PERIOD, false, VK_OEM_PERIOD) ||
-            !taishen::g_lastCommitEndsWithDigit) {
+            !taishen::GetTestAfterDigit()) {
             printf("STEP15 FAIL: ShouldEatKey on period must be eaten and idempotent\n");
             return 1;
         }
         // 纯修饰键与系统/IME/合成键（Shift / 0x15 / VK_PROCESSKEY / VK_PACKET / 0 / 0xFF）不得清除状态
-        taishen::UpdateDigitFollowOnPassthrough(VK_SHIFT, VK_SHIFT, true, false, false);
-        taishen::UpdateDigitFollowOnPassthrough(0x15, 0x15, false, false, false);
-        taishen::UpdateDigitFollowOnPassthrough(VK_PROCESSKEY, VK_PROCESSKEY, false, false, false);
-        taishen::UpdateDigitFollowOnPassthrough(VK_PACKET, VK_PACKET, false, false, false);
-        taishen::UpdateDigitFollowOnPassthrough(0, 0, false, false, false);
-        taishen::UpdateDigitFollowOnPassthrough(0xFF, 0xFF, false, false, false);
-        if (!taishen::g_lastCommitEndsWithDigit ||
-            !taishen::IsDigitFollowPunctKey(VK_OEM_PERIOD, false)) {
-            printf("STEP15 FAIL: modifier/synthetic vk cleared state or '.' not matched\n");
+        updateTestAfterDigit(VK_SHIFT, VK_SHIFT, true, false, false);
+        updateTestAfterDigit(0x15, 0x15, false, false, false);
+        updateTestAfterDigit(VK_PROCESSKEY, VK_PROCESSKEY, false, false, false);
+        updateTestAfterDigit(VK_PACKET, VK_PACKET, false, false, false);
+        updateTestAfterDigit(0, 0, false, false, false);
+        updateTestAfterDigit(0xFF, 0xFF, false, false, false);
+        if (!taishen::GetTestAfterDigit()) {
+            printf("STEP15 FAIL: modifier/synthetic vk cleared afterDigit state\n");
             return 1;
         }
         // 连续输入 1.23.6. 6.2：每个数字后的点必须严格输出半角 '.'
@@ -700,14 +707,14 @@ int wmain(int argc, wchar_t** argv)
                     printf("STEP15 FAIL: bare digit '%c' should passthrough\n", *p);
                     return 1;
                 }
-                taishen::UpdateDigitFollowOnPassthrough(*p, *p, false, false, false);
+                updateTestAfterDigit(*p, *p, false, false, false);
                 seqOut.push_back(static_cast<wchar_t>(*p));
             } else if (*p == ' ') {
                 if (taishen::ShouldEatKey(VK_SPACE, false, VK_SPACE)) {
                     printf("STEP15 FAIL: bare space should passthrough\n");
                     return 1;
                 }
-                taishen::UpdateDigitFollowOnPassthrough(VK_SPACE, VK_SPACE, false, false, false);
+                updateTestAfterDigit(VK_SPACE, VK_SPACE, false, false, false);
                 seqOut.push_back(L' ');
             } else if (*p == '.') {
                 std::wstring c;
@@ -725,7 +732,7 @@ int wmain(int argc, wchar_t** argv)
         }
         // 只跟随一次：第二个连续点恢复全角 '。'
         {
-            taishen::UpdateDigitFollowOnPassthrough('1', '1', false, false, false);
+            updateTestAfterDigit('1', '1', false, false, false);
             std::wstring c1, c2;
             if (!pressDotCommaColon(VK_OEM_PERIOD, false, c1) || c1 != L"." ||
                 !pressDotCommaColon(VK_OEM_PERIOD, false, c2) || c2 != L"。") {
@@ -736,7 +743,7 @@ int wmain(int argc, wchar_t** argv)
         }
         // 1ni.：数字后先输入拼音选字，末尾句号恢复全角 '。'
         {
-            taishen::UpdateDigitFollowOnPassthrough('1', '1', false, false, false);
+            updateTestAfterDigit('1', '1', false, false, false);
             taishen::KeyEventResult rn, ri;
             taishen::HandleKeyDown('N', 0, rn);
             taishen::HandleKeyDown('I', 0, ri);
@@ -748,24 +755,44 @@ int wmain(int argc, wchar_t** argv)
             }
             taishen::rt::Reset();
         }
-        // DigitFollowHalfWidthPunct 单一真源映射校验（P1-2：仅主/小键盘小数点保半角）
-        const char* pDot = taishen::DigitFollowHalfWidthPunct(VK_OEM_PERIOD, false);
-        const char* pDec = taishen::DigitFollowHalfWidthPunct(VK_DECIMAL, false);
-        const char* pComma = taishen::DigitFollowHalfWidthPunct(VK_OEM_COMMA, false);
-        const char* pColon = taishen::DigitFollowHalfWidthPunct(VK_OEM_1, true);
-        if (pDot == nullptr || std::string(pDot) != "." ||
-            pDec == nullptr || std::string(pDec) != "." ||
-            pComma != nullptr || pColon != nullptr ||
-            taishen::DigitFollowHalfWidthPunct(VK_OEM_PERIOD, true) != nullptr ||
-            taishen::DigitFollowHalfWidthPunct(VK_OEM_1, false) != nullptr) {
-            printf("STEP15 FAIL: DigitFollowHalfWidthPunct mapping mismatch\n");
-            return 1;
+        // S2-3 单一真源映射校验（通过 Rust classify_ref/punct_fst.toml：仅主/小键盘小数点保半角）
+        {
+            taishen::rt::ClassifyConfigWire cfg{};
+            auto evalAfterDigit = [&](uint32_t rawCode, bool shift, bool keypad) -> std::string {
+                taishen::EditStateCache st;
+                st.afterDigit = true;
+                uint8_t stateBuf[taishen::kEditStateMaxBytes];
+                const size_t stateLen =
+                    taishen::EncodeEditStatePostcard(st, stateBuf, sizeof(stateBuf));
+                uint32_t mods = 0;
+                uint32_t caps = taishen::kInterpCapsLower;
+                taishen::BuildInterpModsAndCaps(shift, false, false, false, keypad, false, mods, caps);
+                std::vector<uint8_t> intentBytes;
+                const uint8_t v = taishen::rt::ClassifySync(
+                    cfg, stateBuf, stateLen, rawCode,
+                    static_cast<uint16_t>(mods), static_cast<uint8_t>(caps), &intentBytes);
+                taishen::DecodedKeyIntent dec;
+                if (v != taishen::kKeyVerdictEatAndStep ||
+                    !taishen::DecodeKeyIntentPostcard(intentBytes.data(), intentBytes.size(), dec)) {
+                    return {};
+                }
+                return dec.TextUtf8();
+            };
+            if (evalAfterDigit(VK_OEM_PERIOD, false, false) != "." ||
+                evalAfterDigit(VK_DECIMAL, false, true) != "." ||
+                evalAfterDigit(VK_OEM_COMMA, false, false) != "\xEF\xBC\x8C" ||
+                evalAfterDigit(VK_OEM_1, true, false) != "\xEF\xBC\x9A" ||
+                evalAfterDigit(VK_OEM_PERIOD, true, false) != "\xE3\x80\x8B" ||
+                evalAfterDigit(VK_OEM_1, false, false) != "\xEF\xBC\x9B") {
+                printf("STEP15 FAIL: punct_fst after_digit mapping mismatch\n");
+                return 1;
+            }
         }
         // 非数字直通（例如空格）复位尾随状态，下一个 '.' 提交 '。'
-        taishen::UpdateDigitFollowOnPassthrough('9', '9', false, false, false);
-        taishen::UpdateDigitFollowOnPassthrough(VK_SPACE, VK_SPACE, false, false, false);
+        updateTestAfterDigit('9', '9', false, false, false);
+        updateTestAfterDigit(VK_SPACE, VK_SPACE, false, false, false);
         std::wstring cFull;
-        if (taishen::g_lastCommitEndsWithDigit ||
+        if (taishen::GetTestAfterDigit() ||
             !pressDotCommaColon(VK_OEM_PERIOD, false, cFull) || cFull != L"。") {
             printf("STEP15 FAIL: non-digit passthrough should reset state and commit '。'\n");
             return 1;
@@ -780,7 +807,7 @@ int wmain(int argc, wchar_t** argv)
         taishen::rt::Reset();
         taishen::rt::SetOption(taishen::rt::kOptAsciiMode, 0);
         taishen::rt::SetOption(taishen::rt::kOptAsciiPunct, 0);
-        taishen::g_lastCommitEndsWithDigit = false;
+        taishen::ResetTestPunctState();
 
         auto pressKey = [&](int rawVk, bool shift, std::wstring& outText) -> bool {
             const int effVk = taishen::NormalizeKeypad(rawVk);
@@ -788,7 +815,9 @@ int wmain(int argc, wchar_t** argv)
             const bool eat = taishen::ShouldEatKey(effVk, false, rawVk);
             if (!eat) {
                 const bool effShift = shift || taishen::KeypadShiftEquivalent(rawVk);
-                taishen::UpdateDigitFollowOnPassthrough(effVk, rawVk, effShift, false, false);
+                bool flag = taishen::GetTestAfterDigit();
+                taishen::UpdateAfterDigitOnPassthrough(flag, effVk, rawVk, effShift, false, false);
+                taishen::SetTestAfterDigit(flag);
                 SetShiftState(false);
                 if (effVk >= '0' && effVk <= '9') {
                     outText.assign(1, static_cast<wchar_t>(effVk));
@@ -804,7 +833,7 @@ int wmain(int argc, wchar_t** argv)
 
         auto typeAsciiSeq = [&](const char* s, bool useNumpadDot, std::wstring& out) -> bool {
             out.clear();
-            taishen::g_lastCommitEndsWithDigit = false;
+            taishen::SetTestAfterDigit(false);
             for (const char* p = s; *p != 0; ++p) {
                 std::wstring piece;
                 bool ok = false;

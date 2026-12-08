@@ -202,8 +202,7 @@ CTextService::CTextService()
       m_fActive(FALSE),
       m_pLangBarItem(nullptr), m_pModeItem(nullptr),
       m_multiRowExpanded(false), m_shiftTapArmed(false),
-      m_shiftComboUsed(false), m_shiftActive(false), m_shiftDownTick(0),
-      m_quoteOpen(false), m_dquoteOpen(false)
+      m_shiftComboUsed(false), m_shiftActive(false), m_shiftDownTick(0)
 {
     static volatile LONG64 s_nextRenderSid = 0;
     m_renderSessionId =
@@ -480,7 +479,6 @@ void CTextService::ApplyConfig(const taishen::ImeConfig& cfg,
 {
     const bool isContainer = taishen::IsAppContainerProcess();
     m_appCfg = cfg;
-    taishen::SetPairPunctEnabled(cfg.pair_punct);
     {
         taishen::KeyBindingState kb;
         kb.toggleAsciiCtrlSpace = cfg.keys.toggle_ascii_ctrl_space;

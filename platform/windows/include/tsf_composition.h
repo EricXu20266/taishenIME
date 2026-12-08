@@ -64,7 +64,8 @@ public:
     HRESULT CommitComposition(TfEditCookie ec, ITfContext* pic,
                               const std::string& text,
                               int caretOffset = -1,
-                              const std::string& digitFollowText = "");
+                              const std::string& digitFollowText = "",
+                              bool fullWidth = false);
 
     /// 组合是否活跃
     bool IsActive() const { return m_pComposition != nullptr; }
