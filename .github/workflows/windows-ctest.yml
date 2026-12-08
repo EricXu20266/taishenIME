@@ -1,0 +1,194 @@
+name: windows-ctest
+
+# Windows C++ 平台层回归（CTest）。
+#
+# 存在理由：`ci-verify` 只跑 Rust 网格与结构门禁，**不构建 Windows C++、不跑 CTest**；
+# `windows-build` 仅在打 `v*` tag 或手动 dispatch 时触发。两者之间留下一个缺口：
+# 薄 DLL 与 server 的 C++ 改动（如 S2-3 删标点逻辑、S6 设置窗迁移）在合入后没有任何 CI 背书。
+# 本 workflow 专门补这一层，只在相关路径变动时触发，不拉长 `ci-verify`。
+#
+# 不引入第三方 MSVC 环境 action：用 VS 自带 vcvars 生成一份 .bat 再执行，
+# 与本机 `tmp/build-x64.bat` 的验证方式一致，零新增供应链依赖。
+
+"on":
+  pull_request:
+    branches:
+      - master
+      - main
+    paths:
+      - 'platform/windows/**'
+      - 'crates/interp/**'
+      - 'crates/runtime/src/wire.rs'
+      - 'crates/runtime/src/classify_builder.rs'
+      - 'crates/core/src/classify.rs'
+      - 'crates/protocol/**'
+      - 'crates/schema/**'
+      - '.github/workflows/windows-ctest.yml'
+  push:
+    branches:
+      - master
+      - main
+      - 'feature/**'
+    paths:
+      - 'platform/windows/**'
+      - 'crates/interp/**'
+      - 'crates/runtime/src/wire.rs'
+      - 'crates/runtime/src/classify_builder.rs'
+      - 'crates/core/src/classify.rs'
+      - 'crates/protocol/**'
+      - 'crates/schema/**'
+      - '.github/workflows/windows-ctest.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: windows-ctest-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DICT_ASSET_URL: ${{ vars.DICT_ASSET_URL }}
+
+jobs:
+  ctest:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
+
+      # 词库产物由 taishen-dict release 提供（与 ci-verify 同一套缓存键，可命中同一份 zip）
+      - name: Resolve dictionary URL
+        id: dict
+        shell: pwsh
+        run: |
+          $url = $env:DICT_ASSET_URL
+          if (-not $url) {
+            $version = (Get-Content resources/VERSION.json -Raw | ConvertFrom-Json).version
+            $url = "https://github.com/EricXu20266/taishen-dict/releases/download/dict-$version/taishen-dict-asset.zip"
+            Write-Host "Resolved from resources/VERSION.json: $version"
+          } else {
+            Write-Host "Using repository variable DICT_ASSET_URL"
+          }
+          "url=$url" >> $env:GITHUB_OUTPUT
+
+      - name: Cache dictionaries
+        uses: actions/cache@v4
+        with:
+          path: dict.zip
+          key: dict-${{ runner.os }}-${{ hashFiles('resources/VERSION.json') }}
+
+      - name: Restore dictionaries
+        shell: pwsh
+        run: |
+          $url = "${{ steps.dict.outputs.url }}"
+          if (Test-Path dict.zip) {
+            Write-Host "Using cached dict.zip"
+          } else {
+            Write-Host "Downloading $url"
+            curl.exe -L --fail --retry 3 -o dict.zip "$url"
+          }
+          New-Item -ItemType Directory -Path resources -Force | Out-Null
+          Expand-Archive dict.zip -DestinationPath resources -Force
+          $required = @(
+            "resources/system_dict.db",
+            "resources/system_dict.db.bin",
+            "resources/domains/domains.db",
+            "resources/common.db",
+            "resources/bigram.db"
+          )
+          $missing = $required | Where-Object { -not (Test-Path $_) }
+          if ($missing) { throw ("词库解压后缺少: " + ($missing -join ", ")) }
+
+      # CMake 只链接现成静态库，不触发 cargo：必须先备好 runtime.lib(x64) 与 interp.lib(x64+x86)
+      - name: Build Rust static libs
+        shell: pwsh
+        run: |
+          cargo build --release -p runtime
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo build -p interp --release --features standalone-nostd --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo build -p interp --release --features standalone-nostd --target i686-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($lib in @("target/release/runtime.lib",
+                             "target/x86_64-pc-windows-msvc/release/interp.lib",
+                             "target/i686-pc-windows-msvc/release/interp.lib")) {
+            if (-not (Test-Path $lib)) { throw "缺少静态库: $lib" }
+          }
+
+      # nmake 不在 runner 默认 PATH，用 VS 自带 vcvars 生成 .bat 再执行（零第三方 action）
+      - name: Build & test x64
+        shell: pwsh
+        run: |
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          if (-not $vsPath) { throw "未找到 Visual Studio 安装" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path $vcvars)) { throw "缺少 vcvars64.bat: $vcvars" }
+          $lines = @(
+            '@echo off',
+            ('call "{0}" >nul' -f $vcvars),
+            'if errorlevel 1 exit /b 1',
+            'cmake -S platform\windows -B platform\windows\build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release',
+            'if errorlevel 1 exit /b 1',
+            'cd /d platform\windows\build',
+            'nmake',
+            'if errorlevel 1 exit /b 1',
+            'cd /d %GITHUB_WORKSPACE%',
+            'ctest --test-dir platform\windows\build -C Release --output-on-failure -E test_settings_dialog',
+            'exit /b %errorlevel%'
+          )
+          $batPath = Join-Path $env:RUNNER_TEMP "ctest-x64.bat"
+          Set-Content -Path $batPath -Value $lines -Encoding ASCII
+          cmd /c $batPath
+          if ($LASTEXITCODE -ne 0) { throw "x64 构建或 CTest 失败 (exit=$LASTEXITCODE)" }
+
+      - name: Build & test x86
+        shell: pwsh
+        run: |
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars32.bat"
+          if (-not (Test-Path $vcvars)) { throw "缺少 vcvars32.bat: $vcvars" }
+          $lines = @(
+            '@echo off',
+            ('call "{0}" >nul' -f $vcvars),
+            'if errorlevel 1 exit /b 1',
+            'cmake -S platform\windows -B platform\windows\build_x86 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release',
+            'if errorlevel 1 exit /b 1',
+            'cd /d platform\windows\build_x86',
+            'nmake',
+            'if errorlevel 1 exit /b 1',
+            'cd /d %GITHUB_WORKSPACE%',
+            'ctest --test-dir platform\windows\build_x86 -C Release --output-on-failure',
+            'exit /b %errorlevel%'
+          )
+          $batPath = Join-Path $env:RUNNER_TEMP "ctest-x86.bat"
+          Set-Content -Path $batPath -Value $lines -Encoding ASCII
+          cmd /c $batPath
+          if ($LASTEXITCODE -ne 0) { throw "x86 构建或 CTest 失败 (exit=$LASTEXITCODE)" }
+
+      # 薄 DLL 必须零 runtime/ws2_32/d2d1/DWrite 依赖（S1-6 起的硬约束，C++ 侧同样要 CI 守护）
+      - name: Verify thin DLL dependencies
+        shell: pwsh
+        run: |
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "未找到 dumpbin.exe" }
+          $forbidden = @('runtime.dll', 'ws2_32.dll', 'd2d1.dll', 'dwrite.dll')
+          $failed = 0
+          foreach ($f in @('taishen_ime.dll', 'taishen_ime_x86.dll',
+                           'taishen_ime_imm32.ime', 'taishen_ime_imm32_x86.ime')) {
+            $path = "platform/windows/out/$f"
+            if (-not (Test-Path $path)) { throw "缺少产物: $path" }
+            $deps = (& $dumpbin /dependents $path 2>$null) -join "`n"
+            foreach ($bad in $forbidden) {
+              if ($deps -match [regex]::Escape($bad)) { Write-Host "[FAIL] $f 依赖了 $bad"; $failed++ }
+            }
+            Write-Host ("[OK] {0} {1} MB" -f $f, [math]::Round((Get-Item $path).Length / 1MB, 2))
+          }
+          if ($failed -gt 0) { throw "薄 DLL 依赖门禁未通过" }
