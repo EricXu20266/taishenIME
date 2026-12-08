@@ -4,6 +4,12 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+use runtime::{
+    ClassifyConfig,
+    interp::{self, ClassifyGraph},
+    protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, ModeBits, Mods},
+};
+
 use crate::{
     engine_bridge::{self, host},
     preferences::{Id, taishen_preference_read},
@@ -13,30 +19,103 @@ pub(crate) fn enabled(id: Id) -> bool {
     taishen_preference_read(id as i32) == 1
 }
 
-const SPACE: u16 = 0x31;
-const ESCAPE: u16 = 0x35;
-const DELETE: u16 = 0x33;
+/// Carbon 物理键码：小键盘键位判定（用于构造 `protocol::Mods::KEYPAD` 位，对齐 `keymaps/mac.toml`）。
+pub(crate) const fn is_keypad_keycode(key: u16) -> bool {
+    matches!(
+        key,
+        0x41 | 0x43 | 0x45 | 0x4B | 0x4C | 0x4E | 0x52..=0x5C | 0x5F
+    )
+}
+
+/// `RETURN` / `KEYPAD_ENTER`（用于语音候选确认路由，与 `keymaps/mac.toml` 一致）。
 pub(crate) const RETURN: u16 = 0x24;
-pub(crate) const KEYPAD_ENTER: u16 = 0x4c;
-const LEFT: u16 = 0x7b;
-const RIGHT: u16 = 0x7c;
-const DOWN: u16 = 0x7d;
-const UP: u16 = 0x7e;
-const PAGE_UP: u16 = 0x74;
-const PAGE_DOWN: u16 = 0x79;
-const MINUS: u16 = 0x1b;
-const EQUAL: u16 = 0x18;
-const KEYPAD_MINUS: u16 = 0x4e;
-const KEYPAD_PLUS: u16 = 0x45;
-const COMMA: u16 = 0x2b;
-const PERIOD: u16 = 0x2f;
-const LEFT_BRACKET: u16 = 0x21;
-const RIGHT_BRACKET: u16 = 0x1e;
+pub(crate) const KEYPAD_ENTER: u16 = 0x4C;
+const ESCAPE: u16 = 0x35;
 const KEY_C: u16 = 0x08;
+const LEFT_BRACKET: u16 = 0x21;
 
 const SHIFT: u8 = 1;
 const CONTROL: u8 = 2;
-const CONTROL_SHIFT: u8 = CONTROL | SHIFT;
+const OPTION: u8 = 4;
+const COMMAND: u8 = 8;
+
+/// 将 macOS 修饰键位图与小键盘标志编码为规范 `protocol::Mods`。
+pub(crate) const fn build_mods(modifiers: u8, keypad: bool) -> Mods {
+    let mut bits = 0u16;
+    if (modifiers & SHIFT) != 0 {
+        bits |= Mods::SHIFT;
+    }
+    if (modifiers & CONTROL) != 0 {
+        bits |= Mods::CTRL;
+    }
+    if (modifiers & OPTION) != 0 {
+        bits |= Mods::ALT;
+    }
+    if (modifiers & COMMAND) != 0 {
+        bits |= Mods::SUPER;
+    }
+    if keypad {
+        bits |= Mods::KEYPAD;
+    }
+    Mods(bits)
+}
+
+/// 从 macOS 用户偏好构造 `ClassifyConfig`，供 `compile_macos_classify_bin`（消费 `keymaps/mac.toml` + `punct_fst.toml`）编译。
+fn current_classify_config() -> ClassifyConfig {
+    let selected = taishen_preference_read(Id::KeyTraditional as i32);
+    let key_toggle_traditional = if (1..=26).contains(&selected) {
+        b'A' + (selected - 1) as u8
+    } else {
+        0
+    };
+    ClassifyConfig {
+        key_toggle_ascii_ctrl_space: enabled(Id::KeyControlSpace),
+        key_toggle_ascii_shift: enabled(Id::KeyShift),
+        key_toggle_fullwidth: u8::from(enabled(Id::KeyWidth)),
+        key_toggle_punct: u8::from(enabled(Id::KeyPunctuation)),
+        key_toggle_traditional,
+        page_comma_period: enabled(Id::PagePunctuation),
+        page_minus_equal: enabled(Id::PageMain),
+        page_brackets: enabled(Id::BracketSelect),
+        page_numpad: enabled(Id::PageKeypad),
+        pair_punct: enabled(Id::PairPunctuation),
+    }
+}
+
+struct CachedMacGraph {
+    cfg: ClassifyConfig,
+    graph: ClassifyGraph,
+}
+
+fn graph_cache() -> &'static Mutex<Option<CachedMacGraph>> {
+    static CACHE: OnceLock<Mutex<Option<CachedMacGraph>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 在进程内 `interp` 上执行 macOS `classify.bin`（单一真源：`keymaps/mac.toml` + `classify.toml` + `punct_fst.toml`）。
+pub(crate) fn classify_key(
+    state: &EditState,
+    key: u16,
+    mods: Mods,
+    caps: CapsMode,
+) -> (KeyVerdict, Option<KeyIntent>) {
+    let cfg = current_classify_config();
+    let mut slot = graph_cache().lock().unwrap();
+    let needs_rebuild = slot.as_ref().is_none_or(|cached| cached.cfg != cfg);
+    if needs_rebuild {
+        let Ok(bytes) = runtime::compile_macos_classify_bin(&cfg) else {
+            return (KeyVerdict::Pass, None);
+        };
+        let Some(graph) = interp::load(&bytes) else {
+            return (KeyVerdict::Pass, None);
+        };
+        *slot = Some(CachedMacGraph { cfg, graph });
+    }
+    let Some(cached) = slot.as_ref() else {
+        return (KeyVerdict::Pass, None);
+    };
+    interp::key(&cached.graph, state, u32::from(key), mods, caps)
+}
 
 #[repr(C)]
 pub(crate) enum Shortcut {
@@ -52,26 +131,24 @@ pub(crate) enum Shortcut {
 pub(crate) extern "C" fn taishen_input_shortcut(
     key: u16,
     modifiers: u8,
-    scalar: u32,
+    _scalar: u32,
     vim: bool,
 ) -> Shortcut {
-    match (key, modifiers) {
-        (ESCAPE, _) | (KEY_C | LEFT_BRACKET, CONTROL) if vim => Shortcut::VimEscape,
-        (SPACE, CONTROL) if enabled(Id::KeyControlSpace) => Shortcut::InputMode,
-        (SPACE, SHIFT) if enabled(Id::KeyWidth) => Shortcut::Width,
-        (PERIOD, CONTROL) if enabled(Id::KeyPunctuation) => Shortcut::Punctuation,
-        (_, CONTROL_SHIFT) => {
-            let selected = taishen_preference_read(Id::KeyTraditional as i32);
-            if selected > 0
-                && char::from_u32(scalar).is_some_and(|letter| {
-                    letter.to_ascii_lowercase() as u32 == 96 + selected as u32
-                })
-            {
-                Shortcut::Traditional
-            } else {
-                Shortcut::None
-            }
-        }
+    let mods = build_mods(modifiers, is_keypad_keycode(key));
+    let mut state = EditState::default();
+    state.mode.set(ModeBits::VIM_APP, vim);
+    let (verdict, intent) = classify_key(&state, key, mods, CapsMode::Lower);
+    if vim
+        && verdict == KeyVerdict::Pass
+        && (key == ESCAPE || ((modifiers & CONTROL) != 0 && matches!(key, KEY_C | LEFT_BRACKET)))
+    {
+        return Shortcut::VimEscape;
+    }
+    match intent {
+        Some(KeyIntent::ToggleAscii) => Shortcut::InputMode,
+        Some(KeyIntent::ToggleFullWidth) => Shortcut::Width,
+        Some(KeyIntent::TogglePunct) => Shortcut::Punctuation,
+        Some(KeyIntent::ToggleTraditional) => Shortcut::Traditional,
         _ => Shortcut::None,
     }
 }
@@ -98,41 +175,52 @@ pub(crate) struct KeyAction {
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn taishen_composition_key(
     key: u16,
-    digit: i32,
+    _digit: i32,
     shifted: bool,
     has_candidates: bool,
     has_highlight: bool,
 ) -> KeyAction {
     use CompositionAction::*;
-    let (kind, value) = match key {
-        DELETE => (Delete, 0),
-        ESCAPE => (Discard, 0),
-        RETURN | KEYPAD_ENTER => (CommitPreedit, 0),
-        SPACE => (CommitCandidate, 0),
-        LEFT => (Move, -1),
-        RIGHT => (Move, 1),
-        UP => (Move, -2),
-        DOWN => (Move, 2),
-        PAGE_UP => (Page, -1),
-        PAGE_DOWN => (Page, 1),
-        MINUS | EQUAL if has_candidates && (!shifted || key == EQUAL) && enabled(Id::PageMain) => {
-            (Page, if key == MINUS { -1 } else { 1 })
+    if key == ESCAPE {
+        return KeyAction {
+            kind: Discard,
+            value: 0,
+        };
+    }
+
+    let keypad = is_keypad_keycode(key);
+    let mods = build_mods(u8::from(shifted), keypad);
+    let mut state = EditState::default();
+    // 置 buffer 非空且临时跳过中文标点 Mealy，使 `classify.bin` 按 `keymaps/mac.toml` 与
+    // `classify.toml`（Rule 11/17/19/21/22/24/25）裁决编辑/翻页/以词定字/选词意图。
+    let _ = state.buffer.push('a');
+    state.cursor = 1;
+    state.mode.set(ModeBits::ASCII_PUNCT, true);
+    state.page_len = if has_candidates { 9 } else { 0 };
+
+    let (_, intent) = classify_key(&state, key, mods, CapsMode::Lower);
+    let (kind, value) = match intent {
+        Some(KeyIntent::Backspace) => (Delete, 0),
+        Some(KeyIntent::CommitRaw) => (CommitPreedit, 0),
+        Some(KeyIntent::Confirm) => (CommitCandidate, 0),
+        Some(KeyIntent::MoveLeft) => (Move, -1),
+        Some(KeyIntent::MoveRight) => (Move, 1),
+        Some(KeyIntent::CandidatePrev) => (Move, -2),
+        Some(KeyIntent::CandidateNext) => (Move, 2),
+        Some(KeyIntent::PagePrev) => (Page, -1),
+        Some(KeyIntent::PageNext) => (Page, 1),
+        Some(KeyIntent::SelectEdgeLeft) if !shifted && has_highlight => (SelectEdge, -1),
+        Some(KeyIntent::SelectEdgeRight) if !shifted && has_highlight => (SelectEdge, 1),
+        Some(KeyIntent::SelectDigit(d)) if !shifted => (SelectNumber, i32::from(d)),
+        Some(KeyIntent::Char(ch @ '0'..='9')) if !shifted && !keypad => {
+            (SelectNumber, i32::from((ch as u8) - b'0'))
         }
-        KEYPAD_MINUS | KEYPAD_PLUS if has_candidates && enabled(Id::PageKeypad) => {
-            (Page, if key == KEYPAD_MINUS { -1 } else { 1 })
-        }
-        COMMA | PERIOD if !shifted && has_candidates && enabled(Id::PagePunctuation) => {
-            (Page, if key == COMMA { -1 } else { 1 })
-        }
-        LEFT_BRACKET | RIGHT_BRACKET if !shifted && has_highlight && enabled(Id::BracketSelect) => {
-            (SelectEdge, if key == LEFT_BRACKET { -1 } else { 1 })
-        }
-        _ if !shifted && (0..=9).contains(&digit) => (SelectNumber, digit),
         _ => (None, 0),
     };
     KeyAction { kind, value }
 }
 
+/// Shift+Space 全角模式下的 ASCII 可见字符转全角辅助（非中文标点映射表，与 Windows `ToFullWidth` 对齐）。
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn taishen_input_fullwidth(scalar: u32, ascii_mode: bool) -> u32 {
     if !(0x20..=0x7e).contains(&scalar) || (!ascii_mode && (scalar as u8).is_ascii_alphabetic()) {

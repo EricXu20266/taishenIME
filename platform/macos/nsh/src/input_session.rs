@@ -15,6 +15,8 @@ use nsh_platform_macos::{
     objc2_foundation::{NSRect, NSString},
 };
 
+use runtime::protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, ModeBits, Mods, PunctState};
+
 use crate::{
     Surface, SurfaceKind,
     candidate_layout::{self, Cursor, taishen_candidate_move, taishen_candidate_page},
@@ -25,7 +27,6 @@ use crate::{
     interface_language,
     popup::{taishen_popup_hide, taishen_popup_indicator, taishen_popup_toolbar},
     preferences::{Id, taishen_preference_apply, taishen_preference_write},
-    punctuation::{taishen_punctuation, taishen_punctuation_pair},
     settings_model::{Application, saved_extras},
     voice_session,
 };
@@ -63,8 +64,7 @@ struct InputSession {
     menu: Option<CandidateMenu>,
     shift: ShiftTap,
     fullwidth: bool,
-    double_quote: bool,
-    single_quote: bool,
+    punct: PunctState,
     marked: bool,
     voice_candidate: bool,
 }
@@ -163,6 +163,7 @@ impl InputSession {
 
     fn insert(&mut self, client: &AnyObject, text: &CStr) {
         self.marked = false;
+        self.punct.after_digit = text.to_bytes().last().is_some_and(u8::is_ascii_digit);
         unsafe { taishen_host_insert(client, text.as_ptr()) };
     }
 
@@ -429,22 +430,36 @@ impl InputSession {
                 return true;
             }
         }
-        if chars.chars().count() == 1 {
-            let punctuation = taishen_punctuation(
-                typed,
-                shifted && chars == raw,
-                engine_bridge::ascii_punct(),
-                &mut self.double_quote,
-                &mut self.single_quote,
-            );
-            if !punctuation.is_null() {
-                self.punctuation(state, client, unsafe { CStr::from_ptr(punctuation) });
+        if !ascii() && !engine_bridge::ascii_punct() {
+            let mods = input_routing::build_mods(modifiers, input_routing::is_keypad_keycode(key));
+            let caps = if flags.contains(Modifiers::CapsLock) {
+                CapsMode::CapsLock
+            } else if shifted {
+                CapsMode::ShiftUpper
+            } else {
+                CapsMode::Lower
+            };
+            let mut probe = EditState {
+                punct: self.punct,
+                ..EditState::default()
+            };
+            probe.mode.set(ModeBits::FULL_WIDTH, self.fullwidth);
+            probe
+                .mode
+                .set(ModeBits::TRADITIONAL, engine_bridge::traditional());
+            let (verdict, intent) = input_routing::classify_key(&probe, key, mods, caps);
+            if verdict == KeyVerdict::EatAndStep
+                && let Some(intent @ (KeyIntent::Char(_) | KeyIntent::PunctPair { .. })) = intent
+            {
+                self.punctuation(state, client, key, mods, caps, intent);
                 return true;
             }
         }
         if composing() {
             self.commit_raw(Some(client));
         }
+        self.punct.after_digit =
+            chars.len() == 1 && chars.as_bytes()[0].is_ascii_digit() && !shifted;
         false
     }
 
@@ -525,7 +540,26 @@ impl InputSession {
         true
     }
 
-    fn punctuation(&mut self, state: *const RefCell<Self>, client: &AnyObject, mark: &CStr) {
+    fn update_punct_from_char(&mut self, ch: char) {
+        match ch {
+            '“' => self.punct.double_quote_open = true,
+            '”' => self.punct.double_quote_open = false,
+            '‘' => self.punct.single_quote_open = true,
+            '’' => self.punct.single_quote_open = false,
+            _ => {}
+        }
+        self.punct.after_digit = ch.is_ascii_digit();
+    }
+
+    fn punctuation(
+        &mut self,
+        state: *const RefCell<Self>,
+        client: &AnyObject,
+        key: u16,
+        mods: Mods,
+        caps: CapsMode,
+        initial_intent: KeyIntent,
+    ) {
         let was_composing = composing();
         let prefix = if was_composing {
             self.cursor.expanded = false;
@@ -543,43 +577,80 @@ impl InputSession {
         } else {
             String::new()
         };
-        let decimal = mark.to_bytes() == "。".as_bytes()
-            && if was_composing {
-                prefix.as_bytes().last().is_some_and(u8::is_ascii_digit)
-            } else {
-                unsafe { taishen_host_previous_digit(client) }
-            };
-        let mark = if decimal {
-            "."
+
+        let eval_after_digit = if was_composing {
+            prefix.as_bytes().last().is_some_and(u8::is_ascii_digit)
         } else {
-            mark.to_str().unwrap_or_default()
+            self.punct.after_digit || unsafe { taishen_host_previous_digit(client) }
         };
-        let text = prefix + mark;
-        let mut chars = mark.chars();
-        if let Some(glyph) = chars.next() {
-            let pair = taishen_punctuation_pair(glyph as u32);
-            let offset = text.encode_utf16().count();
-            let paired =
-                enabled(Id::PairPunctuation) && !pair.is_null() && chars.next().is_none() && {
-                    let closing = unsafe { CStr::from_ptr(pair) }.to_string_lossy();
-                    CString::new(text.clone() + &closing).is_ok_and(|pair| unsafe {
+        let intent = if eval_after_digit != self.punct.after_digit {
+            let mut eval_state = EditState {
+                punct: PunctState {
+                    after_digit: eval_after_digit,
+                    ..self.punct
+                },
+                ..EditState::default()
+            };
+            eval_state.mode.set(ModeBits::FULL_WIDTH, self.fullwidth);
+            eval_state
+                .mode
+                .set(ModeBits::TRADITIONAL, engine_bridge::traditional());
+            match input_routing::classify_key(&eval_state, key, mods, caps) {
+                (KeyVerdict::EatAndStep, Some(re_intent)) => re_intent,
+                _ => initial_intent,
+            }
+        } else {
+            initial_intent
+        };
+
+        match intent {
+            KeyIntent::PunctPair {
+                open,
+                close,
+                caret_delta,
+            } => {
+                if caret_delta < 0 {
+                    let mut pair_text = prefix.clone();
+                    pair_text.push(open);
+                    let offset = pair_text.encode_utf16().count();
+                    pair_text.push(close);
+                    let paired = CString::new(pair_text).is_ok_and(|pair| unsafe {
                         taishen_host_insert_pair(client, pair.as_ptr(), offset, self.marked)
-                    })
-                };
-            if paired {
-                self.marked = false;
-                if mark == "“" {
-                    self.double_quote = false;
+                    });
+                    if paired {
+                        self.marked = false;
+                        self.punct.after_digit = false;
+                    } else {
+                        let mut open_only = prefix;
+                        open_only.push(open);
+                        if let Ok(text) = CString::new(open_only) {
+                            self.insert(client, &text);
+                        }
+                        self.update_punct_from_char(open);
+                    }
+                } else {
+                    let mut text = prefix;
+                    text.push(open);
+                    text.push(close);
+                    if let Ok(cstr) = CString::new(text) {
+                        self.insert(client, &cstr);
+                    }
+                    self.punct.after_digit = false;
                 }
-                if mark == "‘" {
-                    self.single_quote = false;
+                host().notify_punctuation(0, open);
+            }
+            KeyIntent::Char(ch) => {
+                let mut text = prefix;
+                text.push(ch);
+                if let Ok(cstr) = CString::new(text) {
+                    self.insert(client, &cstr);
                 }
+                self.update_punct_from_char(ch);
+                host().notify_punctuation(0, ch);
             }
-            if !paired && let Ok(text) = CString::new(text) {
-                self.insert(client, &text);
-            }
-            host().notify_punctuation(0, glyph);
+            _ => {}
         }
+
         if was_composing {
             self.reload(state, client);
         }
@@ -724,8 +795,7 @@ extern "C" fn taishen_session_create(owner: NonNull<AnyObject>) -> *mut RefCell<
         menu: None,
         shift: ShiftTap::default(),
         fullwidth: false,
-        double_quote: false,
-        single_quote: false,
+        punct: PunctState::default(),
         marked: false,
         voice_candidate: false,
     })))
@@ -787,8 +857,7 @@ extern "C" fn taishen_session_deactivate(
             active.set(ptr::null());
         }
     });
-    session.double_quote = false;
-    session.single_quote = false;
+    session.punct = PunctState::default();
     session.commit_raw(client);
     session.hide_indicator();
 }
