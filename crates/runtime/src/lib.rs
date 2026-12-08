@@ -24,8 +24,9 @@ pub mod wire;
 pub mod write_back;
 
 pub use classify_builder::{
-    classify_windows_key_sync, compile_windows_classify_bin, decode_edit_state, encode_edit_state,
-    encode_key_intent, windows_vk_to_logical_key,
+    classify_macos_key_sync, classify_windows_key_sync, compile_macos_classify_bin,
+    compile_windows_classify_bin, decode_edit_state, encode_edit_state, encode_key_intent,
+    macos_keycode_to_logical_key, windows_vk_to_logical_key,
 };
 pub use core_engine;
 pub use core_engine::{
@@ -35,10 +36,12 @@ pub use core_engine::{
 pub use dict;
 pub use event_recorder::{EventRecord, EventStreamRecorder, outcome_from_step};
 pub use ffi::{RuntimeHandle, taishen_step};
+pub use generated_classify_tables::{PUNCT_PAIRS, PunctPairDef};
 pub use host::{
     CandidateSnapshotItem, FUZZY_ALL_FLAGS, RuntimeConfig, RuntimeHost, RuntimeSession,
     SessionSettings, SessionSnapshot, StepReply, build_id, edit_state_hash, step_key,
 };
+pub use interp;
 pub use lexicon_store::{
     AppDomainProfile, DEFAULT_USER_DICT_MAX_ENTRIES, LOAD_STATUS_ACCESS_DENIED,
     LOAD_STATUS_FILE_NOT_FOUND, LOAD_STATUS_LOAD_FAILED, LOAD_STATUS_LOADING, LOAD_STATUS_NO_PATH,

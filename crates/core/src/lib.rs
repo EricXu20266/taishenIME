@@ -290,14 +290,21 @@ mod tests {
             (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。')))
         );
 
-        // pair_punct = true -> 配对符返回 (EatAndStep, None)；pair_punct = false -> 引号奇偶翻转
+        // pair_punct = true -> 配对符返回 (EatAndStep, Some(PunctPair))；pair_punct = false -> 引号奇偶翻转
         assert_eq!(
             classify_ref(
                 &cfg,
                 &st,
                 ev(LogicalKey::Quote, Mods(Mods::SHIFT), CapsMode::Lower)
             ),
-            (KeyVerdict::EatAndStep, None)
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '“',
+                    close: '”',
+                    caret_delta: -1,
+                })
+            )
         );
         cfg.pair_punct = false;
         assert_eq!(

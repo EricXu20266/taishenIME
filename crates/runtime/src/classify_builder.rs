@@ -1,7 +1,7 @@
-//! 运行时 `classify.bin`（Windows ISA v1）生成、同步分类回退与 `EditState` 编解码。
+//! 运行时 `classify.bin`（Windows / macOS ISA v1）生成、同步分类回退与 `EditState` 编解码。
 //!
 //! - 不依赖离线 `crates/compiler`（严格遵守架构 §2.3 依赖边界）；
-//! - 消费由 `xtask codegen` 从 `crates/schema/{keymaps/win.toml, punct_fst.toml}` 生成的静态真源表
+//! - 消费由 `xtask codegen` 从 `crates/schema/{keymaps/{win,mac}.toml, punct_fst.toml}` 生成的静态真源表
 //!   `generated_classify_tables`，产出与 `crates/compiler` 逐字节一致的 TSCG 二进制图，
 //!   并在 `crates/compiler` 测试中做全配置逐字节对拍校验。
 
@@ -9,7 +9,9 @@ use core_engine::{ClassifyConfig, ClassifyKeyEvent, LogicalKey, classify_ref};
 use protocol::{CapsMode, EditState, ISA_VERSION, KeyIntent, KeyVerdict, Mods};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::generated_classify_tables::{PUNCT_TRANSITIONS, WIN_KEYMAP_BINDS};
+use crate::generated_classify_tables::{
+    KeymapBindDef, MAC_KEYMAP_BINDS, PUNCT_TRANSITIONS, WIN_KEYMAP_BINDS,
+};
 
 const MAGIC: [u8; 4] = *b"TSCG";
 const HEADER_SIZE: usize = 0x3C;
@@ -67,27 +69,27 @@ const PUNCT_KEYPAD_ADD: u16 = 22;
 const PUNCT_KEYPAD_MULTIPLY: u16 = 23;
 
 #[derive(Clone, Copy)]
-struct WinPhysicalKey {
+struct PlatformPhysicalKey {
     code: u32,
     logical: LogicalKey,
 }
 
-fn windows_physical_keys() -> Vec<WinPhysicalKey> {
+fn windows_physical_keys() -> Vec<PlatformPhysicalKey> {
     let mut keys = Vec::with_capacity(82);
     for b in b'A'..=b'Z' {
-        keys.push(WinPhysicalKey {
+        keys.push(PlatformPhysicalKey {
             code: u32::from(b),
             logical: LogicalKey::Alpha(b),
         });
     }
     for d in 0u8..=9 {
-        keys.push(WinPhysicalKey {
+        keys.push(PlatformPhysicalKey {
             code: u32::from(b'0' + d),
             logical: LogicalKey::Digit(d),
         });
     }
     for d in 0u8..=9 {
-        keys.push(WinPhysicalKey {
+        keys.push(PlatformPhysicalKey {
             code: 0x60 + u32::from(d),
             logical: LogicalKey::NumpadDigit(d),
         });
@@ -130,16 +132,209 @@ fn windows_physical_keys() -> Vec<WinPhysicalKey> {
         (0x6F, LogicalKey::KeypadDivide),
     ];
     for &(code, logical) in FIXED {
-        keys.push(WinPhysicalKey { code, logical });
+        keys.push(PlatformPhysicalKey { code, logical });
     }
     keys
 }
 
-fn codes_for(keys: &[WinPhysicalKey], logical: LogicalKey) -> Vec<u32> {
+/// macOS Carbon ANSI-US 键码全表（对齐 `crates/compiler/src/platform.rs` 与 `keymaps/mac.toml`）。
+fn macos_physical_keys() -> Vec<PlatformPhysicalKey> {
+    const FIXED: &[(u32, LogicalKey)] = &[
+        (0x00, LogicalKey::Alpha(b'A')),
+        (0x0B, LogicalKey::Alpha(b'B')),
+        (0x08, LogicalKey::Alpha(b'C')),
+        (0x02, LogicalKey::Alpha(b'D')),
+        (0x0E, LogicalKey::Alpha(b'E')),
+        (0x03, LogicalKey::Alpha(b'F')),
+        (0x05, LogicalKey::Alpha(b'G')),
+        (0x04, LogicalKey::Alpha(b'H')),
+        (0x22, LogicalKey::Alpha(b'I')),
+        (0x26, LogicalKey::Alpha(b'J')),
+        (0x28, LogicalKey::Alpha(b'K')),
+        (0x25, LogicalKey::Alpha(b'L')),
+        (0x2E, LogicalKey::Alpha(b'M')),
+        (0x2D, LogicalKey::Alpha(b'N')),
+        (0x1F, LogicalKey::Alpha(b'O')),
+        (0x23, LogicalKey::Alpha(b'P')),
+        (0x0C, LogicalKey::Alpha(b'Q')),
+        (0x0F, LogicalKey::Alpha(b'R')),
+        (0x01, LogicalKey::Alpha(b'S')),
+        (0x11, LogicalKey::Alpha(b'T')),
+        (0x20, LogicalKey::Alpha(b'U')),
+        (0x09, LogicalKey::Alpha(b'V')),
+        (0x0D, LogicalKey::Alpha(b'W')),
+        (0x07, LogicalKey::Alpha(b'X')),
+        (0x10, LogicalKey::Alpha(b'Y')),
+        (0x06, LogicalKey::Alpha(b'Z')),
+        (0x1D, LogicalKey::Digit(0)),
+        (0x12, LogicalKey::Digit(1)),
+        (0x13, LogicalKey::Digit(2)),
+        (0x14, LogicalKey::Digit(3)),
+        (0x15, LogicalKey::Digit(4)),
+        (0x17, LogicalKey::Digit(5)),
+        (0x16, LogicalKey::Digit(6)),
+        (0x1A, LogicalKey::Digit(7)),
+        (0x1C, LogicalKey::Digit(8)),
+        (0x19, LogicalKey::Digit(9)),
+        (0x52, LogicalKey::NumpadDigit(0)),
+        (0x53, LogicalKey::NumpadDigit(1)),
+        (0x54, LogicalKey::NumpadDigit(2)),
+        (0x55, LogicalKey::NumpadDigit(3)),
+        (0x56, LogicalKey::NumpadDigit(4)),
+        (0x57, LogicalKey::NumpadDigit(5)),
+        (0x58, LogicalKey::NumpadDigit(6)),
+        (0x59, LogicalKey::NumpadDigit(7)),
+        (0x5B, LogicalKey::NumpadDigit(8)),
+        (0x5C, LogicalKey::NumpadDigit(9)),
+        (0x33, LogicalKey::Backspace),
+        (0x30, LogicalKey::Tab),
+        (0x24, LogicalKey::Return),
+        (0x4C, LogicalKey::Return),
+        (0x38, LogicalKey::Shift),
+        (0x3C, LogicalKey::Shift),
+        (0x35, LogicalKey::Escape),
+        (0x31, LogicalKey::Space),
+        (0x74, LogicalKey::PageUp),
+        (0x79, LogicalKey::PageDown),
+        (0x77, LogicalKey::End),
+        (0x73, LogicalKey::Home),
+        (0x7B, LogicalKey::Left),
+        (0x7E, LogicalKey::Up),
+        (0x7C, LogicalKey::Right),
+        (0x7D, LogicalKey::Down),
+        (0x75, LogicalKey::Delete),
+        (0x29, LogicalKey::Semicolon),
+        (0x18, LogicalKey::Equal),
+        (0x2B, LogicalKey::Comma),
+        (0x1B, LogicalKey::Minus),
+        (0x2F, LogicalKey::Period),
+        (0x2C, LogicalKey::Slash),
+        (0x32, LogicalKey::Backquote),
+        (0x21, LogicalKey::LeftBracket),
+        (0x2A, LogicalKey::Backslash),
+        (0x1E, LogicalKey::RightBracket),
+        (0x27, LogicalKey::Quote),
+        (0x0A, LogicalKey::Oem8),
+        (0x43, LogicalKey::KeypadMultiply),
+        (0x45, LogicalKey::KeypadAdd),
+        (0x5F, LogicalKey::KeypadSeparator),
+        (0x4E, LogicalKey::KeypadSubtract),
+        (0x41, LogicalKey::KeypadDecimal),
+        (0x4B, LogicalKey::KeypadDivide),
+    ];
+    FIXED
+        .iter()
+        .map(|&(code, logical)| PlatformPhysicalKey { code, logical })
+        .collect()
+}
+
+fn codes_for(keys: &[PlatformPhysicalKey], logical: LogicalKey) -> Vec<u32> {
     keys.iter()
         .filter(|k| k.logical == logical)
         .map(|k| k.code)
         .collect()
+}
+
+/// 将 macOS Carbon ANSI-US 键码映射到规范 `LogicalKey`。
+pub fn macos_keycode_to_logical_key(code: u32) -> LogicalKey {
+    match code {
+        0x00 => LogicalKey::Alpha(b'A'),
+        0x0B => LogicalKey::Alpha(b'B'),
+        0x08 => LogicalKey::Alpha(b'C'),
+        0x02 => LogicalKey::Alpha(b'D'),
+        0x0E => LogicalKey::Alpha(b'E'),
+        0x03 => LogicalKey::Alpha(b'F'),
+        0x05 => LogicalKey::Alpha(b'G'),
+        0x04 => LogicalKey::Alpha(b'H'),
+        0x22 => LogicalKey::Alpha(b'I'),
+        0x26 => LogicalKey::Alpha(b'J'),
+        0x28 => LogicalKey::Alpha(b'K'),
+        0x25 => LogicalKey::Alpha(b'L'),
+        0x2E => LogicalKey::Alpha(b'M'),
+        0x2D => LogicalKey::Alpha(b'N'),
+        0x1F => LogicalKey::Alpha(b'O'),
+        0x23 => LogicalKey::Alpha(b'P'),
+        0x0C => LogicalKey::Alpha(b'Q'),
+        0x0F => LogicalKey::Alpha(b'R'),
+        0x01 => LogicalKey::Alpha(b'S'),
+        0x11 => LogicalKey::Alpha(b'T'),
+        0x20 => LogicalKey::Alpha(b'U'),
+        0x09 => LogicalKey::Alpha(b'V'),
+        0x0D => LogicalKey::Alpha(b'W'),
+        0x07 => LogicalKey::Alpha(b'X'),
+        0x10 => LogicalKey::Alpha(b'Y'),
+        0x06 => LogicalKey::Alpha(b'Z'),
+        0x1D => LogicalKey::Digit(0),
+        0x12 => LogicalKey::Digit(1),
+        0x13 => LogicalKey::Digit(2),
+        0x14 => LogicalKey::Digit(3),
+        0x15 => LogicalKey::Digit(4),
+        0x17 => LogicalKey::Digit(5),
+        0x16 => LogicalKey::Digit(6),
+        0x1A => LogicalKey::Digit(7),
+        0x1C => LogicalKey::Digit(8),
+        0x19 => LogicalKey::Digit(9),
+        0x52 => LogicalKey::NumpadDigit(0),
+        0x53 => LogicalKey::NumpadDigit(1),
+        0x54 => LogicalKey::NumpadDigit(2),
+        0x55 => LogicalKey::NumpadDigit(3),
+        0x56 => LogicalKey::NumpadDigit(4),
+        0x57 => LogicalKey::NumpadDigit(5),
+        0x58 => LogicalKey::NumpadDigit(6),
+        0x59 => LogicalKey::NumpadDigit(7),
+        0x5B => LogicalKey::NumpadDigit(8),
+        0x5C => LogicalKey::NumpadDigit(9),
+        0x33 => LogicalKey::Backspace,
+        0x30 => LogicalKey::Tab,
+        0x24 | 0x4C => LogicalKey::Return,
+        0x38 | 0x3C => LogicalKey::Shift,
+        0x35 => LogicalKey::Escape,
+        0x31 => LogicalKey::Space,
+        0x74 => LogicalKey::PageUp,
+        0x79 => LogicalKey::PageDown,
+        0x77 => LogicalKey::End,
+        0x73 => LogicalKey::Home,
+        0x7B => LogicalKey::Left,
+        0x7E => LogicalKey::Up,
+        0x7C => LogicalKey::Right,
+        0x7D => LogicalKey::Down,
+        0x75 => LogicalKey::Delete,
+        0x29 => LogicalKey::Semicolon,
+        0x18 => LogicalKey::Equal,
+        0x2B => LogicalKey::Comma,
+        0x1B => LogicalKey::Minus,
+        0x2F => LogicalKey::Period,
+        0x2C => LogicalKey::Slash,
+        0x32 => LogicalKey::Backquote,
+        0x21 => LogicalKey::LeftBracket,
+        0x2A => LogicalKey::Backslash,
+        0x1E => LogicalKey::RightBracket,
+        0x27 => LogicalKey::Quote,
+        0x0A => LogicalKey::Oem8,
+        0x43 => LogicalKey::KeypadMultiply,
+        0x45 => LogicalKey::KeypadAdd,
+        0x5F => LogicalKey::KeypadSeparator,
+        0x4E => LogicalKey::KeypadSubtract,
+        0x41 => LogicalKey::KeypadDecimal,
+        0x4B => LogicalKey::KeypadDivide,
+        _ => LogicalKey::Other,
+    }
+}
+
+/// macOS 同步 classify 入口：直接调用 `core_engine::classify_ref`，与 macOS `classify.bin` 100% 同源。
+pub fn classify_macos_key_sync(
+    cfg: &ClassifyConfig,
+    state: &EditState,
+    code: u32,
+    mods: Mods,
+    caps: CapsMode,
+) -> (KeyVerdict, Option<KeyIntent>) {
+    let event = ClassifyKeyEvent {
+        key: macos_keycode_to_logical_key(code),
+        mods,
+        caps,
+    };
+    classify_ref(cfg, state, event)
 }
 
 /// 将 Windows 原始虚拟键码映射到规范 `LogicalKey`（供 S0.5-6 同步 IPC classify 回退使用）。
@@ -594,7 +789,7 @@ impl StrPoolBuilder {
 
 fn dispatch_logical_keys(
     dag: &mut DagBuilder,
-    keys: &[WinPhysicalKey],
+    keys: &[PlatformPhysicalKey],
     arms: &[(LogicalKey, NodeId)],
     fallthrough: NodeId,
 ) -> NodeId {
@@ -608,7 +803,7 @@ fn dispatch_logical_keys(
 
 fn build_all_digits_char(
     dag: &mut DagBuilder,
-    keys: &[WinPhysicalKey],
+    keys: &[PlatformPhysicalKey],
     fallthrough: NodeId,
 ) -> NodeId {
     let mut cur = fallthrough;
@@ -763,11 +958,24 @@ fn sha256_128(data: &[u8]) -> [u8; 16] {
 
 /// 根据给定 `ClassifyConfig` 编译 Windows ISA v1 `classify.bin`（TSCG）并经 `interp::load` 校验。
 pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, String> {
-    let keys = windows_physical_keys();
+    compile_platform_classify_bin("Windows", &windows_physical_keys(), WIN_KEYMAP_BINDS, cfg)
+}
 
-    // 1. Keymap（消费 xtask codegen 生成的 win.toml 真源表）
-    let mut keymap = Vec::with_capacity(WIN_KEYMAP_BINDS.len());
-    for b in WIN_KEYMAP_BINDS {
+/// 根据给定 `ClassifyConfig` 编译 macOS ISA v1 `classify.bin`（TSCG，消费 `keymaps/mac.toml` + `punct_fst.toml`）
+/// 并经 `interp::load` 校验。
+pub fn compile_macos_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, String> {
+    compile_platform_classify_bin("macOS", &macos_physical_keys(), MAC_KEYMAP_BINDS, cfg)
+}
+
+fn compile_platform_classify_bin(
+    platform_label: &str,
+    keys: &[PlatformPhysicalKey],
+    keymap_binds: &[KeymapBindDef],
+    cfg: &ClassifyConfig,
+) -> Result<Vec<u8>, String> {
+    // 1. Keymap（消费 xtask codegen 生成的平台 keymaps/*.toml 真源表）
+    let mut keymap = Vec::with_capacity(keymap_binds.len());
+    for b in keymap_binds {
         if let Some(setting_name) = b.when_setting {
             let enabled = match setting_name {
                 "page_numpad" => cfg.page_numpad,
@@ -909,7 +1117,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let edge_r = dag.ret_eat_step(Some(KeyIntent::SelectEdgeRight));
         let body = dispatch_logical_keys(
             &mut dag,
-            &keys,
+            keys,
             &[
                 (LogicalKey::LeftBracket, edge_l),
                 (LogicalKey::RightBracket, edge_r),
@@ -926,7 +1134,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         if cfg.page_numpad {
             let np = dispatch_logical_keys(
                 &mut dag,
-                &keys,
+                keys,
                 &[
                     (LogicalKey::KeypadSubtract, page_prev),
                     (LogicalKey::KeypadAdd, page_next),
@@ -938,7 +1146,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         if cfg.page_minus_equal {
             let main_pm = dispatch_logical_keys(
                 &mut dag,
-                &keys,
+                keys,
                 &[
                     (LogicalKey::Minus, page_prev),
                     (LogicalKey::Equal, page_next),
@@ -950,7 +1158,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         cur = dag.gt(VAR_PAGE_LEN, 0, body, cur);
     }
 
-    let esc_codes = codes_for(&keys, LogicalKey::Escape);
+    let esc_codes = codes_for(keys, LogicalKey::Escape);
     cur = dag.match_codes(&esc_codes, pass, cur);
 
     {
@@ -960,7 +1168,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let cand_next = dag.ret_eat_step(Some(KeyIntent::CandidateNext));
         let body = dispatch_logical_keys(
             &mut dag,
-            &keys,
+            keys,
             &[
                 (LogicalKey::PageUp, page_prev),
                 (LogicalKey::PageDown, page_next),
@@ -977,14 +1185,14 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         for d in (1u8..=9).rev() {
             let sel = dag.ret_eat_step(Some(KeyIntent::SelectDigit(d)));
             let check_len = dag.gt(VAR_PAGE_LEN, u32::from(d - 1), sel, cur);
-            let codes = codes_for(&keys, LogicalKey::Digit(d));
+            let codes = codes_for(keys, LogicalKey::Digit(d));
             digit_chain = dag.match_codes(&codes, check_len, digit_chain);
         }
         cur = dag.eq(VAR_KEYPAD, 0, digit_chain, cur);
     }
 
     {
-        let digits_body = build_all_digits_char(&mut dag, &keys, cur);
+        let digits_body = build_all_digits_char(&mut dag, keys, cur);
         let if_has_buf = dag.eq(VAR_BUFFER_EMPTY, 0, digits_body, cur);
         cur = dag.eq(VAR_IN_COMPOSE, 1, digits_body, if_has_buf);
     }
@@ -992,7 +1200,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
     {
         let confirm = dag.ret_eat_step(Some(KeyIntent::Confirm));
         let check_len = dag.gt(VAR_PAGE_LEN, 0, confirm, cur);
-        let space_codes = codes_for(&keys, LogicalKey::Space);
+        let space_codes = codes_for(keys, LogicalKey::Space);
         cur = dag.match_codes(&space_codes, check_len, cur);
     }
 
@@ -1000,7 +1208,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let del_cand = dag.ret_eat_step(Some(KeyIntent::DeleteCandidate));
         let check_len = dag.gt(VAR_PAGE_LEN, 0, del_cand, cur);
         let check_ctrl = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL), check_len, cur);
-        let del_codes = codes_for(&keys, LogicalKey::Delete);
+        let del_codes = codes_for(keys, LogicalKey::Delete);
         cur = dag.match_codes(&del_codes, check_ctrl, cur);
     }
 
@@ -1018,7 +1226,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let end = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), mv_end, cur);
         let body = dispatch_logical_keys(
             &mut dag,
-            &keys,
+            keys,
             &[
                 (LogicalKey::Backspace, bs),
                 (LogicalKey::Return, ret),
@@ -1038,7 +1246,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let mut upper_dispatch = pass;
         let mut all_alpha_codes = Vec::with_capacity(26);
         for b in (b'A'..=b'Z').rev() {
-            let codes = codes_for(&keys, LogicalKey::Alpha(b));
+            let codes = codes_for(keys, LogicalKey::Alpha(b));
             let lo_leaf = dag.ret_eat_step(Some(KeyIntent::Char(b.to_ascii_lowercase() as char)));
             let hi_leaf = dag.ret_eat_step(Some(KeyIntent::Char(b as char)));
             lower_dispatch = dag.match_codes(&codes, lo_leaf, lower_dispatch);
@@ -1055,8 +1263,8 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let mut shift_digits = cur;
         for d in (0u8..=9).rev() {
             let mealy_node = dag.exec_mealy(PUNCT_DIGIT_BASE + u16::from(d));
-            let mut codes = codes_for(&keys, LogicalKey::Digit(d));
-            codes.extend(codes_for(&keys, LogicalKey::NumpadDigit(d)));
+            let mut codes = codes_for(keys, LogicalKey::Digit(d));
+            codes.extend(codes_for(keys, LogicalKey::NumpadDigit(d)));
             shift_digits = dag.match_codes(&codes, mealy_node, shift_digits);
         }
         let after_always_punct = dag.bit_all(VAR_MODS, u32::from(Mods::SHIFT), shift_digits, cur);
@@ -1087,7 +1295,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
             ),
         ];
         let punct_dispatch =
-            dispatch_logical_keys(&mut dag, &keys, &always_punct_arms, after_always_punct);
+            dispatch_logical_keys(&mut dag, keys, &always_punct_arms, after_always_punct);
         let check_ascii_punct = dag.eq(VAR_MODE_ASCII_PUNCT, 0, punct_dispatch, cur);
         cur = dag.eq(VAR_MODE_ASCII, 0, check_ascii_punct, cur);
     }
@@ -1104,7 +1312,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
             n,
             cur,
         );
-        let quote_codes = codes_for(&keys, LogicalKey::Quote);
+        let quote_codes = codes_for(keys, LogicalKey::Quote);
         cur = dag.match_codes(&quote_codes, n, cur);
     }
 
@@ -1112,7 +1320,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let semi = dag.ret_eat_step(Some(KeyIntent::Char(';')));
         let n = dag.eq(VAR_SEMICOLON_ACTIVE, 1, semi, cur);
         let n = dag.bit_none(VAR_MODS, u32::from(Mods::SHIFT), n, cur);
-        let semi_codes = codes_for(&keys, LogicalKey::Semicolon);
+        let semi_codes = codes_for(keys, LogicalKey::Semicolon);
         cur = dag.match_codes(&semi_codes, n, cur);
     }
 
@@ -1121,7 +1329,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let page_next = dag.ret_eat_step(Some(KeyIntent::PageNext));
         let body = dispatch_logical_keys(
             &mut dag,
-            &keys,
+            keys,
             &[
                 (LogicalKey::Comma, page_prev),
                 (LogicalKey::Period, page_next),
@@ -1146,7 +1354,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let c_mul = dag.ret_eat_step(Some(KeyIntent::Char('*')));
         let body = dispatch_logical_keys(
             &mut dag,
-            &keys,
+            keys,
             &[
                 (LogicalKey::Equal, eq_plus),
                 (LogicalKey::Minus, c_minus),
@@ -1168,12 +1376,12 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
 
     {
         let dot = dag.ret_eat_step(Some(KeyIntent::Char('.')));
-        let mut period_codes = codes_for(&keys, LogicalKey::Period);
-        period_codes.extend(codes_for(&keys, LogicalKey::KeypadDecimal));
+        let mut period_codes = codes_for(keys, LogicalKey::Period);
+        period_codes.extend(codes_for(keys, LogicalKey::KeypadDecimal));
         let num_upper_dot = dag.match_codes(&period_codes, dot, cur);
         let num_upper_dot = dag.bit_none(VAR_MODS, u32::from(Mods::SHIFT), num_upper_dot, cur);
         let num_upper_dot = dag.eq(VAR_SPECIAL, 2, num_upper_dot, cur);
-        let digits_or_dot = build_all_digits_char(&mut dag, &keys, num_upper_dot);
+        let digits_or_dot = build_all_digits_char(&mut dag, keys, num_upper_dot);
         cur = dag.ne(VAR_SPECIAL, 0, digits_or_dot, cur);
     }
 
@@ -1181,7 +1389,7 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
         let del_indexed = dag.ret_eat_step(None);
         let mut d1_9_codes = Vec::with_capacity(9);
         for d in 1u8..=9 {
-            d1_9_codes.extend(codes_for(&keys, LogicalKey::Digit(d)));
+            d1_9_codes.extend(codes_for(keys, LogicalKey::Digit(d)));
         }
         let body = dag.match_codes(&d1_9_codes, del_indexed, cur);
         cur = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL | Mods::SHIFT), body, cur);
@@ -1189,44 +1397,44 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
 
     if cfg.key_toggle_traditional.is_ascii_uppercase() {
         let toggle_trad = dag.ret_eat_step(Some(KeyIntent::ToggleTraditional));
-        let target_codes = codes_for(&keys, LogicalKey::Alpha(cfg.key_toggle_traditional));
+        let target_codes = codes_for(keys, LogicalKey::Alpha(cfg.key_toggle_traditional));
         let body = dag.match_codes(&target_codes, toggle_trad, cur);
         cur = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL | Mods::SHIFT), body, cur);
     }
 
     if cfg.key_toggle_punct == 1 {
         let toggle_punct = dag.ret_eat_step(Some(KeyIntent::TogglePunct));
-        let period_codes = codes_for(&keys, LogicalKey::Period);
+        let period_codes = codes_for(keys, LogicalKey::Period);
         let body = dag.match_codes(&period_codes, toggle_punct, cur);
         cur = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL), body, cur);
     }
 
     if cfg.key_toggle_fullwidth == 1 {
         let toggle_fw = dag.ret_eat_step(Some(KeyIntent::ToggleFullWidth));
-        let space_codes = codes_for(&keys, LogicalKey::Space);
+        let space_codes = codes_for(keys, LogicalKey::Space);
         let body = dag.match_codes(&space_codes, toggle_fw, cur);
         cur = dag.bit_all(VAR_MODS, u32::from(Mods::SHIFT), body, cur);
     }
 
     if cfg.key_toggle_ascii_ctrl_space {
         let toggle_ascii = dag.ret_eat_step(Some(KeyIntent::ToggleAscii));
-        let space_codes = codes_for(&keys, LogicalKey::Space);
+        let space_codes = codes_for(keys, LogicalKey::Space);
         let body = dag.match_codes(&space_codes, toggle_ascii, cur);
         cur = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL), body, cur);
     }
 
     {
         let eat_shift = dag.ret_eat(None);
-        let shift_codes = codes_for(&keys, LogicalKey::Shift);
+        let shift_codes = codes_for(keys, LogicalKey::Shift);
         cur = dag.match_codes(&shift_codes, eat_shift, cur);
     }
 
     {
-        let mut ctrl_vim_codes = codes_for(&keys, LogicalKey::Alpha(b'C'));
-        ctrl_vim_codes.extend(codes_for(&keys, LogicalKey::LeftBracket));
+        let mut ctrl_vim_codes = codes_for(keys, LogicalKey::Alpha(b'C'));
+        ctrl_vim_codes.extend(codes_for(keys, LogicalKey::LeftBracket));
         let ctrl_vim = dag.match_codes(&ctrl_vim_codes, pass, cur);
         let check_ctrl = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL), ctrl_vim, cur);
-        let esc_codes = codes_for(&keys, LogicalKey::Escape);
+        let esc_codes = codes_for(keys, LogicalKey::Escape);
         let vim_body = dag.match_codes(&esc_codes, pass, check_ctrl);
         cur = dag.eq(VAR_MODE_VIM_APP, 1, vim_body, cur);
     }
@@ -1306,7 +1514,9 @@ pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, Str
     out[0x0C..0x1C].copy_from_slice(&hash);
 
     if interp::load(&out).is_none() {
-        return Err("runtime 生成的 Windows classify.bin 未通过 interp::load 校验".to_string());
+        return Err(format!(
+            "runtime 生成的 {platform_label} classify.bin 未通过 interp::load 校验"
+        ));
     }
     Ok(out)
 }

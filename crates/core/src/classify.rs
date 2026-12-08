@@ -158,20 +158,27 @@ impl AlphaView {
     }
 }
 
-/// 按 `punct_fst.toml` 与 `tsf_keyevent.cpp:196-220` 语义求值中文标点 Mealy 转移。
+/// 按 `punct_fst.toml` 语义求值中文标点 Mealy 转移。
 ///
 /// 返回 `Some((KeyVerdict::EatAndStep, intent))` 表示命中标点集并吞键；
 /// 返回 `None` 表示该 `(key, shift)` 不属于中文标点集，继续后续规则。
 ///
-/// 注：当前 `protocol::KeyIntent` 仅有单字符 `Char(char)`，对于双字符配对符
-/// （`caret_delta = -1`，如 `（）`/`《》`/`“”`）或多字符标点（`——`/`……`），
-/// 按 S0.5-2 审计约定返回 `(KeyVerdict::EatAndStep, None)`，避免静默截断。
+/// 单字符无光标偏移返回 `Some(KeyIntent::Char(ch))`；
+/// 双字符配对符（`caret_delta = -1`，如 `（）`/`《》`/`【】`/`｛｝`/`“”`/`‘’`）与
+/// 双字符标点（`——`/`……`，`caret_delta = 0`）统一返回 `Some(KeyIntent::PunctPair { .. })`。
 fn eval_chinese_punct(
     cfg: &ClassifyConfig,
     alpha: &AlphaView,
     key: LogicalKey,
     shift: bool,
 ) -> Option<(KeyVerdict, Option<KeyIntent>)> {
+    let pair = |open: char, close: char, caret_delta: i8| {
+        Some(KeyIntent::PunctPair {
+            open,
+            close,
+            caret_delta,
+        })
+    };
     let intent = match key {
         LogicalKey::Period | LogicalKey::KeypadDecimal => {
             if shift {
@@ -184,8 +191,11 @@ fn eval_chinese_punct(
         }
         LogicalKey::Quote => {
             if cfg.pair_punct {
-                // 配对态："“”" 或 "‘’"（caret_delta = -1），无法由单字符 Char 表达
-                None
+                if shift {
+                    pair('“', '”', -1)
+                } else {
+                    pair('‘', '’', -1)
+                }
             } else if shift {
                 Some(KeyIntent::Char(if alpha.double_quote_open {
                     '”'
@@ -204,14 +214,18 @@ fn eval_chinese_punct(
             if !shift {
                 Some(KeyIntent::Char('，'))
             } else if cfg.pair_punct {
-                None // "《》", caret_delta = -1
+                pair('《', '》', -1)
             } else {
                 Some(KeyIntent::Char('《'))
             }
         }
         LogicalKey::LeftBracket => {
             if cfg.pair_punct {
-                None // "【】" 或 "｛｝", caret_delta = -1
+                if shift {
+                    pair('｛', '｝', -1)
+                } else {
+                    pair('【', '】', -1)
+                }
             } else if shift {
                 Some(KeyIntent::Char('｛'))
             } else {
@@ -227,7 +241,7 @@ fn eval_chinese_punct(
         LogicalKey::Backquote => Some(KeyIntent::Char(if shift { '~' } else { '·' })),
         LogicalKey::Minus | LogicalKey::KeypadSubtract => {
             if shift {
-                None // "——", 双字符
+                pair('—', '—', 0)
             } else {
                 Some(KeyIntent::Char('-'))
             }
@@ -242,12 +256,12 @@ fn eval_chinese_punct(
             3 => Some(KeyIntent::Char('#')),
             4 => Some(KeyIntent::Char('¥')),
             5 => Some(KeyIntent::Char('%')),
-            6 => None, // "……", 双字符
+            6 => pair('…', '…', 0),
             7 => Some(KeyIntent::Char('&')),
             8 => Some(KeyIntent::Char('*')),
             9 => {
                 if cfg.pair_punct {
-                    None // "（）", caret_delta = -1
+                    pair('（', '）', -1)
                 } else {
                     Some(KeyIntent::Char('（'))
                 }
@@ -513,4 +527,434 @@ pub(crate) fn classify_ref_impl(
 
     // 26. default_pass (tsf_keyevent.cpp:402)
     (KeyVerdict::Pass, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockLexicon, MockMemory};
+    use crate::{classify_ref, step};
+    use alloc::string::String;
+    use protocol::{InputEvent, PunctState};
+
+    fn ev(key: LogicalKey, shift: bool) -> ClassifyKeyEvent {
+        ClassifyKeyEvent {
+            key,
+            mods: if shift { Mods(Mods::SHIFT) } else { Mods::NONE },
+            caps: CapsMode::Lower,
+        }
+    }
+
+    #[test]
+    fn s2_punct_all_10_pairs_open_close_and_step_transactions() {
+        let lex = MockLexicon::new().with_full_dict_ready();
+        let mem = MockMemory::default();
+        let cfg_pair = ClassifyConfig {
+            pair_punct: true,
+            ..ClassifyConfig::default()
+        };
+        let cfg_single = ClassifyConfig {
+            pair_punct: false,
+            ..ClassifyConfig::default()
+        };
+        let base_st = EditState::default();
+
+        // 1. 6 组键盘直达配对符（pair_punct = true/false 双态 + 闭符号单独输出）
+        let kb_pairs = [
+            (
+                LogicalKey::Digit(9),
+                true,
+                LogicalKey::Digit(0),
+                true,
+                '（',
+                '）',
+            ),
+            (
+                LogicalKey::Comma,
+                true,
+                LogicalKey::Period,
+                true,
+                '《',
+                '》',
+            ),
+            (
+                LogicalKey::LeftBracket,
+                false,
+                LogicalKey::RightBracket,
+                false,
+                '【',
+                '】',
+            ),
+            (
+                LogicalKey::LeftBracket,
+                true,
+                LogicalKey::RightBracket,
+                true,
+                '｛',
+                '｝',
+            ),
+        ];
+        for (open_k, open_s, close_k, close_s, open_ch, close_ch) in kb_pairs {
+            // pair_punct = true -> PunctPair { open, close, caret_delta: -1 }
+            assert_eq!(
+                classify_ref(&cfg_pair, &base_st, ev(open_k, open_s)),
+                (
+                    KeyVerdict::EatAndStep,
+                    Some(KeyIntent::PunctPair {
+                        open: open_ch,
+                        close: close_ch,
+                        caret_delta: -1,
+                    })
+                )
+            );
+            // pair_punct = false -> 单开符号 Char(open)
+            assert_eq!(
+                classify_ref(&cfg_single, &base_st, ev(open_k, open_s)),
+                (KeyVerdict::EatAndStep, Some(KeyIntent::Char(open_ch)))
+            );
+            // 闭符号在两态下均输出单字符 Char(close)
+            for cfg in [&cfg_pair, &cfg_single] {
+                assert_eq!(
+                    classify_ref(cfg, &base_st, ev(close_k, close_s)),
+                    (KeyVerdict::EatAndStep, Some(KeyIntent::Char(close_ch)))
+                );
+            }
+        }
+
+        // 引号配对态（双引号 + 单引号）
+        assert_eq!(
+            classify_ref(&cfg_pair, &base_st, ev(LogicalKey::Quote, true)),
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '“',
+                    close: '”',
+                    caret_delta: -1,
+                })
+            )
+        );
+        assert_eq!(
+            classify_ref(&cfg_pair, &base_st, ev(LogicalKey::Quote, false)),
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '‘',
+                    close: '’',
+                    caret_delta: -1,
+                })
+            )
+        );
+
+        // 2. 全部 10 组全角配对（含并集扩展 「」『』〖〗〈〉）通过 core::step 产出精确 HostTransaction
+        let all_10_pairs = [
+            ('（', '）'),
+            ('《', '》'),
+            ('【', '】'),
+            ('｛', '｝'),
+            ('「', '」'),
+            ('『', '』'),
+            ('〖', '〗'),
+            ('〈', '〉'),
+            ('“', '”'),
+            ('‘', '’'),
+        ];
+        for (open, close) in all_10_pairs {
+            let mut st = EditState::default();
+            st.punct.after_digit = true;
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::PunctPair {
+                        open,
+                        close,
+                        caret_delta: -1,
+                    },
+                },
+            );
+            let tx = out.host_tx.expect("PunctPair must emit HostTransaction");
+            let mut expected = String::new();
+            expected.push(open);
+            expected.push(close);
+            assert_eq!(tx.commit_text.as_deref(), Some(expected.as_str()));
+            assert_eq!(tx.caret_delta, -1);
+            assert!(!out.next_state.punct.after_digit);
+            assert!(!out.next_state.punct.double_quote_open);
+            assert!(!out.next_state.punct.single_quote_open);
+        }
+
+        // 3. 非配对双字符标点：—— 与 ……（caret_delta = 0）
+        assert_eq!(
+            classify_ref(&cfg_pair, &base_st, ev(LogicalKey::Minus, true)),
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '—',
+                    close: '—',
+                    caret_delta: 0,
+                })
+            )
+        );
+        assert_eq!(
+            classify_ref(&cfg_pair, &base_st, ev(LogicalKey::Digit(6), true)),
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '…',
+                    close: '…',
+                    caret_delta: 0,
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn s2_punct_decimal_after_digit_and_state_transitions() {
+        let lex = MockLexicon::new().with_full_dict_ready();
+        let mem = MockMemory::default();
+        let cfg = ClassifyConfig::default();
+
+        // 1. 初始 after_digit=false -> Period / KeypadDecimal 输出 "。"
+        let mut st = EditState::default();
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Period, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。')))
+        );
+        assert_eq!(
+            classify_ref(
+                &cfg,
+                &st,
+                ClassifyKeyEvent {
+                    key: LogicalKey::KeypadDecimal,
+                    mods: Mods(Mods::KEYPAD),
+                    caps: CapsMode::Lower,
+                }
+            ),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。')))
+        );
+
+        // 2. 输入数字 '3' 后 after_digit 变为 true
+        let out_digit = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::Char('3'),
+            },
+        );
+        st = out_digit.next_state;
+        assert!(st.punct.after_digit);
+
+        // 3. after_digit=true 时：Period / KeypadDecimal 保半角 "."；其他标点仍走中文全角
+        let (v_dot, i_dot) = classify_ref(&cfg, &st, ev(LogicalKey::Period, false));
+        assert_eq!(
+            (v_dot, i_dot),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('.')))
+        );
+        assert_eq!(
+            classify_ref(
+                &cfg,
+                &st,
+                ClassifyKeyEvent {
+                    key: LogicalKey::KeypadDecimal,
+                    mods: Mods(Mods::KEYPAD),
+                    caps: CapsMode::Lower,
+                }
+            ),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('.')))
+        );
+        // 逗号、冒号、分号、叹号在数字后不保半角，仍为中文标点
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Comma, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('，')))
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Semicolon, true)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('：')))
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Semicolon, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('；')))
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Digit(1), true)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('！')))
+        );
+        // Shift+. 始终是右书名号 "》"，不因 after_digit 变半角
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Period, true)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('》')))
+        );
+
+        // 4. 提交 '.' 后 after_digit 清零，再次按 '.' 恢复输出 "。"
+        let out_dot = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: i_dot.unwrap(),
+            },
+        );
+        assert_eq!(
+            out_dot
+                .host_tx
+                .as_ref()
+                .and_then(|t| t.commit_text.as_deref()),
+            Some(".")
+        );
+        st = out_dot.next_state;
+        assert!(!st.punct.after_digit);
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Period, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。')))
+        );
+
+        // 5. SurroundingSync 同步光标前数字也能触发 after_digit=true
+        let out_sync = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::SurroundingSync {
+                before: String::from("版本2"),
+                after: String::new(),
+            },
+        );
+        assert!(out_sync.next_state.punct.after_digit);
+        assert_eq!(
+            classify_ref(&cfg, &out_sync.next_state, ev(LogicalKey::Period, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('.')))
+        );
+    }
+
+    #[test]
+    fn s2_punct_quote_toggling_and_pre_toggle_punct_handoff() {
+        let lex = MockLexicon::new().with_full_dict_ready();
+        let mem = MockMemory::default();
+        let cfg_single = ClassifyConfig {
+            pair_punct: false,
+            ..ClassifyConfig::default()
+        };
+
+        // 1. pair_punct = false 时双引号开/闭严格交替，且单引号互不干扰
+        let mut st = EditState::default();
+        let dq_seq = [('“', true), ('”', false), ('“', true), ('”', false)];
+        for (expected_ch, expected_open) in dq_seq {
+            let (v, intent) = classify_ref(&cfg_single, &st, ev(LogicalKey::Quote, true));
+            assert_eq!(v, KeyVerdict::EatAndStep);
+            assert_eq!(intent, Some(KeyIntent::Char(expected_ch)));
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: intent.unwrap(),
+                },
+            );
+            st = out.next_state;
+            assert_eq!(st.punct.double_quote_open, expected_open);
+            assert!(!st.punct.single_quote_open);
+        }
+        let sq_seq = [('‘', true), ('’', false), ('‘', true), ('’', false)];
+        for (expected_ch, expected_open) in sq_seq {
+            let (v, intent) = classify_ref(&cfg_single, &st, ev(LogicalKey::Quote, false));
+            assert_eq!(v, KeyVerdict::EatAndStep);
+            assert_eq!(intent, Some(KeyIntent::Char(expected_ch)));
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: intent.unwrap(),
+                },
+            );
+            st = out.next_state;
+            assert_eq!(st.punct.single_quote_open, expected_open);
+            assert!(!st.punct.double_quote_open);
+        }
+
+        // 2. pair_punct = true 时成对引号不翻转 quote_open 状态（即使初始已开也保持不变）
+        let cfg_pair = ClassifyConfig {
+            pair_punct: true,
+            ..ClassifyConfig::default()
+        };
+        let st_open = EditState {
+            punct: PunctState {
+                double_quote_open: true,
+                single_quote_open: true,
+                after_digit: true,
+            },
+            ..EditState::default()
+        };
+        let (_, pair_dq) = classify_ref(&cfg_pair, &st_open, ev(LogicalKey::Quote, true));
+        assert_eq!(
+            pair_dq,
+            Some(KeyIntent::PunctPair {
+                open: '“',
+                close: '”',
+                caret_delta: -1,
+            })
+        );
+        let out_pair = step(
+            &lex,
+            &mem,
+            &st_open,
+            InputEvent::Key {
+                intent: pair_dq.unwrap(),
+            },
+        );
+        assert!(out_pair.next_state.punct.double_quote_open);
+        assert!(out_pair.next_state.punct.single_quote_open);
+        assert!(!out_pair.next_state.punct.after_digit);
+
+        // 3. classify.toml Rule 6 (pre_toggle_punct: Ctrl+.) 与 Rule 14 衔接
+        let st_cn = EditState::default();
+        let (v_toggle, i_toggle) = classify_ref(
+            &cfg_pair,
+            &st_cn,
+            ClassifyKeyEvent {
+                key: LogicalKey::Period,
+                mods: Mods(Mods::CTRL),
+                caps: CapsMode::Lower,
+            },
+        );
+        assert_eq!(
+            (v_toggle, i_toggle),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::TogglePunct))
+        );
+        let st_ascii_punct = step(
+            &lex,
+            &mem,
+            &st_cn,
+            InputEvent::Key {
+                intent: KeyIntent::TogglePunct,
+            },
+        )
+        .next_state;
+        assert!(st_ascii_punct.mode.contains(ModeBits::ASCII_PUNCT));
+        // 切到英文标点后，Rule 14 不命中，标点放行给宿主
+        assert_eq!(
+            classify_ref(&cfg_pair, &st_ascii_punct, ev(LogicalKey::Period, false)),
+            (KeyVerdict::Pass, None)
+        );
+        assert_eq!(
+            classify_ref(&cfg_pair, &st_ascii_punct, ev(LogicalKey::Quote, true)),
+            (KeyVerdict::Pass, None)
+        );
+        // 再按 Ctrl+. 切回中文标点
+        let st_cn_again = step(
+            &lex,
+            &mem,
+            &st_ascii_punct,
+            InputEvent::Key {
+                intent: KeyIntent::TogglePunct,
+            },
+        )
+        .next_state;
+        assert!(!st_cn_again.mode.contains(ModeBits::ASCII_PUNCT));
+        assert_eq!(
+            classify_ref(&cfg_pair, &st_cn_again, ev(LogicalKey::Period, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。')))
+        );
+    }
 }

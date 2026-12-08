@@ -952,15 +952,22 @@ mod tests {
             (KeyVerdict::EatAndStep, Some(KeyIntent::Char('”')))
         );
 
-        // 3. 配对括号 "（）"（caret_delta=-1）与多字符 "——"：
+        // 3. 配对括号 "（）"（caret_delta=-1）与多字符 "——"（caret_delta=0）：
         // lookup_mealy 零拷贝返回完整切片与 caret_delta；
-        // key() 返回 EatAndStep 且 intent=None（不静默截断为单字符）。
+        // key() 返回 EatAndStep 且携带完整 KeyIntent::PunctPair（零堆分配、不静默截断）。
         let m_pair = lookup_mealy(&g, &st, Mods(Mods::SHIFT), KEY_DIGIT9).unwrap();
         assert_eq!(m_pair.text, "（）");
         assert_eq!(m_pair.caret_delta, -1);
         assert_eq!(
             key(&g, &st, b'9' as u32, Mods(Mods::SHIFT), CapsMode::Lower),
-            (KeyVerdict::EatAndStep, None)
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '（',
+                    close: '）',
+                    caret_delta: -1,
+                })
+            )
         );
         // 无 Shift 按 '9' 不命中 Mealy 守卫，安全降级为 Pass
         assert_eq!(
@@ -973,7 +980,14 @@ mod tests {
         assert_eq!(m_dash.caret_delta, 0);
         assert_eq!(
             key(&g, &st, 0xBD, Mods(Mods::SHIFT), CapsMode::Lower),
-            (KeyVerdict::EatAndStep, None)
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '—',
+                    close: '—',
+                    caret_delta: 0,
+                })
+            )
         );
 
         // 4. 英文标点态直接 Pass

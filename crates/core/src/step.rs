@@ -499,6 +499,24 @@ fn handle_key_intent(
                 composition_boundary,
             );
         }
+        KeyIntent::PunctPair {
+            open,
+            close,
+            caret_delta,
+        } => {
+            handle_punct_pair_key(
+                dict,
+                memory,
+                state,
+                opts,
+                open,
+                close,
+                caret_delta,
+                host_tx,
+                memory_deltas,
+                composition_boundary,
+            );
+        }
         KeyIntent::Backspace => {
             if state.in_compose && !state.compose_stack.is_empty() {
                 state.compose_stack.pop();
@@ -806,6 +824,61 @@ fn handle_char_key(
             None
         },
         caret_delta: 0,
+    });
+}
+
+/// 处理双字符配对标点（如 `（）`/`《》`/`“”`，`caret_delta = -1`）与双字符标点（`——`/`……`，`caret_delta = 0`）。
+///
+/// 语义严格对齐 `punct_fst.toml`：
+/// - 若存在活跃拼音缓冲，先原子提交首位候选（无候选则原串）再拼接 `open`+`close`；
+/// - 清空 `punct.after_digit = false`，且不翻转 `double_quote_open` / `single_quote_open`；
+/// - 通过 `HostTransaction.caret_delta` 向宿主下发光标回退量。
+#[allow(clippy::too_many_arguments)]
+fn handle_punct_pair_key(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    state: &mut EditState,
+    opts: &DecodeOptions,
+    open: char,
+    close: char,
+    caret_delta: i8,
+    host_tx: &mut Option<HostTransaction>,
+    memory_deltas: &mut Vec<MemoryDelta>,
+    composition_boundary: &mut bool,
+) {
+    let mut committed = String::new();
+    let had_buf = !state.buffer.is_empty();
+    if had_buf {
+        let cands = query_candidates(dict, memory, state, opts);
+        if let Some(first) = cands.first() {
+            committed.push_str(&first.text);
+            emit_commit_memory_deltas(dict, state, first, memory_deltas);
+            append_rolling_cjk(state, &first.text);
+        } else {
+            let raw: String = state.buffer.iter().collect();
+            committed.push_str(&raw);
+        }
+        clear_transient_buffer(state);
+    }
+    committed.push(open);
+    committed.push(close);
+    state.punct.after_digit = false;
+    if is_sentence_end_punct(open) || is_sentence_end_punct(close) {
+        state.rolling_cjk.clear();
+    }
+    *composition_boundary = true;
+    *host_tx = Some(HostTransaction {
+        delete_before_caret: 0,
+        commit_text: Some(committed),
+        preedit: if had_buf {
+            Some(Preedit {
+                text: String::new(),
+                caret_grapheme: 0,
+            })
+        } else {
+            None
+        },
+        caret_delta: i16::from(caret_delta),
     });
 }
 

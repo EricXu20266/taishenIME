@@ -148,11 +148,15 @@ fn eval_mealy(
     };
 
     let mut chars = matched.text.chars();
-    let intent = match (chars.next(), chars.next()) {
-        (Some(ch), None) if matched.caret_delta == 0 => Some(KeyIntent::Char(ch)),
-        // 多字符标点（如 "（）"/"——"/"……"）或带光标偏移的配对符号：
-        // 当前 protocol::KeyIntent 仅含单字符 Char(char)，为防静默截断返回 None，
-        // 仍返回 EatAndStep 交由 server::step 按完整语义上屏并更新 punct 状态。
+    let intent = match (chars.next(), chars.next(), chars.next()) {
+        (Some(ch), None, None) if matched.caret_delta == 0 => Some(KeyIntent::Char(ch)),
+        // 双字符配对标点（如 "（）"/"《》"/"“”"，caret_delta = -1）与双字符标点（"——"/"……"，caret_delta = 0）：
+        // 直接以 Copy、零堆分配的 KeyIntent::PunctPair 返回，无需宿主侧再查任何硬编码标点表。
+        (Some(open), Some(close), None) => Some(KeyIntent::PunctPair {
+            open,
+            close,
+            caret_delta: matched.caret_delta,
+        }),
         _ => None,
     };
     (KeyVerdict::EatAndStep, intent)

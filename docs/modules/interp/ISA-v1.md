@@ -116,4 +116,4 @@ struct MealyEntry {
    - Windows 默认配置：`5,145 B`（`353 / 4096` DAG 节点、`16` Keymap、`35` Mealy、`97 B` strpool）；`pair_punct = false` 全开配置：`5,345 B`（`366` DAG 节点、`37` Mealy）。
    - macOS 默认配置：`5,517 B`（`386 / 4096` DAG 节点、`14` Keymap、`35` Mealy、`97 B` strpool）；`pair_punct = false` 全开配置：`5,693 B`（`399` DAG 节点、`37` Mealy）。
    - 穷举翻译验证（Win/Mac × 3 组配置 × 全部 α 状态 × 全部物理键含 `VK_ADD`/`VK_MULTIPLY` × 全 16 组修饰键 × 全 `CapsMode`）：共 **102,523,392** 个比对点 **100% 等价**，总耗时 **~1.9s（≤ 10s）**。
-   - **遗留契约评审项（未扩 ISA）**：`protocol::KeyIntent` 当前仅有单字符 `Char(char)`，双字符配对符与 `——`/`……` 在 `key()` 返回 `(EatAndStep, None)` 以防静默截断，待 S2 前由 contract 泳道补齐 `KeyIntent` 变体并在正式冻结前于本文补齐 `KeymapEntry` 12B 线布局、`KeyIntent` u32 线编码与固定 SHA-256 截断 128 位说明。
+   - **S2 契约闭环（未扩 ISA，ISA 保持 v1）**：已在 `protocol v2` 补齐 `KeyIntent::PunctPair { open: char, close: char, caret_delta: i8 }`，双字符配对符（`（）`/`《》`/`【】`/`｛｝`/`“”`/`‘’`，`caret_delta = -1`）与双字符标点（`——`/`……`，`caret_delta = 0`）均由 `interp::key()` 直接零堆分配返回，宿主薄壳不再保留任何硬编码标点/配对表。

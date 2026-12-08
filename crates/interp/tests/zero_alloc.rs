@@ -192,21 +192,31 @@ fn sha256_128(data: &[u8]) -> [u8; 16] {
 fn build_sample_graph() -> Vec<u8> {
     // Keymap: 0x20 (Space) -> Confirm (0x000E)
     // DAG:
-    //   0: EQ(code=0x10, 0x20) -> 2 else 1
-    //   1: EQ(code=0x10, 0xBE) -> 3 else 4
-    //   2: RET_EAT_STEP(imm=0)
-    //   3: EXEC_MEALY(key_code=1)
-    //   4: RET_PASS
-    // Mealy: key_code=1, guard_mask=0, guard_val=0 -> "。"
-    let strpool = "。".as_bytes();
+    //   0: EQ(code=0x10, 0x20) -> 3 else 1
+    //   1: EQ(code=0x10, 0xBE) -> 4 else 2
+    //   2: EQ(code=0x10, 0xDB) -> 5 else 6
+    //   3: RET_EAT_STEP(imm=0)
+    //   4: EXEC_MEALY(key_code=1)
+    //   5: EXEC_MEALY(key_code=2)
+    //   6: RET_PASS
+    // Mealy:
+    //   key_code=1, guard_mask=0, guard_val=0 -> "。" (caret_delta=0)
+    //   key_code=2, guard_mask=0, guard_val=0 -> "【】" (caret_delta=-1)
+    let s1 = "。".as_bytes();
+    let s2 = "【】".as_bytes();
+    let mut strpool = Vec::new();
+    strpool.extend_from_slice(s1);
+    let s2_off = strpool.len() as u32;
+    strpool.extend_from_slice(s2);
+
     let header_size = 0x3Cu32;
     let keymap_off = header_size;
     let keymap_len = 1u32;
     let dag_off = keymap_off + 12;
-    let dag_len = 5u32;
+    let dag_len = 7u32;
     let mealy_off = dag_off + dag_len * 12;
-    let mealy_len = 1u32;
-    let strpool_off = mealy_off + 16;
+    let mealy_len = 2u32;
+    let strpool_off = mealy_off + mealy_len * 16;
     let strpool_len = strpool.len() as u32;
 
     let mut buf = Vec::new();
@@ -239,24 +249,37 @@ fn build_sample_graph() -> Vec<u8> {
         dst.extend_from_slice(&f.to_le_bytes());
         dst.extend_from_slice(&0u16.to_le_bytes());
     };
-    push_node(&mut buf, 0x01, 0x10, 0x20, 2, 1);
-    push_node(&mut buf, 0x01, 0x10, 0xBE, 3, 4);
+    push_node(&mut buf, 0x01, 0x10, 0x20, 3, 1);
+    push_node(&mut buf, 0x01, 0x10, 0xBE, 4, 2);
+    push_node(&mut buf, 0x01, 0x10, 0xDB, 5, 6);
     push_node(&mut buf, 0x12, 0x00, 0, 0xFFFF, 0xFFFF);
     push_node(&mut buf, 0x13, 0x00, 1, 0xFFFF, 0xFFFF);
+    push_node(&mut buf, 0x13, 0x00, 2, 0xFFFF, 0xFFFF);
     push_node(&mut buf, 0x10, 0x00, 0, 0xFFFF, 0xFFFF);
 
-    // Mealy entry
+    // Mealy entry 1: "。"
     buf.extend_from_slice(&1u16.to_le_bytes()); // key_code
     buf.push(0); // guard_mask
     buf.push(0); // guard_val
     buf.extend_from_slice(&0u32.to_le_bytes()); // str_off
-    buf.extend_from_slice(&(strpool.len() as u16).to_le_bytes()); // str_len
+    buf.extend_from_slice(&(s1.len() as u16).to_le_bytes()); // str_len
     buf.push(0); // caret_delta
     buf.push(0); // state_xor
     buf.push(0); // state_clear
     buf.extend_from_slice(&[0u8; 3]); // pad
 
-    buf.extend_from_slice(strpool);
+    // Mealy entry 2: "【】" (caret_delta = -1)
+    buf.extend_from_slice(&2u16.to_le_bytes()); // key_code
+    buf.push(0); // guard_mask
+    buf.push(0); // guard_val
+    buf.extend_from_slice(&s2_off.to_le_bytes()); // str_off
+    buf.extend_from_slice(&(s2.len() as u16).to_le_bytes()); // str_len
+    buf.push((-1i8) as u8); // caret_delta = -1
+    buf.push(0); // state_xor
+    buf.push(0); // state_clear
+    buf.extend_from_slice(&[0u8; 3]); // pad
+
+    buf.extend_from_slice(&strpool);
 
     let hash = sha256_128(&buf[0x1C..]);
     buf[0x0C..0x1C].copy_from_slice(&hash);
@@ -269,12 +292,13 @@ fn key_and_ffi_paths_perform_zero_heap_allocations() {
     let graph = interp::load(&raw).expect("sample graph must load");
     let state = EditState::default();
 
-    // 1. Rust API: interp::key 零堆分配验证
+    // 1. Rust API: interp::key 零堆分配验证（含 KeyIntent::PunctPair）
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     TRACKING.with(|f| f.set(true));
 
     let r1 = interp::key(&graph, &state, 0x20, Mods::NONE, CapsMode::Lower);
     let r2 = interp::key(&graph, &state, 0xBE, Mods::NONE, CapsMode::Lower);
+    let r2_pair = interp::key(&graph, &state, 0xDB, Mods::NONE, CapsMode::Lower);
     let r3 = interp::key(&graph, &state, 0x41, Mods::NONE, CapsMode::Lower);
 
     TRACKING.with(|f| f.set(false));
@@ -282,6 +306,17 @@ fn key_and_ffi_paths_perform_zero_heap_allocations() {
 
     assert_eq!(r1, (KeyVerdict::EatAndStep, Some(KeyIntent::Confirm)));
     assert_eq!(r2, (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。'))));
+    assert_eq!(
+        r2_pair,
+        (
+            KeyVerdict::EatAndStep,
+            Some(KeyIntent::PunctPair {
+                open: '【',
+                close: '】',
+                caret_delta: -1,
+            })
+        )
+    );
     assert_eq!(r3, (KeyVerdict::Pass, None));
     assert_eq!(
         rust_allocs, 0,
@@ -343,6 +378,23 @@ fn key_and_ffi_paths_perform_zero_heap_allocations() {
     };
     let intent2: KeyIntent = postcard::from_bytes(&intent_out[..intent_len]).expect("decode '。'");
 
+    // LeftBracket -> EatAndStep(2) + PunctPair { open: '【', close: '】', caret_delta: -1 }
+    let v2_pair = unsafe {
+        interp::taishen_interp_key(
+            handle,
+            state_bytes.as_ptr(),
+            state_bytes.len(),
+            0xDB,
+            0,
+            0,
+            intent_out.as_mut_ptr(),
+            intent_out.len(),
+            &mut intent_len,
+        )
+    };
+    let intent2_pair: KeyIntent =
+        postcard::from_bytes(&intent_out[..intent_len]).expect("decode PunctPair");
+
     // 损坏 state 字节流 -> fail-safe Pass(0)
     let v_bad = unsafe {
         interp::taishen_interp_key(
@@ -380,6 +432,15 @@ fn key_and_ffi_paths_perform_zero_heap_allocations() {
     assert_eq!(intent1, KeyIntent::Confirm);
     assert_eq!(v2, 2);
     assert_eq!(intent2, KeyIntent::Char('。'));
+    assert_eq!(v2_pair, 2);
+    assert_eq!(
+        intent2_pair,
+        KeyIntent::PunctPair {
+            open: '【',
+            close: '】',
+            caret_delta: -1,
+        }
+    );
     assert_eq!(v_bad, 0);
     assert_eq!(v_null, 0);
     assert_eq!(intent_len, 0);

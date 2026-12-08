@@ -9,7 +9,7 @@
 use core_engine::ClassifyConfig;
 use protocol::{ISA_VERSION, KeyIntent, Mods};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -84,27 +84,27 @@ pub struct ClassifyRule {
     pub verdict: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PunctFstSchema {
     pub meta: PunctMeta,
     pub pair: Vec<PunctPair>,
     pub transition: Vec<PunctTransition>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PunctMeta {
     pub isa_target: u16,
     pub pair_count: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PunctPair {
     pub open: String,
     pub close: String,
     pub caret_delta: i8,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PunctTransition {
     pub id: String,
     pub on: String,
@@ -289,7 +289,210 @@ pub fn parse_punct_guard(raw: Option<&str>) -> Result<ParsedPunctGuard, String> 
     Ok(g)
 }
 
-fn validate_punct_fst(punct: &PunctFstSchema) -> Result<(), String> {
+/// 标点 Mealy 状态机 16 态状态空间中的一个状态点：
+/// `double_quote_open × single_quote_open × after_digit × pair_punct`（共 2⁴ = 16 态）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PunctFstState {
+    pub pair_punct: bool,
+    pub double_quote_open: bool,
+    pub single_quote_open: bool,
+    pub after_digit: bool,
+}
+
+impl PunctFstState {
+    pub const fn initial_states() -> [Self; 2] {
+        [
+            Self {
+                pair_punct: false,
+                double_quote_open: false,
+                single_quote_open: false,
+                after_digit: false,
+            },
+            Self {
+                pair_punct: true,
+                double_quote_open: false,
+                single_quote_open: false,
+                after_digit: false,
+            },
+        ]
+    }
+
+    pub fn all_16() -> [Self; 16] {
+        let mut out = [Self {
+            pair_punct: false,
+            double_quote_open: false,
+            single_quote_open: false,
+            after_digit: false,
+        }; 16];
+        let mut idx = 0usize;
+        for pair_punct in [false, true] {
+            for double_quote_open in [false, true] {
+                for single_quote_open in [false, true] {
+                    for after_digit in [false, true] {
+                        out[idx] = Self {
+                            pair_punct,
+                            double_quote_open,
+                            single_quote_open,
+                            after_digit,
+                        };
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `punct_fst.toml` Mealy 状态可达性与死状态分析报告（S2-2 R2）。
+///
+/// 在 16 态空间（`pair_punct × double_quote_open × single_quote_open × after_digit`）上构建转移图：
+/// - `reachable_states`：从双初态 `(pair=false/true, dq=false, sq=false, ad=false)` 沿 FST 转移
+///   与外部数字输入边（将 `after_digit` 置 `true`）可达的状态集合；
+/// - `unreachable_states`：不可达状态集合（无害则允许登记留档，不强行篡改转移表）；
+/// - `fst_only_reachable_states`：仅沿 `punct_fst.toml` 转移（不含外部数字输入边）可达的状态集合；
+/// - `dead_reachable_states`：可达但没有任何 `punct_fst.toml` 出边的死状态（非空即判 FAIL）；
+/// - `outgoing_counts`：16 个状态各自的 `punct_fst.toml` 有效出边数；
+/// - `unfireable_transitions`：在可达状态上从未被触发的转移 `id` 列表。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PunctReachabilityReport {
+    pub reachable_states: BTreeSet<PunctFstState>,
+    pub unreachable_states: BTreeSet<PunctFstState>,
+    pub fst_only_reachable_states: BTreeSet<PunctFstState>,
+    pub dead_reachable_states: Vec<PunctFstState>,
+    pub outgoing_counts: BTreeMap<PunctFstState, usize>,
+    pub unfireable_transitions: Vec<String>,
+}
+
+fn guard_matches_state(g: &ParsedPunctGuard, s: PunctFstState) -> bool {
+    if g.pair_punct.is_some_and(|v| v != s.pair_punct) {
+        return false;
+    }
+    if g.double_quote_open
+        .is_some_and(|v| v != s.double_quote_open)
+    {
+        return false;
+    }
+    if g.single_quote_open
+        .is_some_and(|v| v != s.single_quote_open)
+    {
+        return false;
+    }
+    if g.after_digit.is_some_and(|v| v != s.after_digit) {
+        return false;
+    }
+    true
+}
+
+fn step_punct_state(s: PunctFstState, t: &PunctTransition) -> PunctFstState {
+    PunctFstState {
+        pair_punct: s.pair_punct,
+        double_quote_open: s.double_quote_open ^ t.toggle_double_quote,
+        single_quote_open: s.single_quote_open ^ t.toggle_single_quote,
+        after_digit: t.set_after_digit.unwrap_or(s.after_digit),
+    }
+}
+
+/// 对 `punct_fst.toml` 的 16 态状态空间构建 Mealy 状态可达图并检测死状态（S2-2 R2）。
+pub fn analyze_punct_fst_reachability(
+    punct: &PunctFstSchema,
+) -> Result<PunctReachabilityReport, String> {
+    let mut parsed_list = Vec::with_capacity(punct.transition.len());
+    for t in &punct.transition {
+        let guard = parse_punct_guard(t.guard.as_deref())?;
+        parsed_list.push((t, guard));
+    }
+
+    // 统计全部 16 态的 FST 出边数与邻接表
+    let mut outgoing_counts: BTreeMap<PunctFstState, usize> = BTreeMap::new();
+    let mut adj_fst: BTreeMap<PunctFstState, Vec<(PunctFstState, &str)>> = BTreeMap::new();
+    for s in PunctFstState::all_16() {
+        let mut edges = Vec::new();
+        for (t, g) in &parsed_list {
+            if guard_matches_state(g, s) {
+                edges.push((step_punct_state(s, t), t.id.as_str()));
+            }
+        }
+        outgoing_counts.insert(s, edges.len());
+        adj_fst.insert(s, edges);
+    }
+
+    // BFS 1: 含外部数字输入边（数字上屏置 after_digit = true）的真实会话可达图
+    let mut reachable_states = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for init in PunctFstState::initial_states() {
+        if reachable_states.insert(init) {
+            queue.push_back(init);
+        }
+    }
+    let mut fired_ids: BTreeSet<&str> = BTreeSet::new();
+    while let Some(cur) = queue.pop_front() {
+        if let Some(edges) = adj_fst.get(&cur) {
+            for &(next, tid) in edges {
+                fired_ids.insert(tid);
+                if reachable_states.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        // 外部数字输入事件：仅将 after_digit 置 true，不改其他状态位
+        let after_digit_next = PunctFstState {
+            after_digit: true,
+            ..cur
+        };
+        if reachable_states.insert(after_digit_next) {
+            queue.push_back(after_digit_next);
+        }
+    }
+
+    // BFS 2: 仅沿 FST 转移（不含外部数字边）的纯内部可达图（用于 SPEC 完整留档）
+    let mut fst_only_reachable_states = BTreeSet::new();
+    let mut q2 = VecDeque::new();
+    for init in PunctFstState::initial_states() {
+        if fst_only_reachable_states.insert(init) {
+            q2.push_back(init);
+        }
+    }
+    while let Some(cur) = q2.pop_front() {
+        if let Some(edges) = adj_fst.get(&cur) {
+            for &(next, _) in edges {
+                if fst_only_reachable_states.insert(next) {
+                    q2.push_back(next);
+                }
+            }
+        }
+    }
+
+    let mut unreachable_states = BTreeSet::new();
+    let mut dead_reachable_states = Vec::new();
+    for s in PunctFstState::all_16() {
+        if reachable_states.contains(&s) {
+            if outgoing_counts.get(&s).copied().unwrap_or(0) == 0 {
+                dead_reachable_states.push(s);
+            }
+        } else {
+            unreachable_states.insert(s);
+        }
+    }
+
+    let unfireable_transitions = punct
+        .transition
+        .iter()
+        .filter(|t| !fired_ids.contains(t.id.as_str()))
+        .map(|t| t.id.clone())
+        .collect();
+
+    Ok(PunctReachabilityReport {
+        reachable_states,
+        unreachable_states,
+        fst_only_reachable_states,
+        dead_reachable_states,
+        outgoing_counts,
+        unfireable_transitions,
+    })
+}
+
+pub fn validate_punct_fst(punct: &PunctFstSchema) -> Result<(), String> {
     if punct.meta.isa_target != ISA_VERSION {
         return Err(format!(
             "punct_fst.toml isa_target={} 与 ISA_VERSION={} 不一致",
@@ -331,34 +534,34 @@ fn validate_punct_fst(punct: &PunctFstSchema) -> Result<(), String> {
         parsed_list.push((t, guard));
     }
 
-    for pair_punct in [false, true] {
-        for dq in [false, true] {
-            for sq in [false, true] {
-                for ad in [false, true] {
-                    let mut hit_by_key: BTreeMap<(&str, bool), &str> = BTreeMap::new();
-                    for (t, g) in &parsed_list {
-                        if g.pair_punct.is_some_and(|v| v != pair_punct) {
-                            continue;
-                        }
-                        if g.double_quote_open.is_some_and(|v| v != dq) {
-                            continue;
-                        }
-                        if g.single_quote_open.is_some_and(|v| v != sq) {
-                            continue;
-                        }
-                        if g.after_digit.is_some_and(|v| v != ad) {
-                            continue;
-                        }
-                        if let Some(prev) = hit_by_key.insert((t.on.as_str(), t.shift), &t.id) {
-                            return Err(format!(
-                                "punct_fst.toml 转移冲突: ({}, shift={}, pair={}, dq={}, sq={}, ad={}) 同时命中 `{prev}` 与 `{}`",
-                                t.on, t.shift, pair_punct, dq, sq, ad, t.id
-                            ));
-                        }
-                    }
-                }
+    for s in PunctFstState::all_16() {
+        let mut hit_by_key: BTreeMap<(&str, bool), &str> = BTreeMap::new();
+        for (t, g) in &parsed_list {
+            if !guard_matches_state(g, s) {
+                continue;
+            }
+            if let Some(prev) = hit_by_key.insert((t.on.as_str(), t.shift), &t.id) {
+                return Err(format!(
+                    "punct_fst.toml 转移冲突: ({}, shift={}, pair={}, dq={}, sq={}, ad={}) 同时命中 `{prev}` 与 `{}`",
+                    t.on,
+                    t.shift,
+                    s.pair_punct,
+                    s.double_quote_open,
+                    s.single_quote_open,
+                    s.after_digit,
+                    t.id
+                ));
             }
         }
+    }
+
+    // S2-2 R2：16 态 Mealy 状态可达性检查与死状态拒绝（无害不可达状态允许登记留档，可达但零出边判 FAIL）
+    let reachability = analyze_punct_fst_reachability(punct)?;
+    if !reachability.dead_reachable_states.is_empty() {
+        return Err(format!(
+            "punct_fst.toml 存在可达但无任何出边的死状态: {:?}",
+            reachability.dead_reachable_states
+        ));
     }
     Ok(())
 }

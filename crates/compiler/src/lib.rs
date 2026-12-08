@@ -10,7 +10,10 @@ pub mod verify;
 
 pub use codegen::{CompileStats, CompiledClassify, RuleTrace, compile_classify};
 pub use platform::{PhysicalKey, TargetPlatform, physical_keys};
-pub use schema::{CLASSIFY_RULE_SPEC, SchemaBundle};
+pub use schema::{
+    CLASSIFY_RULE_SPEC, PunctFstState, PunctReachabilityReport, SchemaBundle,
+    analyze_punct_fst_reachability, validate_punct_fst,
+};
 pub use verify::{
     VerificationMismatch, VerificationReport, compile_and_verify, standard_config_profiles,
 };
@@ -207,8 +210,13 @@ mod tests {
             };
             let expected_intent = {
                 let mut chars = t.out.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(c), None) if t.caret_delta == 0 => Some(KeyIntent::Char(c)),
+                match (chars.next(), chars.next(), chars.next()) {
+                    (Some(c), None, None) if t.caret_delta == 0 => Some(KeyIntent::Char(c)),
+                    (Some(open), Some(close), None) => Some(KeyIntent::PunctPair {
+                        open,
+                        close,
+                        caret_delta: t.caret_delta,
+                    }),
                     _ => None,
                 }
             };
@@ -383,6 +391,181 @@ mod tests {
                 let s_res =
                     runtime::classify_windows_key_sync(cfg, &st, code, mods, CapsMode::Lower);
                 assert_eq!(g_res, s_res);
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_macos_classify_bin_matches_compiler_byte_for_byte() {
+        use protocol::{CapsMode, EditState, ModeBits, Mods, SpecialMode};
+
+        let bundle = SchemaBundle::load_default().unwrap();
+        let configs: Vec<ClassifyConfig> =
+            standard_config_profiles().iter().map(|&(_, c)| c).collect();
+        for cfg in &configs {
+            let compiled = compile_classify(&bundle, TargetPlatform::MacOs, cfg).unwrap();
+            let rt_bytes = runtime::compile_macos_classify_bin(cfg).unwrap();
+            assert_eq!(
+                rt_bytes, compiled.bytes,
+                "runtime::compile_macos_classify_bin 必须与 compiler::compile_classify(MacOs) 逐字节一致"
+            );
+
+            let graph = interp::load(&rt_bytes).unwrap();
+            let mut st = EditState {
+                page_len: 5,
+                special: SpecialMode::Calculator,
+                ..EditState::default()
+            };
+            st.mode.set(ModeBits::VIM_APP, true);
+            for &(code, mods) in &[
+                (0x35u32, Mods::NONE),      // Escape
+                (0x31, Mods(Mods::CTRL)),   // Ctrl+Space
+                (0x45, Mods(Mods::KEYPAD)), // KeypadAdd
+                (0x43, Mods(Mods::KEYPAD)), // KeypadMultiply
+                (0x2F, Mods::NONE),         // Period
+                (0x27, Mods(Mods::SHIFT)),  // Shift+Quote
+                (0x00, Mods::NONE),         // A
+                (0x14, Mods::NONE),         // 3
+            ] {
+                let g_res = interp::key(&graph, &st, code, mods, CapsMode::Lower);
+                let s_res = runtime::classify_macos_key_sync(cfg, &st, code, mods, CapsMode::Lower);
+                assert_eq!(g_res, s_res);
+            }
+        }
+    }
+
+    #[test]
+    fn punct_fst_reachability_reports_harmless_unreachable_and_rejects_dead_state() {
+        let bundle = SchemaBundle::load_default().unwrap();
+        let report = analyze_punct_fst_reachability(&bundle.punct_fst)
+            .expect("punct_fst reachability analysis must succeed");
+        // 16 态 = 10 可达 + 6 无害不可达（pair_punct=true 且 dq||sq）+ 0 死状态
+        assert_eq!(report.reachable_states.len(), 10);
+        assert_eq!(report.unreachable_states.len(), 6);
+        assert!(report.dead_reachable_states.is_empty());
+        assert!(report.unfireable_transitions.is_empty());
+        // 纯 FST 转移（不含外部数字输入）可达 5 态
+        assert_eq!(report.fst_only_reachable_states.len(), 5);
+        // 全部 16 态均无死态（每态均有 22 条 punct_fst 出边）
+        for (state, count) in &report.outgoing_counts {
+            assert_eq!(
+                *count, 22,
+                "state {state:?} expected 22 outgoing FST edges, got {count}"
+            );
+        }
+        for s in &report.unreachable_states {
+            assert!(
+                s.pair_punct && (s.double_quote_open || s.single_quote_open),
+                "unexpected unreachable state: {s:?}"
+            );
+        }
+
+        // 构造合成死状态：清空全部转移后，双初态均成为可达死状态 -> validate_punct_fst 必 FAIL
+        let mut dead_schema = bundle.punct_fst.clone();
+        dead_schema.transition.clear();
+        let err = validate_punct_fst(&dead_schema)
+            .expect_err("reachable state with zero outgoing transitions must fail validation");
+        assert!(
+            err.contains("死状态"),
+            "error message should mention dead state, got: {err}"
+        );
+    }
+
+    #[test]
+    fn cross_platform_windows_and_macos_punct_outcomes_match() {
+        use core_engine::{EmptyMemoryView, LogicalKey, step};
+        use protocol::{CapsMode, EditState, InputEvent, KeyVerdict, Mods, PunctState};
+
+        let win_keys = physical_keys(TargetPlatform::Windows);
+        let mac_keys = physical_keys(TargetPlatform::MacOs);
+
+        // 对全部标点键 × pair_punct(false/true) × 8 种 punct 状态，验证 Windows 与 macOS 的
+        // interp::key (verdict, intent) 与 core::step HostTransaction/Outcome 100% 逐条一致。
+        let punct_logicals = [
+            LogicalKey::Period,
+            LogicalKey::KeypadDecimal,
+            LogicalKey::Quote,
+            LogicalKey::Comma,
+            LogicalKey::KeypadSeparator,
+            LogicalKey::LeftBracket,
+            LogicalKey::RightBracket,
+            LogicalKey::Slash,
+            LogicalKey::KeypadDivide,
+            LogicalKey::Semicolon,
+            LogicalKey::Backslash,
+            LogicalKey::Backquote,
+            LogicalKey::Minus,
+            LogicalKey::KeypadSubtract,
+            LogicalKey::Equal,
+            LogicalKey::KeypadAdd,
+            LogicalKey::KeypadMultiply,
+            LogicalKey::Digit(0),
+            LogicalKey::Digit(1),
+            LogicalKey::Digit(2),
+            LogicalKey::Digit(3),
+            LogicalKey::Digit(4),
+            LogicalKey::Digit(5),
+            LogicalKey::Digit(6),
+            LogicalKey::Digit(7),
+            LogicalKey::Digit(8),
+            LogicalKey::Digit(9),
+        ];
+
+        let empty_lex = runtime::dict::EmptyLexicon;
+        let empty_mem = EmptyMemoryView;
+
+        for pair_punct in [false, true] {
+            let cfg = ClassifyConfig {
+                pair_punct,
+                ..ClassifyConfig::default()
+            };
+            let win_g =
+                interp::load(&runtime::compile_windows_classify_bin(&cfg).unwrap()).unwrap();
+            let mac_g = interp::load(&runtime::compile_macos_classify_bin(&cfg).unwrap()).unwrap();
+
+            for pbits in 0u8..8 {
+                let st = EditState {
+                    punct: PunctState {
+                        double_quote_open: (pbits & 1) != 0,
+                        single_quote_open: (pbits & 2) != 0,
+                        after_digit: (pbits & 4) != 0,
+                    },
+                    ..EditState::default()
+                };
+                for &logical in &punct_logicals {
+                    let w_pk = win_keys.iter().find(|k| k.logical == logical).unwrap();
+                    let m_pk = mac_keys.iter().find(|k| k.logical == logical).unwrap();
+                    let kp = if w_pk.keypad { Mods::KEYPAD } else { 0 };
+                    for shift in [false, true] {
+                        let mods = Mods(kp | if shift { Mods::SHIFT } else { 0 });
+                        let w_res = interp::key(&win_g, &st, w_pk.code, mods, CapsMode::Lower);
+                        let m_res = interp::key(&mac_g, &st, m_pk.code, mods, CapsMode::Lower);
+                        assert_eq!(
+                            w_res, m_res,
+                            "Win vs Mac mismatch on {logical:?} shift={shift} pair={pair_punct} pbits={pbits}"
+                        );
+                        if w_res.0 == KeyVerdict::EatAndStep
+                            && let Some(intent) = w_res.1
+                        {
+                            let w_step =
+                                step(&empty_lex, &empty_mem, &st, InputEvent::Key { intent });
+                            let m_step = step(
+                                &empty_lex,
+                                &empty_mem,
+                                &st,
+                                InputEvent::Key {
+                                    intent: m_res.1.unwrap(),
+                                },
+                            );
+                            assert_eq!(w_step.host_tx, m_step.host_tx);
+                            assert_eq!(w_step.next_state, m_step.next_state);
+                            assert_eq!(
+                                runtime::outcome_from_step(&w_step),
+                                runtime::outcome_from_step(&m_step)
+                            );
+                        }
+                    }
+                }
             }
         }
     }
