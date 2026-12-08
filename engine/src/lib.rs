@@ -21,81 +21,11 @@ pub mod shuangpin;
 mod step_bridge;
 pub mod symbol;
 pub mod trad;
-pub mod trad_full;
-pub mod trad_simp;
 pub mod tuning;
 pub mod unichar;
 pub mod voice;
 
-/// 候选来源（P0-1 side-table）：与 `all_candidates` 严格等长。
-///
-/// 只表达"这条候选从哪来"，不承载分数与词长——那些等统一打分启动时再加。
-/// 用途：英文区边界、短语/日期是否首位、Emoji 插入位置，都不再依赖位置字段。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    /// P1–P4 词库命中（用户词 / 常用词 / 系统词 / 领域词，细分留给 dictionary 层）
-    Dictionary,
-    /// 快捷短语（phrase_map）
-    Phrase,
-    /// 日期 / 时间 / 星期 / 农历简码
-    Datetime,
-    /// 英文候选（恒在中文候选之后）
-    English,
-    /// Emoji 追加项
-    Emoji,
-    /// 纠错类补充：拼写纠错 / 删字 / 相邻键 / 错音
-    Correction,
-    /// 组合与简拼类补充：简拼 / 混合简拼 / 缩写 / 逐音节联想
-    Combo,
-    /// 模糊音变体
-    Fuzzy,
-    /// 特殊输入模式（v / c / u / r / U / 双拼 / 组词）
-    Mode,
-    /// 语音转写注入的候选（set_voice_candidate）
-    Voice,
-    /// 整句解码（长输入：把整串音节读成词序列）
-    Sentence,
-    /// 前缀补全：输入停在完整音节边界，候选拼音只多一个音节（`lian` → 联系）
-    ///
-    /// 与 `Dictionary` 的区别在「身份」：这些词来自词库前缀索引，拼音确实更长，
-    /// 但它们是用户此刻最可能想打的词，不是被词长分区判为「超长」的噪声。
-    Completion,
-    /// 拼音直出符号（`dian` → `·`，对标微软拼音；固定首屏第 5 位）
-    Symbol,
-}
-
-impl Source {
-    /// 来源的稳定字符串名（考试/诊断断言用）。
-    ///
-    /// 用例文件按这些字符串写断言，**一旦定下不要改**——改名等于让全量用例失效。
-    /// 新增变体时在这里补一个名字，`candidate_source_name` 自动覆盖。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Source::Dictionary => "Dictionary",
-            Source::Phrase => "Phrase",
-            Source::Datetime => "Datetime",
-            Source::English => "English",
-            Source::Emoji => "Emoji",
-            Source::Correction => "Correction",
-            Source::Combo => "Combo",
-            Source::Fuzzy => "Fuzzy",
-            Source::Mode => "Mode",
-            Source::Voice => "Voice",
-            Source::Sentence => "Sentence",
-            Source::Completion => "Completion",
-            Source::Symbol => "Symbol",
-        }
-    }
-}
-
-/// 一条候选：文本 + 来源，合并成一个记录。
-///
-/// 精确键可信词频门槛（数据校准 2026-11-20）：
-/// system_dict 2 字词总计 114,985 条，P50=759 / P75=1529 / P90=2113。
-/// 正例：算法=2235、候选=1769、张扬=2041；
-/// 反例（错拼撞词）：zhonggou→重构=1381、xilashi→希腊式=907、nihafan→尼哈番=401。
-/// 取 1600 落在清晰空档内：精确高频词可信（纠错不得抢位），错拼低频撞词不挡纠错（默认值，可由 `tuning.json` 覆盖）。
-pub(crate) const CREDIBLE_EXACT_FREQ: u32 = 1600;
+pub use core_engine::ranking::{CREDIBLE_EXACT_FREQ, Source, reason};
 
 /// 候选裁决层级（越小越优先，供统一裁决 `arbitrate` 与诊断探针共用）。
 pub mod tier {
@@ -111,30 +41,6 @@ pub mod tier {
     pub const COMPOSED: u8 = 4;
     /// T5：常规英文兜底
     pub const ENGLISH: u8 = 5;
-}
-
-/// 候选裁决理由位标（供 `probe_rank` 与 V4 结构化协议诊断使用）。
-pub mod reason {
-    pub const EXACT_PINYIN: u32 = 1 << 0;
-    pub const USER_WORD: u32 = 1 << 1;
-    pub const COMMON_WORD: u32 = 1 << 2;
-    pub const HIGH_FREQ: u32 = 1 << 3;
-    pub const CREDIBLE: u32 = 1 << 4;
-    pub const CONTEXT_BOOST: u32 = 1 << 5;
-    pub const AMBIG_SPLIT: u32 = 1 << 6;
-    pub const COMPLETION: u32 = 1 << 7;
-    pub const PINNED: u32 = 1 << 8;
-    pub const DEMOTED: u32 = 1 << 9;
-    pub const RARE_CHAR: u32 = 1 << 10;
-    pub const USER_PHRASE: u32 = 1 << 11;
-    pub const ENG_EXACT_TOP: u32 = 1 << 12;
-    pub const CORR_PROMOTED: u32 = 1 << 13;
-    pub const PREFIX_WORD: u32 = 1 << 14;
-    pub const PREFIX_EXT: u32 = 1 << 15;
-    pub const STITCHED: u32 = 1 << 16;
-    pub const PREFIX_CHAR: u32 = 1 << 17;
-    /// P2-1 多音字误读纠错通道（来自 `polyphone_misread.txt` 独立小索引）
-    pub const POLYPHONE: u32 = 1 << 18;
 }
 
 /// 候选元数据快照（与 `all_candidates` / `candidate_src` 同步发布，供探针与协议使用）。
@@ -366,201 +272,14 @@ fn meta_tier_from_candidate(c: &Candidate) -> u8 {
     meta_tier_for_source(c.source)
 }
 
-/// 候选内部结构体：文本、来源、裁决理由与 v2 证据元数据随候选同行。
-#[derive(Debug, Clone)]
-struct Candidate {
-    /// 上屏文本。
-    text: String,
-    /// 来源，决定选词学习行为、英文边界等非排序语义。
-    source: Source,
-    /// 裁决理由位标（见 `reason::*`）。
-    reasons: u32,
-    /// 预留显式分数（V4 协议与后续统一打分接口）。
-    score: Option<i32>,
-    /// 显式意图提升标记（强英文置顶 / 驼峰中英混输等，归入 `explicit::PROMOTED`）。
-    explicit_promoted: bool,
-    // ── 排序 v2 证据元数据（生成侧带出，Layer 2 归约写入 `attest`）──────────
-    pinyin: Option<std::sync::Arc<str>>,
-    pinyin_len: usize,
-    segment_count: u8,
-    clean_coverage: bool,
-    dict_layer: Option<u8>,
-    dict_freq: Option<u32>,
-    sentence_score: Option<f64>,
-    sentence_neural_scored: bool,
-    /// 整句解码切分词块序列（仅 `Source::Sentence` 非空，供上屏在线学习与更新末词上下文）。
-    sentence_spans: Vec<crate::sentence::SentenceWordSpan>,
-    /// 是否是简码显式日期（rq/sj/xq/nl）；自然语言日期（shijian→14:47）为 false，置尾不抢首位。
-    explicit_datetime: bool,
-    /// 是否来自宽松音节组合（query_combo），区别于简拼/混拼精确模式。
-    is_loose_combo: bool,
-    /// 删除容错变体中属于变体键精确命中的词条（用于区分 heshenm→合身/何深 与 nihap→你好）。
-    is_exact_deletion: bool,
-    /// 纠错/模糊音变体是否来自变体键的前缀扩展（非变体精确命中，如 niha→niba→你帮）。
-    is_variant_prefix: bool,
-    /// 来自词库锚定拆组（phrase_group_guess），区别于逐字硬拼（combo_guess）。
-    is_phrase_group: bool,
-    /// 次优整句（排名第 4 及以后）：保留长句召回，但不挤占 5 词首屏的前缀引导词槽位。
-    is_secondary_sentence: bool,
-    /// P1-A3 等长单音节拼写错位精确命中（如 tia→tai→太、wia→wai→外），且非英文强前缀。
-    is_exact_spelling_single: bool,
-    /// P1-A3 2 字母高频手滑误触白名单（lr→了 / dr→的 / wp→我）。
-    is_two_letter_typo: bool,
-    /// 2 音节 TSLM 解码命中强二元搭配（用于允许真实双字短语如「很累」胜过模糊音，同时保护 zongguo→中国）。
-    strong_two_char: bool,
-    /// Combo 来源是否已在词典查询阶段按当前输入键做过常用词归属核验（防止跨读音 common_words 误判）。
-    combo_common_checked: bool,
-    /// 部分选段消费的音节数（0 表示消费当前全部活跃拼音，>0 表示增量冻结前段并继续查剩余音节）。
-    consumed_syllables: u8,
-    form: ranking::Form,
-    /// 形态簇本体键（仅变体非空，如 `喜欢😍` 的 `cluster = Some("喜欢")`；文本本体为 `None` 零分配）。
-    cluster: Option<String>,
-    attest: Option<ranking::Attestation>,
-}
-
-impl Candidate {
-    fn new(text: String, source: Source) -> Self {
-        Self {
-            text,
-            source,
-            reasons: 0,
-            score: None,
-            explicit_promoted: false,
-            pinyin: None,
-            pinyin_len: 0,
-            segment_count: 1,
-            clean_coverage: false,
-            dict_layer: None,
-            dict_freq: None,
-            sentence_score: None,
-            sentence_neural_scored: false,
-            sentence_spans: Vec::new(),
-            explicit_datetime: false,
-            is_loose_combo: false,
-            is_exact_deletion: false,
-            is_variant_prefix: false,
-            is_phrase_group: false,
-            is_secondary_sentence: false,
-            is_exact_spelling_single: false,
-            is_two_letter_typo: false,
-            strong_two_char: false,
-            combo_common_checked: false,
-            consumed_syllables: 0,
-            form: ranking::Form::Text,
-            cluster: None,
-            attest: None,
-        }
-    }
-
-    fn with_reason(text: String, source: Source, reasons: u32) -> Self {
-        Self {
-            text,
-            source,
-            reasons,
-            score: None,
-            explicit_promoted: false,
-            pinyin: None,
-            pinyin_len: 0,
-            segment_count: 1,
-            clean_coverage: false,
-            dict_layer: None,
-            dict_freq: None,
-            sentence_score: None,
-            sentence_neural_scored: false,
-            sentence_spans: Vec::new(),
-            explicit_datetime: false,
-            is_loose_combo: false,
-            is_exact_deletion: false,
-            is_variant_prefix: false,
-            is_phrase_group: false,
-            is_secondary_sentence: false,
-            is_exact_spelling_single: false,
-            is_two_letter_typo: false,
-            strong_two_char: false,
-            combo_common_checked: false,
-            consumed_syllables: 0,
-            form: ranking::Form::Text,
-            cluster: None,
-            attest: None,
-        }
-    }
-
-    fn with_pinyin(mut self, pinyin: Option<std::sync::Arc<str>>, pinyin_len: usize) -> Self {
-        self.pinyin = pinyin;
-        self.pinyin_len = pinyin_len;
-        self
-    }
-
-    /// 簇键：形态变体返回其本体文本，文本本体直接返回自身引用（零分配）。
-    #[inline]
-    fn cluster_key(&self) -> &str {
-        self.cluster.as_deref().unwrap_or(&self.text)
-    }
-}
-
-impl Default for Candidate {
-    fn default() -> Self {
-        Self::new(String::new(), Source::Dictionary)
-    }
-}
-
-/// 让候选在只关心文本的场景（断言、格式化、字符统计）里直接当 `&str` 用。
-/// 来源仍通过 `.source` 显式访问——不提供到 `Source` 的隐式转换，
-/// 免得出现「以为在比文本、实际在比来源」这类误读。
-impl std::ops::Deref for Candidate {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.text
-    }
-}
-
-impl PartialEq<str> for Candidate {
-    fn eq(&self, other: &str) -> bool {
-        self.text == other
-    }
-}
-
-impl PartialEq<&str> for Candidate {
-    fn eq(&self, other: &&str) -> bool {
-        self.text == *other
-    }
-}
-
-impl PartialEq<String> for Candidate {
-    fn eq(&self, other: &String) -> bool {
-        self.text == *other
-    }
-}
-
-/// 汉字判定（P2-3 + B6 修正）：覆盖 CJK 基本区、扩展 A、兼容区及扩展 B–I。
-/// 此前漏掉 `0x20000..=0x323AF`，导致 `须𫚪` 中的 `𫚪`(U+2B6AA) 不被计为汉字，
-/// `hanzi_count` 错算为 1。
-#[inline]
-fn is_hanzi(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x4E00..=0x9FFF     // CJK 统一表意文字（基本区）
-        | 0x3400..=0x4DBF   // 扩展 A
-        | 0xF900..=0xFAFF   // 兼容表意文字
-        | 0x20000..=0x323AF // 扩展 B–I
-    )
-}
-
-/// 生僻汉字区间判定（B6）：CJK 扩展 A 与扩展 B–I（如 `𫚪` U+2B6AA）。
-/// 非用户词、非常用词时压出首屏，防止生僻字混入常规首屏候选。
-#[inline]
-fn is_rare_hanzi(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4DBF | 0x20000..=0x323AF)
-}
-
-#[inline]
-fn has_rare_hanzi(w: &str) -> bool {
-    w.chars().any(is_rare_hanzi)
-}
+#[cfg(test)]
+use core_engine::pinyin::has_rare_hanzi;
+use core_engine::pinyin::is_hanzi;
+use core_engine::pipeline::{Candidate, CapState};
 
 /// 输入质量分类（P1-1）：决定纠错分支是否触发。
 /// 只描述输入本身的形态（是否可切分、是否命中词库），不承载排序信息。
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputQuality {
     /// 输入串在词库直接命中（含前缀命中）
@@ -595,14 +314,6 @@ enum Mode {
     Unicode,
     /// 双拼：先解码为全拼再查询
     Shuangpin,
-}
-
-/// 英文候选大小写模式（V0.2.23）
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum CapState {
-    Lower,
-    Capitalize,
-    Upper,
 }
 
 /// 引擎状态
@@ -746,60 +457,16 @@ pub struct Engine {
     pending_memory_deltas: Vec<runtime::protocol::MemoryDelta>,
 }
 
-/// V0.4.5 纠错候选补入限量：每个纠错变体最多取前 N 个词。
-/// deletion 变体（zhonggu→364 词）曾全量灌入候选，撑爆 page_size 判断
-/// 导致 correction 分支被跳过、「中国」丢失。限量后补入可控。
-const CORR_TAKE: usize = 3;
-
-/// Phase 1 候选生成解耦常量：候选生成池与 `page_size` 彻底无关，
-/// 仅在 `rank_and_truncate` 末尾及翻页输出时按 `page_size` 截断分页，
-/// 确保 5 词与 9 词页宽下的 Top-5 候选集合与排序严格一致。
-const GEN_SUFFICIENT_COUNT: usize = 9;
-const GEN_POOL_CAP: usize = 72;
-/// 整句解码上限（首屏主整句上限维持 3 条；P1-A4 对 ≥5 音节长句放宽至 10 条，额外 7 条仅落第 2 页及以后）。
 const GEN_SENTENCE_LIMIT: usize = 3;
 const GEN_LONG_SENTENCE_LIMIT: usize = 10;
-const LONG_SENTENCE_SECONDARY_CAP: usize = 7;
-/// P1-A4 长句翻页次优整句（第 2 页起）的相对分差宽限上限（nats）。
-const SENTENCE_SECONDARY_DELTA_LIMIT: f64 = 6.0;
-const SENTENCE_SECONDARY_ABBREV_DELTA_LIMIT: f64 = 6.5;
-/// 全拼整句 K-best 次优候选取舍分差门槛（自然对数 nats，激进档 2.0，可由 `tuning.json` 覆盖）：
-/// P1 实测 δ<=2.0 保留 80.6% 的有效 #2~#3 同音歧义召回（的/地/得、在/再、泼天富贵/躺平摆烂），
-/// 同时砍掉 80.9% 的低分同音垃圾（jitoubailian δ=3.18、woshizhongguoren δ=4.70 自动收敛）。
+/// 全拼整句 K-best 次优候选取舍分差门槛（自然对数 nats，可由 `tuning.json` 覆盖）。
 pub(crate) const SENTENCE_DELTA_LIMIT: f64 = 2.0;
-/// 简拼/混拼整句（!clean_coverage）次优分差门槛：缩略段（如 nihaoshj 的 shj→时间/世界/手机，
-/// shurus 的 s→是/时）合法高频词间的自然词频跨度略宽于全拼，取 2.8 nats 兼顾召回与去噪（可由 `tuning.json` 覆盖）。
+/// 简拼/混拼整句次优分差门槛（可由 `tuning.json` 覆盖）。
 pub(crate) const SENTENCE_ABBREV_DELTA_LIMIT: f64 = 2.8;
-/// 等段数异边界结构歧义（如 tahuilai 的「他|回来」vs「他会|来」，词数未增但切分点不同）
-/// 在 #2 位的分差宽限上限（不放行同边界换同音词如「鸡头|白脸→机头|白脸」，也不放行拆碎单字）。
-const SENTENCE_ALT_SPLIT_DELTA_LIMIT: f64 = 3.8;
 
-/// 对 `Match::Exact` 的 `<= 401` 扁平低频桶与无词频领域词做 `lm::unigram` 辅助破平与轻量校准：
-/// - `<= 401` 桶映射在 `[f, 499]` 内，严格低于 `LOW_FREQ_EXACT_WORD_THRESHOLD (500)`，只破 UTF-8 字典序平局；
-/// - `None`（领域词库独占精确词，如 `录屏/提权/大模型`）有 LM 概率时映射至 `[500, 1500]`，严格低于 `CREDIBLE_EXACT_FREQ (1600)`。
-fn calibrate_exact_freq_with_lm(base_freq: Option<u32>, text: &str) -> Option<u32> {
-    match base_freq {
-        Some(f) if f > 401 => Some(f),
-        Some(f) => {
-            if let Some(lp) = crate::lm::unigram(text) {
-                let norm = ((lp + 9.0) / 7.0).clamp(0.0, 1.0);
-                let bonus = (norm * 98.0).round() as u32;
-                Some(f.saturating_add(bonus).min(499))
-            } else {
-                Some(f)
-            }
-        }
-        None => crate::lm::unigram(text).map(|lp| {
-            let norm = ((lp + 9.0) / 7.0).clamp(0.0, 1.0);
-            500 + (norm * 1000.0).round() as u32
-        }),
-    }
-}
+#[cfg(test)]
+use core_engine::pinyin::{complete_syllable_counts, mixed_syllable_count, short_pinyin_word_len};
 
-/// V0.5.3：输入串能否完整切分为合法拼音音节；能则返回最长切分路径的音节数。
-/// 简拼/英文/特殊模式返回 None（目标词长不可知，不做词长匹配）。
-/// 仅测试/诊断用——生产路径改用 `complete_syllable_counts`，它保留全部切分
-/// 路径，才能正确处理 yuan（元 / yu+an 预案）这类隔音歧义。
 #[cfg(test)]
 fn complete_syllable_count(input: &str) -> Option<usize> {
     if input.is_empty() {
@@ -819,126 +486,127 @@ fn complete_syllable_count(input: &str) -> Option<usize> {
     Some(n)
 }
 
-/// V0.6 隔音歧义：输入串所有完整切分路径的音节数（升序去重）。
-/// yuan → [1, 2]（yuan / yu+an），xian → [1, 2]，fangan → [2]。
-/// None = 无法完整切分（简拼/英文/半成品拼音）。
-pub(crate) fn complete_syllable_counts(input: &str) -> Option<Vec<usize>> {
-    let variants = crate::pinyin::syllable_split_variants(input, 256);
-    if variants.is_empty() {
-        return None;
-    }
-    // 丢掉「把某个音节拆出单字母」的荒谬切分：zhongguo 会额外切出
-    // zhong+gu+o（把 guo 拆成 gu 和叹词 o），使 counts 多出一个 3。
-    // 后果很具体：3 字的「中国队」也被算进「字数 == 音节数」的最高优先组，
-    // 和 2 字的「中国」并列，稳定排序保持用户词的原顺序——实测「中国」从
-    // 第 1 位掉到第 10 位（用户词库 22558 条时）。
-    // 真正的隔音歧义（yuan → yuan / yu+an、xian → xian / xi+an）不含单字母段，
-    // 不受这条过滤影响。
-    //
-    // 例外（审计 P1 收窄）：只放行「两段 + 末段恰为 e」的真隔音写法——
-    // yue = yu+e（余额）、qie = qi+e（企鹅）、jie = ji+e（饥饿）。
-    //
-    // 不能整类放行：hao = ha+o、duo = du+o、jiao = ji+a+o 也会被切出来，
-    // 这些在词库里没有对应隔音词，放行只会让 2/3 字词被错误并入
-    // 「字数 == 音节数」最高组，把单字挤出前位（hao 的好处/好好、jie 的结婚）。
-    let input_is_single_syllable =
-        crate::pinyin::split_first_syllable(input).is_some_and(|(_, rest)| rest.is_empty());
-    let filtered: Vec<&Vec<String>> = variants
-        .iter()
-        .filter(|p| {
-            let true_glide =
-                input_is_single_syllable && p.len() == 2 && p[1] == "e" && p[0].chars().count() > 1;
-            true_glide || p.len() < 2 || p.iter().all(|s| s.chars().count() > 1)
-        })
-        .collect();
-    let source: &[&Vec<String>] = if filtered.is_empty() {
-        &variants.iter().collect::<Vec<_>>()
-    } else {
-        &filtered
-    };
-    let mut counts: Vec<usize> = source.iter().map(|p| p.len()).collect();
-    counts.sort_unstable();
-    counts.dedup();
-    Some(counts)
+/// 将 `Engine` 实例态（短语/置顶/降权/上下文表）叠加在只读 `UserMemoryView` 之上，
+/// 供 `core_engine::pipeline` 与 `core_engine::sentence` 单真源管线零复制消费。
+struct EngineMemoryOverlay<'a> {
+    base: &'a dyn core_engine::MemoryView,
+    engine: &'a Engine,
 }
 
-/// V0.5.8 声母串 → 估算目标词长（简拼词长匹配用）。
-/// "zg" → 2, "shh" → 2 (sh+h), "dy" → 2。单声母/非声母 → None。
-pub(crate) fn short_pinyin_word_len(input: &str) -> Option<usize> {
-    const INITIALS: &[&str] = &[
-        "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
-        "r", "z", "c", "s", "y", "w",
-    ];
-    if input.is_empty() || input.len() == 1 {
-        return None;
+impl core_engine::MemoryView for EngineMemoryOverlay<'_> {
+    fn epoch(&self) -> u64 {
+        self.base.epoch()
     }
-    let mut rest = input;
-    let mut count = 0usize;
-    while !rest.is_empty() {
-        {
-            let init = INITIALS.iter().find(|i| rest.starts_with(*i))?;
-            count += 1;
-            rest = &rest[init.len()..];
-        }
-    }
-    (count >= 2).then_some(count)
-}
 
-/// V0.5.9 混合简拼 → 估算目标词长（全拼前缀+声母后缀，如 "ces"→2、"jianp"→2、"shurf"→3）：
-/// 完整音节优先切分（split_first_syllable），剩余部分按声母切分（zh/ch/sh 优先）。
-/// 段数 = 目标词长。要求 ≥2 段且至少 1 个完整音节——防纯声母串（交给
-/// short_pinyin_word_len）与单音节误判。与 split_compose_syllables 同款贪心。
-pub(crate) fn mixed_syllable_count(input: &str) -> Option<usize> {
-    const INITIALS: &[&str] = &[
-        "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
-        "r", "z", "c", "s", "y", "w",
-    ];
-    if input.is_empty() {
-        return None;
+    fn content_hash128(&self) -> runtime::protocol::Hash128 {
+        self.base.content_hash128()
     }
-    // 「一声母 + 完整拼音」形态优先：zhyang = zh + yang (2)、cdunfan = c + dunfan (3)。
-    // 贪心按音节切分会先把 zhyang 切成 zha + ng，估成 3 段，于是 2 字词（这样 / 张扬）
-    // 被判成「词长不匹配」；此前硬编码返回 Some(2) 又把 1 声母 + 2+ 全拼误估成 2 段，
-    // 导致 7 字符首声母混拼进不了整句解码且被 2 字纠错反超。
-    if !crate::pinyin::is_complete_pinyin(input) {
-        for ini in INITIALS {
-            if let Some(rest) = input.strip_prefix(ini)
-                && !rest.is_empty()
-                && let Some(rest_counts) = complete_syllable_counts(rest)
-                && let Some(&rest_min) = rest_counts.first()
-            {
-                return Some(1 + rest_min);
-            }
-        }
+
+    fn lookup_phrase(&self, code: &str) -> Option<&str> {
+        self.engine.phrase_map.get(code).map(|s| s.as_str())
     }
-    let mut rest = input;
-    let mut n = 0usize;
-    let mut has_full = false;
-    while !rest.is_empty() {
-        match crate::pinyin::split_first_syllable(rest) {
-            Some((_syl, remaining)) => {
-                has_full = true;
-                n += 1;
-                rest = remaining;
-            }
-            None => {
-                // 非完整音节开头 → 切 1-2 字母声母
-                let initial = if rest.len() >= 2 && INITIALS.contains(&&rest[..2]) {
-                    Some(&rest[..2])
-                } else if INITIALS.contains(&&rest[..1]) {
-                    Some(&rest[..1])
-                } else {
-                    None
-                };
-                {
-                    let s = initial?;
-                    n += 1;
-                    rest = &rest[s.len()..];
-                }
-            }
-        }
+
+    fn is_user_phrase(&self, code: &str) -> bool {
+        self.engine.user_phrase_keys.contains(code)
     }
-    (n >= 2 && has_full).then_some(n)
+
+    fn context_prior(&self, prev: &str) -> &[(String, u32)] {
+        self.engine
+            .context_prior
+            .get(prev)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn learned_context(&self, prev: &str) -> &[(String, u32)] {
+        self.engine
+            .context_map
+            .get(prev)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn is_pinned(&self, word: &str) -> bool {
+        self.engine.is_pinned(word)
+    }
+
+    fn is_demoted(&self, word: &str) -> bool {
+        self.engine.is_demoted(word)
+    }
+
+    fn is_pinned_for(&self, pinyin: &str, word: &str) -> bool {
+        self.engine.is_pinned_for(pinyin, word)
+    }
+
+    fn is_scoped_pinned(&self, pinyin: &str, word: &str) -> bool {
+        let key = Engine::normalize_scope_key(pinyin);
+        !key.is_empty() && self.engine.scoped_pins.contains(&(key, word.to_string()))
+    }
+
+    fn is_demoted_for(&self, pinyin: &str, word: &str) -> bool {
+        self.engine.is_demoted_for(pinyin, word)
+    }
+
+    fn is_user_word(&self, word: &str) -> bool {
+        self.base.is_user_word(word)
+    }
+
+    fn domain_heat(&self, domain_id: usize) -> i64 {
+        self.base.domain_heat(domain_id)
+    }
+
+    fn has_active_domain_heat(&self) -> bool {
+        self.base.has_active_domain_heat()
+    }
+
+    fn has_active_app_domain(&self) -> bool {
+        crate::dictionary::has_active_app_domain()
+    }
+
+    fn app_domain_bonus_q20(&self, domain_name: &str) -> i64 {
+        crate::dictionary::active_app_domain_bonus_q20(domain_name)
+    }
+
+    fn user_prefix_entries(&self, prefix: &str, out: &mut Vec<core_engine::MemoryWordEntry>) {
+        self.base.user_prefix_entries(prefix, out);
+    }
+
+    fn user_short_entries(&self, initials: &str, out: &mut Vec<core_engine::MemoryWordEntry>) {
+        self.base.user_short_entries(initials, out);
+    }
+
+    fn user_short_full_entries(&self, initials: &str, out: &mut Vec<core_engine::MemoryWordEntry>) {
+        self.base.user_short_full_entries(initials, out);
+    }
+
+    fn user_full_entries(&self, pinyin: &str, out: &mut Vec<core_engine::MemoryFullEntry>) {
+        self.base.user_full_entries(pinyin, out);
+    }
+
+    fn user_word_readings(&self, word: &str, out: &mut Vec<(String, u32, i64)>) {
+        self.base.user_word_readings(word, out);
+    }
+
+    fn has_user_word_readings(&self, word: &str) -> bool {
+        self.base.has_user_word_readings(word)
+    }
+
+    fn for_each_user_full(&self, f: &mut dyn FnMut(&str, &[core_engine::MemoryFullEntry]) -> bool) {
+        self.base.for_each_user_full(f);
+    }
+
+    fn for_each_user_full_range(
+        &self,
+        lo: &str,
+        hi: Option<&str>,
+        f: &mut dyn FnMut(&str, &[core_engine::MemoryFullEntry]) -> bool,
+    ) {
+        self.base.for_each_user_full_range(lo, hi, f);
+    }
+
+    fn user_decay_eval(&self, raw_freq: u32, last_used: i64, now_secs: i64) -> (bool, u32) {
+        self.base.user_decay_eval(raw_freq, last_used, now_secs)
+    }
 }
 
 impl Default for Engine {
@@ -1039,11 +707,10 @@ impl Engine {
     /// 多字词不适合无条件词级置顶；需要 `hm → 后面` 这种编码映射请走
     /// 短语表（phrase_map），那是按编码精确命中的。
     fn builtin_pin_words() -> std::collections::HashSet<String> {
-        let mut s = std::collections::HashSet::new();
-        s.insert("的".to_string());
-        s.insert("吗".to_string());
-        s.insert("嘛".to_string());
-        s
+        core_engine::pipeline::BUILTIN_PIN_WORDS
+            .iter()
+            .map(|&s| s.to_string())
+            .collect()
     }
 
     /// 加载外部置顶候选（V0.5.7，词级）：词并入 pin_words，覆盖/补充内置
@@ -1688,68 +1355,14 @@ impl Engine {
         self.pinyin_buf.starts_with('c') && (ch.is_ascii_digit() || "+-*/()%^.".contains(ch))
     }
 
-    /// 重算英文候选大小写模式（V0.2.23）
-    /// Hello → Capitalize；HE（前 2 大写/全大写）→ Upper；其余 → Lower
+    /// 重算英文候选大小写模式（V0.2.23，单真源在 `core_engine::pipeline::detect_cap_state`）。
     fn update_cap_state(&mut self) {
-        self.cap_state = if self.raw_input.len() >= 2
-            && self
-                .raw_input
-                .chars()
-                .nth(1)
-                .is_some_and(|c| c.is_ascii_uppercase())
-        {
-            CapState::Upper
-        } else if !self.raw_input.is_empty()
-            && self
-                .raw_input
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())
-        {
-            CapState::Capitalize
-        } else {
-            CapState::Lower
-        };
+        self.cap_state = core_engine::pipeline::detect_cap_state(&self.raw_input);
     }
 
-    /// 按大小写模式转换文本（V0.2.23，仅英文候选用）
-    /// P1-1：词含大写（混合词如 AI/App/iPhone）→ 原样，不做大小写转换
+    /// 按大小写模式转换文本（V0.2.23，仅英文候选用）。
     fn apply_cap(&self, word: &str) -> String {
-        if word.chars().any(|c| c.is_ascii_uppercase()) {
-            return word.to_string();
-        }
-        match self.cap_state {
-            CapState::Lower => word.to_string(),
-            CapState::Capitalize => {
-                let mut chars = word.chars();
-                match chars.next() {
-                    Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
-                    None => word.to_string(),
-                }
-            }
-            CapState::Upper => word.to_ascii_uppercase(),
-        }
-    }
-
-    /// 中英驼峰分界检测（C3）：识别「小写拼音前缀(>=2) + 大写开头英文段(>=2)」，如 `woshiEric`。
-    fn split_cn_en_camel(raw: &str) -> Option<(&str, &str)> {
-        let bytes = raw.as_bytes();
-        if bytes.len() < 4 || !bytes[0].is_ascii_lowercase() {
-            return None;
-        }
-        let split_pos = bytes.iter().position(|b| b.is_ascii_uppercase())?;
-        if split_pos < 2 {
-            return None;
-        }
-        let (cn_part, en_part) = (&raw[..split_pos], &raw[split_pos..]);
-        if cn_part.bytes().all(|b| b.is_ascii_lowercase())
-            && en_part.len() >= 2
-            && en_part.bytes().all(|b| b.is_ascii_alphabetic())
-        {
-            Some((cn_part, en_part))
-        } else {
-            None
-        }
+        core_engine::pipeline::apply_cap(word, self.cap_state)
     }
 
     /// 获取当前拼音串
@@ -2015,59 +1628,9 @@ impl Engine {
         self.src_at(index) == Some(Source::Sentence)
     }
 
-    /// 按显式 `Tick` 时间戳（`Some(unix_secs)`）或旧墙钟回退（`None`）生成日期/时间简码候选（N9）。
-    fn datetime_candidates_at(code: &str, unix_secs: Option<i64>) -> Option<Vec<String>> {
-        match (code, unix_secs) {
-            ("rq", Some(ts)) => Some(datetime::date_candidates_at(ts)),
-            ("sj", Some(ts)) => Some(datetime::time_candidates_at(ts)),
-            ("xq", Some(ts)) => Some(datetime::weekday_candidates_at(ts)),
-            ("nl", Some(ts)) => Some(datetime::lunar_candidates_at(ts)),
-            ("dt", Some(ts)) => Some(datetime::iso_candidates_at(ts)),
-            ("ts", Some(ts)) => Some(datetime::timestamp_candidates_at(ts)),
-            ("rqzh", Some(ts)) => Some(datetime::datezh_candidates_at(ts)),
-            ("rqen", Some(ts)) => Some(datetime::dateen_candidates_at(ts)),
-            ("rq", None) => Some(datetime::date_candidates()),
-            ("sj", None) => Some(datetime::time_candidates()),
-            ("xq", None) => Some(datetime::weekday_candidates()),
-            ("nl", None) => Some(datetime::lunar_candidates()),
-            ("dt", None) => Some(datetime::iso_candidates()),
-            ("ts", None) => Some(datetime::timestamp_candidates()),
-            ("rqzh", None) => Some(datetime::datezh_candidates()),
-            ("rqen", None) => Some(datetime::dateen_candidates()),
-            _ => None,
-        }
-    }
-
-    fn datetime_candidates_for(&self, code: &str) -> Option<Vec<String>> {
-        let ts =
-            (self.edit_state.last_ts_ms > 0).then_some((self.edit_state.last_ts_ms / 1000) as i64);
-        Self::datetime_candidates_at(code, ts)
-    }
-
-    /// 拼音词触发日期候选（V0.5+，对标主流输入法）：
-    /// 输入"日期/时间/年份/年/今天/现在" → 候选追加当前日期/时间/年份。
-    /// 与 datetime_candidates（精确简码）互补——自然语言也能触发。
     #[cfg(test)]
     fn datetime_pinyin_candidates(code: &str) -> Option<Vec<String>> {
-        Self::datetime_pinyin_candidates_at(code, None)
-    }
-
-    fn datetime_pinyin_candidates_at(code: &str, unix_secs: Option<i64>) -> Option<Vec<String>> {
-        match (code, unix_secs) {
-            ("riqi" | "jintian" | "mingtian", Some(ts)) => Some(datetime::date_candidates_at(ts)),
-            ("shijian" | "xianzai", Some(ts)) => Some(datetime::time_candidates_at(ts)),
-            ("nianfen" | "nian", Some(ts)) => Some(datetime::year_candidates_at(ts)),
-            ("riqi" | "jintian" | "mingtian", None) => Some(datetime::date_candidates()),
-            ("shijian" | "xianzai", None) => Some(datetime::time_candidates()),
-            ("nianfen" | "nian", None) => Some(datetime::year_candidates()),
-            _ => None,
-        }
-    }
-
-    fn datetime_pinyin_candidates_for(&self, code: &str) -> Option<Vec<String>> {
-        let ts =
-            (self.edit_state.last_ts_ms > 0).then_some((self.edit_state.last_ts_ms / 1000) as i64);
-        Self::datetime_pinyin_candidates_at(code, ts)
+        core_engine::datetime::pinyin_candidates_at(code, crate::dictionary::unix_now())
     }
 
     /// 清空增量组词冻结状态（不触碰拼音缓冲）。
@@ -2831,376 +2394,6 @@ impl Engine {
         crate::dictionary::save_context_pair(prev, next);
     }
 
-    /// 按下标置换同步重排 `[start, end)` 段的候选与来源表（其余元素原样保留）。
-    /// order[k] = 排序后第 k 位应取的原始下标（绝对下标，均在 start..end 内）。
-    /// 只移动 String，不克隆文本。
-    fn permute_range(candidates: &mut Vec<Candidate>, start: usize, end: usize, order: &[usize]) {
-        if end <= start + 1 || order.len() != end - start || end > candidates.len() {
-            return;
-        }
-        // 下标必须全部落在 [start, end) 且互不重复：否则 mem::take 会把
-        // 同一个元素取两次（第二次取到空记录），候选表被破坏。
-        let mut seen = vec![false; end - start];
-        if order
-            .iter()
-            .any(|&i| i < start || i >= end || std::mem::replace(&mut seen[i - start], true))
-        {
-            // debug 构建直接断言；release 只记录并跳过（候选表不动）
-            crate::log::error("[permute_range] order 含越界或重复下标，已跳过本次重排");
-            debug_assert!(false, "permute_range: order 含越界或重复下标");
-            return;
-        }
-        let tail: Vec<Candidate> = candidates.drain(end..).collect();
-        let mut head: Vec<Candidate> = std::mem::take(candidates);
-        let moved: Vec<Candidate> = order
-            .iter()
-            .map(|&i| std::mem::take(&mut head[i]))
-            .collect();
-        for (k, c) in moved.into_iter().enumerate() {
-            head[start + k] = c;
-        }
-        head.extend(tail);
-        *candidates = head;
-    }
-
-    /// 候选表中第一个来自 `src` 的下标（英文区边界等）。
-    fn first_index_of(candidates: &[Candidate], src: Source) -> Option<usize> {
-        candidates.iter().position(|c| c.source == src)
-    }
-
-    /// 整句解码（长输入）：在音节图上求最优词序列，插到候选最前。
-    ///
-    /// 启用条件：纯小写字母、至少 3 个音节、不是英文单词；
-    /// 完整拼音 ≥ 6 字符（覆盖 keyima/yigeci/zhegeci/woyaoqu 等三音节短句），
-    /// 非完整拼音仍要求 ≥ 8 字符（避免对 6-7 字符的简拼/残拼跑容错切分）。
-    /// 整段读成一个词的输入不在此列（交给词级候选）；整句只是多给一条
-    /// 「一次上屏整句」的选择，词级候选全部保留在后面。
-    fn apply_sentence_candidates(
-        &self,
-        candidates: &mut Vec<Candidate>,
-        cand_seen: &mut std::collections::HashSet<String>,
-        pinyin_str: &str,
-        prev_override: Option<&str>,
-        boundaries: &[usize],
-        exact_has_credible: bool,
-    ) {
-        let is_complete = crate::pinyin::is_complete_pinyin(pinyin_str);
-        let is_pure_init = crate::sentence::is_pure_initials(pinyin_str);
-        // 4–5 字母键盘连打串（如 sdfg / zxcvb / ghjkl）不做整句猜测，防止乱码出中文；
-        // 仅作用于 len <= 5 的不可信串，避免误杀 6+ 字母长简拼中偶发相邻三键（如 zhrmghg 的 ghg）。
-        if pinyin_str.len() <= 5
-            && !crate::pinyin::is_combo_syllable_plausible(pinyin_str)
-            && crate::pinyin::is_keyboard_run(pinyin_str)
-        {
-            return;
-        }
-        let min_len = if is_complete {
-            // 完整拼音允许最短 2 字母进入（3+ 音节走主词图，2 音节未登录短词走轻量 TSLM 二元解码，
-            // 单音节由两个解码器自身拒绝）。
-            2
-        } else if is_pure_init {
-            // 纯声母对齐 sentence.rs 自身下限 4（支持 jtws/mtzs/xzkh/jttqh 等 4–5 字简拼）。
-            4
-        } else if crate::pinyin::is_combo_syllable_plausible(pinyin_str)
-            && mixed_syllable_count(pinyin_str).is_some_and(|n| n >= crate::sentence::MIN_SYLLABLES)
-        {
-            // 可信 ≥3 音节混拼（如 gxuqiu/kzhibo/mkafei/xnyace/gaixq/nimzai）下探至 5 字符，
-            // 统一由 char_graph + TSLM 接管，替代弱化的无 LM combo_guess。
-            5
-        } else {
-            8
-        };
-        if pinyin_str.len() < min_len || !pinyin_str.is_ascii() {
-            return;
-        }
-        // 精确英文单词不猜中文整句：international / database / code / test 这类输入
-        // 音节切分也能走通，但用户要的是英文。
-        if crate::english::query(pinyin_str)
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(pinyin_str))
-        {
-            return;
-        }
-        // 英文前缀闸门（P1，治类型 A 拉丁前缀整句垃圾）：
-        // 开启中英混输、无显式隔音符、非完整拼音、长度 ≥ 4 且命中常用英文词长前缀时
-        // （releas→release、succe/succes→success、funct→function、pyth→Python），
-        // 跳过中文整句猜测；完整拼音（chang/women/langu）不受影响。
-        if self.mix_mode_enabled
-            && !self.ascii_mode
-            && boundaries.is_empty()
-            && !is_complete
-            && pinyin_str.len() >= 4
-            && crate::english::is_strong_prefix(pinyin_str, 0.5, 5000)
-        {
-            return;
-        }
-        let prev = self.effective_prev_word(prev_override);
-        let compose_prefix = if self.compose_active && !self.compose_chars.is_empty() {
-            Some(self.compose_chars.join(""))
-        } else {
-            None
-        };
-        let neural_ctx = self.effective_neural_context(compose_prefix.as_deref());
-        let poly_on = self.correction_enabled && self.polyphone_correction_enabled;
-        // P1-A4：≥5 音节长句解码取满 10 条（首屏仍严守 ≤3 条主整句，额外 7 条仅进第 2 页及以后）；
-        // 短混拼（如 shurus）内部多取 1 条供共识破平后仍截断回 GEN_SENTENCE_LIMIT(3)。
-        let is_long_sentence = if !boundaries.is_empty() {
-            boundaries.len() + 1 >= 5
-        } else if is_complete {
-            complete_syllable_counts(pinyin_str)
-                .and_then(|c| c.into_iter().min())
-                .is_some_and(|n| n >= 5)
-        } else if is_pure_init {
-            pinyin_str.len() >= 5
-        } else {
-            mixed_syllable_count(pinyin_str).is_some_and(|n| n >= 5)
-        };
-        let sentence_limit = if is_long_sentence {
-            GEN_LONG_SENTENCE_LIMIT
-        } else {
-            GEN_SENTENCE_LIMIT
-        };
-        let decode_limit = if is_long_sentence {
-            GEN_LONG_SENTENCE_LIMIT
-        } else if !is_complete && pinyin_str.len() <= 8 {
-            GEN_SENTENCE_LIMIT + 1
-        } else {
-            GEN_SENTENCE_LIMIT
-        };
-        let mut is_two_syl_fallback = false;
-        let mut sentences = crate::sentence::decode_meta_with_context(
-            pinyin_str,
-            prev,
-            neural_ctx.as_deref(),
-            decode_limit,
-            boundaries,
-            poly_on,
-        );
-        if sentences.is_empty() && is_complete {
-            sentences = crate::sentence::decode_two_syllables(
-                pinyin_str,
-                prev,
-                GEN_SENTENCE_LIMIT,
-                boundaries,
-            );
-            is_two_syl_fallback = !sentences.is_empty();
-        }
-        if sentences.is_empty() {
-            return;
-        }
-        // 短混拼（!is_complete && len<=8，如 shurus 的 输入是/输入时）保留只读共识破平，
-        // 绝不向候选池注入任何 phrase_group_guess 拼凑词。
-        // S1-5 N9：仅使用确定性 400 节点预算，移除非确定性 10ms 墙钟截止（杜绝 CPU 负载抖动引起结果漂移）。
-        if !is_two_syl_fallback && !is_complete && pinyin_str.len() <= 8 {
-            dictionary::set_group_limits(400, None);
-            let pg_top2: Vec<String> = dictionary::phrase_group_guess(pinyin_str)
-                .into_iter()
-                .take(2)
-                .collect();
-            dictionary::set_group_limits(0, None);
-            if !pg_top2.is_empty() {
-                let t_w = crate::tuning::tuning().neural_lm_weight;
-                let mut adjusted = false;
-                for entry in &mut sentences {
-                    if !entry.clean_coverage && pg_top2.iter().any(|w| w == &entry.text) {
-                        let lift = if entry.neural_scored && t_w > 0.0 {
-                            0.6 * (1.0 + t_w)
-                        } else {
-                            0.6
-                        };
-                        entry.score += lift;
-                        adjusted = true;
-                    }
-                }
-                if adjusted {
-                    sentences.sort_by(sentence::cmp_sentence_entry);
-                }
-            }
-        }
-        sentences.truncate(sentence_limit);
-        self.inject_sentence_entries(
-            candidates,
-            cand_seen,
-            pinyin_str,
-            is_complete,
-            exact_has_credible,
-            is_two_syl_fallback,
-            is_long_sentence,
-            sentences,
-        );
-    }
-
-    /// 将解码得到的整句条目按分差/严格地板剪枝后注入候选列表（全拼与双拼共用唯一逻辑）。
-    #[allow(clippy::too_many_arguments)]
-    fn inject_sentence_entries(
-        &self,
-        candidates: &mut Vec<Candidate>,
-        cand_seen: &mut std::collections::HashSet<String>,
-        pinyin_str: &str,
-        is_complete: bool,
-        exact_has_credible: bool,
-        is_two_syl_fallback: bool,
-        is_long_sentence: bool,
-        sentences: Vec<crate::sentence::SentenceEntry>,
-    ) {
-        if sentences.is_empty() {
-            return;
-        }
-        // 以同次路径图最高分为基准（含被 words < min_words 过滤掉的单块精确词路径 ref_score），
-        // 避免 shurufa→[输入法] / xinbanben→[新版本] 被跳过后基准分虚低 4~5 nats。
-        let top_score = sentences
-            .iter()
-            .map(|e| e.score.max(e.ref_score))
-            .fold(f64::NEG_INFINITY, f64::max);
-        let top_seg_mask = sentences.first().map(|e| e.seg_mask).unwrap_or(0);
-        let top_seg_count = sentences.first().map(|e| e.segment_count).unwrap_or(0);
-        let top_clean_coverage = sentences.first().map(|e| e.clean_coverage).unwrap_or(false);
-        let top_abbrev_edges = sentences.first().map(|e| e.abbrev_edge_count).unwrap_or(0);
-        let mut kept: Vec<(crate::sentence::SentenceEntry, bool)> = Vec::new();
-        let mut exact_extra_count = 0usize;
-        let mut primary_count = 0usize;
-        let mut secondary_count = 0usize;
-        let t = crate::tuning::tuning();
-        let sentence_delta_limit = t.sentence_delta_limit;
-        let sentence_abbrev_delta_limit = t.sentence_abbrev_delta_limit;
-        for (rank, entry) in sentences.into_iter().enumerate() {
-            let already_exists = candidates.iter().any(|c| c.text == entry.text);
-            let raw_delta = (top_score - entry.score).max(0.0);
-            // 经神经 LM 融合的候选分数为 `s_coarse + w_nn * log P_nn`（量纲约放大 `1 + w_nn` 倍），
-            // 将次优分差按同比例归一回纯 n-gram nats 尺度，避免 `sentence_delta_limit` 误剪合法 #2/#3 整句。
-            let delta = if entry.neural_scored && t.neural_lm_weight > 0.0 {
-                raw_delta / (1.0 + t.neural_lm_weight)
-            } else {
-                raw_delta
-            };
-            let base_limit = if entry.clean_coverage {
-                sentence_delta_limit
-            } else {
-                sentence_abbrev_delta_limit
-            };
-            if is_two_syl_fallback {
-                if exact_has_credible {
-                    // M3：2 音节已有可信精确词（如 xinban→新版 / jitou→机头），仅保留具备强搭配证据且
-                    // 分差不越界的口语短词（如 tailei→太累 / xingle→行了）并归入次优层，清掉「及头/芯板/新办」等硬拼。
-                    if !already_exists
-                        && (!entry.strong_bigram
-                            || delta > sentence_delta_limit
-                            || exact_extra_count >= 2)
-                    {
-                        continue;
-                    }
-                    if !already_exists {
-                        exact_extra_count += 1;
-                    }
-                    kept.push((entry, true));
-                } else {
-                    // M2：2 音节 OOV 首位必留；#2~#3 严格受 SENTENCE_DELTA_LIMIT 约束（不再让 strong_bigram
-                    // 豁免大比分差垃圾拆分，如 niye→你耶/你野）。
-                    if rank >= 1 && delta > sentence_delta_limit {
-                        continue;
-                    }
-                    kept.push((entry, false));
-                }
-            } else if exact_has_credible {
-                // M3：3+ 音节已有可信精确词时，不向首屏堆砌同音拼词；
-                // 已有词条保留词库身份，异形整句最多保留 1 条且需满足分差 <= SENTENCE_DELTA_LIMIT（归入次优层）。
-                if already_exists {
-                    kept.push((entry, false));
-                } else if exact_extra_count < 1 && delta <= sentence_delta_limit {
-                    exact_extra_count += 1;
-                    kept.push((entry, true));
-                }
-            } else {
-                // M2 + P1-A4：
-                // - 首屏主整句严守 ≤3 条（首位必留，#2~#3 沿用 base_limit / alt_split_ok 严格剪枝，首屏行为零退化）；
-                // - ≥5 音节长句中未进入首屏主整句的次优候选（#2..#10），在未触及低质 OOV 地板且分差可控时，
-                //   额外保留最多 7 条并标记 `secondary = true`，由首屏保护层统一顺延至第 2 页起，
-                //   拉升长句翻页 Oracle 召回且零污染首屏前缀引导词。
-                let lm_floor = if entry.neural_scored {
-                    t.neural_sentence_lm_floor
-                } else {
-                    t.sentence_lm_floor
-                };
-                let char_count = entry.text.chars().filter(|ch| is_hanzi(*ch)).count();
-                let is_long_clean_sent = is_complete
-                    && char_count >= 5
-                    && !(self.mix_mode_enabled
-                        && crate::english::is_strong_prefix(pinyin_str, 0.5, 5000))
-                    && !crate::pinyin::is_keyboard_run(pinyin_str);
-                let is_low_quality_oov = t.english_prefix_demote_oov >= 2
-                    && !is_long_clean_sent
-                    && char_count > 0
-                    && entry.score / char_count as f64 <= lm_floor;
-                if rank >= 1 && is_low_quality_oov {
-                    continue;
-                }
-                let alt_split_ok = rank == 1
-                    && entry.seg_mask != top_seg_mask
-                    && entry.segment_count <= top_seg_count
-                    && entry.clean_coverage == top_clean_coverage
-                    && entry.abbrev_edge_count <= top_abbrev_edges
-                    && delta <= SENTENCE_ALT_SPLIT_DELTA_LIMIT;
-                let primary_ok = rank == 0
-                    || (primary_count < GEN_SENTENCE_LIMIT
-                        && (delta <= base_limit || alt_split_ok));
-                if primary_ok {
-                    primary_count += 1;
-                    kept.push((entry, false));
-                } else if is_long_sentence && secondary_count < LONG_SENTENCE_SECONDARY_CAP {
-                    let sec_limit = if entry.clean_coverage {
-                        SENTENCE_SECONDARY_DELTA_LIMIT
-                    } else {
-                        SENTENCE_SECONDARY_ABBREV_DELTA_LIMIT
-                    };
-                    if delta <= sec_limit {
-                        secondary_count += 1;
-                        kept.push((entry, true));
-                    }
-                }
-            }
-        }
-        // 倒序插入：最后插入的那条（得分最高）落在首位。
-        //
-        // 整句文本可能已经在词级候选里（「中/国」两段拼出的「中国」就是这种）。
-        // 这种情况下只把它挪到首位，**不改来源**：来源一改，选词时的学习与
-        // 上下文记录就会按「整句」跳过，普通词条被错当成整句。
-        for (entry, secondary) in kept.into_iter().rev() {
-            let text = entry.text;
-            let spans = entry.spans;
-            if let Some(position) = candidates.iter().position(|c| c.text == text) {
-                let mut existing = candidates.remove(position);
-                let upgrade_existing = (existing.source == Source::Combo
-                    && (existing.reasons & reason::STITCHED != 0))
-                    || (entry.clean_coverage
-                        && matches!(existing.source, Source::Correction | Source::Fuzzy));
-                if upgrade_existing {
-                    existing.source = Source::Sentence;
-                    existing.segment_count = entry.segment_count;
-                    existing.clean_coverage = entry.clean_coverage;
-                    existing.sentence_score = Some(entry.score);
-                    existing.sentence_neural_scored = entry.neural_scored;
-                    existing.sentence_spans = spans;
-                    existing.is_secondary_sentence = secondary;
-                    existing.is_variant_prefix = false;
-                    existing.is_exact_deletion = false;
-                }
-                existing.strong_two_char |= entry.strong_bigram;
-                candidates.insert(0, existing);
-                continue;
-            }
-            cand_seen.insert(text.clone());
-            let mut cand = Candidate::new(text, Source::Sentence);
-            cand.segment_count = entry.segment_count;
-            cand.clean_coverage = entry.clean_coverage;
-            cand.sentence_score = Some(entry.score);
-            cand.sentence_neural_scored = entry.neural_scored;
-            cand.sentence_spans = spans;
-            cand.is_secondary_sentence = secondary;
-            cand.strong_two_char = entry.strong_bigram;
-            candidates.insert(0, cand);
-        }
-    }
-
     /// 翻页。delta: +1 下一页 / -1 上一页。
     /// 返回翻页后的当前页候选数（0 表示无候选或已到边界）。
     pub fn page(&mut self, delta: i32) -> usize {
@@ -3280,158 +2473,17 @@ impl Engine {
     }
 
     fn split_compose_syllables_for(&self, py: &str) -> Option<Vec<String>> {
-        const INITIALS: &[&str] = &[
-            "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
-            "r", "z", "c", "s", "y", "w",
-        ];
-        if py.is_empty() {
-            return None;
-        }
-        // 显式隔音符 `'` 优先：按用户锁定的分段逐段切音节（如 xi'an → [xi, an]，fan'gan → [fan, gan]）
-        if py.contains('\'') {
-            let (stripped, bounds) = crate::pinyin::parse_delimited(py);
-            let norm = crate::pinyin::normalize_v(&stripped);
-            if !bounds.is_empty()
-                && let Some(first) =
-                    crate::pinyin::split_variants_with_boundaries(&norm, &bounds, 1)
-                        .into_iter()
-                        .next()
-                && first.len() >= 2
-            {
-                return Some(first);
-            }
-            if bounds.is_empty() {
-                return self.split_compose_syllables_for(&stripped);
-            }
-            let mut syls = Vec::new();
-            let mut has_full = false;
-            for chunk in py.split('\'').filter(|s| !s.is_empty()) {
-                let mut rest = chunk;
-                while !rest.is_empty() {
-                    if let Some((s, r)) = crate::pinyin::split_first_syllable(rest) {
-                        has_full = true;
-                        syls.push(s.to_string());
-                        rest = r;
-                    } else {
-                        let initial = if rest.len() >= 2 && INITIALS.contains(&&rest[..2]) {
-                            Some(&rest[..2])
-                        } else if INITIALS.contains(&&rest[..1]) {
-                            Some(&rest[..1])
-                        } else {
-                            None
-                        };
-                        let s = initial?;
-                        syls.push(s.to_string());
-                        rest = &rest[s.len()..];
-                    }
-                }
-            }
-            return (syls.len() >= 2 && has_full).then_some(syls);
-        }
-        // V0.6 隔音歧义优先：yuan 整体也是合法单音节（元），原逻辑只切出 1 段
-        // 而不触发组词，用户无法逐字组出「预」+「案」。词库确有与多音节切分
-        // 对齐的词条时，改按多音节路径组词。
-        if let Some(syls) = self.ambiguous_compose_split(py) {
-            return Some(syls);
-        }
-        let mut rest = py;
-        let mut syls = Vec::new();
-        let mut has_full = false;
-        while !rest.is_empty() {
-            if let Some((s, r)) = crate::pinyin::split_first_syllable(rest) {
-                has_full = true;
-                syls.push(s.to_string());
-                rest = r;
-            } else {
-                // 非完整音节开头 → 尝试切 1-2 字母声母
-                let initial = if rest.len() >= 2 && INITIALS.contains(&&rest[..2]) {
-                    Some(&rest[..2])
-                } else if INITIALS.contains(&&rest[..1]) {
-                    Some(&rest[..1])
-                } else {
-                    None
-                };
-                {
-                    let s = initial?;
-                    syls.push(s.to_string());
-                    rest = &rest[s.len()..];
-                }
-            }
-        }
-        (syls.len() >= 2 && has_full).then_some(syls)
+        self.with_core_snapshot(|lex, mem, now_secs| {
+            core_engine::pipeline::split_compose_syllables_for(lex, mem, now_secs, py)
+        })
     }
 
-    /// V0.6 隔音歧义组词切分：yuan → [yu, an]（预案）、xian → [xi, an]（西安）。
-    /// 仅当「整串可作单音节」且「词库里确有与该切分对齐的多字词」时启用，
-    /// 避免改变 xianzai / zhongguo 这类本来没有单音节解释的输入。
-    fn ambiguous_compose_split(&self, py: &str) -> Option<Vec<String>> {
-        let counts = complete_syllable_counts(py)?;
-        if counts.first() != Some(&1) || *counts.last()? < 2 {
-            return None;
-        }
-        let dict_words = dictionary::query(py);
-        if dict_words.is_empty() {
-            return None;
-        }
-        let hanzi_count = |w: &str| w.chars().filter(|c| is_hanzi(*c)).count();
-        let mut paths: Vec<Vec<String>> = crate::pinyin::syllable_split_variants(py, 64)
-            .into_iter()
-            .filter(|p| p.len() >= 2)
-            .collect();
-        paths.sort_by_key(|p| p.len());
-        paths
-            .into_iter()
-            .find(|p| dict_words.iter().any(|w| hanzi_count(w) == p.len()))
-    }
-
-    /// 宽松音节切分（V0.5.13 音节可视化）：完整音节优先，剩余按声母切
-    /// （zh/ch/sh 优先），兜底逐字符。无「≥2 段且≥1 完整音节」门槛——
-    /// 单音节 wo、纯声母 zg 也返回结果，供显示与光标移动全程使用。
-    /// 例：zhongguo → [zhong, guo]；zg → [z, g]；tshen → [t, shen]。
     fn split_syllables_lenient(&self) -> Vec<String> {
         Self::split_syllables_lenient_str(self.pinyin_buf.as_str())
     }
 
     fn split_syllables_lenient_str(py: &str) -> Vec<String> {
-        const INITIALS: &[&str] = &[
-            "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
-            "r", "z", "c", "s", "y", "w",
-        ];
-        if py.is_empty() {
-            return Vec::new();
-        }
-        let mut syls = Vec::new();
-        for chunk in py.split('\'') {
-            if chunk.is_empty() {
-                continue;
-            }
-            let mut rest = chunk;
-            while !rest.is_empty() {
-                if let Some((s, r)) = crate::pinyin::split_first_syllable(rest) {
-                    syls.push(s.to_string());
-                    rest = r;
-                } else {
-                    let initial = if rest.len() >= 2 && INITIALS.contains(&&rest[..2]) {
-                        Some(&rest[..2])
-                    } else if INITIALS.contains(&&rest[..1]) {
-                        Some(&rest[..1])
-                    } else {
-                        None
-                    };
-                    match initial {
-                        Some(s) => {
-                            syls.push(s.to_string());
-                            rest = &rest[s.len()..];
-                        }
-                        None => {
-                            syls.push(rest[..1].to_string());
-                            rest = &rest[1..];
-                        }
-                    }
-                }
-            }
-        }
-        syls
+        core_engine::pipeline::split_syllables_lenient_str(py)
     }
 
     /// 音节分隔显示串（V0.5.13 音节可视化）：zhongguo → "zhong'guo"，
@@ -3684,6 +2736,7 @@ impl Engine {
     /// 当前不参与候选生成的条件判定（原因见 query_all 内的实测结论），
     /// 保留为诊断与后续调参的基础设施。
     #[allow(dead_code)]
+    #[cfg(test)]
     fn classify_input(&self, s: &str, dict_hits: usize) -> InputQuality {
         if crate::pinyin::is_complete_pinyin(s) {
             return if dict_hits > 0 {
@@ -3830,2065 +2883,121 @@ impl Engine {
         self.query_pinyin_core(&pinyin_str, None, None);
     }
 
-    /// 统一全拼 / 混拼 / 增量组词剩余音节查询管线（普通输入与增量组词共享同一条检索、整句、部分选段与 ranking_v2 链路）。
+    /// 构造与当前 `Engine` 与 `tuning` 对齐的 `core_engine::pipeline::DecodeConfig`。
+    fn build_decode_config(&self) -> core_engine::pipeline::DecodeConfig {
+        let t = crate::tuning::tuning();
+        core_engine::pipeline::DecodeConfig {
+            page_size: self.page_size,
+            max_pages: self.max_pages,
+            fuzzy_flags: self.fuzzy_flags,
+            correction_enabled: self.correction_enabled,
+            polyphone_correction_enabled: self.polyphone_correction_enabled,
+            mix_mode_enabled: self.mix_mode_enabled,
+            completion_enabled: self.completion_enabled,
+            phrase_enabled: self.phrase_enabled,
+            context_enabled: self.context_enabled,
+            emoji_enabled: self.emoji_enabled,
+            use_builtin_phrases: false,
+            use_builtin_pins: false,
+            sort_mode: self.sort_mode.clamp(0, 2) as u8,
+            cluster_slot_limit: self.cluster_slot_limit,
+            credible_exact_freq: t.credible_exact_freq,
+            context_weight_cap: t.context_weight_cap,
+            context_builtin_weight: t.context_builtin_weight,
+            english_prefix_demote_oov: t.english_prefix_demote_oov,
+            sentence_delta_limit_q20: crate::sentence::f64_to_q20(t.sentence_delta_limit),
+            sentence_abbrev_delta_limit_q20: crate::sentence::f64_to_q20(
+                t.sentence_abbrev_delta_limit,
+            ),
+            sentence_lm_floor_q20: crate::sentence::f64_to_q20(t.sentence_lm_floor),
+            neural_sentence_lm_floor_q20: crate::sentence::f64_to_q20(t.neural_sentence_lm_floor),
+            sentence_tuning: crate::sentence::current_sentence_tuning(),
+        }
+    }
+
+    /// 绑定当前只读词库快照、用户记忆叠加层与逻辑时间戳（优先 `InputEvent::Tick`，无 Tick 回退当前秒）。
+    fn with_core_snapshot<R>(
+        &self,
+        f: impl FnOnce(&dict::ReadOnlyLexicon, &dyn core_engine::MemoryView, i64) -> R,
+    ) -> R {
+        let lex = crate::dictionary::current_lexicon_snapshot();
+        let now_secs = if self.edit_state.last_ts_ms > 0 {
+            (self.edit_state.last_ts_ms / 1000) as i64
+        } else {
+            crate::dictionary::unix_now()
+        };
+        if let Some(mem) = crate::dictionary::global_user_memory() {
+            let view = mem.latest_view();
+            let overlay = EngineMemoryOverlay {
+                base: &view,
+                engine: self,
+            };
+            f(&lex, &overlay, now_secs)
+        } else {
+            let empty = core_engine::EmptyMemoryView;
+            let overlay = EngineMemoryOverlay {
+                base: &empty,
+                engine: self,
+            };
+            f(&lex, &overlay, now_secs)
+        }
+    }
+
+    /// 统一全拼 / 混拼 / 增量组词剩余音节查询管线（直接委托 `core_engine::pipeline::decode_pinyin_full` 唯一真源）。
     fn query_pinyin_core(
         &mut self,
         active_pinyin: &str,
         compose_syls: Option<&[String]>,
         prev_override: Option<&str>,
     ) {
-        let credible_exact_freq = crate::tuning::tuning().credible_exact_freq;
-        let in_compose = compose_syls.is_some();
-        let (pinyin_str, boundaries) = crate::pinyin::parse_delimited(active_pinyin);
-        let has_delims = !boundaries.is_empty();
-        // 2026-11-26（Eric）：本次输入是否存在可信中文候选——决定英文是否让出前两位。
-        // 在英文分支内计算，排序后用它做英文槽位修正（见 rank_and_truncate 之后）。
-        let mut has_credible_chinese = false;
-        let mut reposition_english_after_cn = false;
-        // P2-3：jqxy 后 v 归一为 u（qv→qu），供拼音查询与切分判断
-        let norm_str = crate::pinyin::normalize_v(&pinyin_str);
-        // 显式隔音符（xi'an / fan'gan）：解析硬边界音节序列，供词典精确段与全候选过滤使用。
-        let delim_splits = if has_delims {
-            crate::pinyin::split_variants_with_boundaries(&norm_str, &boundaries, 32)
+        let cfg = self.build_decode_config();
+        let prev_word = self.effective_prev_word(prev_override);
+        let compose_prefix = if self.compose_active && !self.compose_chars.is_empty() {
+            Some(self.compose_chars.join(""))
         } else {
-            Vec::new()
+            None
         };
-        let (delim_syls, delim_last_prefix): (Vec<String>, bool) = if !has_delims {
-            (Vec::new(), false)
-        } else if let Some(first) = delim_splits.first() {
-            (first.clone(), false)
-        } else {
-            // 末段尚在输入中（如 xi'sh）：前段按完整音节切，末段作为前缀校验
-            let mut syls = Vec::new();
-            let mut prev_b = 0usize;
-            for &b in &boundaries {
-                let seg = &norm_str[prev_b..b];
-                if let Some(sv) = crate::pinyin::syllable_split_variants(seg, 1)
-                    .into_iter()
-                    .next()
-                {
-                    syls.extend(sv);
-                } else {
-                    syls.extend(Self::split_syllables_lenient_str(seg));
-                }
-                prev_b = b;
-            }
-            let tail = &norm_str[prev_b..];
-            let mut last_pref = false;
-            if !tail.is_empty() {
-                if let Some(sv) = crate::pinyin::syllable_split_variants(tail, 1)
-                    .into_iter()
-                    .next()
-                {
-                    syls.extend(sv);
-                } else {
-                    let mut rest = tail;
-                    while let Some((s, r)) = crate::pinyin::split_first_syllable(rest) {
-                        syls.push(s.to_string());
-                        rest = r;
-                    }
-                    if !rest.is_empty() {
-                        syls.push(rest.to_string());
-                        last_pref = true;
-                    }
-                }
-            }
-            (syls, last_pref)
-        };
-        // 0.3.x fix（英文误伤）：仅"完全可切分为合法拼音"的输入才做模糊/纠错/错音联想。
-        // "hello" 切分失败（he+llo）→ 视为英文，不做拼音联想（只英文混输）。
-        let is_full_pinyin = if has_delims {
-            !delim_splits.is_empty()
-        } else {
-            crate::pinyin::is_complete_pinyin(&norm_str)
-        };
-        // 日期/时间/星期/农历简码（V0.2.19）：rq/sj/xq/nl 精确命中 → 日期候选（增量组词/隔音符态不触发）
-        let datetime_seed: Vec<String> = if in_compose || has_delims {
-            Vec::new()
-        } else {
-            match self.datetime_candidates_for(&pinyin_str) {
-                Some(cands) if !crate::dictionary::user_short_hit(&pinyin_str) => cands,
-                _ => Vec::new(),
-            }
-        };
-        // 优先整词/全拼前缀查询（Phase A：改走 query_with_split_meta 携带精确拼音与词库层元数据，词序与旧 API 严格一致）
-        let (mut dict_entries, mut exact_len) = dictionary::query_with_split_meta(&pinyin_str);
-        // 显式隔音符过滤：在计算 exact_has_credible 之前即滤除跨边界错切词（如 xi'an 滤掉 先、fan'gan 滤掉 方案）
-        if !delim_syls.is_empty() {
-            let word_refs: Vec<&str> = dict_entries.iter().map(|e| e.word.as_str()).collect();
-            let mask =
-                dictionary::words_match_syllable_prefix(&word_refs, &delim_syls, delim_last_prefix);
-            let mut new_exact = 0usize;
-            let mut filtered = Vec::with_capacity(dict_entries.len());
-            for (idx, (e, keep)) in dict_entries.into_iter().zip(mask).enumerate() {
-                if keep {
-                    if idx < exact_len {
-                        new_exact += 1;
-                    }
-                    filtered.push(e);
-                }
-            }
-            dict_entries = filtered;
-            exact_len = new_exact;
-        }
-        // 「已打满」判据：精确段前 5 里存在**字数等于输入音节数**的多字词，
-        // 说明输入串本身就是那个词——用户此刻要的是它，不是「再多打一个音节」。
-        // 不能用「任意多字词」判：`xian` 的精确段有「西安」（2 字），但用户打的是
-        // 1 个音节，此刻要的很可能是「现在/显示」，误判会整片杀掉补全。
-        // 缺这条判据时打满场景被 completion 插位挤出首屏（实测 98.7% → 96.2%）。
-        let exact_n = if has_delims {
-            delim_splits.first().map(|p| p.len()).unwrap_or(0)
-        } else {
-            complete_syllable_counts(&pinyin_str)
-                .map(|c| c[0])
-                .unwrap_or(0)
-        };
-        let exact_saturated = exact_n >= 2
-            && dict_entries
-                .iter()
-                .take(exact_len.min(5))
-                .any(|e| e.word.chars().filter(|c| is_hanzi(*c)).count() == exact_n);
-        let mut candidates: Vec<Candidate> = dict_entries
-            .into_iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let r = if i < exact_len {
-                    reason::EXACT_PINYIN
-                } else {
-                    reason::PREFIX_EXT
-                };
-                let mut c = Candidate::with_reason(e.word, Source::Dictionary, r)
-                    .with_pinyin(e.pinyin, e.pinyin_len);
-                c.dict_layer = Some(e.layer);
-                if e.freq > 0 {
-                    c.dict_freq = Some(e.freq);
-                }
-                c
-            })
-            .collect();
-        // 统一可信度判定（B2）：在精确键段（0..exact_len）上一次加锁取真词频，
-        // 判定「精确输入是否存在可信中文词」（用户词 ∪ 常用词 ∪ 精确键词频 >= CREDIBLE_EXACT_FREQ）。
-        let exact_has_credible = {
-            let exact_texts: Vec<&str> = candidates
-                .iter()
-                .take(exact_len)
-                .map(|c| c.text.as_str())
-                .collect();
-            let freqs = dictionary::exact_word_freqs(&norm_str, &exact_texts);
-            let mut credible_found = false;
-            for (c, freq_opt) in candidates.iter_mut().take(exact_len).zip(freqs) {
-                let is_user = dictionary::is_user_word(&c.text);
-                let is_common = dictionary::is_common_word(&c.text);
-                let is_high_freq = freq_opt.is_some_and(|f| f >= credible_exact_freq);
-                if is_user {
-                    c.reasons |= reason::USER_WORD;
-                }
-                if is_common {
-                    c.reasons |= reason::COMMON_WORD;
-                }
-                if is_high_freq {
-                    c.reasons |= reason::HIGH_FREQ;
-                }
-                if let Some(f) = freq_opt {
-                    c.score = Some(f as i32);
-                }
-                let is_pure_hanzi = !c.text.is_empty() && c.text.chars().all(is_hanzi);
-                let user_exact_credible = is_user
-                    && (is_full_pinyin
-                        || (c.dict_layer == Some(0) && c.dict_freq.unwrap_or(0) >= 2));
-                if (user_exact_credible || is_common || is_high_freq) && is_pure_hanzi {
-                    c.reasons |= reason::CREDIBLE;
-                    credible_found = true;
-                }
-            }
-            credible_found
-        };
-        // 注：旧双音节盲拼补丁（FUNCTION_JOIN_CHARS）已由下方轻量 2 音节 TSLM 解码
-        // （sentence::decode_two_syllables）统一替代，不再无语言模型硬拼导致 zhaota→着他、huiwo→会我。
-        // 英文精确命中预判（B5）：提前查一次英文词典，既给英文混输复用，
-        // 也用于门控纠错分支——避免对 api/email/app 等明确英文词跑拼音纠错。
-        let eng_hits: Vec<String> = if self.mix_mode_enabled
-            && !self.ascii_mode
-            && !pinyin_str.is_empty()
-            && pinyin_str.chars().all(|c| c.is_ascii_alphabetic())
-        {
-            crate::english::query(&pinyin_str)
-        } else {
-            Vec::new()
-        };
-        let looks_like_english_word = pinyin_str.chars().count() >= 3
-            && eng_hits.iter().any(|e| e.eq_ignore_ascii_case(&pinyin_str));
-        // 混拼前缀常用词保护（如 dans→但是、went→问题）：
-        // 若首音节长度 ≥ 2 且剩余后缀以真辅音声母开头（排除 key 等 y/w 结尾英文词），
-        // 且词库前 5 条内已有常用词/用户词，则不让同名英文词抢占首词。
-        let dict_has_credible_mixed = !is_full_pinyin
-            && crate::pinyin::split_first_syllable(&norm_str).is_some_and(|(syl, rest)| {
-                syl.len() >= 2
-                    && !rest.is_empty()
-                    && !rest.starts_with('y')
-                    && !rest.starts_with('w')
-            })
-            && candidates.iter().take(5).any(|c| {
-                !c.text.is_empty()
-                    && c.text.chars().all(is_hanzi)
-                    && (dictionary::is_common_word(&c.text)
-                        || (c.dict_layer == Some(0)
-                            && c.dict_freq.unwrap_or(0) >= 2
-                            && dictionary::is_user_word(&c.text)))
-            });
-        let suppress_pinyin_correction =
-            looks_like_english_word && !exact_has_credible && !dict_has_credible_mixed;
-        // P0-3 统一去重集合：query_all 的补充分支原先各自线性 contains，
-        // 长串输入同时触发 5-6 个分支会叠加成 O(n²)。这里维护一份与候选
-        // 同步的 HashSet，补充分支只做集合查询。
-        // 不变量：任何对 candidates 的 push/insert 必须同时写入 cand_seen；
-        // truncate/retain 之后重建一次（见下方 RANKING_CANDIDATE_BUDGET 处）。
-        let mut cand_seen: std::collections::HashSet<String> =
-            candidates.iter().map(|c| c.text.clone()).collect();
-        // V0.6.x 前缀补全（Completion）：输入停在完整音节边界时，把「只差一个音节」
-        // 的高频词接成独立来源。词库 query 的前缀扩展段早就有这些词，但它们的
-        // 身份被抹平了——只能按字数猜，于是 `lian` 的 32 个单字把「联系」压到
-        // 第 33 位。这里只补身份，位置由 apply_completion_boost 负责；
-        // completion_order 是词库给出的补全优先级（词频降序），插位时按它重排。
-        const COMPLETION_TAKE: usize = 2;
-        let completion_entries: Vec<dictionary::WordEntry> =
-            if in_compose || exact_saturated || !self.completion_enabled {
-                // 增量组词态不补全超出剩余音节的长词；输入串本身已命中词或关闭补全亦跳过
-                Vec::new()
-            } else {
-                dictionary::completion_candidates_meta(&pinyin_str, COMPLETION_TAKE)
+        let neural_ctx = self.effective_neural_context(compose_prefix.as_deref());
+        let out = self.with_core_snapshot(|lex, mem, now_secs| {
+            let req = core_engine::pipeline::DecodeRequest {
+                raw_input: &self.raw_input,
+                active_pinyin,
+                now_secs,
+                datetime_unix_secs: Some(now_secs),
+                ascii_mode: self.ascii_mode,
+                traditional_mode: self.traditional_mode,
+                secure_mode: false,
+                prev_word,
+                neural_ctx: neural_ctx.as_deref(),
+                compose_syls,
+                compose_char_first: self.compose_char_first,
+                compose_chars_empty: self.compose_chars.is_empty(),
+                capture_shadow: true,
+                cfg: &cfg,
             };
-        for e in completion_entries {
-            if let Some(c) = candidates.iter_mut().find(|c| c.text == e.word) {
-                // 已由词库直取出列：改身份并同步规范补全拼音（覆盖简短别名键如 hou→houmian），不重复入列
-                c.source = Source::Completion;
-                c.reasons |= reason::COMPLETION;
-                if e.pinyin.is_some() {
-                    c.pinyin = e.pinyin;
-                    c.pinyin_len = e.pinyin_len;
-                }
-                if c.dict_freq.is_none() && e.freq > 0 {
-                    c.dict_freq = Some(e.freq);
-                }
-            } else if cand_seen.insert(e.word.clone()) {
-                let mut c = Candidate::with_reason(e.word, Source::Completion, reason::COMPLETION)
-                    .with_pinyin(e.pinyin, e.pinyin_len);
-                c.dict_layer = Some(e.layer);
-                if e.freq > 0 {
-                    c.dict_freq = Some(e.freq);
-                }
-                candidates.push(c);
-            }
-        }
-        // 繁体模式补充原生繁体词条（系统繁体 + 领域繁体）：
-        // 追加在简体主通道候选之后，并携带精确/前缀元数据接入 ranking_v2（不再落入 Match::Foreign）；
-        // 随后转繁去重会优先保留简体主通道的高精度常用/系统/用户候选（由输出层转繁并走词组歧义表），
-        // 简体库缺失的纯原生繁体词与一简多繁异形字（如 後/幹/麵/臺/哪吒/拚命）则作为有效候选保留。
-        if self.traditional_mode {
-            for e in dictionary::query_trad_meta(&pinyin_str) {
-                if cand_seen.insert(e.word.clone()) {
-                    let r = if e.pinyin.is_some() {
-                        reason::EXACT_PINYIN
-                    } else {
-                        reason::PREFIX_EXT
-                    };
-                    let mut c = Candidate::with_reason(e.word, Source::Dictionary, r)
-                        .with_pinyin(e.pinyin, e.pinyin_len);
-                    c.dict_layer = Some(e.layer);
-                    candidates.push(c);
-                }
-            }
-        }
-        // 快捷短语（V0.2.12）：简码精确命中 → 插入用户词后、系统词前（增量组词态不触发）
-        if !in_compose
-            && self.phrase_enabled
-            && let Some(text) = self.phrase_map.get(&pinyin_str)
-        {
-            // V0.5.11 语义 A（Eric 2026-08-13）：短语插在精确匹配热+温
-            // 用户词之后、常用词之前（用户词 > 短语 > 系统词，非置顶）。
-            let insert_at = crate::dictionary::user_word_count(&pinyin_str).min(candidates.len());
-            // 短语由 phrase_map 唯一定义，理论上不会与词库候选重名；
-            // 仍同步 seen，保证后续分支看到的是同一份去重视图。
-            let phrase_reason = if self.user_phrase_keys.contains(&pinyin_str) {
-                reason::USER_PHRASE
-            } else {
-                0
-            };
-            cand_seen.insert(text.clone());
-            candidates.insert(
-                insert_at,
-                Candidate::with_reason(text.clone(), Source::Phrase, phrase_reason),
-            );
-        }
-        // 简拼补充（输入串同时作为简拼前缀，如 "zg"→中国）
-        //
-        // 2026-11-18 门控：完整拼音不走简拼查询。zei 是合法音节，读音已确定
-        // （贼），但 query_short 会把 zei 当声母串宽松匹配，拉出「这位/周围/
-        // 紫微/作为」——3 字符输入产出 6 字符的词，是候选不足时的主要噪声源
-        // （P0 体检：zei 前 5 位除「贼」外全是这类）。
-        // 非完整拼音（zg / shurf / xzai / rgshni）不受影响。
-        // V0.6.x Combo 门槛分级（Eric：qwer/sdfg/wert 不该组词，但简拼必须活）：
-        // 判据见 pinyin::is_combo_syllable_plausible：
-        //   · 完整拼音 / 从真音节起头的混拼（nimzai/heshenm/dianjishiyong）→ 全放行；
-        //   · 纯声母串（zg/nh/nhgbz/qwer/sdfg/wert）→ Combo 系只信常用词。
-        //
-        // 2026-11-19 修正：简拼系（query_short / query_mixed / query_abbrev_full）
-        // 不再共用 combo 门禁——它把纯声母串整体判为不可信，直接误伤真实输入：
-        // cyl（产业链）/ gyl（供应链）/ xdh（现代化）都被丢光，只剩英文候选。
-        // 简拼系改用更窄的判据 short_keep（两级：键盘连打才要求常用词 + 长度对齐）。
-        // 另加长度对齐：纯声母串上，命中词条的字数不应显著超过字母数
-        // （简拼一个字母对一个字；npm 上的「女仆冥土小姐」7 字、zg 上的
-        // 「中国人民银行」6 字都是前缀补全噪声）。放宽容差 +1 给「多音节字」。
-        // 本质区别：Combo 系是「把输入串硬拼成音节」（纯声母拼出来的是垃圾，
-        // 如 sdfg→宋代法规），简拼系是「按声母前缀取词」（纯声母正是合法输入方式）。
-        let combo_gate = crate::pinyin::is_combo_syllable_plausible(&pinyin_str);
-        // 键盘连打门禁只作用于短串（与整句通道 `pinyin_str.len() <= 5` 口径一致）：
-        // 6+ 字母长简拼可能偶发相邻三键（如 zhrmghg 末尾的 ghg 被判连打），
-        // 不应因此强制要求命中常用词——否则「中华人民共和国」这类领域长词被整体过滤。
-        let short_common_only =
-            pinyin_str.len() <= 5 && crate::pinyin::is_keyboard_run(&pinyin_str);
-        let short_keep = |w: &str| -> bool {
-            if short_common_only && !dictionary::is_common_word(w) && !dictionary::is_user_word(w) {
-                return false;
-            }
-            !(!combo_gate && w.chars().count() > pinyin_str.chars().count() + 1)
-        };
-        // C1（BUG-2026-11-16 遗留-02）：缩写+全拼混合（如 zhyang→这样/张扬、xzai→现在、bru→不如）。
-        // 含元音的非完整拼音串（区别于纯声母简拼 zg/bj/sj）优先走 `query_abbrev_full`，
-        // 且不再被 `candidates.len() < page_size * max_pages` 门槛拦截——
-        // 此前 `query_short` 先塞满 40 条导致 `query_abbrev_full` 根本不执行，「张扬」彻底不可达。
-        let has_vowel = pinyin_str.bytes().any(|b| b"aeiouv".contains(&b));
-        let push_combo = |candidates: &mut Vec<Candidate>,
-                          cand_seen: &mut std::collections::HashSet<String>,
-                          entries: Vec<dictionary::ComboMetaEntry>| {
-            for e in entries {
-                if !short_keep(&e.word) {
-                    continue;
-                }
-                if cand_seen.insert(e.word.clone()) {
-                    let r = if e.is_common_for_key {
-                        reason::COMMON_WORD
-                    } else {
-                        0
-                    };
-                    let mut c = Candidate::with_reason(e.word, Source::Combo, r);
-                    c.combo_common_checked = true;
-                    if e.freq > 0 {
-                        c.dict_freq = Some(e.freq);
-                    }
-                    candidates.push(c);
-                }
-            }
-        };
-        if !is_full_pinyin && has_vowel && pinyin_str.len() >= 3 {
-            push_combo(
-                &mut candidates,
-                &mut cand_seen,
-                dictionary::query_abbrev_full_meta(&pinyin_str),
-            );
-        }
-        if !is_full_pinyin {
-            push_combo(
-                &mut candidates,
-                &mut cand_seen,
-                dictionary::query_short_meta(&pinyin_str),
-            );
-        }
-        // 混合简拼补充（0.1.26）：全拼前缀 + 声母后缀，如 "shurf"→输入法
-        // 简拼系过滤见上方 short_common_only（仅键盘连打才要求常用词）
-        if !is_full_pinyin && candidates.len() < GEN_POOL_CAP {
-            push_combo(
-                &mut candidates,
-                &mut cand_seen,
-                dictionary::query_mixed_meta(&pinyin_str),
-            );
-        }
-        // 纯声母等其余情形的缩写+全拼兜底
-        if !is_full_pinyin && !has_vowel && candidates.len() < GEN_POOL_CAP {
-            push_combo(
-                &mut candidates,
-                &mut cand_seen,
-                dictionary::query_abbrev_full_meta(&pinyin_str),
-            );
-        }
-        // 逐音节组合联想（V0.4）已移至错音之后（纠错优先，见下方）——此位置删除
-        // 模糊音容错（RIME Spelling Algebra，0.1.14）：输入串变体查询，补在精确命中后
-        // 0.3.x：仅完整拼音输入触发（防英文单词被 l→n 等变体误联想中文）
-        if self.fuzzy_flags != 0
-            && is_full_pinyin
-            && fuzzy::may_have_fuzzy_with_flags(&pinyin_str, self.fuzzy_flags)
-        {
-            for variant in fuzzy::fuzzy_variants_with_flags(&pinyin_str, self.fuzzy_flags) {
-                let v_arc: std::sync::Arc<str> = std::sync::Arc::from(variant.as_str());
-                let v_len = variant.len();
-                let (v_words, v_exact) = dictionary::query_with_split(&variant);
-                for (idx, w) in v_words.into_iter().enumerate() {
-                    if cand_seen.insert(w.clone()) {
-                        let mut c = Candidate::new(w, Source::Fuzzy)
-                            .with_pinyin(Some(std::sync::Arc::clone(&v_arc)), v_len);
-                        c.is_variant_prefix = idx >= v_exact;
-                        candidates.push(c);
-                    }
-                }
-                // 变体简拼补充
-                for w in dictionary::query_short(&variant) {
-                    if cand_seen.insert(w.clone()) {
-                        let mut c = Candidate::new(w, Source::Fuzzy)
-                            .with_pinyin(Some(std::sync::Arc::clone(&v_arc)), v_len);
-                        c.is_variant_prefix = true;
-                        candidates.push(c);
-                    }
-                }
-            }
-        }
-        // 拼写纠错（V0.3.x + P1-A3，对标 rime-ice speller derive 规则）：
-        // wia→wai、tia→tai、hzi→zhi、lng→lang/leng/ling/long、zagn→zang、do→dou/dong 等。
-        // B5 门控：明确英文词且无精确中文命中时（api/email/app）跳过所有拼音纠错。
-        // P1-A3：非合法单音节且无精确词时，即使前缀扩展已满 9 条（如 tia→tian/tiao，注意 tia 亦可拆成 ti+a）
-        // 也运行拼写规则，使等长单音节转置（tia→tai→太）正常产出；强英文前缀（如 loa/goa/dia）严禁升格。
-        if self.correction_enabled
-            && !suppress_pinyin_correction
-            && (candidates.len() < GEN_SUFFICIENT_COUNT
-                || (!exact_has_credible && !crate::pinyin::is_valid_syllable(&norm_str)))
-        {
-            let eng_strong_prefix =
-                self.mix_mode_enabled && crate::english::is_strong_prefix(&norm_str, 0.5, 5000);
-            for variant in correction::spelling_variants(&pinyin_str) {
-                let is_same_len_single = variant.len() == norm_str.len()
-                    && crate::pinyin::is_valid_syllable(&variant)
-                    && !eng_strong_prefix;
-                let v_arc: std::sync::Arc<str> = std::sync::Arc::from(variant.as_str());
-                let v_len = variant.len();
-                let (v_words, v_exact) = dictionary::query_with_split(&variant);
-                let take_n = if is_same_len_single {
-                    v_exact.clamp(CORR_TAKE, 6)
-                } else {
-                    CORR_TAKE
-                };
-                for (idx, w) in v_words.into_iter().take(take_n).enumerate() {
-                    if cand_seen.insert(w.clone()) {
-                        let mut c = Candidate::new(w, Source::Correction)
-                            .with_pinyin(Some(std::sync::Arc::clone(&v_arc)), v_len);
-                        c.is_variant_prefix = idx >= v_exact;
-                        c.is_exact_spelling_single = is_same_len_single && idx < v_exact;
-                        candidates.push(c);
-                    }
-                }
-            }
-        }
-        // P1-A3 2 字母高频手滑误触白名单（lr→了 / dr→的 / wp→我）：
-        // 仅在无隔音符、非组词态、非明确英文词时补入，排序层与首屏保护层确保绝不抢占精确简拼首位（如 lr→例如）。
-        if self.correction_enabled
-            && !suppress_pinyin_correction
-            && !in_compose
-            && !has_delims
-            && pinyin_str.len() == 2
-        {
-            for &(corr_py, target_word) in correction::two_letter_typo_variants(&pinyin_str) {
-                if cand_seen.insert(target_word.to_string()) {
-                    let py_arc: std::sync::Arc<str> = std::sync::Arc::from(corr_py);
-                    let mut c = Candidate::new(target_word.to_string(), Source::Correction)
-                        .with_pinyin(Some(py_arc), corr_py.len());
-                    c.is_two_letter_typo = true;
-                    candidates.push(c);
-                }
-            }
-        }
-        let input_syl_count = complete_syllable_counts(&norm_str)
-            .and_then(|c| c.into_iter().next())
-            .or_else(|| mixed_syllable_count(&norm_str))
-            .unwrap_or(0);
-        // 多打字母容错（V0.4.4）：删除每个位置一个字符，尝试命中正确拼音。
-        // 例：weom→wom（我们）、zhongg→zhong（中国）、zhongguoo→zhongguo（中国）、nihaoa→nihao（你好）。
-        // 放宽门控：无精确命中时允许在 GEN_POOL_CAP 内补入（此前被 < page_size 挡掉导致
-        // zhongguoo / nihaoa 缺删除纠错）；完整拼音已有精确词条（如 chongzhi→充值、fangyi→防疫）
-        // 时不再运行删字变体，避免从合法整词删字符拼出异音词（hongzhi→弘治、fanyi→翻译）。
-        // 纯辅音英文缩写（npm/pdf/sql/ssh 等）不跑删字母变体，避免删出一字母后命中前缀扩展噪声（nm→嗯么么哒）。
-        if self.correction_enabled
-            && !suppress_pinyin_correction
-            && has_vowel
-            && !has_delims
-            && !(is_full_pinyin && exact_len > 0)
-            && (candidates.len() < GEN_SUFFICIENT_COUNT
-                || (is_full_pinyin && !exact_has_credible && candidates.len() < GEN_POOL_CAP))
-        {
-            for variant in correction::deletion_variants(&pinyin_str) {
-                let v_arc: std::sync::Arc<str> = std::sync::Arc::from(variant.as_str());
-                let v_len = variant.len();
-                let (v_words, v_exact) = dictionary::query_with_split(&variant);
-                let take_slice = if v_exact > 0 {
-                    &v_words[..v_exact.min(CORR_TAKE * 2)]
-                } else {
-                    &v_words[..v_words.len().min(CORR_TAKE)]
-                };
-                let slice_refs: Vec<&str> = take_slice.iter().map(|s| s.as_str()).collect();
-                let freqs = if v_exact > 0 {
-                    dictionary::exact_word_freqs(&variant, &slice_refs)
-                } else {
-                    vec![None; take_slice.len()]
-                };
-                for (idx, (w, fopt)) in take_slice.iter().zip(freqs).enumerate() {
-                    // 变体键无精确词命中时，滤除字数与输入音节数不一致的超长删字前缀噪声（如 xuya→渲染层）。
-                    if v_exact == 0
-                        && input_syl_count >= 2
-                        && w.chars().filter(|ch| is_hanzi(*ch)).count() != input_syl_count
-                    {
-                        continue;
-                    }
-                    if cand_seen.insert(w.clone()) {
-                        let mut r = 0u32;
-                        if fopt.is_some_and(|f| f >= credible_exact_freq) {
-                            r |= reason::HIGH_FREQ;
-                        }
-                        let mut c = Candidate::with_reason(w.clone(), Source::Correction, r)
-                            .with_pinyin(Some(std::sync::Arc::clone(&v_arc)), v_len);
-                        c.score = fopt.map(|f| f as i32);
-                        c.is_exact_deletion = idx < v_exact;
-                        c.is_variant_prefix = idx >= v_exact;
-                        candidates.push(c);
-                    }
-                }
-            }
-        }
-        // 智能纠错（V0.2.10）：键盘相邻键与相邻交换变体补入。
-        // 门控允许完整拼音且 `!exact_has_credible` 时放行，避免领域词前缀扩展撑满配额后把纠错彻底挡掉
-        // （如 niha），同时不放行已有可信混拼命中的非完整拼音（如 went→问题）。
-        if self.correction_enabled
-            && !suppress_pinyin_correction
-            && (candidates.len() < GEN_POOL_CAP || (is_full_pinyin && !exact_has_credible))
-            && correction::may_need_correction(&pinyin_str)
-        {
-            let has_dict_or_combo = candidates
-                .iter()
-                .any(|c| matches!(c.source, Source::Dictionary | Source::Combo));
-            let mut corr_cands: Vec<(String, std::sync::Arc<str>, bool, bool)> = Vec::new();
-            let mut corr_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for variant in correction::correction_variants(&pinyin_str) {
-                if !crate::pinyin::is_complete_pinyin(&variant) {
-                    continue;
-                }
-                let v_arc: std::sync::Arc<str> = std::sync::Arc::from(variant.as_str());
-                let (v_words, v_exact) = dictionary::query_with_split(&variant);
-                for (idx, w) in v_words.into_iter().take(CORR_TAKE * 2).enumerate() {
-                    let is_prefix = idx >= v_exact;
-                    // 前缀扩展变体只保留字数与输入音节数一致的词（如 niha→niba→你帮），
-                    // 滤除超长前缀噪声。
-                    if is_prefix
-                        && input_syl_count >= 2
-                        && w.chars().filter(|ch| is_hanzi(*ch)).count() != input_syl_count
-                    {
-                        continue;
-                    }
-                    if corr_seen.insert(w.clone()) {
-                        corr_cands.push((w, std::sync::Arc::clone(&v_arc), is_prefix, false));
-                    }
-                }
-                // 变体再走模糊音（纠错 + 模糊叠加，已是双编辑距离，只取精确键命中防前缀噪声）
-                if self.fuzzy_flags != 0
-                    && fuzzy::may_have_fuzzy_with_flags(&variant, self.fuzzy_flags)
-                {
-                    for fv in fuzzy::fuzzy_variants_with_flags(&variant, self.fuzzy_flags) {
-                        let fv_arc: std::sync::Arc<str> = std::sync::Arc::from(fv.as_str());
-                        let (fv_words, fv_exact) = dictionary::query_with_split(&fv);
-                        for w in fv_words.into_iter().take(fv_exact.min(CORR_TAKE)) {
-                            if corr_seen.insert(w.clone()) {
-                                corr_cands.push((w, std::sync::Arc::clone(&fv_arc), false, true));
-                            }
-                        }
-                    }
-                }
-            }
-            // 精确变体命中优先于前缀变体命中；大词库下常用词优先，
-            // 当输入既非完整拼音也无任何词库/混拼命中（非强英文前缀，如 jiucup）时，
-            // 对直接单编辑距离精确命中的高可信多字系统词（如 jiucup→jiucuo→纠错）放行，
-            // 绝不放行双编辑距离模糊变体（如 nihap→nihao→lihao→利好）或已有混拼词的输入（如 huar→华人）；
-            // 内置降级词库下放行精确变体命中（如 zhonggou→zhongguo→中国）。
-            let full_dict_ready = dictionary::is_ready();
-            let allow_sys_exact = !is_full_pinyin
-                && !exact_has_credible
-                && !has_dict_or_combo
-                && !(self.mix_mode_enabled
-                    && crate::english::is_strong_prefix(&norm_str, 0.5, 5000));
-            let mut scored_corr: Vec<(String, std::sync::Arc<str>, bool, bool, u32)> = corr_cands
-                .into_iter()
-                .map(|(w, py, is_prefix, is_fuzzy)| {
-                    let is_comm = dictionary::is_common_word(&w);
-                    let exact_freq = if !is_prefix && !is_fuzzy && !is_comm && allow_sys_exact {
-                        dictionary::exact_word_freqs(py.as_ref(), &[w.as_str()])
-                            .into_iter()
-                            .next()
-                            .flatten()
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    (w, py, is_prefix, is_comm, exact_freq)
-                })
-                .filter(|(w, _, is_prefix, is_comm, exact_freq)| {
-                    *is_comm
-                        || (!full_dict_ready && !*is_prefix)
-                        || (allow_sys_exact
-                            && !*is_prefix
-                            && w.chars().filter(|ch| is_hanzi(*ch)).count() >= 2
-                            && *exact_freq >= 1000)
-                })
-                .collect();
-            scored_corr.sort_by(|a, b| {
-                a.2.cmp(&b.2)
-                    .then_with(|| b.3.cmp(&a.3))
-                    .then_with(|| b.4.cmp(&a.4))
-            });
-            for (w, py, is_prefix, _, exact_freq) in scored_corr.into_iter().take(3) {
-                let py_len = py.len();
-                if cand_seen.insert(w.clone()) {
-                    let mut c = Candidate::new(w, Source::Correction).with_pinyin(Some(py), py_len);
-                    c.is_variant_prefix = is_prefix;
-                    if exact_freq > 0 {
-                        c.score = Some(exact_freq as i32);
-                    }
-                    candidates.push(c);
-                } else if !is_prefix
-                    && let Some(existing) = candidates.iter_mut().find(|c| {
-                        c.text == w && c.source == Source::Correction && c.is_variant_prefix
-                    })
-                {
-                    // 此前 deletion_variants 可能已按变体前缀扩展塞入同一词（如 nihap→niha→你好），
-                    // 若邻键纠错命中精确变体（nihap→nihao→你好），原地升级为精确变体命中。
-                    existing.pinyin = Some(py);
-                    existing.pinyin_len = py_len;
-                    existing.is_variant_prefix = false;
-                }
-            }
-        }
-        // 漏打字母容错（V0.5.x）：每个位置插入一个字母后仍能完整切分的变体。
-        // 例：meiganxi → meiguanxi（gan 漏打 u）→ 没关系。
-        let input_unlikely = !is_full_pinyin
-            || (!exact_has_credible
-                && candidates
-                    .iter()
-                    .take(5)
-                    .all(|c| !dictionary::is_common_word(&c.text)));
-        let head_has_common = candidates
-            .iter()
-            .any(|c| c.source == Source::Correction && dictionary::is_common_word(&c.text))
-            || candidates
-                .iter()
-                .take(3)
-                .any(|c| dictionary::is_common_word(&c.text));
-        if self.correction_enabled
-            && !suppress_pinyin_correction
-            && input_unlikely
-            && !head_has_common
-            && candidates.len() < GEN_POOL_CAP
-        {
-            for variant in correction::insertion_variants(&pinyin_str) {
-                let v_arc: std::sync::Arc<str> = std::sync::Arc::from(variant.as_str());
-                let v_len = variant.len();
-                let (v_words, v_exact) = dictionary::query_with_split(&variant);
-                for (idx, w) in v_words.into_iter().take(CORR_TAKE).enumerate() {
-                    if cand_seen.insert(w.clone()) {
-                        let mut c = Candidate::new(w, Source::Correction)
-                            .with_pinyin(Some(std::sync::Arc::clone(&v_arc)), v_len);
-                        c.is_variant_prefix = idx >= v_exact;
-                        candidates.push(c);
-                    }
-                }
-            }
-        }
-        // 错音错字提示（V0.2.26）：候选不足时，查易错读音映射 → 用正确读音查词
-        // 0.3.x：仅完整拼音输入触发
-        if is_full_pinyin && !suppress_pinyin_correction && candidates.len() < GEN_SUFFICIENT_COUNT
-        {
-            for (correct_py, _word) in mistake::lookup(&pinyin_str) {
-                let py_arc: std::sync::Arc<str> = std::sync::Arc::from(correct_py);
-                let py_len = correct_py.len();
-                for w in dictionary::query(correct_py) {
-                    if cand_seen.insert(w.clone()) {
-                        candidates.push(
-                            Candidate::new(w, Source::Correction)
-                                .with_pinyin(Some(std::sync::Arc::clone(&py_arc)), py_len),
-                        );
-                    }
-                }
-            }
-        }
-        // P2-1 多音字误读纠错通道（有界生成）见下方 `strong_two_char` 过滤之后：
-        // 必须放在前置过滤之后，否则同文本候选被下游删除时本通道仍会因「历史存在」跳过。
-
-        // query_combo 已退役（2026-11-27 A/B 实测）：
-        // 44 输入 × 3 屏 + 组词态对照显示，它的独占可见贡献只有 29 条噪声候选
-        // （depl→得票率/德佩罗/得普利麻、wert→维尔特等人名、json→解送/夹送、heshenm→和圣玛、
-        // shurf→双人房/属人法、ganshm→刚什么/甘似蜜/赶时髦），正例零掉词，
-        // exam 290/290 与已知缺陷 11/11 保持不变；其覆盖的混拼场景由 query_mixed /
-        // query_abbrev_full / query_short 与整句解码承接。函数体保留以便回退。
-        // 真正的首屏垃圾（releas→人类按时 等）来自整句 char_graph 的混拼边，与本路径无关。
-        const RANKING_CANDIDATE_BUDGET: usize = 4096;
-        if candidates.len() > RANKING_CANDIDATE_BUDGET {
-            candidates.truncate(RANKING_CANDIDATE_BUDGET);
-            cand_seen = candidates.iter().map(|c| c.text.clone()).collect();
-        }
-        // V0.5+ 自然语言触发日期候选（增量组词态不触发）
-        if !in_compose && let Some(dt) = self.datetime_pinyin_candidates_for(&pinyin_str) {
-            for w in dt {
-                if cand_seen.insert(w.clone()) {
-                    candidates.push(Candidate::new(w, Source::Datetime));
-                }
-            }
-        }
-        // 中英混输（B5 分类限额；增量组词态不混入英文）
-        if !in_compose
-            && self.mix_mode_enabled
-            && !self.ascii_mode
-            && !pinyin_str.is_empty()
-            && pinyin_str.chars().all(|c| c.is_ascii_alphabetic())
-        {
-            const ENG_TAIL_LIMIT: usize = 3;
-            // 2026-11-26（Eric）：中文输入法下，只要有可信中文候选，英文就不能占首位。
-            // 此前 key 这类「完整首音节 + 单字母尾」的串被 dict_has_credible_mixed 的
-            // y/w 排除规则放行（rest="y"），结果 key/keywords/keyword 三个英词占满前三位，
-            // 「可以」被压到第 4 位。hello/api/email/code 无中文候选，行为不变。
-            // 只认词库直出/补全/组词类中文：纠错与模糊是「猜的读音」，不能拿它们的候选
-            // 把明确英文词（npm）压下去；也不认生僻词（test 的「特使团/托尔斯泰」）。
-            // 2026-11-26（Eric）：只认「词库直出/补全/组词」的中文常用词。
-            // 这里必须与候选生成时序对齐：attest 要到 rank_and_truncate 才赋值，
-            // Source::Sentence 在 3362 才生成——两者在此刻恒不成立，故不计入。
-            // 纠错/模糊是「猜的读音」，不能拿它把明确英文词（npm）压下去。
-            let is_common_scoped = |c: &Candidate| -> bool {
-                if c.combo_common_checked {
-                    c.reasons & reason::COMMON_WORD != 0
-                } else {
-                    dictionary::is_common_word(&c.text)
-                }
-            };
-            let is_credible_user_cn = |c: &Candidate| -> bool {
-                dictionary::is_user_word(&c.text)
-                    && (is_full_pinyin
-                        || (c.dict_layer == Some(0) && c.dict_freq.unwrap_or(0) >= 2)
-                        || (c.source == Source::Combo && dictionary::user_short_hit(&pinyin_str)))
-            };
-            has_credible_chinese = candidates.iter().any(|c| {
-                matches!(
-                    c.source,
-                    Source::Dictionary | Source::Completion | Source::Combo
-                ) && !c.text.is_empty()
-                    && c.text.chars().all(is_hanzi)
-                    && (is_common_scoped(c) || is_credible_user_cn(c))
-            });
-            let has_credible_2char_chinese = candidates.iter().any(|c| {
-                matches!(
-                    c.source,
-                    Source::Dictionary | Source::Completion | Source::Combo
-                ) && c.text.chars().count() >= 2
-                    && c.text.chars().any(is_hanzi)
-                    && (c.dict_freq.is_some_and(|f| f >= credible_exact_freq)
-                        || is_common_scoped(c)
-                        || is_credible_user_cn(c))
-            });
-            // 纯 2 字母英文短词（如 ok / on / of）：不可作有效拼音前缀且无 >=1600/常用中文整词时，
-            // 允许英文直出首位并清理低频硬凑噪音（欧坑 / 哦开机可 / 欧空局 / 鸥鸟 / 偶发）；
-            // 保留 oz→欧洲、om→欧盟、os→偶数、or→偶然 及 do/no/so/to/go 等有效拼音前缀。
-            let is_two_letter_pure_eng = pinyin_str.len() == 2
-                && !is_full_pinyin
-                && !crate::pinyin::is_valid_pinyin_prefix(&pinyin_str)
-                && !has_credible_2char_chinese
-                && eng_hits.iter().any(|e| e.eq_ignore_ascii_case(&pinyin_str));
-            let promote_english = (looks_like_english_word || is_two_letter_pure_eng)
-                && !exact_has_credible
-                && !dict_has_credible_mixed
-                && (!is_full_pinyin
-                    || !crate::pinyin::is_valid_pinyin_prefix(&pinyin_str)
-                    || exact_len == 0);
-            if promote_english {
-                if is_two_letter_pure_eng {
-                    has_credible_chinese = false;
-                    candidates.retain(|c| {
-                        c.source == Source::English
-                            || (matches!(
-                                c.source,
-                                Source::Dictionary | Source::Completion | Source::Combo
-                            ) && (c.dict_freq.is_some_and(|f| f >= credible_exact_freq)
-                                || is_common_scoped(c)
-                                || is_credible_user_cn(c)))
-                    });
-                    cand_seen = candidates.iter().map(|c| c.text.clone()).collect();
-                }
-                let display = eng_hits
-                    .iter()
-                    .find(|e| e.eq_ignore_ascii_case(&pinyin_str))
-                    .cloned()
-                    .unwrap_or_else(|| pinyin_str.clone());
-                let mut eng_cands: Vec<String> = vec![display];
-                for e in &eng_hits {
-                    if !eng_cands.iter().any(|c| c.eq_ignore_ascii_case(e)) {
-                        eng_cands.push(e.clone());
-                    }
-                }
-                eng_cands.truncate(if has_credible_chinese { 2 } else { 3 });
-                for (i, e) in eng_cands.iter().enumerate() {
-                    cand_seen.insert(e.clone());
-                    let mut c =
-                        Candidate::with_reason(e.clone(), Source::English, reason::ENG_EXACT_TOP);
-                    c.explicit_promoted = true;
-                    c.dict_freq = Some(100u32.saturating_sub(i as u32));
-                    candidates.insert(i, c);
-                }
-            } else if !eng_hits.is_empty() {
-                // 长前缀英文补全（如 relea→release / succe→success / funct→function / pyth→Python）：
-                // 当输入 ≥ 4 字符且无精确/常用中文词时，把首选英文补全词提至可信中文/首屏 1~2 位之后（第 3 位）上屏，
-                // 不再逼用户打完整单词才看到英文补全；其余英文候选留在尾部。
-                let promote_english_prefix = pinyin_str.len() >= 4
-                    && !exact_has_credible
-                    && !dict_has_credible_mixed
-                    && !has_credible_chinese
-                    && (!is_full_pinyin || exact_len == 0);
-                if promote_english_prefix {
-                    let mut iter = eng_hits.into_iter().take(ENG_TAIL_LIMIT);
-                    if let Some(first_eng) = iter.next() {
-                        cand_seen.insert(first_eng.clone());
-                        let mut c = Candidate::with_reason(
-                            first_eng,
-                            Source::English,
-                            reason::ENG_EXACT_TOP,
-                        );
-                        c.explicit_promoted = true;
-                        c.dict_freq = Some(100);
-                        candidates.insert(0, c);
-                        reposition_english_after_cn = true;
-                    }
-                    for (i, e) in iter.enumerate() {
-                        cand_seen.insert(e.clone());
-                        let mut c = Candidate::new(e, Source::English);
-                        c.dict_freq = Some(99u32.saturating_sub(i as u32));
-                        candidates.push(c);
-                    }
-                } else {
-                    for (i, e) in eng_hits.into_iter().take(ENG_TAIL_LIMIT).enumerate() {
-                        cand_seen.insert(e.clone());
-                        let mut c = Candidate::new(e, Source::English);
-                        c.dict_freq = Some(100u32.saturating_sub(i as u32));
-                        candidates.push(c);
-                    }
-                }
-            } else {
-                // 英文词典无命中 → 原样兜底追加末尾（防候选空）
-                let raw = pinyin_str.clone();
-                cand_seen.insert(raw.clone());
-                candidates.push(Candidate::new(raw, Source::English));
-            }
-        }
-        // 整句解码（长输入及 2 音节未登录短词）：把整串音节读成最可能的词序列，送入统一排序管线。
-        // M4：用户连续翻页 3 次主动切入单字优先增量组词态（compose_char_first && 未选前段）时，
-        // 说明已否决整串整句猜测，不再把相同的整句重新塞回组词前两页。
-        let skip_sentence_in_char_compose =
-            in_compose && self.compose_char_first && self.compose_chars.is_empty();
-        if !skip_sentence_in_char_compose {
-            self.apply_sentence_candidates(
-                &mut candidates,
-                &mut cand_seen,
-                &norm_str,
-                prev_override,
-                &boundaries,
-                exact_has_credible,
-            );
-        }
-        if is_full_pinyin && candidates.iter().any(|c| c.strong_two_char) {
-            candidates.retain(|c| {
-                c.source != Source::Correction
-                    || (c.reasons & reason::POLYPHONE != 0)
-                    || dictionary::is_user_word(&c.text)
-                    || (c.is_variant_prefix && dictionary::is_common_word(&c.text))
-            });
-            cand_seen = candidates.iter().map(|c| c.text.clone()).collect();
-        }
-        // P2-1 多音字误读纠错通道（有界生成）：放在 strong_two_char 等前置过滤之后，
-        // 只在「当前仍存活候选」里做文本去重；归入 Source::Correction + reason::POLYPHONE，
-        // 不进精确层，首屏保护层负责压到第 2 页起，选中时不以误读键写 user_dict。
-        const POLYPHONE_HARD_CAP: usize = 2;
-        if self.correction_enabled
-            && self.polyphone_correction_enabled
-            && is_full_pinyin
-            && !suppress_pinyin_correction
-            && !in_compose
-            && !has_delims
-        {
-            let mut added_poly = 0usize;
-            for (word, correct_py) in
-                dictionary::lookup_polyphone_misread(&norm_str, POLYPHONE_HARD_CAP * 2)
-            {
-                if added_poly >= POLYPHONE_HARD_CAP {
-                    break;
-                }
-                if candidates.iter().any(|c| c.text == word) {
-                    continue;
-                }
-                let (py_opt, py_len) = match correct_py {
-                    Some(ref cp) => (Some(std::sync::Arc::<str>::from(cp.as_str())), cp.len()),
-                    None => (None, 0),
-                };
-                candidates.push(
-                    Candidate::with_reason(word, Source::Correction, reason::POLYPHONE)
-                        .with_pinyin(py_opt, py_len),
-                );
-                added_poly += 1;
-            }
-        }
-        // 显式隔音符全候选过滤：确保后续补入的补全/模糊/纠错/拆组候选同样满足隔音边界
-        if !delim_syls.is_empty() {
-            let check_refs: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
-            let mask = dictionary::words_match_syllable_prefix(
-                &check_refs,
-                &delim_syls,
-                delim_last_prefix,
-            );
-            let mut keep_it = mask.into_iter();
-            candidates.retain(|c| {
-                let ok = keep_it.next().unwrap_or(true);
-                matches!(
-                    c.source,
-                    Source::English | Source::Datetime | Source::Phrase
-                ) || ok
-            });
-            cand_seen = candidates.iter().map(|c| c.text.clone()).collect();
-        }
-        // Phase 2 原生增量选段（对标搜狗/微信/Rime）：
-        // 对任意 ≥2 音节连贯输入（解除旧 len<=12 与仅 common.db 限制）：
-        // 1) ≥3 音节时按最长前缀优先（min(k-1,4)..=2）补入多音节前缀词（PREFIX_WORD），
-        //    普通态最多 2 条（如 womendeshurufa→我们的/我们、dianjiyoujian→点击）；
-        //    组词态每档最多 3 条供长词优先连续选段。
-        // 2) ≥2 音节时补入首音节单字（PREFIX_CHAR，位于 tier 8 不干扰首屏整词/整句/纠错，
-        //    普通态最多 6 字、组词态放开全量同音字供翻页直选）。
-        let active_syls: Option<Vec<String>> = compose_syls
-            .map(|s| s.to_vec())
-            .or_else(|| self.split_compose_syllables_for(active_pinyin));
-        let whole_is_single_syllable = !has_delims
-            && matches!(
-                crate::pinyin::split_first_syllable(&norm_str),
-                Some((_, rest)) if rest.is_empty()
-            );
-        if !suppress_pinyin_correction
-            && (in_compose || is_full_pinyin || combo_gate)
-            && let Some(ref syls) = active_syls
-            && syls.len() >= 2
-        {
-            Self::append_prefix_compose_candidates(
-                &mut candidates,
-                &mut cand_seen,
-                syls,
-                &norm_str,
-                has_delims,
-                in_compose,
-                whole_is_single_syllable,
-            );
-        }
-        // 增量组词态：严守「只消费 1..=剩余音节数」边界，过滤超长前缀扩展与非中文候选。
-        if let Some(rem_syls) = compose_syls {
-            let max_chars = rem_syls.len().max(1);
-            candidates.retain(|c| {
-                !matches!(
-                    c.source,
-                    Source::English | Source::Emoji | Source::Datetime | Source::Phrase
-                ) && {
-                    let hc = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
-                    hc >= 1 && hc <= max_chars
-                }
-            });
-        }
-        // V0.5.6 繁体模式转繁去重：简体词条转繁后与原生繁体相同（我們的出口）
-        // → 去掉重复（保留先出现的原生繁体）。
-        if self.traditional_mode {
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            // 候选已经是结构体，retain 原地过滤即可，不再需要维护第二张表的对齐
-            candidates.retain(|c| {
-                let display = if crate::trad::is_traditional(&c.text) {
-                    c.text.clone()
-                } else {
-                    crate::trad::to_traditional(&c.text)
-                };
-                seen.insert(display)
-            });
-        }
-        // P2-5 / Phase D 形态变体生成（Emoji 簇挂接本体词；增量组词态不挂接 Emoji）
-        if !in_compose {
-            self.attach_form_variants(&mut candidates);
-        }
-        // 整句解码已前置（见词长分区之前的调用）——放在这里会绕过全部排序链。
-        // V0.3.x 白话文长句过滤（Eric 决策：长句匹配无必要 + 防候选窗溢出）：
-        // 成语/谚语/常用词（≤10 字）保留，白话文长句/超长专名（>10 字）不进候选。
-        // 用户自定义快捷短语不受限（用户显式定义的文本必须可命中）。
-        const MAX_CAND_WORD_LEN: usize = 10;
-        {
-            let phrase_text = if Self::first_index_of(&candidates, Source::Phrase).is_some() {
-                self.phrase_map.get(&pinyin_str).cloned()
-            } else {
-                None
-            };
-            // 整句候选按音节整段解码，长度本来就等于输入字数，不受词级长句过滤限制
-            candidates.retain(|c| {
-                c.source == Source::Sentence || c.text.chars().count() <= MAX_CAND_WORD_LEN
-            });
-            if let Some(pt) = phrase_text
-                && !candidates.iter().any(|c| c.text == pt)
-            {
-                let pr = if self.user_phrase_keys.contains(&pinyin_str) {
-                    reason::USER_PHRASE
-                } else {
-                    0
-                };
-                candidates.insert(0, Candidate::with_reason(pt, Source::Phrase, pr));
-            }
-        }
-        // 所有来源、排序和过滤完成后再限制保留页数。
-        // C3（R5 中英驼峰混输）：raw_input 形如「小写拼音前缀 + 大写开头英文段」（如 woshiEric、
-        // yongPython）时，把中文前缀解码结果与原始英文段拼接并前置为 Sentence 候选，
-        // 防止整句解码把 Eric 硬拆成「二次/日冲」。
-        if !in_compose && let Some((cn_py, en_tail)) = Self::split_cn_en_camel(&self.raw_input) {
-            let mut cn_hits: Vec<String> = Vec::new();
-            let (cn_dict, cn_exact) = dictionary::query_with_split(cn_py);
-            let mut exact_words: Vec<String> = cn_dict
-                .into_iter()
-                .take(cn_exact)
-                .filter(|w| !w.is_empty() && w.chars().all(is_hanzi))
-                .collect();
-            // 常用词优先（如 woshi 下「我是」优先于「卧室/我市」）
-            exact_words.sort_by_key(|w| !dictionary::is_common_word(w));
-            let has_common_exact = exact_words.iter().any(|w| dictionary::is_common_word(w));
-            // 2–3 音节常见主谓短语（woshi→我是、woyong→我用、nikan→你看）常无整词条，
-            // 当精确整词无常用词命中时，优先按首选音节切分取各音节首字拼接。
-            if !has_common_exact
-                && crate::pinyin::is_complete_pinyin(cn_py)
-                && let Some(syls) = crate::pinyin::syllable_split_variants(cn_py, 1)
-                    .into_iter()
-                    .next()
-                && (2..=3).contains(&syls.len())
-            {
-                let mut joined = String::new();
-                let mut all_ok = true;
-                for syl in &syls {
-                    let (sw, s_exact) = dictionary::query_with_split(syl);
-                    if let Some(ch) = sw
-                        .into_iter()
-                        .take(s_exact.max(1))
-                        .find(|w| w.chars().count() == 1 && w.chars().all(is_hanzi))
-                    {
-                        joined.push_str(&ch);
-                    } else {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                if all_ok && !joined.is_empty() && !cn_hits.contains(&joined) {
-                    cn_hits.push(joined);
-                }
-            }
-            for w in exact_words.into_iter().take(3) {
-                if !cn_hits.contains(&w) {
-                    cn_hits.push(w);
-                }
-            }
-            let prev = if self.last_committed.is_empty() {
-                None
-            } else {
-                Some(self.last_committed.as_str())
-            };
-            if crate::pinyin::is_complete_pinyin(cn_py) {
-                for w in crate::sentence::decode(cn_py, prev, 2) {
-                    if !cn_hits.contains(&w) {
-                        cn_hits.push(w);
-                    }
-                }
-            }
-            if cn_hits.is_empty() {
-                for w in dictionary::phrase_group_guess(cn_py).into_iter().take(2) {
-                    if !cn_hits.contains(&w) {
-                        cn_hits.push(w);
-                    }
-                }
-            }
-            if !cn_hits.is_empty() {
-                let mut head: Vec<Candidate> = Vec::with_capacity(cn_hits.len().min(3));
-                for (idx, w) in cn_hits.into_iter().take(3).enumerate() {
-                    let m = format!("{w}{en_tail}");
-                    candidates.retain(|c| c.text != m);
-                    let mut cand = Candidate::with_reason(
-                        m,
-                        Source::Sentence,
-                        reason::EXACT_PINYIN | reason::CREDIBLE,
-                    );
-                    cand.explicit_promoted = true;
-                    cand.clean_coverage = true;
-                    cand.dict_freq = Some(100u32.saturating_sub(idx as u32));
-                    head.push(cand);
-                }
-                candidates.splice(0..0, head);
-            }
-        }
-        // 日期候选前置（最终位置）：中途的短语插入与排序会把种子挤到后面
-        // （实测 sj 被短语「手机」顶掉时间候选），这里统一提到首部，
-        // 保证「日期优先、中文可翻页」的语义不受排序链影响。
-        if !datetime_seed.is_empty() {
-            candidates.retain(|c| c.source != Source::Datetime);
-            let seeds: Vec<Candidate> = datetime_seed
-                .into_iter()
-                .enumerate()
-                .map(|(i, text)| {
-                    let mut c = Candidate::new(text, Source::Datetime);
-                    c.explicit_datetime = true;
-                    c.dict_freq = Some(100u32.saturating_sub(i as u32));
-                    c
-                })
-                .collect();
-            candidates.splice(0..0, seeds);
-        }
-        let shape = ranking::InputShape::build(active_pinyin);
-        self.rank_and_truncate(&mut candidates, shape, prev_override, !in_compose);
-        if in_compose {
-            // 增量组词态：多字整词预算收敛在 3 页内（不挤占单字翻页空间），单字全量保留供翻页选字。
-            let multi_budget = self.page_size * 3;
-            let mut multi_seen = 0usize;
-            candidates.retain(|c| {
-                if c.text.chars().count() > 1 {
-                    multi_seen += 1;
-                    multi_seen <= multi_budget
-                } else {
-                    true
-                }
-            });
-            // 兼容旧翻页 3 次入口（未冻结任何前段时）：首位保底当前音节单字，防止按 1 误提交整句。
-            if self.compose_char_first
-                && self.compose_chars.is_empty()
-                && let Some(pos) = candidates.iter().position(|c| c.text.chars().count() == 1)
-                && pos > 0
-            {
-                let first_char = candidates.remove(pos);
-                candidates.insert(0, first_char);
-            }
-        } else {
-            Self::apply_first_page_protections(&mut candidates, self.page_size, exact_has_credible);
-            if has_credible_chinese || reposition_english_after_cn {
-                Self::reposition_promoted_english(&mut candidates);
-            }
-            // 拼音直出符号（对标微软拼音 `dian` → `·`）：放在排序与首屏保护之后插入，
-            // 符号位次稳定、不参与中文排序竞争，也不会挤掉前 4 位的中文候选。
-            self.insert_symbol_hints(&mut candidates, active_pinyin);
-        }
-        self.publish_candidates(candidates);
+            core_engine::pipeline::decode_pinyin_full(lex, mem, &req)
+        });
+        self.publish_candidates(out.candidates);
+        self.shadow_snapshot = out.shadow_snapshot;
     }
 
-    /// 拼音直出符号插入位置：首屏第 5 位（对标微软拼音 `dian` → `·`）。
-    const SYMBOL_HINT_SLOT: usize = 4;
-
-    /// 把拼音读音对应的符号插到首屏固定位（第 5 位起）。
-    ///
-    /// 只在输入串精确等于符号读音键时命中（见 `symbol::PINYIN_SYMBOL_HINTS`）：
-    /// - 前 4 位保持原中文候选，符号不参与排序竞争；
-    /// - 候选不足 5 条时插到末尾，保证符号仍可见；
-    /// - 插入后清空影子快照，避免诊断侧拿插入前的排序结果做比对。
-    fn insert_symbol_hints(&mut self, candidates: &mut Vec<Candidate>, active_pinyin: &str) {
-        let hints = crate::symbol::hints_for_pinyin(active_pinyin);
-        if hints.is_empty() {
-            return;
-        }
-        // 只插首个符号：一键多形（✓/✔）全插会挤掉两条中文候选，首屏只剩 5 个中文位。
-        for sym in hints.iter().take(1) {
-            if candidates.iter().any(|c| c.text == *sym) {
-                continue;
-            }
-            let at = Self::SYMBOL_HINT_SLOT.min(candidates.len());
-            candidates.insert(at, Candidate::new((*sym).to_string(), Source::Symbol));
-        }
-        self.shadow_snapshot = None;
-    }
-
-    /// P1-1 + P2-1 统一首屏保护层（单遍扫描，零互相覆盖）：
-    /// 1. 补全/前缀扩展不占第 1 位（除非无任何其他非降权、非误读多字中文候选）；
-    /// 2. 首屏（第 1 页）内补全/前缀扩展至多保留 1 条，超出条次顺延至第 2 页起；
-    /// 3. 原输入存在可信候选（`exact_has_credible`）时，P2-1 多音字误读纠错（`reason::POLYPHONE`）
-    ///    绝不进入首屏，统一置于第 2 页起始位置（保证第二屏内可达且零首屏竞争）；
-    /// 4. 绝不把降权词拉进首屏，也不丢弃任何候选。
+    #[cfg(test)]
     fn apply_first_page_protections(
         candidates: &mut Vec<Candidate>,
         page_size: usize,
         exact_has_credible: bool,
     ) {
-        if candidates.len() <= 1 || page_size == 0 {
-            return;
-        }
-        let is_completion_like = |c: &Candidate| -> bool {
-            c.source == Source::Completion
-                || (!exact_has_credible
-                    && c.source == Source::Dictionary
-                    && (c.reasons & reason::PREFIX_EXT != 0)
-                    && c.attest
-                        .is_some_and(|a| a.match_level == ranking::Match::Extension))
-        };
-        let is_polyphone = |c: &Candidate| (c.reasons & reason::POLYPHONE) != 0;
-        // 首屏锚点：除多音字纠错外，已存在任何中文候选（单字或多字，含补全）。
-        // 文档 P2-1 保护层是硬约束——纠错不得挤掉正常输入的首屏位置，
-        // 不能只依赖 exact_has_credible（低频精确词如 diao'jiao 调角 401 会判定为不可信）。
-        let has_cn_anchor = candidates
-            .iter()
-            .any(|c| !is_polyphone(c) && c.text.chars().any(is_hanzi));
-        let poly_blocked = exact_has_credible || has_cn_anchor;
-
-        // 规则 1：若首位是补全且后方存在非补全、非误读、非英文、非降权、非 Foreign、非变体前缀猜测的多字中文候选，让出首位
-        // （严禁从后排拉起 `is_variant_prefix` 删除/邻键前缀猜测如 `xuya→xua→选题` 或 `Foreign` 候选顶掉合法补全「需要」）
-        if is_completion_like(&candidates[0])
-            && let Some(pos) = candidates.iter().enumerate().skip(1).find_map(|(i, c)| {
-                let not_demoted = !c.attest.is_some_and(|a| a.demoted);
-                let not_foreign = !c
-                    .attest
-                    .is_some_and(|a| a.match_level == ranking::Match::Foreign);
-                let multi_hanzi = c.text.chars().filter(|ch| is_hanzi(*ch)).count() >= 2;
-                (!is_completion_like(c)
-                    && !c.is_variant_prefix
-                    && !(poly_blocked && is_polyphone(c))
-                    && c.source != Source::English
-                    && not_demoted
-                    && not_foreign
-                    && multi_hanzi)
-                    .then_some(i)
-            })
-        {
-            let promoted = candidates.remove(pos);
-            candidates.insert(0, promoted);
-        }
-
-        // 规则 2 + 3 + P1-A4：单遍排布首屏（补全 ≤ 1，整句 ≤ 3 且长句翻页次优整句绝不挤占首屏，
-        // 首屏已有中文锚点时多音字误读 = 0，且绝不因顺延补全而把低权重 Correction/Fuzzy 反拉进首屏）
-        let mut head: Vec<Candidate> = Vec::with_capacity(page_size.min(candidates.len()));
-        let mut poly_deferred: Vec<Candidate> = Vec::new();
-        let mut sec_sent_deferred: Vec<Candidate> = Vec::new();
-        let mut comp_deferred: Vec<Candidate> = Vec::new();
-        let mut variant_deferred: Vec<Candidate> = Vec::new();
-        let mut tail: Vec<Candidate> = Vec::new();
-        let mut page1_comp = 0usize;
-        let mut page1_sent = 0usize;
-        let mut hit_demoted = false;
-        for c in candidates.drain(..) {
-            if poly_blocked && is_polyphone(&c) {
-                poly_deferred.push(c);
-                continue;
-            }
-            if !exact_has_credible && c.source == Source::Sentence && c.is_secondary_sentence {
-                sec_sent_deferred.push(c);
-                continue;
-            }
-            if head.len() < page_size && !hit_demoted {
-                if c.attest.is_some_and(|a| a.demoted) {
-                    hit_demoted = true;
-                    tail.push(c);
-                } else if c.source == Source::Sentence {
-                    if page1_sent < GEN_SENTENCE_LIMIT {
-                        page1_sent += 1;
-                        head.push(c);
-                    } else {
-                        sec_sent_deferred.push(c);
-                    }
-                } else if is_completion_like(&c) {
-                    if page1_comp < 1 {
-                        page1_comp += 1;
-                        head.push(c);
-                    } else {
-                        comp_deferred.push(c);
-                    }
-                } else if exact_has_credible
-                    && !comp_deferred.is_empty()
-                    && (matches!(c.source, Source::Correction | Source::Fuzzy)
-                        || (c.source == Source::English && !c.explicit_promoted))
-                {
-                    variant_deferred.push(c);
-                } else {
-                    head.push(c);
-                }
-            } else {
-                tail.push(c);
-            }
-        }
-        candidates.extend(head);
-        candidates.extend(comp_deferred);
-        candidates.extend(variant_deferred);
-        candidates.extend(tail);
-        // P1-A4 长句次优翻页整句：统一插在第 2 页起始位（首屏之后、单字/长尾之前），零挤占首屏前缀引导词。
-        if !sec_sent_deferred.is_empty() {
-            let at = candidates.len().min(page_size);
-            candidates.splice(at..at, sec_sent_deferred);
-        }
-        // P1-A3 2 字母高频手滑白名单（lr→了 / dr→的 / wp→我）：
-        // 永不抢占首位（保留 例如/当然 等精确简拼 #1），保活于首屏 #3（有强上文提权时 #2）。
-        if candidates.len() >= 2
-            && page_size >= 3
-            && let Some(pos) = candidates.iter().position(|c| c.is_two_letter_typo)
-        {
-            let desired = if candidates[pos].attest.is_some_and(|a| a.context_lift >= 2) {
-                1
-            } else {
-                2
-            }
-            .min(page_size.saturating_sub(1))
-            .min(candidates.len().saturating_sub(1));
-            if pos > desired {
-                let typo_cand = candidates.remove(pos);
-                candidates.insert(desired, typo_cand);
-            }
-        }
-        // 多音字纠错固定排在首屏之后（第 2 页起始位）；候选不足一页时落末尾，
-        // 避免「head 未填满时紧跟其后又被视为首屏」的边界漏洞。
-        if !poly_deferred.is_empty() {
-            let at = if candidates.len() >= page_size {
-                page_size
-            } else {
-                candidates.len()
-            };
-            candidates.splice(at..at, poly_deferred);
-        }
+        core_engine::pipeline::apply_first_page_protections(
+            candidates,
+            page_size,
+            exact_has_credible,
+        );
     }
 
-    /// 2026-11-26（Eric）：英文留在首屏，但不占前两位。
-    ///
-    /// 排序管线会把 explicit_promoted 的英文顶回最前，所以位置修正在排序之后做：
-    /// 把置顶型英文搬到第 3 位起（中文占前两位，英文仍在首屏）。
-    /// 中文不足两位时英文只能排在所有中文之后——物理上无法让出两位。
-    /// 原样兜底出的 raw 英文不参与搬运（否则 kankan 这类会被打断）。
-    fn reposition_promoted_english(candidates: &mut Vec<Candidate>) {
-        if candidates.len() <= 1 {
-            return;
-        }
-        let mut english: Vec<Candidate> = Vec::new();
-        let mut i = 0;
-        while i < candidates.len() {
-            if candidates[i].source == Source::English && candidates[i].explicit_promoted {
-                english.push(candidates.remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        if english.is_empty() {
-            return;
-        }
-        let base = candidates.len().min(2);
-        for (k, c) in english.into_iter().enumerate() {
-            let at = (base + k).min(candidates.len());
-            candidates.insert(at, c);
-        }
-    }
-
-    /// Phase D 形态变体生成：为命中 Emoji 表的中文候选挂接同簇变体（`cluster = Some(本体)`）。
-    /// 不改原候选顺序；同簇位置与坑位上限由 `rank_and_truncate` 统一裁决。
-    fn attach_form_variants(&self, candidates: &mut Vec<Candidate>) {
-        if !self.emoji_enabled {
-            return;
-        }
-        let mut variants: Vec<Candidate> = Vec::new();
-        let mut seen: std::collections::HashSet<String> =
-            candidates.iter().map(|c| c.text.clone()).collect();
-        for c in candidates.iter() {
-            if c.form != ranking::Form::Text || c.source == Source::English {
-                continue;
-            }
-            let emojis = crate::emoji::lookup_all(&c.text);
-            if emojis.is_empty() {
-                continue;
-            }
-            for (v_idx, e) in emojis.into_iter().enumerate() {
-                let text = format!("{}{e}", c.text);
-                if !seen.insert(text.clone()) {
-                    continue;
-                }
-                let mut v = Candidate::new(text, Source::Emoji);
-                v.form = ranking::Form::Emoji;
-                v.cluster = Some(c.text.clone());
-                v.dict_freq = Some(100u32.saturating_sub(v_idx as u32));
-                variants.push(v);
-            }
-        }
-        candidates.extend(variants);
-    }
-
-    /// 统一 v2 排序与截断管线（Layer 2 证据归约 → Layer 3 单次簇感知全序裁决 → 簇限额与降权保留截断）。
-    /// 全拼（`query_all`）、增量组词（`query_pinyin_core`）与双拼（`query_all_shuangpin`）共用此唯一入口。
-    fn rank_and_truncate(
-        &mut self,
-        candidates: &mut Vec<Candidate>,
-        shape: ranking::InputShape,
-        prev_override: Option<&str>,
-        truncate_to_cap: bool,
-    ) {
-        self.reduce_candidates(candidates, &shape, prev_override);
-        let has_clusters = candidates.iter().any(|c| c.cluster.is_some());
-        if has_clusters {
-            // 形态变体继承其簇本体词的 match_level / demoted / explicit_rank 诊断属性，
-            // 使 CandidateMeta 与降权保留截断对整簇保持一致（§5.3 规则 1）。
-            let mut anchor_meta: std::collections::HashMap<String, (ranking::Match, bool, u8)> =
-                std::collections::HashMap::new();
-            for c in candidates.iter() {
-                if c.form == ranking::Form::Text
-                    && let Some(a) = c.attest
-                {
-                    anchor_meta.entry(c.text.clone()).or_insert((
-                        a.match_level,
-                        a.demoted,
-                        a.explicit_rank,
-                    ));
-                }
-            }
-            for c in candidates.iter_mut() {
-                if let Some(ref base) = c.cluster
-                    && let (Some(att), Some(&(ml, dem, exp))) =
-                        (c.attest.as_mut(), anchor_meta.get(base))
-                {
-                    att.match_level = ml;
-                    att.demoted = dem;
-                    att.explicit_rank = exp;
-                }
-            }
-        }
-        let order = self.rank_v2_order(candidates);
-        let n = candidates.len();
-        Self::permute_range(candidates, 0, n, &order);
-        if has_clusters {
-            // §5.3 规则 3：单簇坑位上限（默认 2：文本本体 + 1 个形态变体），防单簇刷屏
-            let limit = self.cluster_slot_limit.max(1);
-            let mut counts: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            candidates.retain(|c| {
-                let cnt = counts.entry(c.cluster_key().to_string()).or_insert(0);
-                *cnt += 1;
-                *cnt <= limit
-            });
-        }
-        let cap = self.page_size * self.max_pages;
-        if truncate_to_cap && candidates.len() > cap {
-            // 截断时保留末尾降权词（§6.2 方案 B：可翻页恢复，不因截断丢失）
-            let mut demoted_tail: Vec<Candidate> = Vec::new();
-            let mut normal_head: Vec<Candidate> = Vec::with_capacity(cap);
-            for c in candidates.drain(..) {
-                if c.attest.is_some_and(|a| a.demoted) {
-                    demoted_tail.push(c);
-                } else {
-                    normal_head.push(c);
-                }
-            }
-            let keep_demoted = demoted_tail.len().min(cap / 2);
-            normal_head.truncate(cap.saturating_sub(keep_demoted));
-            normal_head.extend(demoted_tail.into_iter().take(keep_demoted));
-            *candidates = normal_head;
-        }
-        self.shadow_snapshot = Some((shape, candidates.clone()));
-    }
-
-    /// Layer 2 · 证据归约（纯计算 + 单次词库锁批量取事实，不改候选顺序）。
-    fn reduce_candidates(
-        &self,
-        candidates: &mut [Candidate],
-        shape: &ranking::InputShape,
-        prev_override: Option<&str>,
-    ) {
-        if candidates.is_empty() {
-            return;
-        }
-        let credible_exact_freq = crate::tuning::tuning().credible_exact_freq;
-        // 1. 批量取词库事实（单次锁）
-        let query_items: Vec<(&str, Option<&str>)> = candidates
-            .iter()
-            .map(|c| (c.text.as_str(), c.pinyin.as_deref()))
-            .collect();
-        let facts = dictionary::batch_word_facts(&shape.norm, &query_items);
-
-        // 2. 批量取上下文 / 段内 bigram 提权（增量组词态即使关闭跨句上下文也启用段内 bigram）
-        let ctx_prev: Option<&str> = self.effective_prev_word(prev_override);
-        let context_lifts: Vec<u8> = if let Some(prev) = ctx_prev {
-            let mut merged: Vec<(String, u32)> =
-                self.context_map.get(prev).cloned().unwrap_or_default();
-            if let Some(prior) = self.context_prior.get(prev) {
-                for (word, weight) in prior {
-                    match merged.iter_mut().find(|(w, _)| w == word) {
-                        Some(slot) => slot.1 = slot.1.max(*weight),
-                        None => merged.push((word.clone(), *weight)),
-                    }
-                }
-            }
-            for word in crate::context::lookup(prev) {
-                match merged.iter_mut().find(|(w, _)| w == &word) {
-                    Some(slot) => {
-                        slot.1 = slot.1.max(crate::tuning::tuning().context_builtin_weight)
-                    }
-                    None => merged.push((word, crate::tuning::tuning().context_builtin_weight)),
-                }
-            }
-            let weight_cap = crate::tuning::tuning().context_weight_cap;
-            let texts: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
-            let bigram_lifts = if crate::dictionary::bigram_available() {
-                crate::dictionary::bigram_scores(prev, &texts)
-            } else {
-                vec![0u32; candidates.len()]
-            };
-            candidates
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    if c.source == Source::English {
-                        return 0;
-                    }
-                    let learned = merged
-                        .iter()
-                        .find(|(w, _)| w == &c.text)
-                        .map(|(_, weight)| (*weight).min(weight_cap))
-                        .unwrap_or(0);
-                    let bigram_lift = if bigram_lifts[i] >= 2 {
-                        bigram_lifts[i]
-                    } else {
-                        0
-                    };
-                    learned.max(bigram_lift).min(u8::MAX as u32) as u8
-                })
-                .collect()
-        } else {
-            vec![0u8; candidates.len()]
-        };
-
-        // 3. 第一遍（只读）：计算匹配层与整句标志，并统计主匹配层下的用户候选数。
-        // 「拥挤」判据必须先知道当前前缀下有多少用户词在竞争，才能在第二遍决定
-        // 哪些用户词享有置顶提权（否则任一用户词都无条件压过系统高频词）。
-        let mut match_levels: Vec<ranking::Match> = Vec::with_capacity(candidates.len());
-        let mut sentence_flags: Vec<bool> = Vec::with_capacity(candidates.len());
-        for c in candidates.iter() {
-            let char_count = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
-            let total_chars = c.text.chars().count();
-            let match_in = ranking::MatchInput {
-                source: c.source,
-                reasons: c.reasons,
-                pinyin: c.pinyin.as_deref(),
-                pinyin_len: c.pinyin_len,
-                char_count,
-                total_chars,
-                clean_coverage: c.clean_coverage,
-                is_loose_combo: c.is_loose_combo,
-            };
-            match_levels.push(if c.source == Source::Datetime && !c.explicit_datetime {
-                ranking::Match::Foreign
-            } else {
-                ranking::match_of(shape, &match_in)
-            });
-            sentence_flags.push(c.source == Source::Sentence && !c.explicit_promoted);
-        }
-        let is_invalid_user_alias = |c: &Candidate, fact: &dictionary::WordFact| -> bool {
-            c.source == Source::Dictionary
-                && matches!(c.dict_layer, Some(0 | 2))
-                && !fact.valid_single_reading
-        };
-        let primary_user_count = candidates
-            .iter()
-            .zip(facts.iter())
-            .zip(match_levels.iter())
-            .filter(|((c, fact), ml)| {
-                !(c.source == Source::Sentence && !c.explicit_promoted)
-                    && matches!(**ml, ranking::Match::Exact | ranking::Match::Shape)
-                    && (fact.is_user || (c.reasons & reason::USER_WORD != 0))
-                    && !is_invalid_user_alias(c, fact)
-            })
-            .count();
-        // 多音节完整拼音（ceshi / nihao / taishen）：用户词优先级无条件保留。
-        let is_multi_full_py = shape.splits_clean && shape.best_split.len() >= 2;
-        // 单音节完整拼音（fu / shi / ji）：同音字天然多条用户词，与简拼/半音节分档处理。
-        let is_single_full_syl = shape.splits_clean && shape.best_split.len() == 1;
-        // 单字母声母（l / g / x / b / d / w 等）：20+ 音节共用首字母，需先验融合防止次音节全拼计数压死核心常用字。
-        let is_single_initial = shape.norm.len() == 1 && !shape.splits_clean;
-        // 是否已有词库精确多字词（用于约束非常用变体不得反超真实精确词，如 chongzhi→充值 vs 弘治/虫子）。
-        let has_exact_word = candidates.iter().zip(match_levels.iter()).any(|(c, ml)| {
-            c.source == Source::Dictionary
-                && *ml == ranking::Match::Exact
-                && c.text.chars().filter(|ch| is_hanzi(*ch)).count() >= 2
-        });
-
-        // 4. 第二遍准备：严格模式开关 + 长全拼整句护栏（需先于 has_clean_sentence / has_strong_two_char，
-        // 避免已被 lm_floor 压入 Foreign 的低质整句如 `zongguo→总过` 误设 suppress_variant_tier0 阻断模糊音「中国」）。
-        // P3.1（英文强前缀 + 词库外候选准入，开关 Tuning.english_prefix_demote_oov）：
-        // 负例基线显示 Top-1 侵入 49.7% 中只有 7.0pp 是词库查不到的拼装/专名词
-        // （`kubec -> 库背刺`、`qwe -> 为什么`），其余 29.4pp 是合法高频词（`searc -> 色`）。
-        // 因此只压「无系统词频、非常用词表、非用户词」的候选，不动合法词。
-        // demote_mode: 0=关闭，1=按英文强前缀条件启用，2=无条件强制（仅诊断用）。
-        let demote_mode = crate::tuning::tuning().english_prefix_demote_oov;
-        let demote_oov = match demote_mode {
-            0 => false,
-            1 => {
-                // 仅在整串是高频英文词前缀时启用（`searc`/`abou`）。
-                // 尝试过放宽到「尾部残留 ≥2 非拼音字符」（覆盖 `kubec`/`qwe` 等代码输入），
-                // 实测能让 code_ident 组 T1-OOV 从 41.0% 降到 12.7%，但会把中文混拼输入
-                // （`nimzai`/`nihaoshj`）的整句候选一并压掉，exam 掉 3 条（287/290）。
-                // 拼音混拼与英文前缀在字符结构上不可区分，故此路不通，保留窄条件。
-                self.mix_mode_enabled
-                    && shape.norm.len() >= 4
-                    && !shape.splits_clean
-                    && crate::english::is_strong_prefix(&shape.norm, 0.5, 5000)
-            }
-            _ => true,
-        };
-        // 合法 ≥5 音节完整全拼（非高频英文前缀、非键盘滑键）属于确定中文长句输入：
-        // 即使句中含冷门专名/地名拉低单字均分，也不得被严格地板整句压杀回单字。
-        let is_long_clean_pinyin_sentence = shape.splits_clean
-            && shape.best_split.len() >= 5
-            && !(self.mix_mode_enabled && crate::english::is_strong_prefix(&shape.norm, 0.5, 5000))
-            && !crate::pinyin::is_keyboard_run(&shape.norm);
-        let tuning_cfg = crate::tuning::tuning();
-        let sentence_is_low_quality = |c: &Candidate, char_count: usize| -> bool {
-            let lm_floor = if c.sentence_neural_scored {
-                tuning_cfg.neural_sentence_lm_floor
-            } else {
-                tuning_cfg.sentence_lm_floor
-            };
-            c.source == Source::Sentence
-                && !is_long_clean_pinyin_sentence
-                && char_count > 0
-                && c.sentence_score
-                    .is_some_and(|sc| sc / char_count as f64 <= lm_floor)
-        };
-
-        // 是否已有整句解码候选（已有整句时，启发式 phrase_group_guess 不再抢占 tier 5 槽位）。
-        let has_sentence = sentence_flags.iter().any(|&f| f);
-        // 是否已有未被严格地板压杀的全精确覆盖整句候选（全串 100% 合法拼音且无编辑/混拼惩罚），
-        // 用于约束 Match::Inferred 纠错/模糊音不得以 tier 0 反杀精确覆盖的未登录组合词；
-        // 对 2 音节解码要求至少存在强二元 TSLM 证据且未跌破地板（区分 henlei→很累/shuati→刷题 与
-        // 拼错串 zhonggou→中狗/zongguo→总过，确保 zhonggou→中国、zongguo→中国 仍可升 tier 0）。
-        let has_clean_sentence = candidates
-            .iter()
-            .zip(sentence_flags.iter())
-            .zip(match_levels.iter())
-            .any(|((c, &is_sent), ml)| {
-                if !(is_sent && *ml == ranking::Match::Exact) {
-                    return false;
-                }
-                let cc = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
-                !(demote_oov && sentence_is_low_quality(c, cc))
-            });
-        let is_two_syl_full = shape.splits_clean && shape.best_split.len() == 2;
-        let has_strong_two_char = candidates.iter().any(|c| {
-            if !c.strong_two_char {
-                return false;
-            }
-            let cc = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
-            !(demote_oov && sentence_is_low_quality(c, cc))
-        });
-        let suppress_variant_tier0 = (has_clean_sentence
-            && (!is_two_syl_full || has_strong_two_char))
-            || (is_two_syl_full && has_strong_two_char);
-        let mut has_credible_shape = false;
-
-        // 4. 第二遍：逐条写入 Attestation
-        for (i, (c, fact)) in candidates.iter_mut().zip(facts.iter()).enumerate() {
-            let ctx_lift = context_lifts[i];
-            let char_count = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
-            let total_chars = c.text.chars().count();
-            // 豁免两类受控词库合法条目：
-            // 1) 繁体模式下由 `system_dict_trad`/`domain_words_trad` 查出的原生繁体词（`query_trad_meta` freq=0）；
-            // 2) 完整全拼精确命中的领域词库词条（`domains.db` layer==4，如 `zhonghuarenmingongheguo→中华人民共和国`）。
-            let is_native_trad_dict =
-                self.traditional_mode && c.source == Source::Dictionary && c.dict_layer.is_some();
-            let is_exact_domain_full = c.source == Source::Dictionary
-                && c.dict_layer == Some(4)
-                && (c.reasons & reason::EXACT_PINYIN != 0)
-                && shape.splits_clean;
-            // 词库外判据：系统无词频、非常用词表、非用户词 —— 与 corpus_eval 的 OOV 分档同口径。
-            let is_oov_candidate = !fact.is_common
-                && !fact.is_user
-                && !is_native_trad_dict
-                && !is_exact_domain_full
-                && c.dict_freq.is_none()
-                && fact.exact_freq.is_none()
-                && fact.sys_freq.is_none();
-            // 整句单独判：用 sentence_score / 汉字数（平均每字分）而非词库词频。
-            let is_low_quality_sentence = sentence_is_low_quality(c, char_count);
-            let demote_this = if c.source == Source::Sentence {
-                is_low_quality_sentence
-            } else {
-                is_oov_candidate
-                    && matches!(
-                        c.source,
-                        Source::Dictionary | Source::Correction | Source::Combo
-                    )
-            };
-            let match_level = if demote_oov && demote_this {
-                ranking::Match::Foreign
-            } else {
-                match_levels[i]
-            };
-            let is_sentence = sentence_flags[i];
-            let is_prefix_word = c.reasons & reason::PREFIX_WORD != 0;
-            let is_prefix_char = c.reasons & reason::PREFIX_CHAR != 0;
-            // 整句层次：前 3 条整句在 Exact 层按 extent=1（让位精确单段词 extent=0），在 Composed 层
-            // 按 extent=0（高于 PREFIX_WORD）；第 4 条起次优整句统一按 extent=10 排在所有 PREFIX_WORD
-            // （含 5+ 音节输入）之后、Combo 之前，兼顾 5 词首屏前缀词可达性与长句翻页召回。
-            let effective_clean_sent = suppress_variant_tier0;
-            let extent_rank = if is_sentence {
-                if c.is_secondary_sentence {
-                    10
-                } else if match_level == ranking::Match::Exact {
-                    1
-                } else {
-                    0
-                }
-            } else if c.source == Source::Completion
-                && match_level == ranking::Match::Extension
-                && !has_exact_word
-                && effective_clean_sent
-            {
-                2
-            } else if match_level == ranking::Match::Inferred && effective_clean_sent {
-                3
-            } else {
-                let match_in = ranking::MatchInput {
-                    source: c.source,
-                    reasons: c.reasons,
-                    pinyin: c.pinyin.as_deref(),
-                    pinyin_len: c.pinyin_len,
-                    char_count,
-                    total_chars,
-                    clean_coverage: c.clean_coverage,
-                    is_loose_combo: c.is_loose_combo,
-                };
-                ranking::extent_of(shape, &match_in, match_level)
-            };
-
-            // 错音历史别名（如用户词库里的 ji→就）在单音节完整拼音下读音不合法，
-            // 除了不参与用户提权，还要降权到翻页区，不得占首屏（只作用用户词层，绝不误伤繁体/模糊音/纠错）。
-            // Phase 4 编码级提降权：优先按 `(shape.norm, word)` 判定，并兼容旧全局 `pin_words`/`demoted_words`。
-            let invalid_alias = is_invalid_user_alias(c, fact);
-            let scoped_pinned = self
-                .scoped_pins
-                .contains(&(shape.norm.clone(), c.text.clone()));
-            let scoped_demoted = self
-                .scoped_demotes
-                .contains(&(shape.norm.clone(), c.text.clone()));
-            let demoted = c.source != Source::English
-                && (invalid_alias
-                    || (!scoped_pinned
-                        && (scoped_demoted || self.demoted_words.contains(&c.text))));
-            let is_partial_trunc = (c.reasons & (reason::PREFIX_WORD | reason::PREFIX_CHAR)) != 0;
-            let is_pinned_now = !demoted
-                && c.source != Source::English
-                && (scoped_pinned || (!is_partial_trunc && self.pin_words.contains(&c.text)));
-            let explicit_rank = if c.source == Source::Datetime && c.explicit_datetime {
-                ranking::explicit::DATETIME
-            } else if c.source == Source::Phrase {
-                ranking::explicit::PHRASE
-            } else if is_pinned_now {
-                ranking::explicit::PINNED
-            } else if (c.reasons & reason::ENG_EXACT_TOP != 0)
-                || matches!(c.source, Source::Mode | Source::Voice)
-                || c.explicit_promoted
-            {
-                ranking::explicit::PROMOTED
-            } else {
-                ranking::explicit::NATURAL
-            };
-
-            let has_rare = has_rare_hanzi(&c.text);
-
-            // 整句候选是拼接产物：不是用户词/常用词；
-            // 段数统一记为 2（大于词级 1，保证整词永远压过整句；同时整句之间不重复惩罚切词数，
-            // 完全尊重 Viterbi 语言模型得分，防止低分 2 词「他惠来」反压高分 3 词「他会来」）。
-            let (
-                is_user,
-                is_common,
-                user_tier,
-                user_freq,
-                common_order,
-                freq,
-                segment_count,
-                user_boosted,
-            ) = if is_sentence {
-                let score_freq = c
-                    .sentence_score
-                    .map(|sc| ((sc + 1000.0).clamp(0.0, 2000.0) * 1000.0) as u32);
-                (false, false, 3u8, 0u32, None, score_freq, 2u8, false)
-            } else {
-                let raw_is_user = fact.is_user || (c.reasons & reason::USER_WORD != 0);
-                // 错音历史别名（如 ji→就）不算有效用户词，不参与提权与竞争。
-                let is_user = raw_is_user && !invalid_alias;
-                // 多音字防护：来自词库精确/前缀索引的候选（dict_layer 有值）仅在命中
-                // 本键 common_index（layer == 1）或当前前缀常用词表时才算「本读音下的
-                // 常用词」，防止多音字借另一读音的常用行序抢位（如 ji 下「给」借 gei
-                // 的 rank=42 压过「及/即/急」）。
-                let is_common = if c.combo_common_checked {
-                    c.reasons & reason::COMMON_WORD != 0
-                } else {
-                    match c.dict_layer {
-                        Some(1) => true,
-                        Some(_) => fact.in_prefix_common,
-                        None => fact.is_common || (c.reasons & reason::COMMON_WORD != 0),
-                    }
-                };
-                // 拥挤输入串（多项用户词竞争首屏）下，只有真正「练出来」的用户词才提权：
-                // - 多音节完整拼音：无条件优先（ceshi / nihao）
-                // - 不拥挤的单音节完整拼音：优先（en → 恩）
-                // - 多字符简拼/混拼：常用词 >= 2 次、非拥挤 >= 2 次、或任意持续使用 >= 3 次即提权
-                //   （ds→但是 / shh→时候 / shurf→输入法 统一习得节奏，不被历史老词死压）
-                // - 单字母等其余拥挤/多义串：用户频次 >= 15 才算高频习惯词（s → 是）
-                // 仅用户词库层（layer 0/2）的 dict_freq 是用户线性频次；
-                // 系统层（layer 3）与 Combo 系统条目的 dict_freq 是系统对数词频（1000..4500），
-                // 不得混入用户频次阈值（简拼/混拼用户频次已由 batch_word_facts 提供）。
-                let user_layer_freq = if matches!(c.dict_layer, Some(0 | 2)) {
-                    c.dict_freq.unwrap_or(0)
-                } else {
-                    0
-                };
-                let eff_user_freq = fact.user_freq.max(user_layer_freq);
-                let is_multi_abbrev_or_mixed = !shape.splits_clean && !is_single_initial;
-                let user_boosted = is_user
-                    && (c.dict_layer == Some(0) || fact.user_active)
-                    && (is_multi_full_py
-                        || (shape.splits_clean && primary_user_count <= 2)
-                        || (is_single_full_syl && primary_user_count <= 5 && eff_user_freq >= 5)
-                        || (is_multi_abbrev_or_mixed
-                            && ((primary_user_count <= 2 && eff_user_freq >= 2)
-                                || (is_common && eff_user_freq >= 2)
-                                || eff_user_freq >= 3))
-                        || (primary_user_count > 2 && eff_user_freq >= 15));
-                let raw_common_order = if is_common && !c.is_exact_spelling_single {
-                    fact.common_order
-                } else {
-                    None
-                };
-                let common_order = if match_level == ranking::Match::Shape
-                    && !shape.splits_clean
-                    && char_count >= 2
-                {
-                    // 简拼/混拼多字词：仅顶尖高频基础词（<200 如 但是=125/时候=115）保留行序特权，
-                    // 200+ 词统一归平按系统词频排序，防止后追加词序（真香=655/只写=1050）压制 这些=1528。
-                    raw_common_order.map(|r| if r < 200 { r } else { u32::MAX - 1 })
-                } else {
-                    raw_common_order
-                };
-                // 词频统一回系统对数尺度：前缀扩展 / 补全候选先还原系统真词频，
-                // 用户频次只在没有系统词条时兜底（纯自造词）；
-                // 对精确词库命中的 `<= 401` 扁平低频桶与无词频领域词（如 录屏/提权/大模型）
-                // 叠加 `lm::unigram` 破平与轻量校准（不触碰前缀扩展与高词频词）。
-                let base_freq = c
-                    .score
-                    .and_then(|s| (s >= 0).then_some(s as u32))
-                    .or(fact.exact_freq)
-                    .or(fact.sys_freq)
-                    .or(c.dict_freq);
-                let freq = if match_level == ranking::Match::Exact
-                    && c.source == Source::Dictionary
-                    && char_count > 0
-                {
-                    calibrate_exact_freq_with_lm(base_freq, &c.text)
-                } else if match_level == ranking::Match::Shape
-                    && !shape.splits_clean
-                    && char_count >= 2
-                    && is_common
-                    && base_freq.is_none_or(|f| f == 0)
-                {
-                    crate::lm::unigram(&c.text)
-                        .map(|lp| ((lp + 7.8) * 840.0).clamp(0.0, 3800.0).round() as u32)
-                } else {
-                    base_freq
-                };
-                if c.source == Source::Combo
-                    && match_level == ranking::Match::Shape
-                    && char_count > 0
-                    && (user_boosted || is_common || freq.is_some_and(|f| f >= credible_exact_freq))
-                {
-                    has_credible_shape = true;
-                }
-                let (user_tier, user_freq) = if is_single_initial
-                    && match_level == ranking::Match::Shape
-                    && primary_user_count > 0
-                    && (user_boosted || is_common)
-                {
-                    // 单字母声母在加载用户词库时：全拼计数（lai=238/la=30/lun=30）会在首字母前缀汇聚，
-                    // 若纯按线性用户频次硬排，会把高频常用字（如 l→了=5000）挤到末尾。
-                    // 将系统对数词频先验 + 常用词加权 + 用户衰减对数频次融合排序，既保核心字在首位，
-                    // 也让持续选用的热字平滑提权；空用户库（primary_user_count==0）完全不走此分支。
-                    let sys_prior = fact.exact_freq.or(fact.sys_freq).unwrap_or(0);
-                    let common_bonus = match common_order {
-                        Some(r) if r < 100 => 300,
-                        Some(_) => 100,
-                        None => 0,
-                    };
-                    let user_bonus = if is_user
-                        && (c.dict_layer == Some(0) || fact.user_active)
-                        && eff_user_freq > 0
-                    {
-                        let decay_eff = if fact.user_decay_score > 0 {
-                            fact.user_decay_score as f64 / 100.0
-                        } else {
-                            eff_user_freq as f64
-                        };
-                        (150.0 * (1.0 + decay_eff).ln()).round() as u32
-                    } else {
-                        0
-                    };
-                    (
-                        0u8,
-                        sys_prior
-                            .saturating_add(common_bonus)
-                            .saturating_add(user_bonus),
-                    )
-                } else {
-                    let tier = if user_boosted {
-                        0
-                    } else if c.is_exact_spelling_single {
-                        // 单音节转置纠错（tia→tai→太/台/抬/态/泰）按系统真实字频排序，
-                        // 防止人工行序靠后的常用字（泰/态/台）压过最高频口语字「太(3696)」。
-                        3
-                    } else if is_common
-                        || (ctx_lift >= 2
-                            && matches!(match_level, ranking::Match::Exact | ranking::Match::Shape))
-                    {
-                        1
-                    } else if is_user && match_level == ranking::Match::Exact {
-                        2
-                    } else {
-                        3
-                    };
-                    let uf = if user_boosted {
-                        if fact.user_decay_score > 0 {
-                            fact.user_decay_score
-                        } else {
-                            eff_user_freq.saturating_mul(100)
-                        }
-                    } else {
-                        0
-                    };
-                    (tier, uf)
-                };
-                (
-                    is_user,
-                    is_common,
-                    user_tier,
-                    user_freq,
-                    common_order,
-                    freq,
-                    c.segment_count.max(1),
-                    user_boosted,
-                )
-            };
-
-            // 末尾声母截断（如 heshenm→合身/何深）：仅当候选在「去末字母」键上有真实精确词条时成立
-            // （nihap 去末字母为 niha，你好在 niha 上并非精确词条，因此不误判为末尾声母截断）。
-            let is_trailing_initial_trunc = !shape.splits_clean
-                && shape.norm.len() >= 4
-                && char_count + 1 == shape.syllable_count
-                && c.pinyin
-                    .as_deref()
-                    .is_some_and(|p| p == &shape.norm[..shape.norm.len() - 1])
-                && (c.is_exact_deletion || fact.exact_freq.is_some());
-
-            // 逐字硬拼/宽松组合（query_combo）在 Composed 层内按实际字数计段数（不冒充 1 段整词）
-            let final_segment_count = if c.is_loose_combo && match_level == ranking::Match::Composed
-            {
-                char_count.clamp(2, u8::MAX as usize) as u8
-            } else {
-                segment_count
-            };
-
-            // 同步补写诊断理由位标供探针与协议查询
-            if is_user {
-                c.reasons |= reason::USER_WORD;
-            }
-            if is_common {
-                c.reasons |= reason::COMMON_WORD;
-            }
-            if has_rare {
-                c.reasons |= reason::RARE_CHAR;
-            }
-            if ctx_lift > 0 {
-                c.reasons |= reason::CONTEXT_BOOST;
-            }
-            if explicit_rank == ranking::explicit::PINNED {
-                c.reasons |= reason::PINNED;
-            }
-            if demoted {
-                c.reasons |= reason::DEMOTED;
-            }
-
-            c.attest = Some(ranking::Attestation {
-                match_level,
-                extent_rank,
-                segment_count: final_segment_count,
-                char_count,
-                freq,
-                user_tier,
-                user_freq,
-                common_order,
-                is_user,
-                user_boosted,
-                is_common,
-                has_rare,
-                context_lift: ctx_lift,
-                explicit_rank,
-                demoted,
-                is_variant: matches!(c.source, Source::Correction | Source::Fuzzy),
-                is_variant_prefix: c.is_variant_prefix,
-                is_completion: c.source == Source::Completion,
-                is_trailing_initial_trunc,
-                is_phrase_group: c.is_phrase_group && !has_sentence,
-                is_prefix_word,
-                is_prefix_char,
-                is_sentence,
-                is_secondary_sentence: c.is_secondary_sentence,
-                has_exact_word,
-                has_clean_sentence: effective_clean_sent,
-                has_credible_shape: false,
-                is_polyphone: (c.reasons & reason::POLYPHONE) != 0,
-                is_exact_spelling_single: c.is_exact_spelling_single,
-                is_two_letter_typo: c.is_two_letter_typo,
-            });
-        }
-        // P1-A3 末尾连打重复字母容错豁免（如 zhinengg→智能、zhongguoo→中国）：
-        // 仅在无任何可信 Shape 词且末尾两字母相同时，将多字精确删除变体从「末尾声母截断」中豁免；
-        // zhongg（有可信 Shape 词 中国且音节数仅 2）与 heshenm（末两字母 n!=m）均不受影响，且严格满足公理 1 置换不变性。
-        let is_repeated_tail_key = !has_credible_shape
-            && !shape.splits_clean
-            && shape.norm.len() >= 5
-            && shape.syllable_count >= 3
-            && {
-                let b = shape.norm.as_bytes();
-                b[b.len() - 1] == b[b.len() - 2]
-            };
-        if has_credible_shape {
-            for c in candidates.iter_mut() {
-                if let Some(a) = c.attest.as_mut() {
-                    a.has_credible_shape = true;
-                }
-            }
-        } else if is_repeated_tail_key {
-            for c in candidates.iter_mut() {
-                if c.is_exact_deletion
-                    && let Some(a) = c.attest.as_mut()
-                    && a.char_count >= 2
-                {
-                    a.is_trailing_initial_trunc = false;
-                }
-            }
-        }
-    }
-
-    /// Layer 3 · 单次裁决：返回按 v2 `RankKey`（含形态簇锚定）全序排列后的候选下标序列。
+    /// Layer 3 · 单次裁决：委托 `core_engine::pipeline::rank_v2_order` 唯一真源。
     fn rank_v2_order(&self, candidates: &[Candidate]) -> Vec<usize> {
-        let credible_exact_freq = crate::tuning::tuning().credible_exact_freq;
-        let exact_has_credible = candidates.iter().any(|c| {
-            c.source == Source::Dictionary
-                && c.attest.as_ref().is_some_and(|a| {
-                    a.match_level == ranking::Match::Exact
-                        && a.credible_with(credible_exact_freq)
-                        && a.char_count > 0
-                })
-        });
-        let sort_mode = self.sort_mode.clamp(0, 2) as u8;
-        let has_clusters = candidates.iter().any(|c| c.cluster.is_some());
-        ranking::cluster_sort_order(candidates.len(), has_clusters, |i| {
-            let c = &candidates[i];
-            let a = c.attest.unwrap_or_default();
-            let pref = ranking::pref_rank(sort_mode, a.char_count, c.source == Source::English);
-            (
-                c.text.as_str(),
-                c.cluster_key(),
-                c.form,
-                a.rank_key_with(pref, c.form, exact_has_credible, credible_exact_freq),
-            )
-        })
+        let cfg = self.build_decode_config();
+        core_engine::pipeline::rank_v2_order(&cfg, candidates)
     }
 
     /// 影子模式对比：对当前输入快照产出排序对照与逐条维度归因（零副作用）。
@@ -5994,173 +3103,12 @@ impl Engine {
         probe.shadow_diff_current()
     }
 
-    /// 内置快捷短语表（V0.2.12 + B4 清理）：
-    /// 移除硬编码占位短语（dz 科技园 / qq QQ号码 / email 邮箱地址 / tel 电话号码 / bz 备注：）
-    /// 及与高频简拼冲突的 `sj`（时间 3802 > 手机 3094，改由正常简拼按词频排序）。
-    /// 用户可在短语配置中按需自定义任何长短语（通过 `load_phrases` 享有 T0 优先级）。
+    /// 内置快捷短语表（单真源在 `core_engine::pipeline::BUILTIN_PHRASES`）。
     fn builtin_phrases() -> std::collections::HashMap<String, String> {
-        let mut m = std::collections::HashMap::new();
-        m.insert("bq".to_string(), "不客气".to_string());
-        m.insert("wm".to_string(), "我们".to_string());
-        m.insert("gs".to_string(), "公司".to_string());
-        m.insert("zj".to_string(), "再见".to_string());
-        m.insert("wx".to_string(), "微信".to_string());
-        m.insert("hy".to_string(), "会议".to_string());
-        // 移除抢占高频简拼「我的」的 `wd→文档` 及拼错键 `gsz/zgs/wns`（用户可按需在自定义短语配置）。
-        m.insert("bg".to_string(), "报告".to_string());
-        m.insert("ht".to_string(), "合同".to_string());
-        m.insert("fp".to_string(), "发票".to_string());
-        m.insert("xiex".to_string(), "谢谢".to_string());
-        m
-    }
-
-    /// 补入多音节前缀词（`PREFIX_WORD`）与首音节单字（`PREFIX_CHAR`）部分选段（全拼与双拼共用）。
-    fn append_prefix_compose_candidates(
-        candidates: &mut Vec<Candidate>,
-        cand_seen: &mut std::collections::HashSet<String>,
-        syls: &[String],
-        norm_str: &str,
-        has_delims: bool,
-        in_compose: bool,
-        whole_is_single_syllable: bool,
-    ) {
-        let k = syls.len();
-        if k < 2 {
-            return;
-        }
-        // 1) 多音节前缀词（≥3 音节，跳过隔音单/双音节串）
-        if k >= 3
-            && (in_compose
-                || has_delims
-                || !complete_syllable_counts(norm_str)
-                    .is_some_and(|c| c.contains(&1) || c.contains(&2)))
-        {
-            let max_prefix_words = if in_compose { 8usize } else { 2usize };
-            let per_cut_take = if in_compose { 3usize } else { 1usize };
-            let mut added_prefix_words = 0usize;
-            for cut in (2..=k.saturating_sub(1).min(4)).rev() {
-                if added_prefix_words >= max_prefix_words {
-                    break;
-                }
-                let prefix_py: String = syls[..cut].concat();
-                let prefix_arc: std::sync::Arc<str> = std::sync::Arc::from(prefix_py.as_str());
-                let mut cut_added = 0usize;
-                let mut try_add_pw = |pw: String,
-                                      layer: Option<u8>,
-                                      freq: u32,
-                                      common: bool|
-                 -> bool {
-                    let eng_start = Self::first_index_of(candidates, Source::English)
-                        .unwrap_or(candidates.len());
-                    if let Some(pos) = candidates[..eng_start].iter().position(|c| c.text == pw) {
-                        candidates[pos].reasons |= reason::PREFIX_WORD;
-                        if common {
-                            candidates[pos].reasons |= reason::COMMON_WORD;
-                        }
-                        if candidates[pos].consumed_syllables == 0 {
-                            candidates[pos].consumed_syllables = cut as u8;
-                        }
-                        if candidates[pos].pinyin.is_none() {
-                            candidates[pos].pinyin = Some(std::sync::Arc::clone(&prefix_arc));
-                            candidates[pos].pinyin_len = prefix_py.len();
-                        }
-                        true
-                    } else if (in_compose || eng_start > 0 || candidates.is_empty())
-                        && cand_seen.insert(pw.clone())
-                    {
-                        let mut r = reason::PREFIX_WORD;
-                        if common {
-                            r |= reason::COMMON_WORD;
-                        }
-                        let mut cand = Candidate::with_reason(pw, Source::Dictionary, r)
-                            .with_pinyin(Some(std::sync::Arc::clone(&prefix_arc)), prefix_py.len());
-                        cand.dict_layer = layer;
-                        if freq > 0 {
-                            cand.dict_freq = Some(freq);
-                        }
-                        cand.consumed_syllables = cut as u8;
-                        candidates.push(cand);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if let Some(pw) = dictionary::leading_common_word(&prefix_py, cut)
-                    && try_add_pw(pw, Some(1), 0, true)
-                {
-                    cut_added += 1;
-                    added_prefix_words += 1;
-                }
-                if cut_added < per_cut_take && added_prefix_words < max_prefix_words {
-                    let (entries, p_exact) = dictionary::query_with_split_meta(&prefix_py);
-                    for e in entries.into_iter().take(p_exact) {
-                        if cut_added >= per_cut_take || added_prefix_words >= max_prefix_words {
-                            break;
-                        }
-                        if e.word.chars().count() != cut || !e.word.chars().all(is_hanzi) {
-                            continue;
-                        }
-                        if !in_compose && e.layer > 1 && e.freq < 500 {
-                            continue;
-                        }
-                        let is_com = e.layer == 1 || dictionary::is_common_word(&e.word);
-                        if try_add_pw(e.word, Some(e.layer), e.freq, is_com) {
-                            cut_added += 1;
-                            added_prefix_words += 1;
-                        }
-                    }
-                }
-            }
-        }
-        // 2) 首音节单字部分选段（普通态跳过单音节隔音串 xian/yuan；组词态全量兜底供翻页选字）
-        if in_compose || !whole_is_single_syllable {
-            let s0 = syls[0].as_str();
-            let s0_arc: std::sync::Arc<str> = std::sync::Arc::from(s0);
-            let s0_is_initial = matches!(s0, "zh" | "ch" | "sh")
-                || (s0.len() == 1 && !matches!(s0, "a" | "o" | "e"));
-            let char_take = if in_compose { 120usize } else { 6usize };
-            let mut added_chars = 0usize;
-            if s0_is_initial {
-                for w in dictionary::query_short(s0) {
-                    if added_chars >= char_take {
-                        break;
-                    }
-                    if w.chars().count() != 1 || !w.chars().all(is_hanzi) {
-                        continue;
-                    }
-                    if cand_seen.insert(w.clone()) {
-                        let mut cand =
-                            Candidate::with_reason(w, Source::Dictionary, reason::PREFIX_CHAR)
-                                .with_pinyin(Some(std::sync::Arc::clone(&s0_arc)), s0.len());
-                        cand.consumed_syllables = 1;
-                        candidates.push(cand);
-                        added_chars += 1;
-                    }
-                }
-            } else {
-                let (s0_entries, s0_exact) = dictionary::query_with_split_meta(s0);
-                for e in s0_entries.into_iter().take(s0_exact) {
-                    if added_chars >= char_take {
-                        break;
-                    }
-                    if e.word.chars().count() != 1 || !e.word.chars().all(is_hanzi) {
-                        continue;
-                    }
-                    if cand_seen.insert(e.word.clone()) {
-                        let mut cand =
-                            Candidate::with_reason(e.word, Source::Dictionary, reason::PREFIX_CHAR)
-                                .with_pinyin(Some(std::sync::Arc::clone(&s0_arc)), s0.len());
-                        cand.dict_layer = Some(e.layer);
-                        if e.freq > 0 {
-                            cand.dict_freq = Some(e.freq);
-                        }
-                        cand.consumed_syllables = 1;
-                        candidates.push(cand);
-                        added_chars += 1;
-                    }
-                }
-            }
-        }
+        core_engine::pipeline::BUILTIN_PHRASES
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     /// 双拼模式全链路查询（P1-A1）：
@@ -6352,7 +3300,10 @@ impl Engine {
             || crate::pinyin::is_valid_pinyin_prefix(&code);
         let suppress_sp_sentence = has_exact_eng && !looks_like_pinyin_code;
 
-        // P1-A1：双拼成对音节格直连整句解码 + 神经 LM 重排
+        let cfg = self.build_decode_config();
+        let mut cand_seen_bt: std::collections::BTreeSet<String> = cand_seen.into_iter().collect();
+
+        // P1-A1：双拼成对音节格直连整句解码 + 神经 LM 重排（直接走 core_engine 唯一真源）
         if !suppress_sp_sentence
             && let Some(ref lat) = lattice
             && lat.slots.len() >= 2
@@ -6367,63 +3318,77 @@ impl Engine {
             } else {
                 GEN_SENTENCE_LIMIT
             };
-            if tail_code.is_empty() {
-                let is_two_syl = lat.slots.len() == 2;
-                let sentences = crate::sentence::decode_syllable_lattice(
-                    &lat.slots,
-                    prev_word,
-                    neural_ctx.as_deref(),
-                    sp_sentence_limit,
-                    poly_on,
-                );
-                self.inject_sentence_entries(
-                    &mut candidates,
-                    &mut cand_seen,
-                    pj,
-                    true,
-                    exact_has_credible,
-                    is_two_syl,
-                    is_long_sentence,
-                    sentences,
-                );
-            } else if let Some(ref tail_init) = lat.tail_initial {
-                // 奇数键长句输入中（如 jntmtmqivfh）：优先尝试带末声母前缀解码，无结果则回退已完成音节格
-                let mut bounds = lat.primary_boundaries();
-                bounds.push(pj.len());
-                let mixed_py = format!("{pj}{tail_init}");
-                let mut sentences = crate::sentence::decode_meta_with_context(
-                    &mixed_py,
-                    prev_word,
-                    neural_ctx.as_deref(),
-                    sp_sentence_limit,
-                    &bounds,
-                    false,
-                );
-                let is_complete_sent = if sentences.is_empty() && lat.slots.len() >= 3 {
-                    sentences = crate::sentence::decode_syllable_lattice(
+            self.with_core_snapshot(|lex, mem, _now_secs| {
+                if tail_code.is_empty() {
+                    let is_two_syl = lat.slots.len() == 2;
+                    let sentences = core_engine::sentence::decode_syllable_lattice(
+                        lex,
+                        mem,
                         &lat.slots,
                         prev_word,
                         neural_ctx.as_deref(),
                         sp_sentence_limit,
                         poly_on,
+                        &cfg.sentence_tuning,
                     );
-                    true
-                } else {
-                    false
-                };
-                if !sentences.is_empty() {
-                    self.inject_sentence_entries(
+                    core_engine::pipeline::inject_sentence_entries(
+                        lex,
+                        &cfg,
                         &mut candidates,
-                        &mut cand_seen,
-                        &mixed_py,
-                        is_complete_sent,
+                        &mut cand_seen_bt,
+                        pj,
+                        true,
                         exact_has_credible,
-                        false,
+                        is_two_syl,
                         is_long_sentence,
                         sentences,
                     );
+                } else if let Some(ref tail_init) = lat.tail_initial {
+                    let mut bounds = lat.primary_boundaries();
+                    bounds.push(pj.len());
+                    let mixed_py = format!("{pj}{tail_init}");
+                    let mut sentences = core_engine::sentence::decode_meta_with_context(
+                        lex,
+                        mem,
+                        &mixed_py,
+                        prev_word,
+                        neural_ctx.as_deref(),
+                        sp_sentence_limit,
+                        &bounds,
+                        false,
+                        &cfg.sentence_tuning,
+                    );
+                    let is_complete_sent = if sentences.is_empty() && lat.slots.len() >= 3 {
+                        sentences = core_engine::sentence::decode_syllable_lattice(
+                            lex,
+                            mem,
+                            &lat.slots,
+                            prev_word,
+                            neural_ctx.as_deref(),
+                            sp_sentence_limit,
+                            poly_on,
+                            &cfg.sentence_tuning,
+                        );
+                        true
+                    } else {
+                        false
+                    };
+                    if !sentences.is_empty() {
+                        core_engine::pipeline::inject_sentence_entries(
+                            lex,
+                            &cfg,
+                            &mut candidates,
+                            &mut cand_seen_bt,
+                            &mixed_py,
+                            is_complete_sent,
+                            exact_has_credible,
+                            false,
+                            is_long_sentence,
+                            sentences,
+                        );
+                    }
                 }
-            }
+            });
         }
 
         // 英文混输追加（按原按键串，避免破坏英文混输体验）
@@ -6470,15 +3435,20 @@ impl Engine {
             && lat.slots.len() >= 2
         {
             let syls = lat.primary_syllables();
-            Self::append_prefix_compose_candidates(
-                &mut candidates,
-                &mut cand_seen,
-                &syls,
-                primary_joined.as_deref().unwrap_or(""),
-                true,
-                false,
-                false,
-            );
+            self.with_core_snapshot(|lex, mem, now_secs| {
+                core_engine::pipeline::append_prefix_compose_candidates(
+                    lex,
+                    mem,
+                    now_secs,
+                    &mut candidates,
+                    &mut cand_seen_bt,
+                    &syls,
+                    primary_joined.as_deref().unwrap_or(""),
+                    true,
+                    false,
+                    false,
+                );
+            });
         }
 
         if self.traditional_mode {
@@ -6492,7 +3462,9 @@ impl Engine {
                 seen.insert(display)
             });
         }
-        self.attach_form_variants(&mut candidates);
+        if self.emoji_enabled {
+            core_engine::pipeline::attach_form_variants(&mut candidates);
+        }
         const MAX_CAND_WORD_LEN: usize = 10;
         candidates.retain(|c| {
             c.source == Source::Sentence || c.text.chars().count() <= MAX_CAND_WORD_LEN
@@ -6508,12 +3480,31 @@ impl Engine {
             code.clone()
         };
         let shape = ranking::InputShape::build(&shape_key);
-        self.rank_and_truncate(&mut candidates, shape, None, true);
-        Self::apply_first_page_protections(&mut candidates, self.page_size, exact_has_credible);
+        let prev_word = self.effective_prev_word(None);
+        self.with_core_snapshot(|lex, mem, now_secs| {
+            core_engine::pipeline::rank_and_truncate(
+                lex,
+                mem,
+                now_secs,
+                &cfg,
+                self.traditional_mode,
+                &mut candidates,
+                &shape,
+                prev_word,
+                true,
+            );
+        });
+        let shadow = Some((shape, candidates.clone()));
+        core_engine::pipeline::apply_first_page_protections(
+            &mut candidates,
+            self.page_size,
+            exact_has_credible,
+        );
         if cn_has_common_for_eng {
-            Self::reposition_promoted_english(&mut candidates);
+            core_engine::pipeline::reposition_promoted_english(&mut candidates);
         }
         self.publish_candidates(candidates);
+        self.shadow_snapshot = shadow;
     }
 
     /// 发布一轮候选：同时更新 all_candidates 与来源/元数据表，重置到第 0 页。
@@ -6559,7 +3550,8 @@ impl Engine {
                 Some(a) => Some(CandidateFeatures::from_attestation(
                     &a,
                     c.source,
-                    c.sentence_score,
+                    c.sentence_score_q20
+                        .map(|q| (q as f64) / ((1u64 << 20) as f64)),
                 )),
                 None => None,
             };
@@ -6606,11 +3598,22 @@ impl Engine {
     /// 测试辅助：走统一 v2 排序管线（归约 + 单次全序裁决），不截断。
     #[cfg(test)]
     fn rank_v2_for_test(&self, candidates: &mut Vec<Candidate>, input: &str) {
+        let cfg = self.build_decode_config();
         let shape = ranking::InputShape::build(input);
-        self.reduce_candidates(candidates, &shape, None);
-        let order = self.rank_v2_order(candidates);
-        let n = candidates.len();
-        Self::permute_range(candidates, 0, n, &order);
+        let prev_word = self.effective_prev_word(None);
+        self.with_core_snapshot(|lex, mem, now_secs| {
+            core_engine::pipeline::rank_and_truncate(
+                lex,
+                mem,
+                now_secs,
+                &cfg,
+                self.traditional_mode,
+                candidates,
+                &shape,
+                prev_word,
+                false,
+            );
+        });
     }
 }
 

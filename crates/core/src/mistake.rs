@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-const MISTAKE_TABLE: &[(&str, &[(&str, &str)])] = &[
+pub const MISTAKE_TABLE: &[(&str, &[(&str, &str)])] = &[
     ("cancha", &[("cenci", "参差")]),
     ("canchaci", &[("cenci", "参差")]),
     ("chancha", &[("cenci", "参差")]),
@@ -35,4 +35,17 @@ pub fn lookup(wrong_pinyin: &str) -> Vec<(&'static str, &'static str)> {
         .find(|(wrong, _)| *wrong == wrong_pinyin)
         .map(|(_, entries)| entries.to_vec())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mistake_table_lookup_hit_and_miss() {
+        assert!(!MISTAKE_TABLE.is_empty());
+        let (k, expected) = MISTAKE_TABLE[0];
+        assert_eq!(lookup(k).as_slice(), expected);
+        assert!(lookup("definitely_not_a_mistake_key").is_empty());
+    }
 }

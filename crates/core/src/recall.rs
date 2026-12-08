@@ -57,6 +57,9 @@ const HEAT_BONUS_Q20: [i64; 65] = [
 /// 四舍五入有理数缩放（`val * num / den`，`i128` 中间计算永不溢出）。
 #[inline]
 pub fn scale_ratio_i64(val: i64, num: i64, den: i64) -> i64 {
+    if den == 0 {
+        return 0;
+    }
     let prod = i128::from(val) * i128::from(num);
     let d = i128::from(den);
     let rounded = if prod >= 0 {
@@ -117,13 +120,17 @@ impl Default for WordFact {
     }
 }
 
-/// 领域热度上下文对多字词的先验加分（Q20 nats，上限 1.5；零配置基线下恒为 0）。
+/// 领域热度 + 前台应用上下文对多字词的先验加分（Q20 nats，上限 1.5；零配置基线下恒为 0）。
 pub fn domain_context_bonus_q20(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     word: &str,
 ) -> i64 {
-    if !memory.has_active_domain_heat() || dict.domain_count() == 0 || word.chars().count() < 2 {
+    let has_app = memory.has_active_app_domain();
+    if (!memory.has_active_domain_heat() && !has_app)
+        || dict.domain_count() == 0
+        || word.chars().count() < 2
+    {
         return 0;
     }
     let Some(id) = dict.word_domain(word) else {
@@ -135,11 +142,15 @@ pub fn domain_context_bonus_q20(
     let heat = memory.domain_heat(id);
     let base_heat = i64::from(is_hot_domain(domain_name));
     let active_hits = heat.saturating_sub(base_heat).max(0) as usize;
-    if active_hits == 0 {
-        return 0;
-    }
     let heat_bonus = HEAT_BONUS_Q20[active_hits.min(64)];
-    heat_bonus.min(DOMAIN_HEAT_BONUS_CAP_Q20)
+    let app_bonus = if has_app {
+        memory.app_domain_bonus_q20(domain_name)
+    } else {
+        0
+    };
+    heat_bonus
+        .saturating_add(app_bonus)
+        .min(DOMAIN_HEAT_BONUS_CAP_Q20)
 }
 
 /// 某前缀的「精确匹配活跃用户词」数量（短语插入点计算用）。
@@ -2679,4 +2690,206 @@ fn char_next_range(s: &str) -> Option<(String, String)> {
 fn first_char_range(s: &str) -> Option<(String, String)> {
     let first = s.chars().next()?;
     char_next_range(&s[..first.len_utf8()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockLexicon, MockMemory};
+    use alloc::vec;
+
+    fn build_fixture() -> (MockLexicon, MockMemory) {
+        let mut lex = MockLexicon::new().with_full_dict_ready();
+        lex.add_sys("ni", "你", 3800);
+        lex.add_sys("ni", "泥", 800);
+        lex.add_sys("hao", "好", 3700);
+        lex.add_sys("nihao", "你好", 3600);
+        lex.add_sys("nihaoma", "你好吗", 2400);
+        lex.add_sys("lian", "连", 2200);
+        lex.add_sys("lianxi", "联系", 3100);
+        lex.add_sys("liang", "两", 3300);
+        lex.add_sys("xi", "西", 2900);
+        lex.add_sys("an", "安", 2800);
+        lex.add_sys("xian", "先", 3500);
+        lex.add_sys("xian", "西安", 2600);
+        lex.add_sys("shuru", "输入", 2900);
+        lex.add_sys("shurufa", "输入法", 3200);
+        lex.add_sys("zhongguo", "中国", 3900);
+        lex.add_sys("xianzai", "现在", 3400);
+        lex.add_sys("shijie", "世界", 3300);
+
+        lex.add_common("nihao", "你好", 5);
+        lex.add_common("lianxi", "联系", 20);
+        lex.add_common("zhongguo", "中国", 3);
+        lex.add_common("shurufa", "输入法", 15);
+        lex.add_common("xianzai", "现在", 12);
+        lex.add_common("xi", "西", 40);
+        lex.add_common("an", "安", 41);
+
+        let dom_it = lex.add_domain("computer");
+        lex.add_domain_word(dom_it, "bianyiqi", "编译器", 2200);
+        lex.add_domain_word(dom_it, "nihao", "拟豪", 900);
+
+        lex.add_trad("zhongguo", "中國", 3000);
+        lex.add_trad("zhongguoren", "中國人", 2000);
+
+        let mut mem = MockMemory::new();
+        mem.add_user_word("nihao", "你好呀", 8, 1_700_000_000);
+        (lex, mem)
+    }
+
+    #[test]
+    fn fixed_point_math_helpers_are_monotonic_and_overflow_safe() {
+        assert_eq!(scale_ratio_i64(100, 1, 2), 50);
+        assert_eq!(scale_ratio_i64(-100, 1, 2), -50);
+        assert_eq!(scale_ratio_i64(i64::MAX / 2, 1, 2), i64::MAX / 4 + 1);
+        assert_eq!(scale_ratio_i64(10, 3, 0), 0);
+
+        let e0 = exp_decay_bonus_q20(0, 300, 2 * Q_ONE);
+        let e100 = exp_decay_bonus_q20(100, 300, 2 * Q_ONE);
+        let e900 = exp_decay_bonus_q20(900, 300, 2 * Q_ONE);
+        assert_eq!(e0, 2 * Q_ONE);
+        assert!(e0 > e100 && e100 > e900 && e900 >= 0);
+
+        assert!(sys_uni_q20(3650) > sys_uni_q20(1000));
+        assert!(sys_uni_q20(1000) > sys_uni_q20(0));
+    }
+
+    #[test]
+    fn domain_context_bonus_zero_baseline_and_capped_sum() {
+        let (lex, mut mem) = build_fixture();
+        // 零配置基线下恒为 0
+        assert_eq!(domain_context_bonus_q20(&lex, &mem, "编译器"), 0);
+        // 单字恒为 0
+        mem.active_domain_heat = true;
+        mem.domain_heats.insert(0, 10);
+        assert_eq!(domain_context_bonus_q20(&lex, &mem, "你"), 0);
+        let heat_only = domain_context_bonus_q20(&lex, &mem, "编译器");
+        assert!(heat_only > 0 && heat_only <= DOMAIN_HEAT_BONUS_CAP_Q20);
+
+        // 叠加前台应用加权并严格受 1.5 Q20 上限约束
+        mem.app_domain_bonuses_q20
+            .insert("computer".to_string(), 734_003);
+        let combined = domain_context_bonus_q20(&lex, &mem, "编译器");
+        assert!(combined >= heat_only && combined <= DOMAIN_HEAT_BONUS_CAP_Q20);
+    }
+
+    #[test]
+    fn query_with_split_meta_layers_and_exact_boundary() {
+        let (lex, mem) = build_fixture();
+        let (entries, exact_len) = query_with_split_meta(&lex, &mem, 1_700_000_100, "nihao");
+        assert!(exact_len >= 2);
+        let exact_words: Vec<&str> = entries[..exact_len]
+            .iter()
+            .map(|e| e.word.as_str())
+            .collect();
+        // 用户词（layer 0）优先于常用/系统词，前缀扩展词落入 exact_len 之后
+        assert_eq!(exact_words[0], "你好呀");
+        assert!(exact_words.contains(&"你好"));
+        let prefix_words: Vec<&str> = entries[exact_len..]
+            .iter()
+            .map(|e| e.word.as_str())
+            .collect();
+        assert!(prefix_words.contains(&"你好吗"));
+    }
+
+    #[test]
+    fn query_trad_meta_splits_exact_and_prefix() {
+        let (lex, _) = build_fixture();
+        let entries = query_trad_meta(&lex, "zhongguo");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].word, "中國");
+        assert!(entries[0].pinyin.is_some());
+        assert_eq!(entries[1].word, "中國人");
+        assert!(entries[1].pinyin.is_none());
+    }
+
+    #[test]
+    fn batch_word_facts_populates_user_common_and_exact_freq() {
+        let (lex, mem) = build_fixture();
+        let facts = batch_word_facts(
+            &lex,
+            &mem,
+            1_700_000_100,
+            "nihao",
+            &[
+                ("你好呀", Some("nihao")),
+                ("你好", Some("nihao")),
+                ("泥", None),
+            ],
+        );
+        assert_eq!(facts.len(), 3);
+        assert!(facts[0].is_user && facts[0].user_active && facts[0].user_freq == 8);
+        assert!(facts[1].is_common && facts[1].exact_freq == Some(3600));
+        assert!(facts[1].in_prefix_common);
+        assert!(facts[2].exact_freq.is_none());
+    }
+
+    #[test]
+    fn completion_candidates_only_takes_one_extra_syllable() {
+        let (lex, mem) = build_fixture();
+        let comps = completion_candidates_meta(&lex, &mem, "lian", 5);
+        let words: Vec<&str> = comps.iter().map(|e| e.word.as_str()).collect();
+        assert!(
+            words.contains(&"联系"),
+            "lian 应补全 lianxi → 联系: {words:?}"
+        );
+        assert!(
+            !words.contains(&"两"),
+            "liang 非音节边界，不得作为补全: {words:?}"
+        );
+        // 非完整拼音不触发补全
+        assert!(completion_candidates_meta(&lex, &mem, "lia", 5).is_empty());
+    }
+
+    #[test]
+    fn short_abbrev_and_mixed_meta_recall_channels() {
+        let (lex, mem) = build_fixture();
+        let short_res = query_short_meta(&lex, &mem, 1_700_000_100, "zg");
+        assert!(
+            short_res
+                .iter()
+                .any(|e| e.word == "中国" && e.is_common_for_key)
+        );
+
+        let abbrev_res = query_abbrev_full_meta(&lex, &mem, "xzai");
+        assert!(abbrev_res.iter().any(|e| e.word == "现在"));
+
+        let mixed_res = query_mixed_meta(&lex, &mem, "shurf");
+        assert!(mixed_res.iter().any(|e| e.word == "输入法"));
+    }
+
+    #[test]
+    fn word_matches_syllable_prefix_enforces_apostrophe_boundary() {
+        let (lex, _) = build_fixture();
+        let syls = vec!["xi".to_string(), "an".to_string()];
+        let mask = words_match_syllable_prefix(&lex, &["西安", "先", "西"], &syls, false);
+        assert_eq!(mask, vec![true, false, false]);
+    }
+
+    #[test]
+    fn span_candidates_and_leading_common_word_work_deterministically() {
+        let (lex, mut mem) = build_fixture();
+        // 合法 2 字新造用户词应进入整句格子；3 字错位别名「你好呀」应被 user_word_matches_span_key 拦截
+        mem.add_user_word("nihao", "泥好", 5, 1_700_000_000);
+        let spans = span_candidates(&lex, &mem, "nihao", 8);
+        assert!(spans.iter().any(|(w, _, _)| w == "你好"));
+        assert!(spans.iter().any(|(w, _, _)| w == "泥好"));
+        assert!(!spans.iter().any(|(w, _, _)| w == "你好呀"));
+
+        let pure_init = pure_initial_span_candidates(&lex, &mem, "zg", 8);
+        assert!(pure_init.iter().any(|(w, _, _)| w == "中国"));
+
+        let abbrev = abbrev_span_candidates_with_mask(&lex, &mem, "shurf", 8);
+        assert!(abbrev.iter().any(|(w, _, _, _)| w == "输入法"));
+
+        assert_eq!(
+            leading_common_word(&lex, &mem, "nihao", 2).as_deref(),
+            Some("泥好")
+        );
+        assert_eq!(
+            leading_common_word(&lex, &mem, "zhongguo", 2).as_deref(),
+            Some("中国")
+        );
+    }
 }

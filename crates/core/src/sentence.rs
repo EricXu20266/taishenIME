@@ -359,6 +359,318 @@ pub fn decode_meta_with_context(
     out
 }
 
+/// 双拼音节序列格直连整句解码 + 神经 LM 重排（纯 Q20 定点，零浮点，与 `decode_meta_with_context` 同源）。
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+pub fn decode_syllable_lattice(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    slots: &[Vec<String>],
+    prev_word: Option<&str>,
+    neural_ctx: Option<&str>,
+    limit: usize,
+    polyphone_enabled: bool,
+    t: &SentenceTuning,
+) -> Vec<SentenceEntry> {
+    const MAX_WORD_SYLLABLES: usize = 8;
+    if limit == 0 || slots.len() < 2 || slots.len() > MAX_SYLLABLES {
+        return Vec::new();
+    }
+    if slots.iter().any(Vec::is_empty) {
+        return Vec::new();
+    }
+    if slots.len() == 2 {
+        let mut all: Vec<SentenceEntry> = Vec::new();
+        for s1 in &slots[0] {
+            for s2 in &slots[1] {
+                let joined = format!("{s1}{s2}");
+                all.extend(decode_two_syllables(
+                    dict,
+                    memory,
+                    &joined,
+                    prev_word,
+                    limit,
+                    &[s1.len()],
+                    t,
+                ));
+            }
+        }
+        all.sort_by(cmp_sentence_entry);
+        let mut out: Vec<SentenceEntry> = Vec::new();
+        for e in all {
+            if out.len() >= limit {
+                break;
+            }
+            if !out.iter().any(|x| x.text == e.text) {
+                out.push(e);
+            }
+        }
+        return out;
+    }
+
+    if slots.iter().all(|s| s.len() == 1) {
+        let mut joined = String::new();
+        let mut boundaries = Vec::with_capacity(slots.len().saturating_sub(1));
+        for (idx, opt) in slots.iter().enumerate() {
+            joined.push_str(&opt[0]);
+            if idx + 1 < slots.len() {
+                boundaries.push(joined.len());
+            }
+        }
+        return decode_meta_with_context(
+            dict,
+            memory,
+            &joined,
+            prev_word,
+            neural_ctx,
+            limit,
+            &boundaries,
+            polyphone_enabled,
+            t,
+        );
+    }
+
+    let neural_active = t.neural_lm_weight_milli > 0 && dict.neural_lm_available();
+    let pool_limit = if neural_active {
+        limit.max(t.neural_rerank_top_n)
+    } else {
+        limit
+    };
+    let beam_width = if neural_active {
+        t.neural_beam_width
+    } else {
+        BEAM_WIDTH_DEFAULT
+    };
+
+    let mut cache: SpanWordCache = BTreeMap::new();
+    let n = slots.len();
+    let mut nodes: Vec<Vec<Node>> = (0..=n).map(|_| Vec::new()).collect();
+    nodes[0].push(Node {
+        start: 0,
+        text: String::new(),
+        score_q20: 0,
+        back: 0,
+        clean_edge: true,
+        abbrev_edge: false,
+        polyphone_edge: false,
+    });
+    let prev_lm = prev_word.and_then(|p| dict.lm_prepare_context(p));
+
+    for start in 0..n {
+        if nodes[start].is_empty() {
+            continue;
+        }
+        prune_at(&mut nodes, start, beam_width);
+        let preds: Vec<(i64, String)> = nodes[start]
+            .iter()
+            .map(|node| (node.score_q20, node.text.clone()))
+            .collect();
+        let pred_lms: Vec<Option<LmContextKey>> = if start == 0 {
+            vec![prev_lm]
+        } else {
+            preds
+                .iter()
+                .map(|(_, text)| dict.lm_prepare_context(text))
+                .collect()
+        };
+        for end in start + 1..=n.min(start + MAX_WORD_SYLLABLES) {
+            let mut combos: Vec<String> = vec![String::new()];
+            for slot in &slots[start..end] {
+                let mut next = Vec::new();
+                for prefix in &combos {
+                    for syl in slot {
+                        next.push(format!("{prefix}{syl}"));
+                        if next.len() >= 16 {
+                            break;
+                        }
+                    }
+                    if next.len() >= 16 {
+                        break;
+                    }
+                }
+                combos = next;
+            }
+            for key in combos {
+                let hits = seg_words(dict, memory, &mut cache, &key);
+                for (word, freq, layer) in hits.iter() {
+                    if *layer == 2 && word.chars().count() != end - start {
+                        continue;
+                    }
+                    push_top_two_preds(
+                        dict,
+                        memory,
+                        &mut nodes[end],
+                        start,
+                        &preds,
+                        &pred_lms,
+                        prev_word,
+                        Some(key.as_str()),
+                        word,
+                        *freq,
+                        *layer,
+                        0,
+                        true,
+                        false,
+                        false,
+                        true,
+                        false,
+                        t,
+                    );
+                }
+                if polyphone_enabled
+                    && !(start == 0 && end == n)
+                    && end - start >= 2
+                    && (4..=MAX_EDGE_CHARS).contains(&key.len())
+                    && dict.has_polyphone_misread()
+                {
+                    let poly_pen = if hits.is_empty() {
+                        POLYPHONE_EDGE_PENALTY_Q20
+                    } else {
+                        POLYPHONE_CONFLICT_PENALTY_Q20
+                    };
+                    for (word, corr_py, freq) in dict.lookup_polyphone_misread_with_freq(&key, 2) {
+                        if word.chars().count() != end - start
+                            || hits.iter().any(|(w, _, _)| w == &word)
+                        {
+                            continue;
+                        }
+                        push_top_two_preds(
+                            dict,
+                            memory,
+                            &mut nodes[end],
+                            start,
+                            &preds,
+                            &pred_lms,
+                            prev_word,
+                            Some(corr_py.as_str()),
+                            &word,
+                            freq,
+                            0,
+                            poly_pen,
+                            true,
+                            false,
+                            true,
+                            true,
+                            false,
+                            t,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    nodes[n].sort_by(cmp_node);
+    let mut scored: Vec<SentenceEntry> = Vec::new();
+    let mut skipped_refs: Vec<(String, i64)> = Vec::new();
+    let best_all_score = nodes[n]
+        .first()
+        .map(|node| node.score_q20)
+        .unwrap_or(UNREACHABLE_Q20);
+    let primary_syls: Vec<&str> = slots.iter().map(|s| s[0].as_str()).collect();
+    for index in 0..nodes[n].len() {
+        let (text, score_q20, words, clean, abbrev_edges, seg_mask, spans) =
+            backtrack_slot_spans(&nodes, n, index, &primary_syls);
+        if words < 2 {
+            if skipped_refs.len() < 4
+                && !text.is_empty()
+                && !skipped_refs.iter().any(|(t, _)| t == &text)
+            {
+                skipped_refs.push((text, score_q20));
+            }
+            continue;
+        }
+        if !scored.iter().any(|e| e.text == text) {
+            scored.push(SentenceEntry {
+                text,
+                score_q20,
+                ref_score_q20: best_all_score.max(score_q20),
+                seg_mask,
+                segment_count: words.min(u8::MAX as usize) as u8,
+                clean_coverage: clean,
+                abbrev_edge_count: abbrev_edges,
+                strong_bigram: false,
+                neural_scored: false,
+                spans,
+            });
+        }
+    }
+    if scored.is_empty() {
+        return Vec::new();
+    }
+    scored.sort_by(cmp_sentence_entry);
+    let mut out: Vec<SentenceEntry> = Vec::new();
+    for entry in &scored {
+        if out.len() >= pool_limit {
+            break;
+        }
+        if entry.text.is_empty() || out.iter().any(|e| e.text == entry.text) {
+            continue;
+        }
+        out.push(entry.clone());
+    }
+    if neural_active && !out.is_empty() {
+        let nn_ctx = sanitize_neural_context(neural_ctx);
+        apply_neural_rerank(
+            &mut out,
+            &skipped_refs,
+            t.neural_lm_weight_milli,
+            t.neural_rerank_top_n,
+            |cands| dict.score_neural_candidates(&nn_ctx, cands, DEFAULT_MAX_TRIE_NODES),
+        );
+    }
+    out.truncate(limit);
+    out
+}
+
+#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+fn backtrack_slot_spans(
+    nodes: &[Vec<Node>],
+    mut position: usize,
+    mut index: usize,
+    primary_syls: &[&str],
+) -> (String, i64, usize, bool, u8, u64, Vec<SentenceWordSpan>) {
+    let score_q20 = nodes[position][index].score_q20;
+    let mut spans: Vec<SentenceWordSpan> = Vec::new();
+    let mut clean = true;
+    let mut abbrev_edges = 0u8;
+    while position > 0 {
+        let node = &nodes[position][index];
+        let seg_py: String = primary_syls
+            .get(node.start..position)
+            .map(|s| s.concat())
+            .unwrap_or_default();
+        spans.push(SentenceWordSpan {
+            text: node.text.clone(),
+            pinyin: seg_py,
+            clean: node.clean_edge && !node.polyphone_edge,
+            abbrev: node.abbrev_edge,
+            polyphone: node.polyphone_edge,
+        });
+        clean &= node.clean_edge;
+        if node.abbrev_edge {
+            abbrev_edges = abbrev_edges.saturating_add(1);
+        }
+        index = node.back;
+        position = node.start;
+    }
+    spans.reverse();
+    let count = spans.len();
+    let mut seg_mask = 0u64;
+    let mut char_pos = 0usize;
+    let mut text = String::new();
+    for (idx, sp) in spans.iter().enumerate() {
+        text.push_str(&sp.text);
+        if idx + 1 < count {
+            char_pos += sp.text.chars().count();
+            if char_pos < 64 {
+                seg_mask |= 1u64 << char_pos;
+            }
+        }
+    }
+    (text, score_q20, count, clean, abbrev_edges, seg_mask, spans)
+}
+
 fn apply_neural_rerank<F>(
     entries: &mut [SentenceEntry],
     skipped_refs: &[(String, i64)],
@@ -1617,4 +1929,274 @@ fn conditional_edge_score_fast(
         NO_LM_MISS_BACKOFF_Q20
     };
     prior.uni_log_prob_q20 + eff_bo + prior.extra_bonus_q20
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockLexicon, MockMemory};
+    use alloc::vec;
+
+    fn sentence_lexicon() -> MockLexicon {
+        let mut lex = MockLexicon::new().with_full_dict_ready();
+        lex.add_sys("wo", "我", 3900);
+        lex.add_sys("men", "们", 3700);
+        lex.add_sys("women", "我们", 3800);
+        lex.add_sys("qu", "去", 3600);
+        lex.add_sys("bei", "北", 3200);
+        lex.add_sys("jing", "京", 3300);
+        lex.add_sys("beijing", "北京", 3700);
+        lex.add_sys("xi", "西", 3000);
+        lex.add_sys("an", "安", 3100);
+        lex.add_sys("xian", "先", 3500);
+        lex.add_sys("xian", "西安", 2900);
+        lex.add_sys("de", "的", 4000);
+        lex.add_sys("de", "得", 3400);
+        lex.add_sys("de", "地", 3300);
+        lex.add_sys("zai", "在", 3900);
+        lex.add_sys("zai", "再", 3500);
+        lex.add_sys("ni", "你", 3900);
+        lex.add_sys("hao", "好", 3800);
+        lex.add_sys("shi", "世", 3200);
+        lex.add_sys("jie", "界", 3200);
+        lex.add_sys("shijie", "世界", 3600);
+        lex.add_sys("zhong", "中", 3600);
+        lex.add_sys("guo", "国", 3600);
+        lex.add_sys("zhongguo", "中国", 3900);
+
+        lex.add_common("women", "我们", 2);
+        lex.add_common("qu", "去", 10);
+        lex.add_common("beijing", "北京", 15);
+        lex.add_common("xian", "西安", 30);
+        lex.add_common("shijie", "世界", 12);
+        lex.add_common("zhongguo", "中国", 4);
+
+        lex.add_bigram("我们", "去", 500);
+        lex.add_bigram("去", "北京", 800);
+        lex.add_bigram("去", "西安", 600);
+        lex.add_bigram("你好", "世界", 700);
+        lex.add_bigram("你", "好", 900);
+
+        lex.add_polyphone("changshui", "长水", "changshui", 2000);
+        lex.add_polyphone("zhe", "这", "zhe", 3800);
+        lex
+    }
+
+    #[test]
+    fn utility_helpers_segment_edit_distance_and_log_prob() {
+        assert!(edit_distance_le_one("nihao", "nihao"));
+        assert!(edit_distance_le_one("nihao", "nihap"));
+        assert!(edit_distance_le_one("nihao", "niha"));
+        assert!(edit_distance_le_one("niha", "nihao"));
+        assert!(!edit_distance_le_one("nihao", "niaho"));
+        assert!(!edit_distance_le_one("nihao", "abcde"));
+
+        let segs = segment_exact("womenqubeijing", 4);
+        assert!(!segs.is_empty());
+        assert_eq!(segs[0].len(), 5);
+
+        let near = near_syllables("hso");
+        assert!(near.iter().any(|(s, _)| s == "hao"));
+
+        assert_eq!(sanitize_neural_context(Some("abc你好世界")), "你好世界");
+        assert_eq!(sanitize_neural_context(Some("你好，世界")), "世界");
+        assert_eq!(sanitize_neural_context(Some("你好！123")), "");
+        assert_eq!(sanitize_neural_context(None), "");
+
+        assert_eq!(score_to_log_prob_q20(0), 0);
+        assert_eq!(score_to_log_prob_q20(Q_ONE), 1024);
+        assert_eq!(score_to_log_prob_q20(-Q_ONE), -1024);
+        assert_eq!(score_to_log_prob_q20(UNREACHABLE_Q20), i32::MIN);
+
+        // Katz backoff & conditional blend preserve monotonicity
+        assert!(blend_conditional_prob_q20(-Q_ONE as i32, -5 * Q_ONE) > -5 * Q_ONE);
+        assert_eq!(scale_katz_backoff_q20(0), 0);
+        assert!(scale_katz_backoff_q20(-Q_ONE as i32) < 0);
+    }
+
+    #[test]
+    fn decode_meta_exact_sentence_and_hard_boundaries() {
+        let lex = sentence_lexicon();
+        let mem = MockMemory::new();
+        let tuning = SentenceTuning::default();
+
+        let res = decode_meta_with_context(
+            &lex,
+            &mem,
+            "womenqubeijing",
+            None,
+            None,
+            3,
+            &[],
+            false,
+            &tuning,
+        );
+        assert!(!res.is_empty());
+        assert_eq!(res[0].text, "我们去北京");
+        assert!(res[0].clean_coverage);
+        assert_eq!(res[0].spans.len(), 3);
+        let joined_py: String = res[0].spans.iter().map(|s| s.pinyin.as_str()).collect();
+        assert_eq!(joined_py, "womenqubeijing");
+
+        // 带硬隔音边界：womenquxi'an → 强制在 xi|an 分界，解码出「我们去西安」
+        let bounded = decode_meta_with_context(
+            &lex,
+            &mem,
+            "womenquxian",
+            None,
+            None,
+            3,
+            &[9],
+            false,
+            &tuning,
+        );
+        assert!(!bounded.is_empty());
+        assert_eq!(bounded[0].text, "我们去西安");
+    }
+
+    #[test]
+    fn decode_two_syllables_and_syllable_lattice() {
+        let lex = sentence_lexicon();
+        let mem = MockMemory::new();
+        let tuning = SentenceTuning::default();
+
+        let two = decode_two_syllables(&lex, &mem, "nihao", None, 3, &[], &tuning);
+        assert!(!two.is_empty());
+        assert_eq!(two[0].text, "你好");
+
+        // 双拼格解码：多音节槽位 + 回溯 spans
+        let slots = vec![
+            vec!["wo".to_string()],
+            vec!["men".to_string()],
+            vec!["qu".to_string()],
+            vec!["bei".to_string(), "bo".to_string()],
+            vec!["jing".to_string()],
+        ];
+        let lat_res = decode_syllable_lattice(&lex, &mem, &slots, None, None, 3, false, &tuning);
+        assert!(!lat_res.is_empty());
+        assert_eq!(lat_res[0].text, "我们去北京");
+        assert_eq!(lat_res[0].spans.len(), 3);
+    }
+
+    #[test]
+    fn neural_rerank_noop_circuit_break_and_active_rerank() {
+        let mut lex = sentence_lexicon();
+        let mem = MockMemory::new();
+        let mut tuning = SentenceTuning {
+            neural_lm_weight_milli: 0,
+            ..Default::default()
+        };
+
+        // w = 0 时完全不触发神经打分
+        let mut entries = decode_meta_with_context(
+            &lex,
+            &mem,
+            "womenqubeijing",
+            None,
+            None,
+            3,
+            &[],
+            false,
+            &tuning,
+        );
+        assert!(!entries.is_empty());
+        assert!(!entries[0].neural_scored);
+
+        // 开启神经权重但触发熔断（返回 None）→ 优雅回退，不崩溃且 neural_scored = false
+        lex.neural_enabled = true;
+        lex.neural_circuit_break = true;
+        tuning.neural_lm_weight_milli = 1000;
+        let fallback = decode_meta_with_context(
+            &lex,
+            &mem,
+            "womenqubeijing",
+            None,
+            Some("今天"),
+            3,
+            &[],
+            false,
+            &tuning,
+        );
+        assert!(!fallback.is_empty());
+        assert!(!fallback[0].neural_scored);
+
+        // 正常神经打分：提高特定候选的神经得分可改写排序且保持 neural_scored = true
+        lex.neural_circuit_break = false;
+        entries.push(SentenceEntry {
+            text: "我们去备京".to_string(),
+            score_q20: entries[0].score_q20 - Q_ONE,
+            ref_score_q20: entries[0].ref_score_q20 - Q_ONE,
+            seg_mask: entries[0].seg_mask,
+            segment_count: entries[0].segment_count,
+            clean_coverage: true,
+            abbrev_edge_count: 0,
+            strong_bigram: false,
+            neural_scored: false,
+            spans: Vec::new(),
+        });
+        lex.neural_scores.insert("我们去备京".to_string(), 4096);
+        lex.neural_scores.insert("我们去北京".to_string(), -4096);
+        let reranked = apply_neural_rerank(&mut entries, &[], 1000, 8, |cands| {
+            lex.score_neural_candidates("今天", cands, 128)
+        });
+        assert!(reranked);
+        assert!(entries.iter().all(|e| e.neural_scored));
+        assert_eq!(entries[0].text, "我们去备京");
+    }
+
+    #[test]
+    fn prune_at_preserves_conflict_cluster_variants() {
+        // 构造同音冲突词「的/得/地」与若干高分节点，width >= 4 时触发双轨冲突保留槽
+        let mut nodes = vec![Vec::new(), Vec::new()];
+        for (i, w) in ["高", "中", "低", "次", "的", "得", "地"]
+            .iter()
+            .enumerate()
+        {
+            nodes[1].push(Node {
+                score_q20: -((i as i64) * (Q_ONE / 4)),
+                start: 0,
+                back: 0,
+                text: (*w).to_string(),
+                clean_edge: true,
+                abbrev_edge: false,
+                polyphone_edge: false,
+            });
+        }
+        prune_at(&mut nodes, 1, 5);
+        let kept: Vec<&str> = nodes[1].iter().map(|n| n.text.as_str()).collect();
+        assert!(kept.contains(&"的"), "主轨/冲突族应保留「的」: {kept:?}");
+        assert!(kept.contains(&"得"), "冲突副轨应保留「得」: {kept:?}");
+    }
+
+    #[test]
+    fn cmp_sentence_entry_is_strictly_deterministic() {
+        let a = SentenceEntry {
+            text: "甲乙".to_string(),
+            score_q20: -5 * Q_ONE,
+            ref_score_q20: -5 * Q_ONE,
+            seg_mask: 0,
+            segment_count: 1,
+            clean_coverage: true,
+            abbrev_edge_count: 0,
+            strong_bigram: false,
+            neural_scored: false,
+            spans: Vec::new(),
+        };
+        let b = SentenceEntry {
+            text: "丙丁".to_string(),
+            score_q20: -5 * Q_ONE,
+            ref_score_q20: -5 * Q_ONE,
+            seg_mask: 0,
+            segment_count: 1,
+            clean_coverage: true,
+            abbrev_edge_count: 0,
+            strong_bigram: false,
+            neural_scored: false,
+            spans: Vec::new(),
+        };
+        let ord_ab = cmp_sentence_entry(&a, &b);
+        let ord_ba = cmp_sentence_entry(&b, &a);
+        assert_ne!(ord_ab, Ordering::Equal);
+        assert_eq!(ord_ab.reverse(), ord_ba);
+    }
 }

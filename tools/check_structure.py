@@ -31,8 +31,8 @@ ALLOWED_INTERNAL_DEPS = {
     "trace": {"protocol"},
     "xtask": set(),
     "corpus_invert": {"taishen_engine"},
-    # S0.5-5 / S1-2 / S1-3 过渡桥接：taishen_server.exe 复用 runtime，neural_lm 接入 rescore，词库只读层消费 dict（S1-6 拆除 taishen_engine）
-    "taishen_engine": {"runtime", "rescore", "dict"},
+    # S0.5-5 / S1-2 / S1-3 / S1-6 过渡单真源：taishen_server.exe 复用 runtime，neural_lm 接入 rescore，词库只读层消费 dict，候选管线消费 core_engine（S1-6 拆除 taishen_engine）
+    "taishen_engine": {"runtime", "rescore", "dict", "core_engine"},
 }
 
 # N2: protocol 源码禁用平台键码标识符

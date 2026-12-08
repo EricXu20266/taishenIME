@@ -209,3 +209,29 @@ pub fn fuzzy_variants_with_flags(input: &str, flags: u32) -> Vec<String> {
     }
     variants
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_flags_and_variants_are_deduplicated_and_isolated() {
+        assert!(!may_have_fuzzy_with_flags("zang", FUZZY_NONE));
+        assert!(may_have_fuzzy_with_flags("zang", FUZZY_Z_ZH));
+        assert!(!may_have_fuzzy_with_flags("bao", FUZZY_N_L));
+
+        let v_z = fuzzy_variants_with_flags("zang", FUZZY_Z_ZH);
+        assert!(v_z.iter().any(|v| v == "zhang"));
+        assert!(!v_z.iter().any(|v| v == "zang"));
+
+        let v_nl = fuzzy_variants_with_flags("nin", FUZZY_N_L | FUZZY_IN_ING);
+        assert!(v_nl.iter().any(|v| v == "lin"));
+        assert!(v_nl.iter().any(|v| v == "ning"));
+
+        // 无重复项
+        let mut sorted = v_nl.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), v_nl.len());
+    }
+}

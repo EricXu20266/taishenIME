@@ -41,10 +41,10 @@ NON_PINYIN_SAMPLES = 40
 
 
 def load_syllables() -> set[str]:
-    """从引擎源文件解析音节表，保证校验口径与运行时完全一致。"""
-    source = REPO / "engine" / "src" / "pinyin" / "mod.rs"
+    """从核心单真源解析音节表，保证校验口径与运行时完全一致。"""
+    source = REPO / "crates" / "core" / "src" / "pinyin.rs"
     text = source.read_text(encoding="utf-8")
-    match = re.search(r"const VALID_SYLLABLES: &\[&str\] = &\[(.*?)\];", text, re.S)
+    match = re.search(r"(?:pub\s+)?const VALID_SYLLABLES: &\[&str\] = &\[(.*?)\];", text, re.S)
     if not match:
         raise SystemExit(f"[ERROR] 无法从 {source} 解析音节表")
     return set(re.findall(r'"([a-z]+)"', match.group(1)))

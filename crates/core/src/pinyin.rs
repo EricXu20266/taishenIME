@@ -690,10 +690,65 @@ pub fn has_rare_hanzi(w: &str) -> bool {
 
 #[inline]
 pub fn is_hanzi(c: char) -> bool {
-    ('\u{4e00}'..='\u{9fff}').contains(&c)
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x20000..=0x323AF
+    )
 }
 
 #[inline]
 pub fn hanzi_count(w: &str) -> usize {
     w.chars().filter(|&c| is_hanzi(c)).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn hanzi_and_rare_hanzi_ranges_cover_ext_a_compat_and_ext_b() {
+        assert!(is_hanzi('你'));
+        assert!(is_hanzi('\u{3400}')); // CJK Ext-A
+        assert!(is_hanzi('\u{F900}')); // CJK Compatibility
+        assert!(is_hanzi('𫚪')); // U+2B6AA Ext-B
+        assert!(!is_hanzi('a'));
+        assert!(!is_hanzi('1'));
+
+        assert!(is_rare_hanzi('\u{3400}'));
+        assert!(is_rare_hanzi('𫚪'));
+        assert!(!is_rare_hanzi('中'));
+        assert!(has_rare_hanzi("须𫚪"));
+        assert!(!has_rare_hanzi("中国"));
+        assert_eq!(hanzi_count("须𫚪abc"), 2);
+    }
+
+    #[test]
+    fn normalize_delimited_and_syllable_splits() {
+        assert_eq!(normalize_v("qv"), "qu");
+        assert_eq!(normalize_v("nv"), "nv");
+        assert_eq!(parse_delimited("xi'an"), ("xian".to_string(), vec![2]));
+        assert_eq!(parse_delimited("'ni''hao'"), ("nihao".to_string(), vec![2]));
+
+        assert_eq!(split_first_syllable("zhongguo"), Some(("zhong", "guo")));
+        assert_eq!(split_first_syllable("xyz"), None);
+        assert!(is_complete_pinyin("zhongguo"));
+        assert!(!is_complete_pinyin("hello"));
+
+        let yuan_counts = complete_syllable_counts("yuan").unwrap();
+        assert_eq!(yuan_counts, vec![1, 2]);
+        let xian_bounds = split_variants_with_boundaries("xian", &[2], 8);
+        assert_eq!(xian_bounds, vec![vec!["xi".to_string(), "an".to_string()]]);
+
+        assert_eq!(short_pinyin_word_len("zg"), Some(2));
+        assert_eq!(short_pinyin_word_len("shh"), Some(2));
+        assert_eq!(short_pinyin_word_len("z"), None);
+
+        assert_eq!(mixed_syllable_count("shurf"), Some(3));
+        assert_eq!(mixed_syllable_count("zhyang"), Some(2));
+        assert_eq!(mixed_syllable_count("cdunfan"), Some(3));
+        assert_eq!(mixed_syllable_count("zg"), None);
+        assert!(is_keyboard_run("asdf"));
+        assert!(!is_keyboard_run("nihao"));
+    }
 }

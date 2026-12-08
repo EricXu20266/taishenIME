@@ -74,6 +74,11 @@ pub trait MemoryView: Send + Sync {
         !self.is_demoted(word) && self.is_pinned(word)
     }
 
+    /// 精确编码级置顶判定（不含词级全局置顶，供部分选段免压规则区分编码级与词级置顶）。
+    fn is_scoped_pinned(&self, pinyin: &str, word: &str) -> bool {
+        self.is_pinned_for(pinyin, word) && !self.is_pinned(word)
+    }
+
     /// 编码级降权判定（编码级优先，回退词级降权；N10）。
     fn is_demoted_for(&self, pinyin: &str, word: &str) -> bool {
         let _ = pinyin;
@@ -95,6 +100,17 @@ pub trait MemoryView: Send + Sync {
     /// 是否存在超出默认基准热度的活跃领域。
     fn has_active_domain_heat(&self) -> bool {
         false
+    }
+
+    /// 是否激活了前台应用领域偏好档位（P1-A4；无前台应用时恒为 false）。
+    fn has_active_app_domain(&self) -> bool {
+        false
+    }
+
+    /// 前台宿主应用对指定领域名的 Q20 定点加分（单位 nats << 20；零配置基线下恒为 0）。
+    fn app_domain_bonus_q20(&self, domain_name: &str) -> i64 {
+        let _ = domain_name;
+        0
     }
 
     /// 全拼前缀用户词列表（追加写入 `out`）。

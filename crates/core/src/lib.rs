@@ -4,21 +4,65 @@
 extern crate alloc;
 
 mod classify;
+#[cfg(not(feature = "engine-compat"))]
 mod context;
+#[cfg(feature = "engine-compat")]
+pub mod context;
+#[cfg(not(feature = "engine-compat"))]
 mod correction;
+#[cfg(feature = "engine-compat")]
+pub mod correction;
+#[cfg(not(feature = "engine-compat"))]
+mod datetime;
+#[cfg(feature = "engine-compat")]
+pub mod datetime;
+#[cfg(not(feature = "engine-compat"))]
+mod emoji;
+#[cfg(feature = "engine-compat")]
+pub mod emoji;
+#[cfg(not(feature = "engine-compat"))]
 mod fuzzy;
+#[cfg(feature = "engine-compat")]
+pub mod fuzzy;
 #[cfg(kani)]
 mod kani_proofs;
 mod memory;
+#[cfg(not(feature = "engine-compat"))]
 mod mistake;
+#[cfg(feature = "engine-compat")]
+pub mod mistake;
+#[cfg(not(feature = "engine-compat"))]
 mod pinyin;
+#[cfg(feature = "engine-compat")]
+pub mod pinyin;
+#[cfg(not(feature = "engine-compat"))]
 mod pipeline;
+#[cfg(feature = "engine-compat")]
+pub mod pipeline;
+#[cfg(not(feature = "engine-compat"))]
 mod ranking;
+#[cfg(feature = "engine-compat")]
+pub mod ranking;
+#[cfg(not(feature = "engine-compat"))]
 mod recall;
+#[cfg(feature = "engine-compat")]
+pub mod recall;
+#[cfg(not(feature = "engine-compat"))]
 mod sentence;
+#[cfg(feature = "engine-compat")]
+pub mod sentence;
 mod step;
+#[cfg(not(feature = "engine-compat"))]
 mod symbol;
+#[cfg(feature = "engine-compat")]
+pub mod symbol;
+#[cfg(not(feature = "engine-compat"))]
 mod trad;
+#[cfg(feature = "engine-compat")]
+pub mod trad;
+
+#[cfg(test)]
+pub(crate) mod test_support;
 
 use dict::LexiconSnapshot;
 use protocol::{EditState, InputEvent, KeyIntent, KeyVerdict, StepOutput};
@@ -173,10 +217,11 @@ mod tests {
     #[test]
     fn classify_ref_covers_special_modes_and_keypad_shift_equivalence() {
         let cfg = ClassifyConfig::default();
-        let mut st = EditState::default();
-
         // 计算器模式吞 Oem8 与小键盘运算符
-        st.special = SpecialMode::Calculator;
+        let mut st = EditState {
+            special: SpecialMode::Calculator,
+            ..Default::default()
+        };
         assert_eq!(
             classify_ref(&cfg, &st, ev(LogicalKey::Oem8, Mods::NONE, CapsMode::Lower)),
             (KeyVerdict::EatAndStep, None)

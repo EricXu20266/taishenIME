@@ -500,6 +500,7 @@ name = "taishen_engine"
 version = "0.2.4"
 dependencies = [
  "bincode",
+ "core_engine",
  "dict",
  "memmap2",
  "rescore",

@@ -25,9 +25,7 @@ use dict::{
 };
 #[cfg(test)]
 use runtime::HOT_WINDOW_SECS;
-use runtime::{
-    InitialExtractors, MemoryOp, MemoryView, UserMemory, UserWordEntry, is_recent, is_user_active,
-};
+use runtime::{InitialExtractors, MemoryOp, MemoryView, UserMemory, UserWordEntry, is_user_active};
 
 use crate::pinyin;
 
@@ -237,45 +235,164 @@ static DOMAIN_CONTEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 带元数据的词库查询条目与简拼/混拼元数据条目（权威定义位于 `crates/dict`）。
 pub use dict::{ComboMetaEntry, WordEntry};
 
-/// 批量归约事实（一次加锁返回全部候选的词库属性，供排序 v2 `reduce` 使用）。
-#[derive(Debug, Clone, Copy)]
-pub struct WordFact {
-    pub is_user: bool,
-    /// 用户词库活跃态（基于连续指数衰减：30 天内有效衰减分 ≥ 0.25 或高频长期词）。
-    pub user_active: bool,
-    /// 用户词库最近使用时间戳（Unix 秒，0 表示无记录）。
-    pub user_last_used: i64,
-    /// 连续衰减后的用户频次打分（×100 定点数，兼顾长期高频留存与短期 6 小时爆发预热）。
-    pub user_decay_score: u32,
-    pub is_common: bool,
-    pub common_order: Option<u32>,
-    pub exact_freq: Option<u32>,
-    /// 当前输入键 `norm_input`（或 `py_hint`）下该词在用户词库中的累计频次。
-    pub user_freq: u32,
-    /// 当前输入前缀 `index[norm_input]` 下的系统词库词频（补全/前缀扩展词还原真词频用）。
-    pub sys_freq: Option<u32>,
-    /// 当前输入前缀下是否命中常用词表（单音节完整拼音精确匹配查 `common_full_index`，防止多音字借序）。
-    pub in_prefix_common: bool,
-    /// 单音节完整拼音下读音是否合法（大词库就绪时拦截单字错音历史别名）。
-    pub valid_single_reading: bool,
+/// 批量归约事实（单真源定义在 `core_engine::recall::WordFact`）。
+pub use core_engine::recall::WordFact;
+
+/// 当前前台应用领域偏好档位无锁快照（0=None, 1=DevIde, 2=Finance, 3=Gaming）。
+static ACTIVE_APP_PROFILE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn profile_from_u8(v: u8) -> AppDomainProfile {
+    match v {
+        1 => AppDomainProfile::DevIde,
+        2 => AppDomainProfile::Finance,
+        3 => AppDomainProfile::Gaming,
+        _ => AppDomainProfile::None,
+    }
 }
 
-impl Default for WordFact {
-    fn default() -> Self {
-        Self {
-            is_user: false,
-            user_active: false,
-            user_last_used: 0,
-            user_decay_score: 0,
-            is_common: false,
-            common_order: None,
-            exact_freq: None,
-            user_freq: 0,
-            sys_freq: None,
-            in_prefix_common: false,
-            // 无读音信息时视为合法，避免合成测试与未加载词库场景被误拦。
-            valid_single_reading: true,
-        }
+#[inline]
+fn app_domain_bonus_q20_for(profile: AppDomainProfile, domain_name: &str) -> i64 {
+    const Q20_070: i64 = 734_003; // round(0.70 * 2^20)
+    const Q20_065: i64 = 681_574; // round(0.65 * 2^20)
+    const Q20_055: i64 = 576_717; // round(0.55 * 2^20)
+    match profile {
+        AppDomainProfile::None => 0,
+        AppDomainProfile::DevIde => match domain_name {
+            "computer" | "computer_extra" | "thuocl_it" | "sci_extra" | "math" => Q20_070,
+            _ => 0,
+        },
+        AppDomainProfile::Finance => match domain_name {
+            "economics" | "thuocl_caijing" | "law" | "thuocl_law" => Q20_065,
+            _ => 0,
+        },
+        AppDomainProfile::Gaming => match domain_name {
+            "game" | "network_slang" | "forum_slang" => Q20_055,
+            _ => 0,
+        },
+    }
+}
+
+#[inline]
+pub(crate) fn has_active_app_domain() -> bool {
+    ACTIVE_APP_PROFILE.load(Ordering::Relaxed) != 0
+}
+
+#[inline]
+pub(crate) fn active_app_domain_bonus_q20(domain_name: &str) -> i64 {
+    let p = profile_from_u8(ACTIVE_APP_PROFILE.load(Ordering::Relaxed));
+    app_domain_bonus_q20_for(p, domain_name)
+}
+
+struct DictMemoryOverlay<'a> {
+    base: &'a runtime::UserMemoryView,
+    profile: AppDomainProfile,
+}
+
+impl core_engine::MemoryView for DictMemoryOverlay<'_> {
+    fn epoch(&self) -> u64 {
+        core_engine::MemoryView::epoch(self.base)
+    }
+
+    fn content_hash128(&self) -> runtime::protocol::Hash128 {
+        core_engine::MemoryView::content_hash128(self.base)
+    }
+
+    fn lookup_phrase(&self, code: &str) -> Option<&str> {
+        core_engine::MemoryView::lookup_phrase(self.base, code)
+    }
+
+    fn is_user_phrase(&self, code: &str) -> bool {
+        core_engine::MemoryView::is_user_phrase(self.base, code)
+    }
+
+    fn context_prior(&self, prev: &str) -> &[(String, u32)] {
+        core_engine::MemoryView::context_prior(self.base, prev)
+    }
+
+    fn learned_context(&self, prev: &str) -> &[(String, u32)] {
+        core_engine::MemoryView::learned_context(self.base, prev)
+    }
+
+    fn is_pinned(&self, word: &str) -> bool {
+        core_engine::MemoryView::is_pinned(self.base, word)
+    }
+
+    fn is_demoted(&self, word: &str) -> bool {
+        core_engine::MemoryView::is_demoted(self.base, word)
+    }
+
+    fn is_pinned_for(&self, pinyin: &str, word: &str) -> bool {
+        core_engine::MemoryView::is_pinned_for(self.base, pinyin, word)
+    }
+
+    fn is_scoped_pinned(&self, pinyin: &str, word: &str) -> bool {
+        core_engine::MemoryView::is_scoped_pinned(self.base, pinyin, word)
+    }
+
+    fn is_demoted_for(&self, pinyin: &str, word: &str) -> bool {
+        core_engine::MemoryView::is_demoted_for(self.base, pinyin, word)
+    }
+
+    fn is_user_word(&self, word: &str) -> bool {
+        core_engine::MemoryView::is_user_word(self.base, word)
+    }
+
+    fn domain_heat(&self, domain_id: usize) -> i64 {
+        core_engine::MemoryView::domain_heat(self.base, domain_id)
+    }
+
+    fn has_active_domain_heat(&self) -> bool {
+        core_engine::MemoryView::has_active_domain_heat(self.base)
+    }
+
+    fn has_active_app_domain(&self) -> bool {
+        self.profile != AppDomainProfile::None
+    }
+
+    fn app_domain_bonus_q20(&self, domain_name: &str) -> i64 {
+        app_domain_bonus_q20_for(self.profile, domain_name)
+    }
+
+    fn user_prefix_entries(&self, prefix: &str, out: &mut Vec<core_engine::MemoryWordEntry>) {
+        core_engine::MemoryView::user_prefix_entries(self.base, prefix, out);
+    }
+
+    fn user_short_entries(&self, initials: &str, out: &mut Vec<core_engine::MemoryWordEntry>) {
+        core_engine::MemoryView::user_short_entries(self.base, initials, out);
+    }
+
+    fn user_short_full_entries(&self, initials: &str, out: &mut Vec<core_engine::MemoryWordEntry>) {
+        core_engine::MemoryView::user_short_full_entries(self.base, initials, out);
+    }
+
+    fn user_full_entries(&self, pinyin: &str, out: &mut Vec<core_engine::MemoryFullEntry>) {
+        core_engine::MemoryView::user_full_entries(self.base, pinyin, out);
+    }
+
+    fn user_word_readings(&self, word: &str, out: &mut Vec<(String, u32, i64)>) {
+        core_engine::MemoryView::user_word_readings(self.base, word, out);
+    }
+
+    fn has_user_word_readings(&self, word: &str) -> bool {
+        core_engine::MemoryView::has_user_word_readings(self.base, word)
+    }
+
+    fn for_each_user_full(&self, f: &mut dyn FnMut(&str, &[core_engine::MemoryFullEntry]) -> bool) {
+        core_engine::MemoryView::for_each_user_full(self.base, f);
+    }
+
+    fn for_each_user_full_range(
+        &self,
+        lo: &str,
+        hi: Option<&str>,
+        f: &mut dyn FnMut(&str, &[core_engine::MemoryFullEntry]) -> bool,
+    ) {
+        core_engine::MemoryView::for_each_user_full_range(self.base, lo, hi, f);
+    }
+
+    fn user_decay_eval(&self, raw_freq: u32, last_used: i64, now_secs: i64) -> (bool, u32) {
+        core_engine::MemoryView::user_decay_eval(self.base, raw_freq, last_used, now_secs)
     }
 }
 
@@ -401,7 +518,7 @@ pub(crate) fn with_tick_secs<R>(secs: Option<i64>, f: impl FnOnce() -> R) -> R {
 }
 
 /// 当前 Unix 时间戳（秒；优先读取 `InputEvent::Tick` 注入的逻辑时钟，仅旧 FFI 入口回退墙钟）
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     if let Some(ts) = TICK_NOW_SECS.with(|c| c.get()) {
         return ts;
     }
@@ -475,6 +592,17 @@ impl Dictionary {
             Arc::new(BigramLexicon::empty()),
             Arc::new(PolyphoneMisreadTable::empty()),
         )
+    }
+
+    fn recall_lexicon(&self) -> ReadOnlyLexicon {
+        ReadOnlyLexicon::new(
+            Arc::clone(&self.system),
+            Arc::clone(&self.common),
+            Arc::clone(&self.domain),
+            current_bigram_snapshot(),
+            current_polyphone_snapshot(),
+        )
+        .with_lm(crate::lm::global_ngram_lm())
     }
 
     /// 从 SQLite 文件只读加载系统词库（委托 `crates/dict::SystemLexicon::from_sqlite_readonly`）。
@@ -1846,46 +1974,6 @@ impl Dictionary {
         indexed.into_iter().map(|(_, e)| e).collect()
     }
 
-    fn push_domain_sorted(
-        &self,
-        result: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-        entries: Vec<mapped::EntryRef<'_>>,
-        key_len: usize,
-    ) {
-        for e in self.sort_domain_entries(entries, key_len) {
-            if !seen.contains(e.word) {
-                let w = e.word.to_string();
-                seen.insert(w.clone());
-                result.push(w);
-            }
-        }
-    }
-
-    /// 与 [`Self::push_domain_sorted`] 严格同序的带元数据版本（排序 v2 旁路用）。
-    fn push_domain_sorted_meta(
-        &self,
-        result: &mut Vec<WordEntry>,
-        seen: &mut HashSet<String>,
-        entries: Vec<mapped::EntryRef<'_>>,
-        key_len: usize,
-        exact_key: Option<&Arc<str>>,
-    ) {
-        for e in self.sort_domain_entries(entries, key_len) {
-            if !seen.contains(e.word) {
-                let w = e.word.to_string();
-                seen.insert(w.clone());
-                result.push(WordEntry {
-                    word: w,
-                    pinyin: exact_key.cloned(),
-                    pinyin_len: e.pinyin_len,
-                    freq: 0,
-                    layer: 4,
-                });
-            }
-        }
-    }
-
     /// 记录领域命中（热词探测 v2 + P1-A4 有界平滑与跨领域衰减，S1-4 委托 `runtime::UserMemory`）：
     /// word 属于某领域 → 该领域热度 +1（上限 64）；每累计 8 次命中对其他超出基准热度的领域各衰减 1，
     /// 防止单领域长期锁死。返回热度是否发生变化。
@@ -1920,6 +2008,7 @@ impl Dictionary {
         self.foreground_app.clear();
         self.foreground_app.push_str(trimmed);
         self.foreground_profile = next_profile;
+        ACTIVE_APP_PROFILE.store(next_profile as u8, Ordering::Relaxed);
         changed
     }
 
@@ -1993,59 +2082,12 @@ impl Dictionary {
         syls: &[String],
         last_is_prefix: bool,
     ) -> bool {
-        if syls.is_empty() {
-            return true;
-        }
-        let chars: Vec<char> = word.chars().collect();
-        if chars.len() < syls.len() {
-            return false;
-        }
-        // 内置极简测试库缺少完整单字表时仅做字数下限校验
-        if self.system.full_index().len() < 1000 {
-            return true;
-        }
-        for (i, syl) in syls.iter().enumerate() {
-            let mut ch_buf = [0u8; 4];
-            let ch_s: &str = chars[i].encode_utf8(&mut ch_buf);
-            let is_prefix = i + 1 == syls.len() && last_is_prefix;
-            let matches_char = |s: &str| -> bool {
-                if is_prefix {
-                    self.system
-                        .index()
-                        .get(syl.as_str())
-                        .is_some_and(|es| es.find_word_freq(s).is_some())
-                        || self
-                            .common
-                            .index()
-                            .get(syl.as_str())
-                            .is_some_and(|es| es.iter().any(|e| e.0 == s))
-                        || self
-                            .system
-                            .short_index()
-                            .get(syl.as_str())
-                            .is_some_and(|es| es.find_word_freq(s).is_some())
-                } else {
-                    self.system
-                        .full_index()
-                        .get(syl.as_str())
-                        .is_some_and(|es| es.find_word_freq(s).is_some())
-                        || self
-                            .common
-                            .full_index()
-                            .get(syl.as_str())
-                            .is_some_and(|es| es.iter().any(|(w, _)| w == s))
-                }
-            };
-            if matches_char(ch_s) {
-                continue;
-            }
-            let simp = crate::trad::to_simplified(ch_s);
-            if simp != ch_s && matches_char(&simp) {
-                continue;
-            }
-            return false;
-        }
-        true
+        core_engine::recall::word_matches_syllable_prefix(
+            &self.static_lexicon(),
+            word,
+            syls,
+            last_is_prefix,
+        )
     }
 
     /// 按候选词反查规范全拼，用于简拼/混拼学习迁移。
@@ -2194,60 +2236,6 @@ impl Dictionary {
         if !has_any_reading { Some(key) } else { None }
     }
 
-    /// 单字是否具备某音节读音（O(log N) 查 full_index / common_full_index）。
-    /// 用于整句格子校验用户词层的历史错配/前缀别名，不扫描全表。
-    fn char_has_syllable(&self, ch: char, syl: &str) -> bool {
-        let mut buf = [0u8; 4];
-        let s = ch.encode_utf8(&mut buf);
-        let in_idx = |idx: FullMapRef<'_>| -> bool {
-            idx.get(syl)
-                .is_some_and(|mut entries| entries.any(|(w, _)| w == s))
-        };
-        in_idx(FullMapRef::Mapped(self.system.full_index()))
-            || in_idx(FullMapRef::BTree(self.common.full_index()))
-    }
-
-    /// 校验用户词 `(key, word)` 是否真按 `key` 逐音节读出。
-    /// 拦住旧版学习逻辑残留的半截前缀别名（如 `yiqi→以前`、`zu→做`、`ta→他们`、
-    /// `wo→我们`、`dian→电话`、`hou→后面`、`da→到`），同时放行读音吻合的新造词
-    /// （如 `taishen→泰深`）。
-    fn user_word_matches_span_key(&self, key: &str, word: &str) -> bool {
-        let chars: Vec<char> = word.chars().collect();
-        if chars.is_empty() {
-            return false;
-        }
-        let full_dict_loaded = self.system.full_index().len() >= 1000;
-        // 完整系统词库已收录全部常用单字读音；单字若不在系统/常用/领域该音节下，
-        // 必是历史错配别名（如 zu→做、da→到），直接拦截。
-        if full_dict_loaded && chars.len() == 1 {
-            return false;
-        }
-        // 已在常用词/领域词表里有规范读音却未命中本键 → 错位别名（如 yiqi→以前）
-        if self.common.words().contains(word) || self.domain.word_domain_map().contains_key(word) {
-            return false;
-        }
-        let splits = crate::pinyin::syllable_split_variants(key, 4);
-        if splits.is_empty() {
-            return false;
-        }
-        splits.iter().any(|syls| {
-            if syls.len() != chars.len() {
-                return false;
-            }
-            if !full_dict_loaded {
-                return true;
-            }
-            chars.iter().zip(syls.iter()).all(|(&ch, syl)| {
-                !('\u{4E00}'..='\u{9FFF}').contains(&ch) || self.char_has_syllable(ch, syl)
-            })
-        })
-    }
-
-    /// 整句解码的格子查词：完整拼音精确命中，按层级取词。    ///
-    /// 长句解码需要「某个音节段对应哪些词 + 各自词频」，`query` 的前缀扩展语义
-    /// 在这里是噪声（会把更长拼音的词算进来），所以单独走完整拼音索引。
-    /// 层级：0 系统词 / 1 常用词 / 2 用户词 / 3 领域词——用户在长句里学过的词
-    /// 必须能进格子，否则整句永远按系统词频拼。
     /// 判断词条 `word` 在完整拼音 `key` 下是否为主要读音，避免：
     /// 1) 单字次要读音借用常用读音的高频 LM 与常用词加分（`liao→了` / `ji→给`）；
     /// 2) 多字极低频旧读音借用高频口语读音的 LM 与常用词加分（如 `bianyi→便宜(30)` 压死 `编译(2131)`）。
@@ -2378,14 +2366,7 @@ impl Dictionary {
         (primary, rank)
     }
 
-    fn is_glue_domain_fragment(&self, word: &str) -> bool {
-        let mut chars = word.chars();
-        matches!(chars.next(), Some('的' | '了' | '吗' | '呢'))
-            && chars.next().is_some()
-            && crate::lm::unigram(word).is_none()
-            && !self.common.words().contains(word)
-    }
-
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn span_prior_score_precomputed(
         &self,
@@ -2470,321 +2451,25 @@ impl Dictionary {
     }
 
     pub fn span_candidates(&self, pinyin: &str, limit: usize) -> Vec<(String, u32, u8)> {
-        let key = crate::pinyin::normalize_v(&pinyin.to_lowercase());
-        if key.len() == 1 && !matches!(key.as_str(), "a" | "o" | "e") {
-            return Vec::new();
-        }
-        let mut out: Vec<(String, u32, u8)> = Vec::with_capacity(limit * 2);
-        let mut seen: HashSet<String> = HashSet::new();
-        // 系统层词频是唯一可比的真词频。常用词表存的是人工 rank（1-2044），
-        // 直接当词频会把「在 / 再 / 载」全部拉平到同一档，同音字就分不出高下了——
-        // 常用词的真实词频要从系统层同一词条取，取不到才用中性值兜底。
-        let sys_full_entries = self.system.full_index().get(&key);
-        let system_freq =
-            |word: &str| -> Option<u32> { sys_full_entries.and_then(|e| e.find_word_freq(word)) };
-        let common_full_entries = self.common.full_index().get(&key);
-        let common_has = |word: &str| -> bool {
-            common_full_entries.is_some_and(|entries| entries.iter().any(|(w, _)| w == word))
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
         };
-        let dom_full_entries = self.domain.full_index().get(&key);
-        let domain_freq =
-            |word: &str| -> Option<u32> { dom_full_entries.and_then(|e| e.find_word_freq(word)) };
-        let mem = self.memory.latest_view();
-        for (word, freq) in mem.user_full_entries(&key).iter() {
-            let sf = system_freq(word);
-            let df = domain_freq(word).map(|f| {
-                if f == 0 {
-                    if crate::lm::unigram(word).is_some() {
-                        2200
-                    } else {
-                        1200
-                    }
-                } else {
-                    f
-                }
-            });
-            if sf.is_none()
-                && !common_has(word)
-                && df.is_none()
-                && !self.user_word_matches_span_key(&key, word)
-            {
-                continue;
-            }
-            if !seen.insert(word.to_string()) {
-                continue;
-            }
-            let scoring_freq = sf
-                .or(df)
-                .unwrap_or(if common_has(word) {
-                    COMMON_UNKNOWN_FREQ
-                } else {
-                    USER_LAYER_FREQ
-                })
-                .max(*freq);
-            out.push((word.to_string(), scoring_freq, 2));
-        }
-        let layers: [(FullMapRef<'_>, u8); 3] = [
-            (FullMapRef::BTree(self.common.full_index()), 1),
-            (FullMapRef::Mapped(self.system.full_index()), 0),
-            (FullMapRef::Mapped(self.domain.full_index()), 3),
-        ];
-        for (index, layer) in layers {
-            let Some(entries) = index.get(&key) else {
-                continue;
-            };
-            for (word, freq) in entries {
-                if layer == 3 && self.is_glue_domain_fragment(word) {
-                    continue;
-                }
-                if !seen.insert(word.to_string()) {
-                    continue;
-                }
-                let scoring_freq = match layer {
-                    0 => freq,
-                    3 => {
-                        if freq == 0 {
-                            if crate::lm::unigram(word).is_some() {
-                                2200
-                            } else {
-                                1200
-                            }
-                        } else {
-                            freq
-                        }
-                    }
-                    _ => system_freq(word).unwrap_or(COMMON_UNKNOWN_FREQ),
-                };
-                out.push((word.to_string(), scoring_freq, layer));
-            }
-        }
-        // 按融合先验分排序取前 N：预计算分值避免 sort 比较器内 O(M log M) 重复查索引与 LM。
-        let is_complete = crate::pinyin::is_complete_pinyin(&key);
-        let common_for_key = if is_complete {
-            common_full_entries
-        } else {
-            None
-        };
-        let mut scored: Vec<(f64, String, u32, u8)> = out
-            .into_iter()
-            .map(|(word, freq, layer)| {
-                let s = self.span_prior_score_precomputed(
-                    &key,
-                    is_complete,
-                    common_for_key,
-                    sys_full_entries,
-                    &word,
-                    freq,
-                    layer,
-                );
-                (s, word, freq, layer)
-            })
-            .collect();
-        scored.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        scored.truncate(limit);
-        scored.into_iter().map(|(_, w, f, l)| (w, f, l)).collect()
+        core_engine::recall::span_candidates(&lex, &mem, pinyin, limit)
     }
 
-    fn sort_abbrev_candidates_with_mask(
-        &self,
-        key: &str,
-        best: HashMap<String, (u32, u8, u32)>,
-        limit: usize,
-    ) -> Vec<(String, u32, u8, u32)> {
-        let is_complete = crate::pinyin::is_complete_pinyin(key);
-        let common_for_key = if is_complete {
-            self.common.full_index().get(key)
-        } else {
-            None
-        };
-        let full_for_key = if is_complete {
-            self.system.full_index().get(key)
-        } else {
-            None
-        };
-        let mut scored: Vec<(f64, String, u32, u8, u32)> = best
-            .into_iter()
-            .map(|(word, (freq, layer, forbidden_mask))| {
-                let s = self.span_prior_score_precomputed(
-                    key,
-                    is_complete,
-                    common_for_key,
-                    full_for_key,
-                    &word,
-                    freq,
-                    layer,
-                );
-                (s, word, freq, layer, forbidden_mask)
-            })
-            .collect();
-        scored.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        scored.truncate(limit);
-        scored
-            .into_iter()
-            .map(|(_, w, f, l, m)| (w, f, l, m))
-            .collect()
-    }
-
-    fn sort_abbrev_candidates(
-        &self,
-        key: &str,
-        best: HashMap<String, (u32, u8)>,
-        limit: usize,
-    ) -> Vec<(String, u32, u8)> {
-        let with_mask: HashMap<String, (u32, u8, u32)> =
-            best.into_iter().map(|(w, (f, l))| (w, (f, l, 0))).collect();
-        self.sort_abbrev_candidates_with_mask(key, with_mask, limit)
-            .into_iter()
-            .map(|(w, f, l, _)| (w, f, l))
-            .collect()
-    }
-
-    fn collect_short_index_candidates(&self, key: &str, best: &mut HashMap<String, (u32, u8)>) {
-        macro_rules! note {
-            ($word:expr, $freq:expr, $layer:expr) => {{
-                let word: &str = $word;
-                let freq: u32 = $freq;
-                let layer: u8 = $layer;
-                let entry = best.entry(word.to_string()).or_insert((freq, layer));
-                if freq > entry.0 {
-                    *entry = (freq, layer);
-                }
-            }};
-        }
-
-        // 单字母声母快捷路（d→的/到、l→了、m→吗/没）：仅取单字词
-        let mem = self.memory.latest_view();
-        if key.len() == 1 {
-            let u_short = mem.user_short_entries(key);
-            let u_short_full = mem.user_short_full_entries(key);
-            for list in [u_short.as_ref(), u_short_full.as_ref()] {
-                for (word, freq, _, _) in list {
-                    if word.chars().count() == 1 {
-                        note!(word, (*freq).max(USER_LAYER_FREQ), 2);
-                    }
-                }
-            }
-            let sys_single: Vec<(&str, u32)> = self
-                .system
-                .short_index()
-                .get(key)
-                .map(|entries| {
-                    entries
-                        .iter_word_byte_len_range(1, 4)
-                        .filter(|e| e.word.chars().count() == 1)
-                        .map(|e| (e.word, e.freq))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let sys_short_freq = |word: &str| -> Option<u32> {
-                sys_single
-                    .iter()
-                    .find(|&&(w, _)| w == word)
-                    .map(|&(_, f)| f)
-            };
-            if let Some(entries) = self.common.short_index().get(key) {
-                for (word, rank, _) in entries {
-                    if word.chars().count() == 1 {
-                        let freq = sys_short_freq(word).unwrap_or(if *rank < 300 {
-                            3600
-                        } else {
-                            COMMON_UNKNOWN_FREQ
-                        });
-                        note!(word, freq, 1);
-                    }
-                }
-            }
-            for &(word, freq) in &sys_single {
-                note!(word, freq, 0);
-            }
-            return;
-        }
-
-        // 简拼精确键：`wm` → 我们、`jt` → 今天、`zgrmyh` → 中国人民银行、`zhrmghg` → 中华人民共和国。
-        for (word, freq, _, _) in mem.user_short_entries(key).iter() {
-            if word.chars().count() == key.len() {
-                note!(word, (*freq).max(USER_LAYER_FREQ), 2);
-            }
-        }
-        for (word, freq, _, short_full_len) in mem.user_short_full_entries(key).iter() {
-            if *short_full_len == key.len() {
-                note!(word, (*freq).max(USER_LAYER_FREQ), 2);
-            }
-        }
-        let sys_short = self.system.short_index().get(key);
-        let sys_short_full = self.system.short_index_full().get(key);
-        let find_short_freq = |word: &str, full: bool| -> Option<u32> {
-            let list = if full { sys_short_full } else { sys_short };
-            list.and_then(|es| es.find_word_freq(word))
-        };
-        if let Some(entries) = self.common.short_full_index().get(key) {
-            for (word, rank, short_full_len) in entries {
-                if *short_full_len == key.len() {
-                    let freq = find_short_freq(word, true)
-                        .or_else(|| find_short_freq(word, false))
-                        .unwrap_or(if *rank < 300 {
-                            3600
-                        } else {
-                            COMMON_UNKNOWN_FREQ
-                        });
-                    note!(word, freq, 1);
-                }
-            }
-        }
-        if let Some(entries) = self.common.short_index().get(key) {
-            for (word, rank, _) in entries {
-                if word.chars().count() == key.len() {
-                    let freq = find_short_freq(word, false).unwrap_or(if *rank < 300 {
-                        3600
-                    } else {
-                        COMMON_UNKNOWN_FREQ
-                    });
-                    note!(word, freq, 1);
-                }
-            }
-        }
-        if let Some(entries) = sys_short_full {
-            for e in entries.iter_with_pinyin_len(key.len()) {
-                let chars = e.word.chars().count();
-                if chars <= key.len() && chars * 2 >= key.len() {
-                    note!(e.word, e.freq, 0);
-                }
-            }
-        }
-        if let Some(entries) = sys_short {
-            for e in entries.iter_word_byte_len_range(key.len(), key.len() * 4) {
-                if e.word.chars().count() == key.len() {
-                    note!(e.word, e.freq, 0);
-                }
-            }
-        }
-    }
-
-    /// 纯声母段 O(1) 精确索引查词（1–8 字符）：仅走 short_index / short_index_full，
-    /// 不触发全拼/领域表区间扫描，供整句纯声母词图通道放宽伪段长度而不增尾延迟。
     pub fn pure_initial_span_candidates(&self, seg: &str, limit: usize) -> Vec<(String, u32, u8)> {
-        let key = crate::pinyin::normalize_v(&seg.to_lowercase());
-        if key.is_empty() || key.len() > ABBREV_SEG_MAX_LEN || limit == 0 {
-            return Vec::new();
-        }
-        let mut best: HashMap<String, (u32, u8)> = HashMap::new();
-        self.collect_short_index_candidates(&key, &mut best);
-        self.sort_abbrev_candidates(&key, best, limit)
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
+        };
+        core_engine::recall::pure_initial_span_candidates(&lex, &mem, seg, limit)
     }
 
-    /// 整句解码的「混拼段」查词：段是一串字母（单字母声母 / 声母串 / 音节前缀 / 两者混排，
-    /// 如 `d`、`wm`、`tqi`、`zhli`），返回拼音能被它逐段读通的词。
-    ///
-    /// 与 [`Self::span_candidates`] 的分工：那里要求段恰好等于一个完整拼音键
-    /// （整段全拼）；这里允许段读成「单字母声母、音节前缀或声母串」的任意组合，
-    /// 覆盖虚词简拼及简拼与全拼混排的输入。
     pub fn abbrev_span_candidates(&self, seg: &str, limit: usize) -> Vec<(String, u32, u8)> {
         self.abbrev_span_candidates_with_mask(seg, limit)
             .into_iter()
@@ -2792,152 +2477,18 @@ impl Dictionary {
             .collect()
     }
 
-    /// 整句解码的「混拼段」查词（附末音节偷字禁止掩码）：
-    /// 返回 `(word, freq, layer, forbidden_next_mask)`。
-    /// 当词条末音节由含元音的严格前缀 `P` 匹配目标音节 `S` 时，`forbidden_next_mask` 置位
-    /// `1 << (S[P.len()] - b'a')`，供非末段（`end < n`）在 `input[end]` 命中时拒绝音节边界偷字。
     pub fn abbrev_span_candidates_with_mask(
         &self,
         seg: &str,
         limit: usize,
     ) -> Vec<(String, u32, u8, u32)> {
-        let key = crate::pinyin::normalize_v(&seg.to_lowercase());
-        if key.is_empty()
-            || key.len() > ABBREV_SEG_MAX_LEN
-            || matches!(key.as_bytes()[0], b'i' | b'u' | b'v')
-        {
-            return Vec::new();
-        }
-        let mut short_best: HashMap<String, (u32, u8)> = HashMap::new();
-        self.collect_short_index_candidates(&key, &mut short_best);
-        let mut best: HashMap<String, (u32, u8, u32, bool)> = short_best
-            .into_iter()
-            .map(|(w, (f, l))| (w, (f, l, 0u32, true)))
-            .collect();
-        if key.len() == 1 {
-            let plain: HashMap<String, (u32, u8, u32)> = best
-                .into_iter()
-                .map(|(w, (f, l, m, _))| (w, (f, l, m)))
-                .collect();
-            return self.sort_abbrev_candidates_with_mask(&key, plain, limit);
-        }
-
-        macro_rules! note {
-            ($word:expr, $freq:expr, $layer:expr, $mask:expr) => {{
-                let word: &str = $word;
-                let freq: u32 = $freq;
-                let layer: u8 = $layer;
-                let mask: u32 = $mask;
-                match best.get_mut(word) {
-                    Some(entry) => {
-                        if entry.3 {
-                            // 此前仅来自 short_index（未知完整拼音），替换为带拼音掩码的结果
-                            if freq > entry.0 {
-                                *entry = (freq, layer, mask, false);
-                            } else {
-                                entry.2 = mask;
-                                entry.3 = false;
-                            }
-                        } else if freq > entry.0 {
-                            *entry = (freq, layer, mask, false);
-                        } else {
-                            entry.2 &= mask;
-                        }
-                    }
-                    None => {
-                        best.insert(word.to_string(), (freq, layer, mask, false));
-                    }
-                }
-            }};
-        }
-
-        // ② 段匹配扫描：仅在包含元音（混拼）或 zh/ch/sh 复合声母时扫区间，
-        // 纯单声母简拼已由 ① 精确键完整覆盖。
-        let needs_range_scan = key
-            .bytes()
-            .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v'))
-            || key.contains("zh")
-            || key.contains("ch")
-            || key.contains("sh");
-        if needs_range_scan {
-            let mut scanned = 0usize;
-            'scan: for (range_start, range_end) in combo_seg_ranges(&key) {
-                for (index, layer) in [
-                    (self.system.full_index(), 0u8),
-                    (self.domain.full_index(), 3u8),
-                ] {
-                    for (pinyin, words) in index.range_from_lazy(&range_start) {
-                        if pinyin >= range_end.as_str() {
-                            break;
-                        }
-                        scanned += 1;
-                        if scanned > ABBREV_SEG_SCAN_LIMIT {
-                            break 'scan;
-                        }
-                        let Some(forbidden_mask) = combo_match_forbidden_next(&key, pinyin) else {
-                            continue;
-                        };
-                        for e in words.entries().iter() {
-                            if layer == 3 && self.is_glue_domain_fragment(e.word) {
-                                continue;
-                            }
-                            let scoring_freq = if layer == 3 && e.freq == 0 {
-                                if crate::lm::unigram(e.word).is_some() {
-                                    2200
-                                } else {
-                                    1200
-                                }
-                            } else {
-                                e.freq
-                            };
-                            note!(e.word, scoring_freq, layer, forbidden_mask);
-                        }
-                    }
-                }
-            }
-        }
-
-        // ③④ 常用词与用户词不在 full_index（serde skip）：只有前面几路凑不满或混拼补充时扫描
-        if best.len() < limit {
-            let mut visited = 0usize;
-            if let Some((lo, hi)) = first_char_range(&key) {
-                for (pinyin, words) in btree_str_range(self.common.full_index(), &lo, &hi) {
-                    visited += 1;
-                    if visited > ABBREV_TABLE_SCAN_LIMIT {
-                        break;
-                    }
-                    let Some(forbidden_mask) = combo_match_forbidden_next(&key, pinyin) else {
-                        continue;
-                    };
-                    let system = self.system.full_index().get(pinyin);
-                    for (word, _) in words {
-                        let freq = system
-                            .and_then(|entries| entries.find_word_freq(word))
-                            .unwrap_or(COMMON_UNKNOWN_FREQ);
-                        note!(word, freq, 1, forbidden_mask);
-                    }
-                }
-                let mem = self.memory.latest_view();
-                mem.for_each_user_full_range(&lo, Some(&hi), |pinyin, words| {
-                    visited += 1;
-                    if visited > ABBREV_TABLE_SCAN_LIMIT * 2 {
-                        return false;
-                    }
-                    let Some(forbidden_mask) = combo_match_forbidden_next(&key, pinyin) else {
-                        return true;
-                    };
-                    for (word, freq) in words {
-                        note!(word, (*freq).max(USER_LAYER_FREQ), 2, forbidden_mask);
-                    }
-                    true
-                });
-            }
-        }
-        let plain: HashMap<String, (u32, u8, u32)> = best
-            .into_iter()
-            .map(|(w, (f, l, m, _))| (w, (f, l, m)))
-            .collect();
-        self.sort_abbrev_candidates_with_mask(&key, plain, limit)
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
+        };
+        core_engine::recall::abbrev_span_candidates_with_mask(&lex, &mem, seg, limit)
     }
 
     /// 精确键词频查询：返回 `(pinyin, word)` 在系统词库 `full_index` 中的真实词频。
@@ -3107,665 +2658,49 @@ impl Dictionary {
     /// `Source::Completion`——不暴露这个信息时只能在引擎侧按字数猜，猜不出
     /// 「联系 是 lian 的补全」还是「联系 是别的路径拼出来的」。
     pub fn query_with_split(&self, pinyin_prefix: &str) -> (Vec<String>, usize) {
-        // P2-3：jqxy 后 v 归一为 u（qv→qu），兼容 ü 输入
-        let key = crate::pinyin::normalize_v(&pinyin_prefix.to_lowercase());
-        let key_len = key.len();
-        let mut result: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let now = unix_now();
-
-        // 辅助：去重追加（系统/常用词：3 元组）——HashSet O(1) 替代 Vec::contains O(n)
-        let push_entries3 = |result: &mut Vec<String>,
-                             seen: &mut HashSet<String>,
-                             entries: &[&(String, u32, usize)]| {
-            for (w, _, _) in entries {
-                if seen.insert(w.clone()) {
-                    result.push(w.clone());
-                }
-            }
-        };
-        // 辅助：去重追加（用户词：4 元组）
-        let push_entries4 = |result: &mut Vec<String>,
-                             seen: &mut HashSet<String>,
-                             entries: &[&(String, u32, i64, usize)]| {
-            for (w, _, _, _) in entries {
-                if seen.insert(w.clone()) {
-                    result.push(w.clone());
-                }
-            }
-        };
-
-        // ── 分层 pick（V0.5.5，Eric 2026-08-09）──
-        // 词库优先级 P1→P4，逐层取词，低层级永不插队：
-        //   P1 用户词（热 > 温 > 过期）→ P2 常用词（common，rank 行序）
-        //   → P3 系统词（维基，词频降序）→ P4 领域词（热度 > 词长 > 原序）
-        // 每层先精确匹配（pinyin == key）再前缀扩展；词长匹配作为层内排序。
-
-        // 第一层：精确匹配（pinyin == key）
-        let mem = self.memory.latest_view();
-        let user_entries_cow = mem.user_prefix_entries(&key);
-        let user_entries_opt = (!user_entries_cow.is_empty()).then_some(user_entries_cow.as_ref());
-        // P1 用户词：按连续指数衰减分排序（休眠词退回 common 后，不压常用词）
-        if let Some(user_entries) = user_entries_opt {
-            let mut active: Vec<&UserWordEntry> = user_entries
-                .iter()
-                .filter(|e| e.3 == key_len && is_user_active(e.1, e.2, now))
-                .collect();
-            active.sort_by(|a, b| {
-                effective_user_decay(b.1, b.2, now)
-                    .1
-                    .cmp(&effective_user_decay(a.1, a.2, now).1)
-                    .then_with(|| b.1.cmp(&a.1))
-            });
-            push_entries4(&mut result, &mut seen, &active);
-        }
-        // P2 常用词（rank 行序，人工维护）
-        if let Some(common_entries) = self.common.index().get(&key) {
-            let exact: Vec<&(String, u32, usize)> =
-                common_entries.iter().filter(|e| e.2 == key_len).collect();
-            push_entries3(&mut result, &mut seen, &exact);
-        }
-        // 休眠用户词（连续衰减 < 1.0 且超 7 天未用）→ 回 common 后 system 前，不压常用词
-        if let Some(user_entries) = user_entries_opt {
-            let stale: Vec<&UserWordEntry> = user_entries
-                .iter()
-                .filter(|e| e.3 == key_len && !is_user_active(e.1, e.2, now))
-                .collect();
-            push_entries4(&mut result, &mut seen, &stale);
-        }
-        // P3 系统词（词频降序，索引构建时已按 frequency 预排序）
-        let sys_entries = self.system.index().get(&key);
-        if let Some(entries) = sys_entries {
-            for e in entries.iter_with_pinyin_len(key_len) {
-                if !seen.contains(e.word) {
-                    let w = e.word.to_string();
-                    seen.insert(w.clone());
-                    result.push(w);
-                }
-            }
-        }
-        // P4 领域词（热度 > 词长 > 原序，push_domain_sorted 内部排序）
-        let dom_entries = self.domain.index().get(&key);
-        if let Some(entries) = dom_entries {
-            let exact: Vec<mapped::EntryRef<'_>> =
-                entries.iter_with_pinyin_len(key_len).take(60).collect();
-            self.push_domain_sorted(&mut result, &mut seen, exact, key_len);
-        }
-
-        // 第二层：前缀扩展（pinyin 长于 key）——同样 P1→P4 分层
-        // 分段标记：此前的 result 全是精确命中（拼音 == key），此后都是前缀扩展。
-        let exact_len = result.len();
-        // P1 用户词：活跃词按衰减分排序（休眠词退回 common 后）
-        if let Some(user_entries) = user_entries_opt {
-            let mut active: Vec<&UserWordEntry> = user_entries
-                .iter()
-                .filter(|e| e.3 != key_len && is_user_active(e.1, e.2, now))
-                .collect();
-            active.sort_by(|a, b| {
-                effective_user_decay(b.1, b.2, now)
-                    .1
-                    .cmp(&effective_user_decay(a.1, a.2, now).1)
-                    .then_with(|| b.1.cmp(&a.1))
-            });
-            push_entries4(&mut result, &mut seen, &active);
-        }
-        // P2 常用词
-        if let Some(common_entries) = self.common.index().get(&key) {
-            let rest: Vec<&(String, u32, usize)> =
-                common_entries.iter().filter(|e| e.2 != key_len).collect();
-            push_entries3(&mut result, &mut seen, &rest);
-        }
-        // 休眠用户词 → 回 common 后 system 前
-        if let Some(user_entries) = user_entries_opt {
-            let stale: Vec<&UserWordEntry> = user_entries
-                .iter()
-                .filter(|e| e.3 != key_len && !is_user_active(e.1, e.2, now))
-                .collect();
-            push_entries4(&mut result, &mut seen, &stale);
-        }
-        // P3 系统词
-        if let Some(entries) = sys_entries {
-            for e in entries.iter_without_pinyin_len(key_len) {
-                if !seen.contains(e.word) {
-                    let w = e.word.to_string();
-                    seen.insert(w.clone());
-                    result.push(w);
-                }
-            }
-        }
-        // P4 领域词
-        if let Some(entries) = dom_entries {
-            let rest: Vec<mapped::EntryRef<'_>> =
-                entries.iter_without_pinyin_len(key_len).take(60).collect();
-            self.push_domain_sorted(&mut result, &mut seen, rest, key_len);
-        }
-        (result, exact_len)
+        let (entries, exact_len) = self.query_with_split_meta(pinyin_prefix);
+        (entries.into_iter().map(|e| e.word).collect(), exact_len)
     }
 
-    /// 与 [`Self::query_with_split`] 同语义、同词序，额外返回每个词条的元数据
-    /// （精确段零成本带出 `pinyin = Some(key)`；前缀扩展段带 `pinyin_len` 与 `freq`/`layer`）。
     pub fn query_with_split_meta(&self, pinyin_prefix: &str) -> (Vec<WordEntry>, usize) {
-        let key = crate::pinyin::normalize_v(&pinyin_prefix.to_lowercase());
-        let key_len = key.len();
-        let key_arc: Arc<str> = Arc::from(key.as_str());
-        let mut result: Vec<WordEntry> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let now = unix_now();
-
-        let push_entries3 = |result: &mut Vec<WordEntry>,
-                             seen: &mut HashSet<String>,
-                             entries: &[&(String, u32, usize)],
-                             layer: u8,
-                             exact_key: Option<&Arc<str>>| {
-            for (w, freq, py_len) in entries {
-                if seen.insert(w.clone()) {
-                    result.push(WordEntry {
-                        word: w.clone(),
-                        pinyin: exact_key.cloned(),
-                        pinyin_len: *py_len,
-                        freq: if layer == 1 { 0 } else { *freq },
-                        layer,
-                    });
-                }
-            }
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
         };
-        let push_entries4 = |result: &mut Vec<WordEntry>,
-                             seen: &mut HashSet<String>,
-                             entries: &[&(String, u32, i64, usize)],
-                             layer: u8,
-                             exact_key: Option<&Arc<str>>| {
-            for (w, freq, _, py_len) in entries {
-                if seen.insert(w.clone()) {
-                    result.push(WordEntry {
-                        word: w.clone(),
-                        pinyin: exact_key.cloned(),
-                        pinyin_len: *py_len,
-                        freq: *freq,
-                        layer,
-                    });
-                }
-            }
-        };
-
-        // 第一层：精确匹配（pinyin == key）
-        let mem = self.memory.latest_view();
-        let user_entries_cow = mem.user_prefix_entries(&key);
-        let user_entries_opt = (!user_entries_cow.is_empty()).then_some(user_entries_cow.as_ref());
-        if let Some(user_entries) = user_entries_opt {
-            let mut active: Vec<&UserWordEntry> = user_entries
-                .iter()
-                .filter(|e| e.3 == key_len && is_user_active(e.1, e.2, now))
-                .collect();
-            active.sort_by(|a, b| {
-                effective_user_decay(b.1, b.2, now)
-                    .1
-                    .cmp(&effective_user_decay(a.1, a.2, now).1)
-                    .then_with(|| b.1.cmp(&a.1))
-            });
-            push_entries4(&mut result, &mut seen, &active, 0, Some(&key_arc));
-        }
-        if let Some(common_entries) = self.common.index().get(&key) {
-            let exact: Vec<&(String, u32, usize)> =
-                common_entries.iter().filter(|e| e.2 == key_len).collect();
-            push_entries3(&mut result, &mut seen, &exact, 1, Some(&key_arc));
-        }
-        if let Some(user_entries) = user_entries_opt {
-            let stale: Vec<&UserWordEntry> = user_entries
-                .iter()
-                .filter(|e| e.3 == key_len && !is_user_active(e.1, e.2, now))
-                .collect();
-            push_entries4(&mut result, &mut seen, &stale, 2, Some(&key_arc));
-        }
-        let sys_entries = self.system.index().get(&key);
-        if let Some(entries) = sys_entries {
-            for e in entries.iter_with_pinyin_len(key_len) {
-                if !seen.contains(e.word) {
-                    let w = e.word.to_string();
-                    seen.insert(w.clone());
-                    result.push(WordEntry {
-                        word: w,
-                        pinyin: Some(Arc::clone(&key_arc)),
-                        pinyin_len: e.pinyin_len,
-                        freq: e.freq,
-                        layer: 3,
-                    });
-                }
-            }
-        }
-        let dom_entries = self.domain.index().get(&key);
-        if let Some(entries) = dom_entries {
-            let exact: Vec<mapped::EntryRef<'_>> =
-                entries.iter_with_pinyin_len(key_len).take(60).collect();
-            self.push_domain_sorted_meta(&mut result, &mut seen, exact, key_len, Some(&key_arc));
-        }
-
-        let exact_len = result.len();
-        // 第二层：前缀扩展（pinyin 长于 key）
-        if let Some(user_entries) = user_entries_opt {
-            let mut active: Vec<&UserWordEntry> = user_entries
-                .iter()
-                .filter(|e| e.3 != key_len && is_user_active(e.1, e.2, now))
-                .collect();
-            active.sort_by(|a, b| {
-                effective_user_decay(b.1, b.2, now)
-                    .1
-                    .cmp(&effective_user_decay(a.1, a.2, now).1)
-                    .then_with(|| b.1.cmp(&a.1))
-            });
-            push_entries4(&mut result, &mut seen, &active, 0, None);
-        }
-        if let Some(common_entries) = self.common.index().get(&key) {
-            let rest: Vec<&(String, u32, usize)> =
-                common_entries.iter().filter(|e| e.2 != key_len).collect();
-            push_entries3(&mut result, &mut seen, &rest, 1, None);
-        }
-        if let Some(user_entries) = user_entries_opt {
-            let stale: Vec<&UserWordEntry> = user_entries
-                .iter()
-                .filter(|e| e.3 != key_len && !is_user_active(e.1, e.2, now))
-                .collect();
-            push_entries4(&mut result, &mut seen, &stale, 2, None);
-        }
-        if let Some(entries) = sys_entries {
-            for e in entries.iter_without_pinyin_len(key_len) {
-                if !seen.contains(e.word) {
-                    let w = e.word.to_string();
-                    seen.insert(w.clone());
-                    result.push(WordEntry {
-                        word: w,
-                        pinyin: None,
-                        pinyin_len: e.pinyin_len,
-                        freq: e.freq,
-                        layer: 3,
-                    });
-                }
-            }
-        }
-        if let Some(entries) = dom_entries {
-            let rest: Vec<mapped::EntryRef<'_>> =
-                entries.iter_without_pinyin_len(key_len).take(60).collect();
-            self.push_domain_sorted_meta(&mut result, &mut seen, rest, key_len, None);
-        }
-        (result, exact_len)
+        core_engine::recall::query_with_split_meta(&lex, &mem, unix_now(), pinyin_prefix)
     }
 
-    /// 批量返回候选词库事实（单次锁内完成，供排序 v2 归约层使用）。
-    /// `items` 每项为 `(word, pinyin_hint)`：若提供 `pinyin_hint` 则查该拼音在 `full_index` 的词频，
-    /// 否则查 `norm_input` 在 `full_index` 的词频。
     pub fn batch_word_facts(
         &self,
         norm_input: &str,
         items: &[(&str, Option<&str>)],
     ) -> Vec<WordFact> {
-        let now = unix_now();
-        let mem = self.memory.latest_view();
-        let input_entries = self.system.full_index().get(norm_input);
-        let input_user_cow = mem.user_prefix_entries(norm_input);
-        let input_user = (!input_user_cow.is_empty()).then_some(input_user_cow.as_ref());
-        let input_user_short_cow = mem.user_short_entries(norm_input);
-        let input_user_short =
-            (!input_user_short_cow.is_empty()).then_some(input_user_short_cow.as_ref());
-        let input_user_short_full_cow = mem.user_short_full_entries(norm_input);
-        let input_user_short_full =
-            (!input_user_short_full_cow.is_empty()).then_some(input_user_short_full_cow.as_ref());
-        let input_prefix_sys = self.system.index().get(norm_input);
-        let input_prefix_common = self.common.index().get(norm_input);
-        let is_complete_input = crate::pinyin::is_complete_pinyin(norm_input);
-        // 单音节完整拼音（如 `ji` / `shi`）：用于拦截历史错音别名（ji→就）。
-        let is_single_full_syl = is_complete_input
-            && crate::pinyin::split_first_syllable(norm_input)
-                .is_some_and(|(_, rem)| rem.is_empty());
-        // 大词库未就绪时（合成测试 / 加载初期）不做读音校验，避免误拦。
-        let full_dict_loaded = self.system.full_index().len() >= 1000;
-        let key_len = norm_input.len();
-        items
-            .iter()
-            .map(|&(word, py_hint)| {
-                let is_user = mem.is_user_word(word);
-                let hint_user_cow = py_hint
-                    .map(|p| mem.user_prefix_entries(p))
-                    .filter(|c| !c.is_empty());
-                let exact_user_entries = hint_user_cow.as_deref().or(input_user);
-                let mut best_user: Option<(u32, i64, u32)> = None;
-                let consider_user =
-                    |best: &mut Option<(u32, i64, u32)>, freq: u32, last_used: i64| {
-                        let (_, score) = effective_user_decay(freq, last_used, now);
-                        let better =
-                            best.is_none_or(|(bf, _, bs)| score > bs || (score == bs && freq > bf));
-                        if better {
-                            *best = Some((freq, last_used, score));
-                        }
-                    };
-                if let Some(e) = exact_user_entries.and_then(|es| es.iter().find(|e| e.0 == word)) {
-                    consider_user(&mut best_user, e.1, e.2);
-                } else {
-                    if let Some(e) = input_user_short.and_then(|es| es.iter().find(|e| e.0 == word))
-                    {
-                        consider_user(&mut best_user, e.1, e.2);
-                    }
-                    if let Some(e) =
-                        input_user_short_full.and_then(|es| es.iter().find(|e| e.0 == word))
-                    {
-                        consider_user(&mut best_user, e.1, e.2);
-                    }
-                    if best_user.is_none() && is_user && (!is_complete_input || py_hint.is_none()) {
-                        let readings = mem.user_word_readings(word);
-                        for (py, freq, last_used) in readings.iter() {
-                            if Self::input_matches_reading(norm_input, py) {
-                                consider_user(&mut best_user, *freq, *last_used);
-                            }
-                        }
-                    }
-                }
-                let user_freq = best_user.map(|b| b.0).unwrap_or(0);
-                let user_last_used = best_user.map(|b| b.1).unwrap_or(0);
-                let (decayed_freq, user_decay_score) =
-                    effective_user_decay(user_freq, user_last_used, now);
-                let user_active = if !is_user {
-                    false
-                } else if let Some((_, last_used, _)) = best_user {
-                    // 连续衰减：7 天内或衰减有效频次 >= 1.0 保持活跃，消除第 7 天断崖失忆；
-                    // 单次偶发词（freq=1）超 7 天后 decayed < 1.0，自动退出提权区。
-                    last_used <= 0 || is_recent(last_used, now) || decayed_freq >= 1.0
-                } else if exact_user_entries.is_some()
-                    || input_user_short.is_some()
-                    || input_user_short_full.is_some()
-                    || mem.has_user_word_readings(word)
-                {
-                    false
-                } else {
-                    // 无全拼/简拼/读音索引记录（如极端兜底变体）：在 user_words 内默认视为活跃用户词
-                    true
-                };
-                let is_common = self.common.words().contains(word);
-                // 多音字防护：仅当读音键为完整拼音（非 n/l 单声母简码）时，优先查
-                // common_full_index 中该读音键的行序（如 huo 下「活」<「或」<「和」，
-                // kuai 下「快」<「块」<「会」），防止多音字借高频读音抢占本读音首位，
-                // 同时避免单声母快捷行（n→你 / l→了）拖后单声母首屏排序。
-                let common_key = py_hint.unwrap_or(norm_input);
-                let common_order = if crate::pinyin::is_complete_pinyin(common_key) {
-                    self.common
-                        .full_index()
-                        .get(common_key)
-                        .and_then(|es| es.iter().find(|(w, _)| w == word).map(|(_, r)| *r))
-                        .or_else(|| self.common.ranks().get(word).copied())
-                } else {
-                    self.common.ranks().get(word).copied()
-                };
-                let entries = match py_hint {
-                    Some(p) if p == norm_input => input_entries,
-                    Some(p) => self.system.full_index().get(p),
-                    None => input_entries,
-                };
-                let exact_freq = entries.and_then(|es| es.find_word_freq(word));
-                // 仅在单音节完整拼音的精确单字上禁止向 prefix 索引借用更长读音的系统词频
-                // （防止 ji→就 误借 jiu→就 的高词频）；多字别名的前缀扩展/补全词仍还原系统真词频。
-                let sys_freq = exact_freq.or_else(|| {
-                    if is_single_full_syl
-                        && py_hint == Some(norm_input)
-                        && word.chars().count() == 1
-                    {
-                        None
-                    } else {
-                        input_prefix_sys.and_then(|es| es.find_word_freq(word))
-                    }
-                });
-                // 当前前缀下是否命中常用词表：只有「本读音」的常用词才算。
-                let in_prefix_common = if is_single_full_syl && py_hint == Some(norm_input) {
-                    self.common
-                        .full_index()
-                        .get(norm_input)
-                        .is_some_and(|es| es.iter().any(|(w, _)| w == word))
-                } else if let Some(entries) = input_prefix_common {
-                    entries.iter().any(|e| {
-                        e.0 == word
-                            && match py_hint {
-                                Some(p) if p == norm_input => e.2 == key_len,
-                                None => e.2 != key_len,
-                                _ => true,
-                            }
-                    })
-                } else {
-                    false
-                };
-                // 单音节完整拼音精确键下的单字读音校验：仅针对本读音精确查询（py_hint == Some(norm_input)），
-                // 避免误伤原生繁体（query_trad）、模糊音/纠错变体与前缀扩展单字；繁体单字同步查简体本音表。
-                let valid_single_reading = if is_single_full_syl
-                    && full_dict_loaded
-                    && py_hint == Some(norm_input)
-                    && word.chars().count() == 1
-                {
-                    let in_exact = |w: &str| {
-                        input_entries.is_some_and(|es| es.find_word_freq(w).is_some())
-                            || self
-                                .common
-                                .full_index()
-                                .get(norm_input)
-                                .is_some_and(|es| es.iter().any(|(cw, _)| cw == w))
-                    };
-                    in_exact(word) || {
-                        let simp = crate::trad::to_simplified(word);
-                        simp != word && in_exact(&simp)
-                    }
-                } else {
-                    true
-                };
-                WordFact {
-                    is_user,
-                    user_active,
-                    is_common,
-                    common_order,
-                    exact_freq,
-                    user_freq,
-                    user_last_used,
-                    user_decay_score,
-                    sys_freq,
-                    in_prefix_common,
-                    valid_single_reading,
-                }
-            })
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
+        };
+        core_engine::recall::batch_word_facts(&lex, &mem, unix_now(), norm_input, items)
+    }
+
+    pub fn completion_candidates(&self, input: &str, limit: usize) -> Vec<String> {
+        self.completion_candidates_meta(input, limit)
+            .into_iter()
+            .map(|e| e.word)
             .collect()
     }
 
-    /// 前缀补全候选：输入停在完整音节边界时，找拼音**只多一个音节**的高频词。
-    ///
-    /// 三条判据（同时满足）：
-    /// 1. 输入本身是完整音节序列——`lian` 是，`lianx` 不是（半截音节还在打）
-    /// 2. 词条拼音以输入开头，且**剩余部分恰好是一个完整音节**——
-    ///    `lianxi`（剩 `xi`）是；`liang`（剩 `g`）不是。这一条把「字符前缀」
-    ///    与「音节前缀」分开：打 `lian` 停在音节边界上，不该把 `liang` 的字
-    ///    （两/量）当成补全推给用户
-    /// 3. 候选是多字词——单字由精确段负责；跨音节单字的拼音看着像补全，
-    ///    对用户却没有意义（打 `xi` 想要「西」，不是「先」）
-    ///
-    /// 为什么只多一个音节：这就是「打到这里看一眼」的真实时机——用户打完前
-    /// n-1 个音节停下来，最后一步音节还没打。多音节扩展（`zhongguo` →
-    /// 「中国奥委会」）对用户没有意义，只会把精确段候选挤下去。
-    ///
-    /// 分层优先：用户词 > 常用词 > 系统词 > 领域词，层内按词频降序
-    ///（常用词按人工行序，行序即优先级）。结果按层内顺序累计，取满 `limit` 即止。
-    pub fn completion_candidates(&self, input: &str, limit: usize) -> Vec<String> {
-        if limit == 0 || input.is_empty() {
-            return Vec::new();
-        }
-        let key = crate::pinyin::normalize_v(&input.to_lowercase());
-        if !crate::pinyin::is_complete_pinyin(&key) {
-            return Vec::new();
-        }
-        let hanzi_count = |w: &str| {
-            w.chars()
-                .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
-                .count()
-        };
-
-        // (层序号, 层内优先级, 词)。层内方向：0/2/3（用户/系统/领域）越大越优先，
-        // 1（常用词行序）越小越优先。
-        //
-        // 必须先收集再统一排序：BTreeMap 的 range 按**拼音字典序**遍历，
-        // 若边遍历边取，`liana`/`lianb` 段的生僻词会占满名额，`lianxi` 的
-        // 「联系」根本轮不到——实测只按 key 顺序取 8 条全是「恋爱/怜爱/连败」。
-        let mut items: Vec<(u8, u32, String)> = Vec::new();
-        let mem = self.memory.latest_view();
-        mem.for_each_user_full_range(&key, None, |py, words| {
-            if !py.starts_with(key.as_str()) {
-                return false;
-            }
-            if py.len() == key.len() {
-                return true;
-            }
-            match crate::pinyin::split_first_syllable(&py[key.len()..]) {
-                Some((_, "")) => {}
-                _ => return true,
-            }
-            for (w, v) in words {
-                if hanzi_count(w) >= 2 {
-                    items.push((0, *v, w.clone()));
-                }
-            }
-            true
-        });
-        let layers: [(FullMapRef<'_>, u8); 3] = [
-            (FullMapRef::BTree(self.common.full_index()), 1),
-            (FullMapRef::Mapped(self.system.full_index()), 2),
-            (FullMapRef::Mapped(self.domain.full_index()), 3),
-        ];
-        for (full_index, layer) in layers {
-            for (py, words) in full_index.range_from(&key) {
-                if !py.starts_with(key.as_str()) {
-                    break;
-                }
-                if py.len() == key.len() {
-                    continue; // 精确命中由 query 的精确段负责
-                }
-                // 只认「恰好再多一个音节」：剩余部分切一刀后必须为空。
-                // 多音节扩展（zhongguo → 中国奥委会）不是用户此刻要的。
-                match crate::pinyin::split_first_syllable(&py[key.len()..]) {
-                    Some((_, "")) => {}
-                    _ => continue, // 字符前缀（liang 之于 lian）或跨音节
-                }
-                for (w, v) in words {
-                    if hanzi_count(w) < 2 {
-                        continue; // 单字由精确段负责
-                    }
-                    items.push((layer, v, w.to_string()));
-                }
-            }
-        }
-        items.sort_by(|a, b| {
-            a.0.cmp(&b.0).then_with(|| {
-                if a.0 == 1 {
-                    a.1.cmp(&b.1) // 常用词：行序升序
-                } else {
-                    b.1.cmp(&a.1) // 其余：词频降序
-                }
-            })
-        });
-        let mut out: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for (_, _, w) in items {
-            if seen.insert(w.clone()) {
-                out.push(w);
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-        out
-    }
-
-    /// 与 [`Self::completion_candidates`] 严格同序的带元数据版本：直接带出 `*_full_index` 的完整拼音。
     pub fn completion_candidates_meta(&self, input: &str, limit: usize) -> Vec<WordEntry> {
-        if limit == 0 || input.is_empty() {
-            return Vec::new();
-        }
-        let key = crate::pinyin::normalize_v(&input.to_lowercase());
-        if !crate::pinyin::is_complete_pinyin(&key) {
-            return Vec::new();
-        }
-        let hanzi_count = |w: &str| {
-            w.chars()
-                .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
-                .count()
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
         };
-
-        let mut items: Vec<(u8, u32, String, String)> = Vec::new();
-        let mem = self.memory.latest_view();
-        mem.for_each_user_full_range(&key, None, |py, words| {
-            if !py.starts_with(key.as_str()) {
-                return false;
-            }
-            if py.len() == key.len() {
-                return true;
-            }
-            match crate::pinyin::split_first_syllable(&py[key.len()..]) {
-                Some((_, "")) => {}
-                _ => return true,
-            }
-            for (w, v) in words {
-                if hanzi_count(w) >= 2 {
-                    items.push((0, *v, w.clone(), py.to_string()));
-                }
-            }
-            true
-        });
-        let layers: [(FullMapRef<'_>, u8); 3] = [
-            (FullMapRef::BTree(self.common.full_index()), 1),
-            (FullMapRef::Mapped(self.system.full_index()), 2),
-            (FullMapRef::Mapped(self.domain.full_index()), 3),
-        ];
-        for (full_index, layer) in layers {
-            for (py, words) in full_index.range_from(&key) {
-                if !py.starts_with(key.as_str()) {
-                    break;
-                }
-                if py.len() == key.len() {
-                    continue;
-                }
-                match crate::pinyin::split_first_syllable(&py[key.len()..]) {
-                    Some((_, "")) => {}
-                    _ => continue,
-                }
-                for (w, v) in words {
-                    if hanzi_count(w) < 2 {
-                        continue;
-                    }
-                    items.push((layer, v, w.to_string(), py.to_string()));
-                }
-            }
-        }
-        items.sort_by(|a, b| {
-            a.0.cmp(&b.0).then_with(|| {
-                if a.0 == 1 {
-                    a.1.cmp(&b.1)
-                } else {
-                    b.1.cmp(&a.1)
-                }
-            })
-        });
-        let mut out: Vec<WordEntry> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for (layer, v, w, py) in items {
-            if seen.insert(w.clone()) {
-                let mapped_layer = match layer {
-                    0 => 0,
-                    1 => 1,
-                    2 => 3,
-                    _ => 4,
-                };
-                let py_len = py.len();
-                out.push(WordEntry {
-                    word: w,
-                    pinyin: Some(Arc::from(py)),
-                    pinyin_len: py_len,
-                    freq: if layer == 1 { 0 } else { v },
-                    layer: mapped_layer,
-                });
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-        out
+        core_engine::recall::completion_candidates_meta(&lex, &mem, input, limit)
     }
 
     /// 合并紧凑声母（user_short_index）与完整声母（user_short_full_index）的用户简拼候选，
@@ -3796,55 +2731,10 @@ impl Dictionary {
     }
 
     pub fn query_short(&self, prefix: &str) -> Vec<String> {
-        // P2-3：v 归一（简拼中 qv→qu 等）
-        let key = crate::pinyin::normalize_v(&prefix.to_lowercase());
-        let mut result: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        // V0.5+：用户词简拼优先（组词学习进化：ts → 泰深；含 shh → 时候）——按衰减分/词频降序
-        for (w, _) in self.merged_user_short_entries(&key) {
-            if seen.insert(w.clone()) {
-                result.push(w);
-            }
-        }
-        if let Some(common) = self.common.short_index().get(&key) {
-            for (w, _, _) in common {
-                if seen.insert(w.clone()) {
-                    result.push(w.clone());
-                }
-            }
-        }
-        // V0.3.x2：完整声母常用词索引（shh→社会）——排在系统简拼候选前
-        if let Some(common_full) = self.common.short_full_index().get(&key) {
-            for (w, _, _) in common_full {
-                if seen.insert(w.clone()) {
-                    result.push(w.clone());
-                }
-            }
-        }
-        // ── 简拼分层 pick（V0.5.5）：P1 用户 → P2 common → P3 system → P4 domain ──
-        // P3 system：完整声母 + compact 合并，精确优先（单字）+ 词频降序
-        // V0.x 修复：简拼纯词频排序下，高频词组压过单字；精确匹配让单字候选回到词组前。
-        for (w, _) in self.sorted_short_entries(&key) {
-            if !seen.contains(w) {
-                seen.insert(w.to_string());
-                result.push(w.to_string());
-            }
-        }
-        // P4 domain：完整简拼精确（wb → 微博 / dh → 带货）；2 字母跳过前缀扩展防冷门长尾噪声，
-        // 精确领域词仅保留真实简拼输入，由排序层与纯英文门控过滤非常用冷门词（ok → 欧坑）。
-        if key.len() >= 2
-            && let Some(domain_exact) = self.domain.exact_short_index().get(&key)
-        {
-            let entries: Vec<mapped::EntryRef<'_>> = domain_exact.iter().take(30).collect();
-            self.push_domain_sorted(&mut result, &mut seen, entries, key.len());
-        }
-        if key.len() != 2
-            && let Some(domain) = self.domain.short_index().get(&key)
-        {
-            let entries: Vec<mapped::EntryRef<'_>> = domain.iter().take(60).collect();
-            self.push_domain_sorted(&mut result, &mut seen, entries, key.len());
-        }
-        result
+        self.query_short_meta(prefix)
+            .into_iter()
+            .map(|e| e.word)
+            .collect()
     }
 
     /// 有限简拼单字查询：严格按 [`Self::query_short`] 同序返回最多 `take` 个单字候选，
@@ -3927,277 +2817,31 @@ impl Dictionary {
         result
     }
 
-    /// 合并完整声母与紧凑声母候选，按精确匹配（字数 == 键长）优先、词频降序排列。
-    fn sorted_short_entries(&self, key: &str) -> Vec<(&str, u32)> {
-        let mut rest: Vec<(&str, u32)> = Vec::new();
-        for idx in [self.system.short_index_full(), self.system.short_index()] {
-            if let Some(entries) = idx.get(key) {
-                for e in entries.iter() {
-                    rest.push((e.word, e.freq));
-                }
-            }
-        }
-        let key_len = key.len();
-        rest.sort_by(|a, b| {
-            let a_exact = a.0.chars().count() == key_len;
-            let b_exact = b.0.chars().count() == key_len;
-            b_exact.cmp(&a_exact).then(b.1.cmp(&a.1))
-        });
-        rest
-    }
-
-    /// 与 [`Self::query_short`] 同词序，返回带真词频与本键常用/用户身份的元数据（防多音字跨读音盗取常用身份）。
     pub fn query_short_meta(&self, prefix: &str) -> Vec<ComboMetaEntry> {
-        let key = crate::pinyin::normalize_v(&prefix.to_lowercase());
-        let sys_entries = self.sorted_short_entries(&key);
-        let mut sys_freq_map: HashMap<&str, u32> = HashMap::with_capacity(sys_entries.len());
-        for &(w, f) in &sys_entries {
-            sys_freq_map
-                .entry(w)
-                .and_modify(|cur| *cur = (*cur).max(f))
-                .or_insert(f);
-        }
-        let mut common_key_set: HashSet<&str> = HashSet::new();
-        if let Some(common) = self.common.short_index().get(&key) {
-            for (w, _, _) in common {
-                common_key_set.insert(w.as_str());
-            }
-        }
-        if let Some(common_full) = self.common.short_full_index().get(&key) {
-            for (w, _, _) in common_full {
-                common_key_set.insert(w.as_str());
-            }
-        }
-
-        let mut result: Vec<ComboMetaEntry> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for (w, _) in self.merged_user_short_entries(&key) {
-            if seen.insert(w.clone()) {
-                let sys_f = sys_freq_map.get(w.as_str()).copied().unwrap_or(0);
-                let is_com = common_key_set.contains(w.as_str());
-                result.push(ComboMetaEntry {
-                    word: w,
-                    freq: sys_f,
-                    is_common_for_key: is_com,
-                    is_user_for_key: true,
-                    is_domain: false,
-                });
-            }
-        }
-        if let Some(common) = self.common.short_index().get(&key) {
-            for (w, _, _) in common {
-                if seen.insert(w.clone()) {
-                    let sys_f = sys_freq_map.get(w.as_str()).copied().unwrap_or(0);
-                    result.push(ComboMetaEntry {
-                        word: w.clone(),
-                        freq: sys_f,
-                        is_common_for_key: true,
-                        is_user_for_key: false,
-                        is_domain: false,
-                    });
-                }
-            }
-        }
-        if let Some(common_full) = self.common.short_full_index().get(&key) {
-            for (w, _, _) in common_full {
-                if seen.insert(w.clone()) {
-                    let sys_f = sys_freq_map.get(w.as_str()).copied().unwrap_or(0);
-                    result.push(ComboMetaEntry {
-                        word: w.clone(),
-                        freq: sys_f,
-                        is_common_for_key: true,
-                        is_user_for_key: false,
-                        is_domain: false,
-                    });
-                }
-            }
-        }
-        for (w, f) in sys_entries {
-            if !seen.contains(w) {
-                seen.insert(w.to_string());
-                result.push(ComboMetaEntry {
-                    word: w.to_string(),
-                    freq: f,
-                    is_common_for_key: false,
-                    is_user_for_key: false,
-                    is_domain: false,
-                });
-            }
-        }
-        let mut dom_entries: Vec<WordEntry> = Vec::new();
-        if key.len() >= 2
-            && let Some(domain_exact) = self.domain.exact_short_index().get(&key)
-        {
-            let entries: Vec<mapped::EntryRef<'_>> = domain_exact.iter().take(30).collect();
-            self.push_domain_sorted_meta(&mut dom_entries, &mut seen, entries, key.len(), None);
-        }
-        if key.len() != 2
-            && let Some(domain) = self.domain.short_index().get(&key)
-        {
-            let entries: Vec<mapped::EntryRef<'_>> = domain.iter().take(60).collect();
-            self.push_domain_sorted_meta(&mut dom_entries, &mut seen, entries, key.len(), None);
-        }
-        for e in dom_entries {
-            // 领域词频压在常规系统高频之下，避免冷门领域词在简拼同层反压系统词
-            result.push(ComboMetaEntry {
-                word: e.word,
-                freq: e.freq.min(1500),
-                is_common_for_key: false,
-                is_user_for_key: false,
-                is_domain: true,
-            });
-        }
-        result
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
+        };
+        core_engine::recall::query_short_meta(&lex, &mem, unix_now(), prefix)
     }
 
-    /// 缩写+全拼混合查询（V0.3.x，对标 rime abbrev 逐音节缩写）：
-    /// 输入 = 声母缩写前缀 + 完整拼音后缀（xzai = x + zai → 现在）。
-    /// 与 query_mixed（全拼前缀+声母后缀，shurf→输入法）互补。
-    /// 例：xianzai(现在) 音节 [xian, zai] → suffix_index["zai"] 记 (x, 现在)
-    ///     输入 "xzai"：prefix="x"（声母）✓ suffix="zai"（拼音前缀）✓ → 命中
     pub fn query_abbrev_full(&self, input: &str) -> Vec<String> {
-        let input = crate::pinyin::normalize_v(&input.to_lowercase());
-        if input.len() < 3 || input.len() > 10 {
-            return Vec::new();
-        }
-        let mut result: Vec<String> = Vec::new();
-        for i in 1..input.len() {
-            let prefix = &input[..i];
-            let suffix = &input[i..];
-            if !is_valid_initials_prefix(prefix) {
-                continue;
-            }
-            if !pinyin::is_valid_pinyin_prefix(suffix) {
-                continue;
-            }
-            // 用户词（最优先，V0.5.13）：遍历用户完整拼音索引做「声母前缀 + 完整拼音后缀」匹配
-            let mem = self.memory.latest_view();
-            mem.for_each_user_full(|pinyin, words| {
-                if !pinyin.ends_with(suffix) {
-                    return true;
-                }
-                if let Some((first_syl, _)) = crate::pinyin::split_first_syllable(pinyin)
-                    && crate::pinyin::to_initial_full(first_syl).starts_with(prefix)
-                {
-                    for (w, _) in words {
-                        if !result.contains(w) {
-                            result.push(w.clone());
-                        }
-                    }
-                }
-                true
-            });
-            // 常用词（次优先，V0.5.13）：common 词无 suffix_index（serde skip），
-            // 遍历 common_full_index 做「声母前缀 + 完整拼音后缀」匹配
-            // （zjige = z + jige → zhejige 首音节 zh 声母 starts_with z 且后缀 jige）。
-            for (pinyin, words) in self.common.full_index() {
-                if !pinyin.ends_with(suffix) {
-                    continue;
-                }
-                if let Some((first_syl, _)) = crate::pinyin::split_first_syllable(pinyin)
-                    && crate::pinyin::to_initial_full(first_syl).starts_with(prefix)
-                {
-                    for (w, _) in words {
-                        if !result.contains(w) {
-                            result.push(w.clone());
-                        }
-                    }
-                }
-            }
-            // 系统词（兜底）：suffix_index
-            if let Some(entries) = self.system.suffix_index().get(suffix) {
-                for e in entries.iter() {
-                    if e.prefix_initials.starts_with(prefix) && !result.iter().any(|x| x == e.word)
-                    {
-                        result.push(e.word.to_string());
-                    }
-                }
-            }
-        }
-        result
+        self.query_abbrev_full_meta(input)
+            .into_iter()
+            .map(|e| e.word)
+            .collect()
     }
 
-    /// 与 [`Self::query_abbrev_full`] 同语义，返回带系统真词频与本键常用/用户身份的元数据。
     pub fn query_abbrev_full_meta(&self, input: &str) -> Vec<ComboMetaEntry> {
-        let input = crate::pinyin::normalize_v(&input.to_lowercase());
-        if input.len() < 3 || input.len() > 10 {
-            return Vec::new();
-        }
-        let mut result: Vec<ComboMetaEntry> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for i in 1..input.len() {
-            let prefix = &input[..i];
-            let suffix = &input[i..];
-            if !is_valid_initials_prefix(prefix) || !pinyin::is_valid_pinyin_prefix(suffix) {
-                continue;
-            }
-            let mem = self.memory.latest_view();
-            mem.for_each_user_full(|pinyin, words| {
-                if !pinyin.ends_with(suffix) {
-                    return true;
-                }
-                if let Some((first_syl, _)) = crate::pinyin::split_first_syllable(pinyin)
-                    && crate::pinyin::to_initial_full(first_syl).starts_with(prefix)
-                {
-                    let sys_entries = self.system.full_index().get(pinyin);
-                    let common_entries = self.common.full_index().get(pinyin);
-                    for (w, _) in words {
-                        if seen.insert(w.clone()) {
-                            let sys_f =
-                                sys_entries.and_then(|es| es.find_word_freq(w)).unwrap_or(0);
-                            let is_com =
-                                common_entries.is_some_and(|es| es.iter().any(|(cw, _)| cw == w));
-                            result.push(ComboMetaEntry {
-                                word: w.clone(),
-                                freq: sys_f,
-                                is_common_for_key: is_com,
-                                is_user_for_key: true,
-                                is_domain: false,
-                            });
-                        }
-                    }
-                }
-                true
-            });
-            for (pinyin, words) in self.common.full_index() {
-                if !pinyin.ends_with(suffix) {
-                    continue;
-                }
-                if let Some((first_syl, _)) = crate::pinyin::split_first_syllable(pinyin)
-                    && crate::pinyin::to_initial_full(first_syl).starts_with(prefix)
-                {
-                    let sys_entries = self.system.full_index().get(pinyin);
-                    for (w, _) in words {
-                        if seen.insert(w.clone()) {
-                            let sys_f =
-                                sys_entries.and_then(|es| es.find_word_freq(w)).unwrap_or(0);
-                            result.push(ComboMetaEntry {
-                                word: w.clone(),
-                                freq: sys_f,
-                                is_common_for_key: true,
-                                is_user_for_key: false,
-                                is_domain: false,
-                            });
-                        }
-                    }
-                }
-            }
-            if let Some(entries) = self.system.suffix_index().get(suffix) {
-                for e in entries.iter() {
-                    if e.prefix_initials.starts_with(prefix) && !seen.contains(e.word) {
-                        seen.insert(e.word.to_string());
-                        result.push(ComboMetaEntry {
-                            word: e.word.to_string(),
-                            freq: e.freq,
-                            is_common_for_key: false,
-                            is_user_for_key: false,
-                            is_domain: false,
-                        });
-                    }
-                }
-            }
-        }
-        result
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
+        };
+        core_engine::recall::query_abbrev_full_meta(&lex, &mem, input)
     }
 
     /// 调试：获取 common_index 指定前缀词条（V0.2.30 诊断用）
@@ -4210,305 +2854,20 @@ impl Dictionary {
     /// 枚举切分点：prefix 必须能完整切分为音节（防 s/sh 过宽前缀），
     /// 匹配词拼音以 prefix 开头且剩余拼音的声母串以 suffix 开头。
     pub fn query_mixed(&self, input: &str) -> Vec<String> {
-        // P2-3：v 归一（qv→qu 等）
-        let input = crate::pinyin::normalize_v(&input.to_lowercase());
-        let mut result: Vec<String> = Vec::new();
-        if input.len() < 3 || input.len() > 8 {
-            return result;
-        }
-        const MIXED_SCAN_LIMIT: usize = 4096;
-        const MIXED_OUTPUT_LIMIT: usize = 256;
-        'split: for i in 1..input.len() {
-            let prefix = &input[..i];
-            let suffix = &input[i..];
-            let mut scanned = 0usize;
-            if suffix.is_empty() {
-                continue;
-            }
-            // 前缀必须能被完整切分为音节（避免 s/sh 等过宽前缀）
-            let syllables = split_into_syllables(prefix);
-            if syllables.is_empty() || syllables.join("") != prefix {
-                continue;
-            }
-            // 用户词（最优先，V0.5.13）
-            let mem = self.memory.latest_view();
-            mem.for_each_user_full(|pinyin, words| {
-                scanned += 1;
-                if scanned > MIXED_SCAN_LIMIT {
-                    return false;
-                }
-                if !pinyin.starts_with(prefix) || pinyin.len() == prefix.len() {
-                    return true;
-                }
-                let rest = &pinyin[prefix.len()..];
-                // 性能剪枝：剩余串的首个声母必须与 suffix 首字母一致，
-                // 否则 to_initial_string（内含音节切分）的计算必然白费。
-                // zhegew 这类中间态在 zhe* 前缀下有上万条完整拼音，剪枝前单键 67ms。
-                if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    return true;
-                }
-                let rest_initials = crate::pinyin::to_initial_string(rest);
-                if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
-                    for (w, _) in words {
-                        if !result.contains(w) {
-                            result.push(w.clone());
-                        }
-                    }
-                }
-                true
-            });
-            // 常用词（次优先，V0.5.13）：common 词不在 full_index（serde skip），
-            // 单独遍历 common_full_index 做同款「前缀完整音节 + 后缀声母」匹配。
-            for (pinyin, words) in self.common.full_index() {
-                scanned += 1;
-                if scanned > MIXED_SCAN_LIMIT {
-                    break;
-                }
-                if !pinyin.starts_with(prefix) || pinyin.len() == prefix.len() {
-                    continue;
-                }
-                let rest = &pinyin[prefix.len()..];
-                // 性能剪枝：剩余串的首个声母必须与 suffix 首字母一致，
-                // 否则 to_initial_string（内含音节切分）的计算必然白费。
-                // zhegew 这类中间态在 zhe* 前缀下有上万条完整拼音，剪枝前单键 67ms。
-                if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    continue;
-                }
-                let rest_initials = crate::pinyin::to_initial_string(rest);
-                if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
-                    for (w, _) in words {
-                        if !result.contains(w) {
-                            result.push(w.clone());
-                        }
-                    }
-                }
-            }
-            // 领域词：与系统词使用同一套「前缀 + 剩余声母」匹配，
-            // 避免现代词只支持全拼、混拼却完全不可见。
-            for (pinyin, words) in self.domain.full_index().range_from_lazy(prefix) {
-                scanned += 1;
-                if scanned > MIXED_SCAN_LIMIT {
-                    break;
-                }
-                if !pinyin.starts_with(prefix) {
-                    break;
-                }
-                if pinyin.len() == prefix.len() {
-                    continue;
-                }
-                let rest = &pinyin[prefix.len()..];
-                // 性能剪枝：剩余串的首个声母必须与 suffix 首字母一致，
-                // 否则 to_initial_string（内含音节切分）的计算必然白费。
-                // zhegew 这类中间态在 zhe* 前缀下有上万条完整拼音，剪枝前单键 67ms。
-                if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    continue;
-                }
-                let rest_initials = crate::pinyin::to_initial_string(rest);
-                if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
-                    for e in words.entries().iter() {
-                        if !result.iter().any(|x| x == e.word) {
-                            result.push(e.word.to_string());
-                            if result.len() >= MIXED_OUTPUT_LIMIT {
-                                break 'split;
-                            }
-                        }
-                    }
-                }
-            }
-            // 系统词（兜底）：有序段 range_from_lazy 仅扫键池，命中后再展开词条
-            for (pinyin, words) in self.system.full_index().range_from_lazy(prefix) {
-                scanned += 1;
-                if scanned > MIXED_SCAN_LIMIT {
-                    break;
-                }
-                if !pinyin.starts_with(prefix) {
-                    break;
-                }
-                if pinyin.len() == prefix.len() {
-                    continue; // 完整拼音已由 query() 覆盖
-                }
-                let rest = &pinyin[prefix.len()..];
-                // 性能剪枝：剩余串的首个声母必须与 suffix 首字母一致，
-                // 否则 to_initial_string（内含音节切分）的计算必然白费。
-                // zhegew 这类中间态在 zhe* 前缀下有上万条完整拼音，剪枝前单键 67ms。
-                if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    continue;
-                }
-                let rest_initials = crate::pinyin::to_initial_string(rest);
-                if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
-                    for e in words.entries().iter() {
-                        if !result.iter().any(|x| x == e.word) {
-                            result.push(e.word.to_string());
-                        }
-                    }
-                }
-            }
-            if result.len() >= MIXED_OUTPUT_LIMIT {
-                result.truncate(MIXED_OUTPUT_LIMIT);
-                break 'split;
-            }
-        }
-        result
+        self.query_mixed_meta(input)
+            .into_iter()
+            .map(|e| e.word)
+            .collect()
     }
 
-    /// 与 [`Self::query_mixed`] 同语义，返回带系统真词频与本键常用/用户身份的元数据。
     pub fn query_mixed_meta(&self, input: &str) -> Vec<ComboMetaEntry> {
-        let input = crate::pinyin::normalize_v(&input.to_lowercase());
-        let mut result: Vec<ComboMetaEntry> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        if input.len() < 3 || input.len() > 8 {
-            return result;
-        }
-        const MIXED_SCAN_LIMIT: usize = 4096;
-        const MIXED_OUTPUT_LIMIT: usize = 256;
-        'split: for i in 1..input.len() {
-            let prefix = &input[..i];
-            let suffix = &input[i..];
-            let mut scanned = 0usize;
-            if suffix.is_empty() {
-                continue;
-            }
-            let syllables = split_into_syllables(prefix);
-            if syllables.is_empty() || syllables.join("") != prefix {
-                continue;
-            }
-            let mem = self.memory.latest_view();
-            mem.for_each_user_full(|pinyin, words| {
-                scanned += 1;
-                if scanned > MIXED_SCAN_LIMIT {
-                    return false;
-                }
-                if !pinyin.starts_with(prefix) || pinyin.len() == prefix.len() {
-                    return true;
-                }
-                let rest = &pinyin[prefix.len()..];
-                if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    return true;
-                }
-                let rest_initials = crate::pinyin::to_initial_string(rest);
-                if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
-                    let sys_entries = self.system.full_index().get(pinyin);
-                    let common_entries = self.common.full_index().get(pinyin);
-                    for (w, _) in words {
-                        if seen.insert(w.clone()) {
-                            let sys_f =
-                                sys_entries.and_then(|es| es.find_word_freq(w)).unwrap_or(0);
-                            let is_com =
-                                common_entries.is_some_and(|es| es.iter().any(|(cw, _)| cw == w));
-                            result.push(ComboMetaEntry {
-                                word: w.clone(),
-                                freq: sys_f,
-                                is_common_for_key: is_com,
-                                is_user_for_key: true,
-                                is_domain: false,
-                            });
-                        }
-                    }
-                }
-                true
-            });
-            for (pinyin, words) in self.common.full_index() {
-                scanned += 1;
-                if scanned > MIXED_SCAN_LIMIT {
-                    break;
-                }
-                if !pinyin.starts_with(prefix) || pinyin.len() == prefix.len() {
-                    continue;
-                }
-                let rest = &pinyin[prefix.len()..];
-                if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    continue;
-                }
-                let rest_initials = crate::pinyin::to_initial_string(rest);
-                if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
-                    let sys_entries = self.system.full_index().get(pinyin);
-                    for (w, _) in words {
-                        if seen.insert(w.clone()) {
-                            let sys_f =
-                                sys_entries.and_then(|es| es.find_word_freq(w)).unwrap_or(0);
-                            result.push(ComboMetaEntry {
-                                word: w.clone(),
-                                freq: sys_f,
-                                is_common_for_key: true,
-                                is_user_for_key: false,
-                                is_domain: false,
-                            });
-                        }
-                    }
-                }
-            }
-            for (pinyin, words) in self.domain.full_index().range_from_lazy(prefix) {
-                scanned += 1;
-                if scanned > MIXED_SCAN_LIMIT {
-                    break;
-                }
-                if !pinyin.starts_with(prefix) {
-                    break;
-                }
-                if pinyin.len() == prefix.len() {
-                    continue;
-                }
-                let rest = &pinyin[prefix.len()..];
-                if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    continue;
-                }
-                let rest_initials = crate::pinyin::to_initial_string(rest);
-                if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
-                    for e in words.entries().iter() {
-                        if !seen.contains(e.word) {
-                            let w = e.word.to_string();
-                            seen.insert(w.clone());
-                            result.push(ComboMetaEntry {
-                                word: w,
-                                freq: e.freq.min(1500),
-                                is_common_for_key: false,
-                                is_user_for_key: false,
-                                is_domain: true,
-                            });
-                            if result.len() >= MIXED_OUTPUT_LIMIT {
-                                break 'split;
-                            }
-                        }
-                    }
-                }
-            }
-            for (pinyin, words) in self.system.full_index().range_from_lazy(prefix) {
-                scanned += 1;
-                if scanned > MIXED_SCAN_LIMIT {
-                    break;
-                }
-                if !pinyin.starts_with(prefix) {
-                    break;
-                }
-                if pinyin.len() == prefix.len() {
-                    continue;
-                }
-                let rest = &pinyin[prefix.len()..];
-                if rest.as_bytes().first() != suffix.as_bytes().first() {
-                    continue;
-                }
-                let rest_initials = crate::pinyin::to_initial_string(rest);
-                if !rest_initials.is_empty() && rest_initials.starts_with(suffix) {
-                    for e in words.entries().iter() {
-                        if !seen.contains(e.word) {
-                            seen.insert(e.word.to_string());
-                            result.push(ComboMetaEntry {
-                                word: e.word.to_string(),
-                                freq: e.freq,
-                                is_common_for_key: false,
-                                is_user_for_key: false,
-                                is_domain: false,
-                            });
-                        }
-                    }
-                }
-            }
-            if result.len() >= MIXED_OUTPUT_LIMIT {
-                result.truncate(MIXED_OUTPUT_LIMIT);
-                break 'split;
-            }
-        }
-        result
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
+        };
+        core_engine::recall::query_mixed_meta(&lex, &mem, input)
     }
 
     /// 逐音节组合联想（V0.4，Eric 反馈：nimzai/ganshm/yaowoquz 混合输入无候选）：
@@ -4820,157 +3179,13 @@ impl Dictionary {
     ///     zhegewumende → "这个"+"我们的"（wum 换 o → wom 命中）
     /// 排序：错误段数少优先 → 段数少优先（更完整）→ 字数多优先。
     pub fn phrase_group_guess(&self, input: &str) -> Vec<String> {
-        let input = pinyin::normalize_v(&input.to_lowercase());
-        // 长串才有拆组价值（<6 交给 query 等）；>24 或非完整拼音 >16（长混拼句交给整句解码）不拆组
-        if input.len() < 6
-            || input.len() > 24
-            || (!pinyin::is_complete_pinyin(&input) && input.len() > 16)
-        {
-            return Vec::new();
-        }
-        // (词组, 错误段数, 段数, bigram 得分, 常用词命中段数, 全部段均为多字词)
-        let mut out: Vec<(String, usize, usize, u32, usize, bool)> = Vec::new();
-        // 去重集与 out 同步：预算放大到 512 后，线性 contains 会变成 O(n²) 的字符串比较
-        let mut out_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut segs: Vec<String> = Vec::new();
-        let mut errs: usize = 0;
-        // V0.4.5 修复：group_rec 无记忆化递归——词库扩容（62万+21领域）后
-        // full_index 命中面增大，同一 rest 被不同前缀路径反复展开 → 指数爆炸
-        // （实测 test_group_exact_phrase_priority 挂起 60s+）。
-        // 不能按 (rest, errs) 记忆化——同一 (rest, errs) 在不同 segs 前缀下
-        // 展开结果不同（seg 组合不同），visited 会误伤正确路径（实测丢失
-        // "这个我们的"）。方案：节点预算硬性截断——预算内穷尽所有组合，
-        // 预算耗尽即放弃（极端词库输入防挂起，正常输入远低于预算）。
-        // 2026-11-21 性能：预算必须随输入长度收紧——≥8 字符时组合数爆炸，
-        // 20000 节点实测吃掉 349ms（jintiantianqi 单键），而长输入的逐字拼凑
-        // 价值本就低（用户要的是整词/整句）。8 字符以上给 3000 节点。
-        // 引擎每键路径会先调 set_group_limits 收紧；直接 API 调用保持完整展开。
-        let limit = GROUP_BUDGET_LIMIT.with(|c| c.get());
-        let node_budget: usize = if limit > 0 { limit } else { GROUP_NODE_BUDGET };
-        let require_anchor = input.len() >= 8;
-        let mut caches = GroupCaches::default();
-        // 单次持读锁贯穿 DFS 全部 3 轮，消除内部数千次 bigram_score 锁竞争，同时严格过滤过时 pass。
-        with_bigram_table(|bg_idx| {
-            let take_n = if bg_idx.entry_count() > 0 {
-                GROUP_EXACT_TAKE_BIGRAM
-            } else {
-                GROUP_EXACT_TAKE_BASE
-            };
-            let mut budget: usize = node_budget;
-            // 分层迭代加深：先只走 0 错拆组（避免 B 阶段变体子树先耗尽预算饿死正常拆分），
-            // 无常用词命中才放宽到 1 错，仍空才放宽到 GROUP_MAX_ERR。
-            self.group_rec(
-                &input,
-                &mut segs,
-                &mut errs,
-                &mut out,
-                &mut out_seen,
-                &mut budget,
-                None,
-                0,
-                0,
-                take_n,
-                0,
-                require_anchor,
-                bg_idx,
-                &mut caches,
-            );
-            if !out
-                .iter()
-                .any(|(_, e, _, _, cm, am)| *e == 0 && *cm >= 1 && (input.len() < 8 || *am))
-                && !group_deadline_expired()
-            {
-                budget = node_budget;
-                self.group_rec(
-                    &input,
-                    &mut segs,
-                    &mut errs,
-                    &mut out,
-                    &mut out_seen,
-                    &mut budget,
-                    None,
-                    0,
-                    0,
-                    take_n,
-                    1,
-                    require_anchor,
-                    bg_idx,
-                    &mut caches,
-                );
-            }
-            if !out.iter().any(|(_, _, _, _, _, am)| input.len() < 8 || *am)
-                && !group_deadline_expired()
-            {
-                budget = node_budget;
-                self.group_rec(
-                    &input,
-                    &mut segs,
-                    &mut errs,
-                    &mut out,
-                    &mut out_seen,
-                    &mut budget,
-                    None,
-                    0,
-                    0,
-                    take_n,
-                    GROUP_MAX_ERR,
-                    require_anchor,
-                    bg_idx,
-                    &mut caches,
-                );
-            }
-        });
-        // 质量分排序（2026-11-18 重构）：
-        //   quality = 常用词命中段数 × 3 − 错误段数 × 2 − 段数
-        //
-        // 原排序是「errs 一票否决」，问题出在 errs 的判定口径：声母缩写段
-        // （he+shen+m 里的 m→们/没）走 combo_match，被视为精确、errs 不加；
-        // 而真正自然的 he+什么 需要一次漏打变体（shenm→shenme），errs=1。
-        // 结果 heshenm 前 11 条全是「和身没/和身们/喝甚吗」，正确的
-        // 「和什么」排在第 12 位，用户永远看不到。
-        //
-        // 常用词命中是比「段是否精确」更强的信号：两段都是常用词
-        // （和+什么）远比三段声母硬凑（和+身+们）可信。给 common 3 分、
-        // errs 扣 2 分后，前者 2 分、后者 0 分，自然解压。
-        // 完全精确的两段/三段组合仍然靠后面的 segs / bigram / 字数维分开。
-        // 错误段数少优先 → 常用词命中多优先 → 段数少优先（完整拆分 > 部分拆分）
-        // → bigram 搭配档位高优先（点击+使用 > 电机+使用）→ 字数多优先
-        //
-        // 第二项是 2026-11-15 补的：缺了它，「这个我们的」和「这个挨门的」
-        // 在 errs/段数/score 上完全相同，只能靠插入顺序分先后，正确解会被噪声挤掉。
-        out.sort_by(|a, b| {
-            a.1.cmp(&b.1)
-                .then(a.2.cmp(&b.2))
-                .then(b.4.cmp(&a.4))
-                .then(b.3.cmp(&a.3))
-                .then(b.0.chars().count().cmp(&a.0.chars().count()))
-        });
-        // 语义门槛（2026-11-18，L3 混拼组词语义修复）：
-        // 拆组结果的每一段都必须是 ≥2 字的词。
-        //
-        // 为什么不用词频阈值（数据见 docs/modules/exam/FIX-COMBO-SEMANTIC.md）：
-        // system_dict 里单字条目的 frequency 是「字频」（该字在任何语境下都计数），
-        // 与多字词的「词频」不可比——妈=3111 高于 点击=2171，用频次做门槛会把
-        // 「我爱你妈」判成比「点击使用」更合理。bigram 表同样区分不开：
-        // 「点击|使用」「你好|世界」在 context_prior 里都是 0 条。
-        // 唯一能把两组分开的是段结构：真实词组组合（点击+使用、电机+使用）
-        // 每段都是词；而「我爱你妈」(我爱你+妈)、「你好杀及」(你好+杀+及)、
-        // 「你哈世界」(你+哈+世界) 都靠单字硬凑。
-        // 砍掉后这类长串由 Sentence/Fuzzy 通道承担，与用例 L3-A 的设计意图一致
-        // （长串混拼不该由 Combo 出候选）。
-        // 应用范围：仅长串（≥8 字符）。短串（nimzai 6、heshenm 6）保持原行为——
-        // 它们靠 combo_guess 的逐音节拼接出「你们在」「和什么」，语义门槛一旦
-        // 削短候选池，插入位次变化会把这类边界候选挤出前 9（实测回归）。
-        if input.len() >= 8 {
-            out.retain(|x| x.5);
-        }
-        out.truncate(GROUP_OUTPUT_LIMIT);
-        if std::env::var_os("TAISHEN_GROUP_DEBUG").is_some() {
-            for (w, e, s, sc, cm, _) in out.iter() {
-                eprintln!("GROUP-DBG OUT {w} errs={e} segs={s} score={sc} common={cm}");
-            }
-        }
-        out.into_iter().map(|(w, _, _, _, _, _)| w).collect()
+        let lex = self.recall_lexicon();
+        let view = self.memory.latest_view();
+        let mem = DictMemoryOverlay {
+            base: &view,
+            profile: self.foreground_profile,
+        };
+        core_engine::recall::phrase_group_guess(&lex, &mem, unix_now(), input, GROUP_NODE_BUDGET)
     }
 
     /// 整句拆组（V0.6.x）：把一段完整拼音拆成最可能的词序列。
@@ -5473,99 +3688,9 @@ impl Dictionary {
     /// 提取多音节输入前若干音节（如 `fuh`、`meiy`、`hais`、`shuru`）对应的首选常用词/用户词，
     /// 系统高频词（freq >= 2000）兜底。供首屏前缀提示词与选中自动转组词使用。
     pub fn leading_common_word(&self, prefix_seg: &str, target_chars: usize) -> Option<String> {
-        if prefix_seg.is_empty() || target_chars == 0 {
-            return None;
-        }
-        let key = crate::pinyin::normalize_v(&prefix_seg.to_lowercase());
-        let mem = self.memory.latest_view();
-        if let Some((w, _)) = mem
-            .user_full_entries(&key)
-            .iter()
-            .find(|(w, _)| w.chars().count() == target_chars)
-        {
-            return Some(w.clone());
-        }
-        if let Some(words) = self.common.full_index().get(&key)
-            && let Some((w, _)) = words
-                .iter()
-                .find(|(w, _)| w.chars().count() == target_chars)
-        {
-            return Some(w.clone());
-        }
-        if let Some((lower, upper)) = char_next_range(&key) {
-            let mut best_user: Option<(u32, String)> = None;
-            mem.for_each_user_full_range(&lower, Some(&upper), |pinyin, words| {
-                if !combo_match(&key, pinyin) {
-                    return true;
-                }
-                for (w, freq) in words {
-                    if w.chars().count() == target_chars
-                        && best_user.as_ref().is_none_or(|(bf, _)| *freq > *bf)
-                    {
-                        best_user = Some((*freq, w.clone()));
-                    }
-                }
-                true
-            });
-            if let Some((_, w)) = best_user {
-                return Some(w);
-            }
-            let mut best_common: Option<(u32, String)> = None;
-            for (pinyin, words) in self.common.full_index().range(lower..) {
-                if pinyin >= &upper {
-                    break;
-                }
-                if !combo_match(&key, pinyin) {
-                    continue;
-                }
-                for (w, rank) in words {
-                    if w.chars().count() == target_chars
-                        && best_common.as_ref().is_none_or(|(br, _)| *rank < *br)
-                    {
-                        best_common = Some((*rank, w.clone()));
-                    }
-                }
-            }
-            if let Some((_, w)) = best_common {
-                return Some(w);
-            }
-        }
-        const SYS_LEADING_FREQ: u32 = 2000;
-        if let Some(words) = self.system.full_index().get(&key)
-            && let Some(e) = words
-                .iter()
-                .find(|e| e.freq >= SYS_LEADING_FREQ && e.word.chars().count() == target_chars)
-        {
-            return Some(e.word.to_string());
-        }
-        if let Some((lower, upper)) = char_next_range(&key) {
-            let mut scanned = 0usize;
-            let mut best_sys: Option<(u32, String)> = None;
-            for (pinyin, words) in self.system.full_index().range_from_lazy(&lower) {
-                if pinyin >= upper.as_str() {
-                    break;
-                }
-                scanned += 1;
-                if scanned > A2_NARROW_SCAN_LIMIT {
-                    break;
-                }
-                if !combo_match(&key, pinyin) {
-                    continue;
-                }
-                for e in words.entries().iter() {
-                    if e.freq >= SYS_LEADING_FREQ
-                        && e.word.chars().count() == target_chars
-                        && best_sys.as_ref().is_none_or(|(bf, _)| e.freq > *bf)
-                    {
-                        best_sys = Some((e.freq, e.word.to_string()));
-                    }
-                }
-            }
-            if let Some((_, w)) = best_sys {
-                return Some(w);
-            }
-        }
-        None
+        let lex = self.static_lexicon();
+        let view = self.memory.latest_view();
+        core_engine::recall::leading_common_word(&lex, &view, prefix_seg, target_chars)
     }
 }
 
@@ -5617,16 +3742,6 @@ const A2_RELAX_MAX_SEG_LEN: usize = 4;
 /// query_combo 输出上限（V0.4）：混合联想最多补 N 个候选
 const COMBO_OUTPUT_LIMIT: usize = 10;
 
-// ─── 整句解码格子 ───
-/// 用户词在整句格子里的折算词频（使用次数是个位数，不参与词频比较）。
-const USER_LAYER_FREQ: u32 = 3000;
-
-/// 常用词表里有、系统词库里查不到词频的词条：给一个低于常见词的兜底值。
-///
-/// 这类词（位面/你妈/躺枪）在常用表里排名靠前，但系统语料里没有独立词频，
-/// 直接给 COMMON_LAYER_FREQ 会把它们抬到真实高频词之上（wm 段实测选出「位面」）。
-const COMMON_UNKNOWN_FREQ: u32 = 2500;
-
 // ─── V0.4.5 拆分组词常量 ───
 /// 拆组分词输出上限（避免候选爆窗）
 const GROUP_OUTPUT_LIMIT: usize = 8;
@@ -5650,8 +3765,6 @@ const GROUP_EXACT_TAKE_BASE: usize = 2;
 const GROUP_EXACT_TAKE_BIGRAM: usize = 3;
 /// 错误段每段取词数（容错组合收敛，防爆炸）
 const GROUP_ERR_TAKE: usize = 1;
-/// 全串最多错误段数（用户场景：中间 1~2 个词有错）
-const GROUP_MAX_ERR: usize = 2;
 /// 拆分组词递归节点预算（V0.4.5 修复）：无记忆化时同一子串被反复展开，
 /// 词库扩容后组合爆炸。预算耗尽即整体放弃展开（返回已收集的结果）。
 /// 正常输入（≤5 段、≤2 错段）在数百节点内收敛；每段候选 2→3 后节点数约增 50%，
@@ -5821,6 +3934,7 @@ fn combo_rec_slices(input: &[u8], syls: &[&str], idx: usize) -> bool {
     false
 }
 
+#[cfg(test)]
 #[inline]
 fn has_vowel_byte(bytes: &[u8]) -> bool {
     bytes
@@ -5828,10 +3942,7 @@ fn has_vowel_byte(bytes: &[u8]) -> bool {
         .any(|&b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v'))
 }
 
-/// 逐音节段匹配（附末音节偷字禁止掩码，不改动 [`combo_match`] 的公共语义）：
-/// 若匹配失败返回 `None`；匹配成功返回 `Some(forbidden_next_mask)`。
-/// 当所有合法切分都让末音节 `S` 由含元音的严格前缀 `P` 匹配时，对 `S[P.len()]` 置位，
-/// 防止非末段混拼在音节中间切断偷字（如 `zhjuhu` 读成「这句话」把 `a` 漏给下一段 `aquan`→安全）。
+#[cfg(test)]
 fn combo_match_forbidden_next(input: &str, word_pinyin: &str) -> Option<u32> {
     if !combo_prefilter(input, word_pinyin) {
         return None;
@@ -5867,7 +3978,7 @@ fn combo_match_forbidden_next(input: &str, word_pinyin: &str) -> Option<u32> {
     }
 }
 
-/// 零分配递归段匹配（带末音节偷字禁止掩码）：若存在任一合法切分不触发偷字，按位与收敛为 0。
+#[cfg(test)]
 fn combo_rec_forbidden(input: &[u8], syls: &[&str], idx: usize) -> Option<u32> {
     if input.is_empty() {
         return (idx == syls.len()).then_some(0);
@@ -6053,28 +4164,6 @@ fn btree_str_range<'a, V>(
 ) -> std::collections::btree_map::Range<'a, String, V> {
     use std::ops::Bound::{Excluded, Included};
     map.range::<str, _>((Included(lo), Excluded(hi)))
-}
-
-/// 判断字符串是否为合法的声母缩写序列前缀（V0.3.x，query_abbrev_full 用）：
-/// zh/ch/sh 两字符整体 + 单字符声母 bpmfdtnlgkhjqxzcsrwy + 零声母单字母 aeo。
-/// 示例："x" ✓、"xz" ✓、"xza" ✗（a 不能跟在 z 后）、"shh" ✓（sh+h）
-fn is_valid_initials_prefix(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if (c == 'z' || c == 'c' || c == 's') && i + 1 < chars.len() && chars[i + 1] == 'h' {
-            i += 2;
-        } else if "bpmfdtnlgkhjqxzcsrwyaeo".contains(c) {
-            i += 1;
-        } else {
-            return false;
-        }
-    }
-    true
 }
 
 // ─── 全局单例 ───
@@ -7520,17 +5609,6 @@ pub fn span_candidates(pinyin: &str, limit: usize) -> Vec<(String, u32, u8)> {
 
 /// 格子缓存条目上限：超过就整体清空（简单、无淘汰逻辑）。
 const SPAN_CACHE_CAPACITY: usize = 8192;
-
-/// 混拼段的最大长度：再长的段一次性读成一个词的概率极低，且区间扫描代价陡增。
-const ABBREV_SEG_MAX_LEN: usize = 8;
-
-/// 常用词 / 用户词两张小表的遍历预算（三段合计上限的两倍）。两张表通常几千条，
-/// 只在前面几路凑不满候选时才扫，扫满即停。
-const ABBREV_TABLE_SCAN_LIMIT: usize = 3000;
-
-/// 混拼段区间扫描的词条上限（性能保险）：`t`/`z` 这类单声母开头的区间可能有
-/// 数万条拼音键，扫满即停，剩下的交给词级候选。
-const ABBREV_SEG_SCAN_LIMIT: usize = 4000;
 
 /// 整句解码的混拼段查词（自动触发延迟初始化）。见 [`Dictionary::abbrev_span_candidates`]。
 pub fn abbrev_span_candidates(seg: &str, limit: usize) -> Vec<(String, u32, u8)> {

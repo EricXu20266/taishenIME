@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 description = "泰深输入法唯一确定性内核（#![no_std] + alloc，仅公开 classify_ref 与 step）"
 
+[features]
+default = []
+# S1-6 过渡单真源特性：仅由 taishen_engine 启用，复用 core_engine 内部管线/召回/整句/排序模块，
+# 默认构建严格保持 C4 极简公开面（classify_ref / step / step_key / edit_state_hash / MemoryView）。
+engine-compat = []
+
 [dependencies]
 protocol = { path = "../protocol" }
 dict = { path = "../dict", default-features = false }

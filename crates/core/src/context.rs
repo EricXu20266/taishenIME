@@ -24,3 +24,15 @@ pub fn lookup(prev: &str) -> &'static [&'static str] {
         .map(|(_, v)| *v)
         .unwrap_or(&[])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_builtin_table_lookup_hit_and_miss() {
+        assert!(!lookup("北京").is_empty());
+        assert!(!lookup("我们").is_empty());
+        assert!(lookup("不可能存在的前词xyz").is_empty());
+    }
+}

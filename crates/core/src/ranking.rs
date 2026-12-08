@@ -27,6 +27,28 @@ pub enum Source {
     Symbol,
 }
 
+impl Source {
+    /// 来源的稳定字符串名（考试/诊断断言用，对外契约不可改名）。
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Source::Dictionary => "Dictionary",
+            Source::Phrase => "Phrase",
+            Source::Datetime => "Datetime",
+            Source::English => "English",
+            Source::Emoji => "Emoji",
+            Source::Correction => "Correction",
+            Source::Combo => "Combo",
+            Source::Fuzzy => "Fuzzy",
+            Source::Mode => "Mode",
+            Source::Voice => "Voice",
+            Source::Sentence => "Sentence",
+            Source::Completion => "Completion",
+            Source::Symbol => "Symbol",
+        }
+    }
+}
+
 /// 精确键可信词频默认门槛（与 `engine::CREDIBLE_EXACT_FREQ` 一致）。
 pub const CREDIBLE_EXACT_FREQ: u32 = 1600;
 
@@ -74,6 +96,27 @@ pub enum Match {
 
 impl Match {
     #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub const fn rank(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub const fn from_rank(r: u8) -> Option<Self> {
+        match r {
+            0 => Some(Match::Exact),
+            1 => Some(Match::Shape),
+            2 => Some(Match::Extension),
+            3 => Some(Match::Truncation),
+            4 => Some(Match::Inferred),
+            5 => Some(Match::Composed),
+            6 => Some(Match::Foreign),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
             Match::Exact => "L1:Exact",
@@ -102,6 +145,27 @@ impl Form {
     pub const fn rank(self) -> u8 {
         self as u8
     }
+
+    #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub const fn from_rank(r: u8) -> Option<Self> {
+        match r {
+            0 => Some(Form::Text),
+            1 => Some(Form::Emoji),
+            2 => Some(Form::Symbol),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Form::Text => "Text",
+            Form::Emoji => "Emoji",
+            Form::Symbol => "Symbol",
+        }
+    }
 }
 
 /// 显式意图子级（越小越优先，4 表示普通自然候选）。
@@ -116,9 +180,15 @@ pub mod explicit {
 /// 输入形态特征：一次性构造，全部阶段只读。
 #[derive(Debug, Clone)]
 pub struct InputShape {
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub raw: String,
     pub norm: String,
     pub splits_clean: bool,
     pub best_split: Vec<String>,
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub tail: String,
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub all_splits: Vec<Vec<String>>,
     pub target_lens: Vec<usize>,
     pub syllable_count: usize,
 }
@@ -143,14 +213,15 @@ impl InputShape {
             pinyin::is_complete_pinyin(&norm)
         };
 
-        let best_split = if splits_clean {
-            all_splits
+        let (best_split, tail) = if splits_clean {
+            let best = all_splits
                 .iter()
                 .min_by_key(|p| p.len())
                 .cloned()
-                .unwrap_or_else(|| greedy_split(&norm).0)
+                .unwrap_or_else(|| greedy_split(&norm).0);
+            (best, String::new())
         } else {
-            greedy_split(&norm).0
+            greedy_split(&norm)
         };
 
         let target_lens: Vec<usize> = if !all_splits.is_empty() {
@@ -171,9 +242,12 @@ impl InputShape {
         let syllable_count = target_lens.first().copied().unwrap_or(best_split.len());
 
         Self {
+            raw: raw.to_string(),
             norm,
             splits_clean,
             best_split,
+            tail,
+            all_splits,
             target_lens,
             syllable_count,
         }
@@ -182,6 +256,30 @@ impl InputShape {
     #[inline]
     pub fn accepts_len(&self, chars: usize) -> bool {
         self.target_lens.contains(&chars)
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub fn split_eq(&self, cand: &[String]) -> bool {
+        self.splits_clean && self.all_splits.iter().any(|s| s.as_slice() == cand)
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub fn is_prefix_of(&self, cand: &[String]) -> bool {
+        self.splits_clean
+            && self
+                .all_splits
+                .iter()
+                .any(|s| cand.len() > s.len() && cand[..s.len()] == s[..])
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub fn starts_with(&self, cand: &[String]) -> bool {
+        !cand.is_empty()
+            && cand.len() < self.best_split.len()
+            && self.best_split[..cand.len()] == cand[..]
     }
 }
 
@@ -558,11 +656,23 @@ impl Default for Attestation {
 
 impl Attestation {
     #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub fn credible(&self) -> bool {
+        self.credible_with(CREDIBLE_EXACT_FREQ)
+    }
+
+    #[inline]
     pub fn credible_with(&self, credible_exact_freq: u32) -> bool {
         !self.is_sentence
             && (self.user_boosted
                 || self.is_common
                 || self.freq.is_some_and(|f| f >= credible_exact_freq))
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub fn effective_match_tier(&self, exact_has_credible: bool) -> u8 {
+        self.effective_match_tier_with(exact_has_credible, CREDIBLE_EXACT_FREQ)
     }
 
     #[inline]
@@ -714,6 +824,12 @@ impl Attestation {
     }
 
     #[inline]
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub fn rank_key(&self, pref_rank: u8, form: Form, exact_has_credible: bool) -> RankKey {
+        self.rank_key_with(pref_rank, form, exact_has_credible, CREDIBLE_EXACT_FREQ)
+    }
+
+    #[inline]
     pub fn rank_key_with(
         &self,
         pref_rank: u8,
@@ -849,4 +965,473 @@ pub fn explain_pair(
         );
     }
     format!("tiebreak(text): {winner_text} < {loser_text}")
+}
+
+/// 影子模式产物：新旧两套顺序 + 逐条差异归因。
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+pub struct RankDiff {
+    pub input: String,
+    pub old_order: Vec<String>,
+    pub new_order: Vec<String>,
+    pub changed: Vec<(String, usize, usize)>,
+    pub explanation: Vec<String>,
+}
+
+#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+impl RankDiff {
+    #[inline]
+    pub fn top1_changed(&self) -> bool {
+        self.old_order.first() != self.new_order.first()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn sv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn match_and_form_rank_roundtrip() {
+        let matches = [
+            Match::Exact,
+            Match::Shape,
+            Match::Extension,
+            Match::Truncation,
+            Match::Inferred,
+            Match::Composed,
+            Match::Foreign,
+        ];
+        for (i, m) in matches.iter().enumerate() {
+            assert_eq!(m.rank(), i as u8);
+            assert_eq!(Match::from_rank(i as u8), Some(*m));
+            assert!(!m.as_str().is_empty());
+        }
+        assert_eq!(Match::from_rank(7), None);
+
+        for (i, f) in [Form::Text, Form::Emoji, Form::Symbol].iter().enumerate() {
+            assert_eq!(f.rank(), i as u8);
+            assert_eq!(Form::from_rank(i as u8), Some(*f));
+            assert!(!f.as_str().is_empty());
+        }
+        assert_eq!(Form::from_rank(3), None);
+    }
+
+    #[test]
+    fn input_shape_covers_complete_ambiguous_delimited_short_mixed_and_typo() {
+        let nihao = InputShape::build("NiHao");
+        assert_eq!(nihao.norm, "nihao");
+        assert!(nihao.splits_clean);
+        assert_eq!(nihao.best_split, sv(&["ni", "hao"]));
+        assert!(nihao.tail.is_empty());
+        assert!(nihao.accepts_len(2));
+        assert!(!nihao.accepts_len(3));
+        assert!(nihao.split_eq(&sv(&["ni", "hao"])));
+        assert!(!nihao.split_eq(&sv(&["ni"])));
+        assert!(nihao.is_prefix_of(&sv(&["ni", "hao", "ma"])));
+        assert!(!nihao.is_prefix_of(&sv(&["ni", "hao"])));
+        assert!(nihao.starts_with(&sv(&["ni"])));
+        assert!(!nihao.starts_with(&sv(&["ni", "hao"])));
+
+        // 隔音歧义：yuan 可为 1 音节 (yuan) 或 2 音节 (yu+an)
+        let yuan = InputShape::build("yuan");
+        assert!(yuan.splits_clean);
+        assert!(yuan.accepts_len(1) && yuan.accepts_len(2));
+
+        // 显式隔音符：xi'an 锁定 2 音节
+        let xian = InputShape::build("xi'an");
+        assert!(xian.splits_clean);
+        assert_eq!(xian.target_lens, vec![2]);
+        assert!(xian.split_eq(&sv(&["xi", "an"])));
+
+        // 简拼与混拼
+        let zg = InputShape::build("zg");
+        assert!(!zg.splits_clean);
+        assert_eq!(zg.target_lens, vec![2]);
+
+        let shurf = InputShape::build("shurf");
+        assert!(!shurf.splits_clean);
+        assert_eq!(shurf.target_lens, vec![3]);
+
+        // 英文/错拼残尾
+        let hello = InputShape::build("hello");
+        assert!(!hello.splits_clean);
+        assert_eq!(hello.tail, "llo");
+    }
+
+    #[test]
+    fn match_of_covers_all_seven_levels() {
+        let sh = InputShape::build("nihao");
+        assert_eq!(
+            match_of(
+                &sh,
+                &MatchInput {
+                    source: Source::Dictionary,
+                    reasons: reason::EXACT_PINYIN,
+                    pinyin: Some("nihao"),
+                    pinyin_len: 5,
+                    char_count: 2,
+                    total_chars: 2,
+                    clean_coverage: false,
+                    is_loose_combo: false,
+                }
+            ),
+            Match::Exact
+        );
+        assert_eq!(
+            match_of(
+                &sh,
+                &MatchInput {
+                    source: Source::Sentence,
+                    reasons: 0,
+                    pinyin: None,
+                    pinyin_len: 0,
+                    char_count: 2,
+                    total_chars: 2,
+                    clean_coverage: true,
+                    is_loose_combo: false,
+                }
+            ),
+            Match::Exact
+        );
+        assert_eq!(
+            match_of(
+                &sh,
+                &MatchInput {
+                    source: Source::Sentence,
+                    reasons: 0,
+                    pinyin: None,
+                    pinyin_len: 0,
+                    char_count: 2,
+                    total_chars: 2,
+                    clean_coverage: false,
+                    is_loose_combo: false,
+                }
+            ),
+            Match::Composed
+        );
+        let sh_zg = InputShape::build("zg");
+        assert_eq!(
+            match_of(
+                &sh_zg,
+                &MatchInput {
+                    source: Source::Combo,
+                    reasons: 0,
+                    pinyin: None,
+                    pinyin_len: 0,
+                    char_count: 2,
+                    total_chars: 2,
+                    clean_coverage: false,
+                    is_loose_combo: false,
+                }
+            ),
+            Match::Shape
+        );
+        assert_eq!(
+            match_of(
+                &sh,
+                &MatchInput {
+                    source: Source::Completion,
+                    reasons: reason::COMPLETION,
+                    pinyin: Some("nihaoma"),
+                    pinyin_len: 7,
+                    char_count: 3,
+                    total_chars: 3,
+                    clean_coverage: false,
+                    is_loose_combo: false,
+                }
+            ),
+            Match::Extension
+        );
+        assert_eq!(
+            match_of(
+                &sh,
+                &MatchInput {
+                    source: Source::Dictionary,
+                    reasons: reason::PREFIX_WORD,
+                    pinyin: Some("ni"),
+                    pinyin_len: 2,
+                    char_count: 1,
+                    total_chars: 1,
+                    clean_coverage: false,
+                    is_loose_combo: false,
+                }
+            ),
+            Match::Truncation
+        );
+        assert_eq!(
+            match_of(
+                &sh,
+                &MatchInput {
+                    source: Source::Correction,
+                    reasons: 0,
+                    pinyin: Some("nihao"),
+                    pinyin_len: 5,
+                    char_count: 2,
+                    total_chars: 2,
+                    clean_coverage: false,
+                    is_loose_combo: false,
+                }
+            ),
+            Match::Inferred
+        );
+        assert_eq!(
+            match_of(
+                &sh,
+                &MatchInput {
+                    source: Source::English,
+                    reasons: 0,
+                    pinyin: None,
+                    pinyin_len: 0,
+                    char_count: 0,
+                    total_chars: 5,
+                    clean_coverage: false,
+                    is_loose_combo: false,
+                }
+            ),
+            Match::Foreign
+        );
+    }
+
+    #[test]
+    fn extent_of_distinguishes_exact_syllable_boundary_and_char_prefix() {
+        let sh = InputShape::build("lian");
+        let exact_in = MatchInput {
+            source: Source::Dictionary,
+            reasons: reason::EXACT_PINYIN,
+            pinyin: Some("lian"),
+            pinyin_len: 4,
+            char_count: 1,
+            total_chars: 1,
+            clean_coverage: false,
+            is_loose_combo: false,
+        };
+        assert_eq!(extent_of(&sh, &exact_in, Match::Exact), 0);
+
+        // lianxi 在音节边界多 1 音节，落入低桶 (< 100)
+        let ext_syl = extent_of(
+            &sh,
+            &MatchInput {
+                source: Source::Dictionary,
+                reasons: reason::PREFIX_EXT,
+                pinyin: Some("lianxi"),
+                pinyin_len: 6,
+                char_count: 2,
+                total_chars: 2,
+                clean_coverage: false,
+                is_loose_combo: false,
+            },
+            Match::Extension,
+        );
+        assert!(ext_syl < 100, "音节边界补全应 < 100，实际 {ext_syl}");
+
+        // liang 是字符前缀非音节边界，落入 >= 100 高桶
+        let ext_char = extent_of(
+            &sh,
+            &MatchInput {
+                source: Source::Dictionary,
+                reasons: reason::PREFIX_EXT,
+                pinyin: Some("liang"),
+                pinyin_len: 5,
+                char_count: 1,
+                total_chars: 1,
+                clean_coverage: false,
+                is_loose_combo: false,
+            },
+            Match::Extension,
+        );
+        assert!(
+            ext_char >= 100,
+            "非音节边界字符前缀应 >= 100，实际 {ext_char}"
+        );
+    }
+
+    #[test]
+    fn effective_match_tier_handles_low_freq_exact_and_polyphone_and_typo() {
+        let base_exact = Attestation {
+            match_level: Match::Exact,
+            char_count: 2,
+            freq: Some(2000),
+            ..Default::default()
+        };
+        assert_eq!(base_exact.effective_match_tier(true), 1);
+
+        // 存在可信精确词时，低频精确词 (< 500) 落入 6 桶，低于高可信精确词 (1 桶)
+        let low_exact = Attestation {
+            match_level: Match::Exact,
+            char_count: 2,
+            freq: Some(300),
+            ..Default::default()
+        };
+        assert_eq!(low_exact.effective_match_tier(true), 6);
+        assert!(low_exact.effective_match_tier(true) > base_exact.effective_match_tier(true));
+
+        // 无可信精确词时，高可信常用纠错（is_variant=true）优先于低频精确撞词
+        let inferred = Attestation {
+            match_level: Match::Inferred,
+            char_count: 2,
+            freq: Some(2500),
+            is_common: true,
+            is_variant: true,
+            ..Default::default()
+        };
+        assert!(
+            low_exact.effective_match_tier(false) > inferred.effective_match_tier(false),
+            "低频精确撞词应排在高可信纠错之后"
+        );
+
+        // 多音字误读归入末尾桶，不得抢占精确主读
+        let poly = Attestation {
+            match_level: Match::Inferred,
+            char_count: 2,
+            is_polyphone: true,
+            ..Default::default()
+        };
+        assert!(poly.effective_match_tier(true) > base_exact.effective_match_tier(true));
+    }
+
+    #[test]
+    fn rank_key_strict_total_order_and_pref_rank() {
+        assert_eq!(pref_rank(0, 1, false), 0);
+        assert!(pref_rank(1, 1, false) < pref_rank(1, 2, false));
+        assert!(pref_rank(2, 3, false) < pref_rank(2, 1, false));
+        assert!(pref_rank(1, 5, true) >= pref_rank(1, 1, false));
+
+        let items = [
+            Attestation {
+                explicit_rank: explicit::PINNED,
+                match_level: Match::Exact,
+                char_count: 2,
+                freq: Some(100),
+                ..Default::default()
+            },
+            Attestation {
+                explicit_rank: explicit::NATURAL,
+                match_level: Match::Exact,
+                char_count: 2,
+                is_user: true,
+                user_boosted: true,
+                user_tier: 0,
+                user_freq: 500,
+                freq: Some(2000),
+                ..Default::default()
+            },
+            Attestation {
+                explicit_rank: explicit::NATURAL,
+                match_level: Match::Exact,
+                char_count: 2,
+                is_common: true,
+                common_order: Some(10),
+                freq: Some(1800),
+                ..Default::default()
+            },
+            Attestation {
+                explicit_rank: explicit::NATURAL,
+                match_level: Match::Extension,
+                char_count: 3,
+                is_completion: true,
+                freq: Some(2500),
+                ..Default::default()
+            },
+            Attestation {
+                explicit_rank: explicit::NATURAL,
+                match_level: Match::Exact,
+                char_count: 2,
+                demoted: true,
+                freq: Some(9999),
+                ..Default::default()
+            },
+        ];
+        let keys: Vec<RankKey> = items
+            .iter()
+            .map(|a| a.rank_key(0, Form::Text, true))
+            .collect();
+        // 严格单调递增且满足传递性与反对称性
+        for i in 0..keys.len() {
+            assert_eq!(keys[i].cmp(&keys[i]), core::cmp::Ordering::Equal);
+            for j in (i + 1)..keys.len() {
+                assert!(keys[i] < keys[j], "keys[{i}] 应严格优于 keys[{j}]");
+                assert!(keys[j] > keys[i]);
+            }
+        }
+        let reason_str = explain_pair(
+            "置顶词",
+            &keys[0],
+            Match::Exact,
+            "用户词",
+            &keys[1],
+            Match::Exact,
+        );
+        assert!(
+            reason_str.contains("explicit"),
+            "explain_pair 应定位首个差异维度: {reason_str}"
+        );
+        let demote_str = explain_pair(
+            "用户词",
+            &keys[1],
+            Match::Exact,
+            "降权词",
+            &keys[4],
+            Match::Exact,
+        );
+        assert!(
+            demote_str.contains("demoted"),
+            "explain_pair 应识别降权: {demote_str}"
+        );
+    }
+
+    #[test]
+    fn cluster_sort_order_anchors_emoji_after_base_and_is_shuffle_invariant() {
+        let base_a = Attestation {
+            match_level: Match::Exact,
+            char_count: 2,
+            freq: Some(3000),
+            ..Default::default()
+        };
+        let base_b = Attestation {
+            match_level: Match::Exact,
+            char_count: 2,
+            freq: Some(2000),
+            ..Default::default()
+        };
+        let emoji_a = Attestation {
+            match_level: Match::Exact,
+            char_count: 2,
+            freq: Some(100),
+            ..Default::default()
+        };
+        let cands = [
+            (
+                "谢谢🙏",
+                "谢谢",
+                Form::Emoji,
+                emoji_a.rank_key(0, Form::Emoji, true),
+            ),
+            (
+                "写写",
+                "写写",
+                Form::Text,
+                base_b.rank_key(0, Form::Text, true),
+            ),
+            (
+                "谢谢",
+                "谢谢",
+                Form::Text,
+                base_a.rank_key(0, Form::Text, true),
+            ),
+        ];
+        let order1 = cluster_sort_order(cands.len(), true, |i| cands[i]);
+        let texts1: Vec<&str> = order1.iter().map(|&i| cands[i].0).collect();
+        assert_eq!(texts1, vec!["谢谢", "谢谢🙏", "写写"]);
+
+        // 置换输入顺序后输出必须完全一致
+        let perm = [cands[1], cands[2], cands[0]];
+        let order2 = cluster_sort_order(perm.len(), true, |i| perm[i]);
+        let texts2: Vec<&str> = order2.iter().map(|&i| perm[i].0).collect();
+        assert_eq!(texts2, texts1);
+    }
 }

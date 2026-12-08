@@ -3207,3 +3207,21 @@ pub fn to_simplified(text: &str) -> String {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traditional_phrase_disambiguation_and_roundtrip() {
+        assert_eq!(to_traditional("中国"), "中國");
+        assert_eq!(to_simplified("中國"), "中国");
+        assert!(is_traditional("中國"));
+        assert!(!is_traditional("中国"));
+        // 词组歧义消解：皇后 / 以后
+        assert_eq!(to_traditional("皇后"), "皇后");
+        assert_eq!(to_traditional("以后"), "以後");
+        // ASCII 混合不破坏
+        assert_eq!(to_traditional("Rust语言"), "Rust語言");
+    }
+}

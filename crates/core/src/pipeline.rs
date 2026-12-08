@@ -27,8 +27,8 @@ use crate::ranking::{
     self, CREDIBLE_EXACT_FREQ, Form, InputShape, Match, MatchInput, Source, reason,
 };
 use crate::recall::{self, Q_ONE, WordFact, scale_ratio_i64};
-use crate::sentence::{self, SentenceEntry, SentenceTuning};
-use crate::{context, correction, fuzzy, mistake, symbol, trad};
+use crate::sentence::{self, SentenceEntry, SentenceTuning, SentenceWordSpan};
+use crate::{context, correction, datetime, emoji, fuzzy, mistake, symbol, trad};
 
 /// 纠错变体单变体补入上限（与 `Engine::CORR_TAKE` 对齐）。
 const CORR_TAKE: usize = 3;
@@ -78,6 +78,9 @@ pub struct DecodeConfig {
     pub completion_enabled: bool,
     pub phrase_enabled: bool,
     pub context_enabled: bool,
+    pub emoji_enabled: bool,
+    pub use_builtin_phrases: bool,
+    pub use_builtin_pins: bool,
     pub sort_mode: u8,
     pub cluster_slot_limit: usize,
     pub credible_exact_freq: u32,
@@ -103,6 +106,9 @@ impl Default for DecodeConfig {
             completion_enabled: true,
             phrase_enabled: true,
             context_enabled: true,
+            emoji_enabled: false,
+            use_builtin_phrases: true,
+            use_builtin_pins: true,
             sort_mode: 0,
             cluster_slot_limit: 2,
             credible_exact_freq: CREDIBLE_EXACT_FREQ,
@@ -134,37 +140,27 @@ pub struct PipelineCandidate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CapState {
+pub enum CapState {
     Lower,
     Capitalize,
     Upper,
 }
 
-fn detect_cap_state(raw: &str) -> CapState {
+pub fn detect_cap_state(raw: &str) -> CapState {
     let mut chars = raw.chars();
     let Some(first) = chars.next() else {
         return CapState::Lower;
     };
-    if !first.is_ascii_uppercase() {
-        return CapState::Lower;
-    }
-    let mut has_rest = false;
-    let mut all_upper = true;
-    for c in chars {
-        has_rest = true;
-        if !c.is_ascii_uppercase() {
-            all_upper = false;
-            break;
-        }
-    }
-    if has_rest && all_upper {
+    if chars.next().is_some_and(|c| c.is_ascii_uppercase()) {
         CapState::Upper
-    } else {
+    } else if first.is_ascii_uppercase() {
         CapState::Capitalize
+    } else {
+        CapState::Lower
     }
 }
 
-fn apply_cap(word: &str, cap_state: CapState) -> String {
+pub fn apply_cap(word: &str, cap_state: CapState) -> String {
     if word.chars().any(|c| c.is_ascii_uppercase()) {
         return word.to_string();
     }
@@ -186,7 +182,7 @@ fn apply_cap(word: &str, cap_state: CapState) -> String {
     }
 }
 
-fn split_cn_en_camel(raw: &str) -> Option<(&str, &str)> {
+pub fn split_cn_en_camel(raw: &str) -> Option<(&str, &str)> {
     let bytes = raw.as_bytes();
     if bytes.len() < 4 || !bytes[0].is_ascii_lowercase() {
         return None;
@@ -207,27 +203,33 @@ fn split_cn_en_camel(raw: &str) -> Option<(&str, &str)> {
 }
 
 /// 内置词级置顶表（与 `Engine::builtin_pin_words` 一致）。
-#[inline]
-fn is_builtin_pin_word(word: &str) -> bool {
-    matches!(word, "的" | "吗" | "嘛")
-}
+pub const BUILTIN_PIN_WORDS: &[&str] = &["的", "吗", "嘛"];
 
 /// 内置快捷短语表（与 `Engine::builtin_phrases` 一致）。
+pub const BUILTIN_PHRASES: &[(&str, &str)] = &[
+    ("bq", "不客气"),
+    ("wm", "我们"),
+    ("gs", "公司"),
+    ("zj", "再见"),
+    ("wx", "微信"),
+    ("hy", "会议"),
+    ("bg", "报告"),
+    ("ht", "合同"),
+    ("fp", "发票"),
+    ("xiex", "谢谢"),
+];
+
 #[inline]
-fn builtin_phrase(code: &str) -> Option<&'static str> {
-    match code {
-        "bq" => Some("不客气"),
-        "wm" => Some("我们"),
-        "gs" => Some("公司"),
-        "zj" => Some("再见"),
-        "wx" => Some("微信"),
-        "hy" => Some("会议"),
-        "bg" => Some("报告"),
-        "ht" => Some("合同"),
-        "fp" => Some("发票"),
-        "xiex" => Some("谢谢"),
-        _ => None,
-    }
+pub fn is_builtin_pin_word(word: &str) -> bool {
+    BUILTIN_PIN_WORDS.contains(&word)
+}
+
+#[inline]
+pub fn builtin_phrase(code: &str) -> Option<&'static str> {
+    BUILTIN_PHRASES
+        .iter()
+        .find(|(k, _)| *k == code)
+        .map(|(_, v)| *v)
 }
 
 /// 解析有效短语：用户记忆表优先于内置表（空词库 `entry_count == 0` 时仅查用户表，防空库 K4 溢出误触发内置简码）。
@@ -236,10 +238,11 @@ fn lookup_phrase_effective<'a>(
     dict: &dyn LexiconSnapshot,
     memory: &'a dyn MemoryView,
     code: &str,
+    use_builtin_phrases: bool,
 ) -> Option<(&'a str, bool)> {
     if let Some(text) = memory.lookup_phrase(code) {
         Some((text, memory.is_user_phrase(code)))
-    } else if dict.entry_count() > 0 {
+    } else if use_builtin_phrases && dict.entry_count() > 0 {
         builtin_phrase(code).map(|text| (text, false))
     } else {
         None
@@ -326,34 +329,35 @@ fn shape_common_lm_freq(lp_q20: i32) -> u32 {
 
 /// 内部管线候选结构体（与 `Engine::Candidate` 字段逐一对应，全整数零浮点）。
 #[derive(Debug, Clone)]
-struct Candidate {
-    text: String,
-    source: Source,
-    reasons: u32,
-    score: Option<i32>,
-    explicit_promoted: bool,
-    pinyin: Option<Arc<str>>,
-    pinyin_len: usize,
-    segment_count: u8,
-    clean_coverage: bool,
-    dict_layer: Option<u8>,
-    dict_freq: Option<u32>,
-    sentence_score_q20: Option<i64>,
-    sentence_neural_scored: bool,
-    explicit_datetime: bool,
-    is_loose_combo: bool,
-    is_exact_deletion: bool,
-    is_variant_prefix: bool,
-    is_phrase_group: bool,
-    is_secondary_sentence: bool,
-    is_exact_spelling_single: bool,
-    is_two_letter_typo: bool,
-    strong_two_char: bool,
-    combo_common_checked: bool,
-    consumed_syllables: u8,
-    form: Form,
-    cluster: Option<String>,
-    attest: Option<ranking::Attestation>,
+pub struct Candidate {
+    pub text: String,
+    pub source: Source,
+    pub reasons: u32,
+    pub score: Option<i32>,
+    pub explicit_promoted: bool,
+    pub pinyin: Option<Arc<str>>,
+    pub pinyin_len: usize,
+    pub segment_count: u8,
+    pub clean_coverage: bool,
+    pub dict_layer: Option<u8>,
+    pub dict_freq: Option<u32>,
+    pub sentence_score_q20: Option<i64>,
+    pub sentence_neural_scored: bool,
+    pub sentence_spans: Vec<SentenceWordSpan>,
+    pub explicit_datetime: bool,
+    pub is_loose_combo: bool,
+    pub is_exact_deletion: bool,
+    pub is_variant_prefix: bool,
+    pub is_phrase_group: bool,
+    pub is_secondary_sentence: bool,
+    pub is_exact_spelling_single: bool,
+    pub is_two_letter_typo: bool,
+    pub strong_two_char: bool,
+    pub combo_common_checked: bool,
+    pub consumed_syllables: u8,
+    pub form: Form,
+    pub cluster: Option<String>,
+    pub attest: Option<ranking::Attestation>,
 }
 
 impl Default for Candidate {
@@ -363,7 +367,7 @@ impl Default for Candidate {
 }
 
 impl Candidate {
-    fn new(text: String, source: Source) -> Self {
+    pub fn new(text: String, source: Source) -> Self {
         Self {
             text,
             source,
@@ -378,6 +382,7 @@ impl Candidate {
             dict_freq: None,
             sentence_score_q20: None,
             sentence_neural_scored: false,
+            sentence_spans: Vec::new(),
             explicit_datetime: false,
             is_loose_combo: false,
             is_exact_deletion: false,
@@ -395,21 +400,47 @@ impl Candidate {
         }
     }
 
-    fn with_reason(text: String, source: Source, reasons: u32) -> Self {
+    pub fn with_reason(text: String, source: Source, reasons: u32) -> Self {
         let mut c = Self::new(text, source);
         c.reasons = reasons;
         c
     }
 
-    fn with_pinyin(mut self, pinyin: Option<Arc<str>>, pinyin_len: usize) -> Self {
+    pub fn with_pinyin(mut self, pinyin: Option<Arc<str>>, pinyin_len: usize) -> Self {
         self.pinyin = pinyin;
         self.pinyin_len = pinyin_len;
         self
     }
 
     #[inline]
-    fn cluster_key(&self) -> &str {
+    pub fn cluster_key(&self) -> &str {
         self.cluster.as_deref().unwrap_or(self.text.as_str())
+    }
+}
+
+impl core::ops::Deref for Candidate {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq<str> for Candidate {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for Candidate {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl PartialEq<String> for Candidate {
+    fn eq(&self, other: &String) -> bool {
+        self.text == *other
     }
 }
 
@@ -437,7 +468,7 @@ fn permute_all(candidates: &mut Vec<Candidate>, order: &[usize]) {
     *candidates = moved;
 }
 
-fn split_syllables_lenient_str(py: &str) -> Vec<String> {
+pub fn split_syllables_lenient_str(py: &str) -> Vec<String> {
     const INITIALS: &[&str] = &[
         "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
         "r", "z", "c", "s", "y", "w",
@@ -506,7 +537,7 @@ fn ambiguous_compose_split(
     })
 }
 
-pub(crate) fn split_compose_syllables_for(
+pub fn split_compose_syllables_for(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     now_secs: i64,
@@ -585,12 +616,52 @@ pub(crate) fn split_compose_syllables_for(
     (syls.len() >= 2 && has_full).then_some(syls)
 }
 
-/// 统一拼音候选解码入口（对应 `Engine::query_pinyin_core` 全流程）。
+/// 统一拼音管线请求参数（`core::step` 与 `Engine::query_pinyin_core` 共用唯一真源）。
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeRequest<'a> {
+    pub raw_input: &'a str,
+    pub active_pinyin: &'a str,
+    pub now_secs: i64,
+    pub datetime_unix_secs: Option<i64>,
+    pub ascii_mode: bool,
+    pub traditional_mode: bool,
+    pub secure_mode: bool,
+    pub prev_word: Option<&'a str>,
+    pub neural_ctx: Option<&'a str>,
+    pub compose_syls: Option<&'a [String]>,
+    pub compose_char_first: bool,
+    pub compose_chars_empty: bool,
+    pub capture_shadow: bool,
+    pub cfg: &'a DecodeConfig,
+}
+
+/// 统一拼音管线完整输出（供 `Engine` 与 `core::step` 共用）。
+#[derive(Debug, Clone)]
+pub struct PipelineOutput {
+    pub candidates: Vec<Candidate>,
+    #[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+    pub shadow_snapshot: Option<(InputShape, Vec<Candidate>)>,
+}
+
+/// 统一拼音候选解码入口（`core::step` 非组词态薄包装）。
 pub fn decode_pinyin_candidates(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     state: &EditState,
     raw_slice: &[char],
+    cfg: &DecodeConfig,
+) -> Vec<PipelineCandidate> {
+    decode_pinyin_candidates_with_compose(dict, memory, state, raw_slice, None, None, cfg)
+}
+
+/// 统一拼音候选解码入口（支持增量组词 `compose_syls` 与前段上文 `prev_override`）。
+pub fn decode_pinyin_candidates_with_compose(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    state: &EditState,
+    raw_slice: &[char],
+    compose_syls: Option<&[String]>,
+    prev_override: Option<&str>,
     cfg: &DecodeConfig,
 ) -> Vec<PipelineCandidate> {
     if raw_slice.is_empty() || state.mode.contains(ModeBits::SECURE) {
@@ -602,7 +673,6 @@ pub fn decode_pinyin_candidates(
     let now_secs = (state.last_ts_ms / 1000) as i64;
     let ascii_mode = state.mode.contains(ModeBits::ASCII);
     let traditional_mode = state.mode.contains(ModeBits::TRADITIONAL);
-    let in_compose = false;
 
     let rolling_str: String = if cfg.context_enabled && !ascii_mode && !state.rolling_cjk.is_empty()
     {
@@ -610,7 +680,13 @@ pub fn decode_pinyin_candidates(
     } else {
         String::new()
     };
-    let prev_word_owned: String = if !rolling_str.is_empty() {
+    let prev_word_owned: String = if let Some(ov) = prev_override {
+        if !ov.is_empty() && !ascii_mode {
+            ov.to_string()
+        } else {
+            String::new()
+        }
+    } else if !rolling_str.is_empty() {
         let chars: Vec<char> = rolling_str.chars().collect();
         let take = chars.len().min(2);
         chars[chars.len() - take..].iter().collect()
@@ -620,14 +696,101 @@ pub fn decode_pinyin_candidates(
     let prev_word: Option<&str> = (!prev_word_owned.is_empty()).then_some(prev_word_owned.as_str());
     let neural_ctx_owned = if !rolling_str.is_empty() {
         sentence::sanitize_neural_context(Some(&rolling_str))
+    } else if let Some(ov) = prev_override {
+        sentence::sanitize_neural_context(Some(ov))
     } else {
         String::new()
     };
     let neural_ctx: Option<&str> =
         (!neural_ctx_owned.is_empty()).then_some(neural_ctx_owned.as_str());
 
+    let req = DecodeRequest {
+        raw_input: &raw_input,
+        active_pinyin: &active_pinyin,
+        now_secs,
+        datetime_unix_secs: (now_secs > 0).then_some(now_secs),
+        ascii_mode,
+        traditional_mode,
+        secure_mode: false,
+        prev_word,
+        neural_ctx,
+        compose_syls,
+        compose_char_first: false,
+        compose_chars_empty: false,
+        capture_shadow: false,
+        cfg,
+    };
+    let out = decode_pinyin_full(dict, memory, &req);
+    out.candidates
+        .into_iter()
+        .map(|c| {
+            let display = if c.source == Source::English {
+                apply_cap(&c.text, cap_state)
+            } else if traditional_mode && !trad::is_traditional(&c.text) {
+                trad::to_traditional(&c.text)
+            } else {
+                c.text.clone()
+            };
+            let kind = source_to_kind(c.source);
+            let learnable = !ascii_mode
+                && !matches!(
+                    c.source,
+                    Source::English
+                        | Source::Phrase
+                        | Source::Datetime
+                        | Source::Symbol
+                        | Source::Emoji
+                        | Source::Mode
+                        | Source::Correction
+                        | Source::Fuzzy
+                        | Source::Sentence
+                );
+            PipelineCandidate {
+                text: display,
+                raw_word: c.text,
+                comment: None,
+                kind,
+                source: c.source,
+                learnable,
+                consumed_syllables: c.consumed_syllables,
+                reasons: c.reasons,
+            }
+        })
+        .collect()
+}
+
+/// 唯一真源拼音候选解码全管线（`core::step` 与 `Engine::query_pinyin_core` 共同调用）。
+pub fn decode_pinyin_full(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    req: &DecodeRequest<'_>,
+) -> PipelineOutput {
+    if req.active_pinyin.is_empty() || req.secure_mode {
+        return PipelineOutput {
+            candidates: Vec::new(),
+            shadow_snapshot: None,
+        };
+    }
+    let cfg = req.cfg;
+    let raw_input = req.raw_input;
+    let active_pinyin = req.active_pinyin;
+    let now_secs = req.now_secs;
+    let ascii_mode = req.ascii_mode;
+    let traditional_mode = req.traditional_mode;
+    let in_compose = req.compose_syls.is_some();
+    let prev_word = if (cfg.context_enabled || in_compose) && !ascii_mode {
+        req.prev_word
+    } else {
+        None
+    };
+    let neural_ctx = if (cfg.context_enabled || in_compose) && !ascii_mode {
+        req.neural_ctx
+    } else {
+        None
+    };
+
     let credible_exact_freq = cfg.credible_exact_freq;
-    let (pinyin_str, boundaries) = parse_delimited(&active_pinyin);
+    let (pinyin_str, boundaries) = parse_delimited(active_pinyin);
     let has_delims = !boundaries.is_empty();
     let mut has_credible_chinese = false;
     let mut reposition_english_after_cn = false;
@@ -678,6 +841,18 @@ pub fn decode_pinyin_candidates(
         !delim_splits.is_empty()
     } else {
         crate::pinyin::is_complete_pinyin(&norm_str)
+    };
+
+    // 0. 日期/时间/星期/农历简码种子（rq/sj/xq/nl/dt/ts/rqzh/rqen，增量组词与隔音符态不触发）
+    let datetime_seed: Vec<String> = if in_compose || has_delims {
+        Vec::new()
+    } else if let Some(ts) = req.datetime_unix_secs {
+        match datetime::shortcode_candidates_at(&pinyin_str, ts) {
+            Some(cands) if !user_short_hit(memory, &pinyin_str) => cands,
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
 
     // 1. 词库精确/前缀直出
@@ -842,7 +1017,8 @@ pub fn decode_pinyin_candidates(
     // 6. 快捷短语
     if !in_compose
         && cfg.phrase_enabled
-        && let Some((text, is_user_phrase)) = lookup_phrase_effective(dict, memory, &pinyin_str)
+        && let Some((text, is_user_phrase)) =
+            lookup_phrase_effective(dict, memory, &pinyin_str, cfg.use_builtin_phrases)
     {
         let insert_at =
             recall::user_word_count(memory, now_secs, &pinyin_str).min(candidates.len());
@@ -1205,6 +1381,18 @@ pub fn decode_pinyin_candidates(
         cand_seen = candidates.iter().map(|c| c.text.clone()).collect();
     }
 
+    // 14b. 自然语言拼音触发日期候选（riqi/shijian/nianfen 等，增量组词态不触发）
+    if !in_compose
+        && let Some(ts) = req.datetime_unix_secs
+        && let Some(dt) = datetime::pinyin_candidates_at(&pinyin_str, ts)
+    {
+        for w in dt {
+            if cand_seen.insert(w.clone()) {
+                candidates.push(Candidate::new(w, Source::Datetime));
+            }
+        }
+    }
+
     // 15. 中英混输
     if !in_compose
         && cfg.mix_mode_enabled
@@ -1326,21 +1514,25 @@ pub fn decode_pinyin_candidates(
         }
     }
 
-    // 16. 整句解码与注入
-    apply_sentence_candidates(
-        dict,
-        memory,
-        now_secs,
-        cfg,
-        ascii_mode,
-        &mut candidates,
-        &mut cand_seen,
-        &norm_str,
-        prev_word,
-        neural_ctx,
-        &boundaries,
-        exact_has_credible,
-    );
+    // 16. 整句解码与注入（翻页 3 次单字优先组词态首段未选时跳过整句）
+    let skip_sentence_in_char_compose =
+        in_compose && req.compose_char_first && req.compose_chars_empty;
+    if !skip_sentence_in_char_compose {
+        apply_sentence_candidates(
+            dict,
+            memory,
+            now_secs,
+            cfg,
+            ascii_mode,
+            &mut candidates,
+            &mut cand_seen,
+            &norm_str,
+            prev_word,
+            neural_ctx,
+            &boundaries,
+            exact_has_credible,
+        );
+    }
 
     if is_full_pinyin && candidates.iter().any(|c| c.strong_two_char) {
         candidates.retain(|c| {
@@ -1398,7 +1590,10 @@ pub fn decode_pinyin_candidates(
     }
 
     // 19. 前缀选段候选（PREFIX_WORD / PREFIX_CHAR）
-    let active_syls = split_compose_syllables_for(dict, memory, now_secs, &active_pinyin);
+    let active_syls = req
+        .compose_syls
+        .map(|s| s.to_vec())
+        .or_else(|| split_compose_syllables_for(dict, memory, now_secs, active_pinyin));
     let whole_is_single_syllable = !has_delims
         && matches!(split_first_syllable(&norm_str), Some((_, rest)) if rest.is_empty());
     if !suppress_pinyin_correction
@@ -1420,6 +1615,20 @@ pub fn decode_pinyin_candidates(
         );
     }
 
+    // 19b. 增量组词态边界过滤：只消费 1..=剩余音节数，排除非中文来源
+    if let Some(rem_syls) = req.compose_syls {
+        let max_chars = rem_syls.len().max(1);
+        candidates.retain(|c| {
+            !matches!(
+                c.source,
+                Source::English | Source::Emoji | Source::Datetime | Source::Phrase
+            ) && {
+                let hc = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
+                hc >= 1 && hc <= max_chars
+            }
+        });
+    }
+
     // 20. 繁体模式转繁去重
     if traditional_mode {
         let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -1433,10 +1642,15 @@ pub fn decode_pinyin_candidates(
         });
     }
 
+    // 20b. 形态变体（Emoji 簇挂接本体词；增量组词态不挂接）
+    if !in_compose && cfg.emoji_enabled {
+        attach_form_variants(&mut candidates);
+    }
+
     // 21. 长句词长过滤（<= 10 字，整句与短语豁免）
     {
         let phrase_pair = if first_index_of(&candidates, Source::Phrase).is_some() {
-            lookup_phrase_effective(dict, memory, &pinyin_str)
+            lookup_phrase_effective(dict, memory, &pinyin_str, cfg.use_builtin_phrases)
                 .map(|(t, is_u)| (t.to_string(), is_u))
         } else {
             None
@@ -1457,7 +1671,7 @@ pub fn decode_pinyin_candidates(
     }
 
     // 22. 中英驼峰混输（如 woshiEric）
-    if !in_compose && let Some((cn_py, en_tail)) = split_cn_en_camel(&raw_input) {
+    if !in_compose && let Some((cn_py, en_tail)) = split_cn_en_camel(raw_input) {
         let mut cn_hits: Vec<String> = Vec::new();
         let (cn_entries, cn_exact) = recall::query_with_split_meta(dict, memory, now_secs, cn_py);
         let mut exact_words: Vec<String> = cn_entries
@@ -1544,8 +1758,24 @@ pub fn decode_pinyin_candidates(
         }
     }
 
+    // 22b. 日期简码候选前置（最终位置）
+    if !datetime_seed.is_empty() {
+        candidates.retain(|c| c.source != Source::Datetime);
+        let seeds: Vec<Candidate> = datetime_seed
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let mut c = Candidate::new(text, Source::Datetime);
+                c.explicit_datetime = true;
+                c.dict_freq = Some(100u32.saturating_sub(i as u32));
+                c
+            })
+            .collect();
+        candidates.splice(0..0, seeds);
+    }
+
     // 23. 统一 v2 归约排序 + 截断
-    let shape = InputShape::build(&active_pinyin);
+    let shape = InputShape::build(active_pinyin);
     rank_and_truncate(
         dict,
         memory,
@@ -1557,52 +1787,42 @@ pub fn decode_pinyin_candidates(
         prev_word,
         !in_compose,
     );
+    let mut shadow_snapshot = req.capture_shadow.then(|| (shape, candidates.clone()));
 
-    // 24. 首屏保护 + 英文让位 + 拼音直出符号
-    if !in_compose {
+    // 24. 增量组词态预算/单字兜底 或 首屏保护 + 英文让位 + 拼音直出符号
+    if in_compose {
+        let multi_budget = cfg.page_size * 3;
+        let mut multi_seen = 0usize;
+        candidates.retain(|c| {
+            if c.text.chars().count() > 1 {
+                multi_seen += 1;
+                multi_seen <= multi_budget
+            } else {
+                true
+            }
+        });
+        if req.compose_char_first
+            && req.compose_chars_empty
+            && let Some(pos) = candidates.iter().position(|c| c.text.chars().count() == 1)
+            && pos > 0
+        {
+            let first_char = candidates.remove(pos);
+            candidates.insert(0, first_char);
+        }
+    } else {
         apply_first_page_protections(&mut candidates, cfg.page_size, exact_has_credible);
         if has_credible_chinese || reposition_english_after_cn {
             reposition_promoted_english(&mut candidates);
         }
-        insert_symbol_hints(&mut candidates, &active_pinyin);
+        if insert_symbol_hints(&mut candidates, active_pinyin) {
+            shadow_snapshot = None;
+        }
     }
 
-    candidates
-        .into_iter()
-        .map(|c| {
-            let display = if c.source == Source::English {
-                apply_cap(&c.text, cap_state)
-            } else if traditional_mode && !trad::is_traditional(&c.text) {
-                trad::to_traditional(&c.text)
-            } else {
-                c.text.clone()
-            };
-            let kind = source_to_kind(c.source);
-            let learnable = !ascii_mode
-                && !matches!(
-                    c.source,
-                    Source::English
-                        | Source::Phrase
-                        | Source::Datetime
-                        | Source::Symbol
-                        | Source::Emoji
-                        | Source::Mode
-                        | Source::Correction
-                        | Source::Fuzzy
-                        | Source::Sentence
-                );
-            PipelineCandidate {
-                text: display,
-                raw_word: c.text,
-                comment: None,
-                kind,
-                source: c.source,
-                learnable,
-                consumed_syllables: c.consumed_syllables,
-                reasons: c.reasons,
-            }
-        })
-        .collect()
+    PipelineOutput {
+        candidates,
+        shadow_snapshot,
+    }
 }
 
 #[inline]
@@ -1766,7 +1986,7 @@ fn apply_sentence_candidates(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inject_sentence_entries(
+pub fn inject_sentence_entries(
     dict: &dyn LexiconSnapshot,
     cfg: &DecodeConfig,
     candidates: &mut Vec<Candidate>,
@@ -1894,6 +2114,7 @@ fn inject_sentence_entries(
                 existing.clean_coverage = entry.clean_coverage;
                 existing.sentence_score_q20 = Some(entry.score_q20);
                 existing.sentence_neural_scored = entry.neural_scored;
+                existing.sentence_spans = entry.spans;
                 existing.is_secondary_sentence = secondary;
                 existing.is_variant_prefix = false;
                 existing.is_exact_deletion = false;
@@ -1908,6 +2129,7 @@ fn inject_sentence_entries(
         cand.clean_coverage = entry.clean_coverage;
         cand.sentence_score_q20 = Some(entry.score_q20);
         cand.sentence_neural_scored = entry.neural_scored;
+        cand.sentence_spans = entry.spans;
         cand.is_secondary_sentence = secondary;
         cand.strong_two_char = entry.strong_bigram;
         candidates.insert(0, cand);
@@ -1915,7 +2137,7 @@ fn inject_sentence_entries(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_prefix_compose_candidates(
+pub fn append_prefix_compose_candidates(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     now_secs: i64,
@@ -2063,8 +2285,35 @@ fn append_prefix_compose_candidates(
     }
 }
 
+/// 形态变体生成（Emoji 簇挂接本体词，确定性 `BTreeSet` 去重）。
+pub fn attach_form_variants(candidates: &mut Vec<Candidate>) {
+    let mut variants: Vec<Candidate> = Vec::new();
+    let mut seen: BTreeSet<String> = candidates.iter().map(|c| c.text.clone()).collect();
+    for c in candidates.iter() {
+        if c.form != Form::Text || c.source == Source::English {
+            continue;
+        }
+        let emojis = emoji::lookup_all(&c.text);
+        if emojis.is_empty() {
+            continue;
+        }
+        for (v_idx, e) in emojis.into_iter().enumerate() {
+            let text = format!("{}{e}", c.text);
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            let mut v = Candidate::new(text, Source::Emoji);
+            v.form = Form::Emoji;
+            v.cluster = Some(c.text.clone());
+            v.dict_freq = Some(100u32.saturating_sub(v_idx as u32));
+            variants.push(v);
+        }
+    }
+    candidates.extend(variants);
+}
+
 #[allow(clippy::too_many_arguments)]
-fn rank_and_truncate(
+pub fn rank_and_truncate(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
     now_secs: i64,
@@ -2378,14 +2627,14 @@ fn reduce_candidates(
         let invalid_alias = is_invalid_user_alias(c, fact);
         let mem_demoted = memory.is_demoted_for(&shape.norm, &c.text);
         let mem_pinned_for = memory.is_pinned_for(&shape.norm, &c.text);
-        let mem_global_pinned = memory.is_pinned(&c.text);
-        let scoped_pinned = mem_pinned_for && !mem_global_pinned;
+        let scoped_pinned = memory.is_scoped_pinned(&shape.norm, &c.text);
         let demoted = c.source != Source::English && (invalid_alias || mem_demoted);
         let is_partial_trunc = (c.reasons & (reason::PREFIX_WORD | reason::PREFIX_CHAR)) != 0;
         let is_pinned_now = !demoted
             && c.source != Source::English
             && (scoped_pinned
-                || (!is_partial_trunc && (mem_pinned_for || is_builtin_pin_word(&c.text))));
+                || (!is_partial_trunc
+                    && (mem_pinned_for || (cfg.use_builtin_pins && is_builtin_pin_word(&c.text)))));
 
         let explicit_rank = if c.source == Source::Datetime && c.explicit_datetime {
             ranking::explicit::DATETIME
@@ -2649,7 +2898,7 @@ fn reduce_candidates(
     }
 }
 
-fn rank_v2_order(cfg: &DecodeConfig, candidates: &[Candidate]) -> Vec<usize> {
+pub fn rank_v2_order(cfg: &DecodeConfig, candidates: &[Candidate]) -> Vec<usize> {
     let credible_exact_freq = cfg.credible_exact_freq;
     let exact_has_credible = candidates.iter().any(|c| {
         c.source == Source::Dictionary
@@ -2674,7 +2923,7 @@ fn rank_v2_order(cfg: &DecodeConfig, candidates: &[Candidate]) -> Vec<usize> {
     })
 }
 
-fn apply_first_page_protections(
+pub fn apply_first_page_protections(
     candidates: &mut Vec<Candidate>,
     page_size: usize,
     exact_has_credible: bool,
@@ -2797,7 +3046,7 @@ fn apply_first_page_protections(
     }
 }
 
-fn reposition_promoted_english(candidates: &mut Vec<Candidate>) {
+pub fn reposition_promoted_english(candidates: &mut Vec<Candidate>) {
     if candidates.len() <= 1 {
         return;
     }
@@ -2820,10 +3069,11 @@ fn reposition_promoted_english(candidates: &mut Vec<Candidate>) {
     }
 }
 
-fn insert_symbol_hints(candidates: &mut Vec<Candidate>, active_pinyin: &str) {
+/// 把拼音读音对应的符号插到首屏固定位（第 5 位起）。返回是否命中符号表。
+pub fn insert_symbol_hints(candidates: &mut Vec<Candidate>, active_pinyin: &str) -> bool {
     let hints = symbol::hints_for_pinyin(active_pinyin);
     if hints.is_empty() {
-        return;
+        return false;
     }
     for sym in hints.iter().take(1) {
         if candidates.iter().any(|c| c.text == *sym) {
@@ -2831,5 +3081,337 @@ fn insert_symbol_hints(candidates: &mut Vec<Candidate>, active_pinyin: &str) {
         }
         let at = SYMBOL_HINT_SLOT.min(candidates.len());
         candidates.insert(at, Candidate::new((*sym).to_string(), Source::Symbol));
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockLexicon, MockMemory};
+    use alloc::vec;
+
+    fn pipeline_fixture() -> (MockLexicon, MockMemory) {
+        let mut lex = MockLexicon::new().with_full_dict_ready();
+        lex.add_sys("ni", "你", 3900);
+        lex.add_sys("ni", "泥", 800);
+        lex.add_sys("hao", "好", 3800);
+        lex.add_sys("a", "啊", 3500);
+        lex.add_sys("a", "阿", 1200);
+        lex.add_sys("nihao", "你好", 3700);
+        lex.add_sys("nihao", "拟好", 900);
+        lex.add_sys("nihaoma", "你好吗", 2500);
+        lex.add_sys("wo", "我", 4000);
+        lex.add_sys("shi", "是", 3900);
+        lex.add_sys("woshi", "我是", 3500);
+        lex.add_sys("dian", "点", 3600);
+        lex.add_sys("dian", "电", 3500);
+        lex.add_sys("zhong", "中", 3700);
+        lex.add_sys("guo", "国", 3700);
+        lex.add_sys("zhongguo", "中国", 3900);
+        lex.add_sys("xiexie", "谢谢", 3600);
+        lex.add_sys("zang", "脏", 2600);
+        lex.add_sys("zhang", "张", 3200);
+        lex.add_sys("shijian", "时间", 3800);
+        lex.add_sys("riqi", "日期", 3100);
+        lex.add_sys("xie", "写", 3100);
+        lex.add_sys("zuo", "做", 3400);
+        lex.add_sys("zuo", "作", 3100);
+        lex.add_sys("zhongguo", "忠国", 1200);
+        lex.add_sys("pingmu", "屏幕", 2800);
+        lex.add_sys("jianpan", "键盘", 2700);
+
+        lex.add_common("nihao", "你好", 5);
+        lex.add_common("zhongguo", "中国", 3);
+        lex.add_common("xiexie", "谢谢", 10);
+        lex.add_common("shijian", "时间", 14);
+        lex.add_common("a", "啊", 25);
+        lex.add_common("wo", "我", 1);
+        lex.add_common("shi", "是", 4);
+        lex.add_common("ni", "你", 6);
+        lex.add_common("hao", "好", 7);
+
+        lex.add_trad("zhongguo", "中國", 3500);
+        lex.add_english("hello", 10);
+        lex.add_english("help", 20);
+        lex.add_english("eric", 500);
+        lex.add_polyphone("zuo", "凿", "zao", 1500);
+        lex.add_bigram("电脑", "屏幕", 400);
+
+        (lex, MockMemory::new())
+    }
+
+    fn run_full(
+        lex: &MockLexicon,
+        mem: &MockMemory,
+        raw: &str,
+        cfg: &DecodeConfig,
+    ) -> PipelineOutput {
+        let lower = raw.to_lowercase();
+        let req = DecodeRequest {
+            raw_input: raw,
+            active_pinyin: &lower,
+            now_secs: 1_733_414_400,
+            datetime_unix_secs: Some(1_733_414_400),
+            ascii_mode: false,
+            traditional_mode: false,
+            secure_mode: false,
+            prev_word: None,
+            neural_ctx: None,
+            compose_syls: None,
+            compose_char_first: false,
+            compose_chars_empty: true,
+            capture_shadow: true,
+            cfg,
+        };
+        decode_pinyin_full(lex, mem, &req)
+    }
+
+    #[test]
+    fn cap_state_and_camel_helpers() {
+        assert_eq!(detect_cap_state("hello"), CapState::Lower);
+        assert_eq!(detect_cap_state("Hello"), CapState::Capitalize);
+        assert_eq!(detect_cap_state("HEllo"), CapState::Upper);
+        assert_eq!(detect_cap_state("AI"), CapState::Upper);
+
+        assert_eq!(apply_cap("hello", CapState::Lower), "hello");
+        assert_eq!(apply_cap("hello", CapState::Capitalize), "Hello");
+        assert_eq!(apply_cap("hello", CapState::Upper), "HELLO");
+        // 已含大写字母的专名原样保留
+        assert_eq!(apply_cap("iPhone", CapState::Upper), "iPhone");
+
+        assert_eq!(split_cn_en_camel("woshiEric"), Some(("woshi", "Eric")));
+        assert_eq!(split_cn_en_camel("Hello"), None);
+        assert_eq!(split_cn_en_camel("aBC"), None);
+    }
+
+    #[test]
+    fn decode_full_pin_scoped_pin_and_demote() {
+        let (lex, mut mem) = pipeline_fixture();
+        let cfg = DecodeConfig::default();
+
+        // 默认排序：你好在拟好之前
+        let base = run_full(&lex, &mem, "nihao", &cfg);
+        assert_eq!(base.candidates[0].text, "你好");
+
+        // 编码级置顶「拟好」后，nihao 下首位变为「拟好」
+        mem.scoped_pins
+            .insert(("nihao".to_string(), "拟好".to_string()));
+        let pinned = run_full(&lex, &mem, "nihao", &cfg);
+        assert_eq!(pinned.candidates[0].text, "拟好");
+        assert_ne!(pinned.candidates[0].reasons & reason::PINNED, 0);
+
+        // 降权「你好」后应被压到末尾
+        mem.scoped_pins.clear();
+        mem.demotes.insert("你好".to_string());
+        let demoted = run_full(&lex, &mem, "nihao", &cfg);
+        assert_ne!(demoted.candidates[0].text, "你好");
+        assert!(
+            demoted
+                .candidates
+                .iter()
+                .any(|c| c.text == "你好" && (c.reasons & reason::DEMOTED) != 0)
+        );
+    }
+
+    #[test]
+    fn decode_full_user_phrase_datetime_and_symbol_hints() {
+        let (lex, mut mem) = pipeline_fixture();
+        let cfg = DecodeConfig::default();
+
+        // 用户自定义短语享有 T0 优先级
+        mem.add_phrase("mycode", "泰深输入法", true);
+        let phr = run_full(&lex, &mem, "mycode", &cfg);
+        assert_eq!(phr.candidates[0].text, "泰深输入法");
+        assert_eq!(phr.candidates[0].source, Source::Phrase);
+
+        // 日期/时间简码（显式时间戳 2024-12-06 00:00:00 UTC+8）
+        let rq = run_full(&lex, &mem, "rq", &cfg);
+        assert_eq!(rq.candidates[0].source, Source::Datetime);
+        assert_eq!(rq.candidates[0].text, "2024-12-06");
+
+        // 无时间戳时不注入墙钟日期候选（N9）
+        let no_ts_req = DecodeRequest {
+            raw_input: "rq",
+            active_pinyin: "rq",
+            now_secs: 0,
+            datetime_unix_secs: None,
+            ascii_mode: false,
+            traditional_mode: false,
+            secure_mode: false,
+            prev_word: None,
+            neural_ctx: None,
+            compose_syls: None,
+            compose_char_first: false,
+            compose_chars_empty: true,
+            capture_shadow: false,
+            cfg: &cfg,
+        };
+        let no_ts = decode_pinyin_full(&lex, &mem, &no_ts_req);
+        assert!(
+            no_ts
+                .candidates
+                .iter()
+                .all(|c| c.source != Source::Datetime)
+        );
+
+        // 拼音直出符号：dian 插入「·」且清空 shadow_snapshot
+        let dian = run_full(&lex, &mem, "dian", &cfg);
+        assert!(
+            dian.candidates
+                .iter()
+                .any(|c| c.source == Source::Symbol && c.text == "·")
+        );
+        assert!(dian.shadow_snapshot.is_none());
+    }
+
+    #[test]
+    fn decode_full_camel_english_emoji_and_traditional() {
+        let (lex, mem) = pipeline_fixture();
+        let cfg = DecodeConfig {
+            emoji_enabled: true,
+            ..Default::default()
+        };
+
+        // 驼峰中英混输：woshiEric → 我是Eric
+        let camel = run_full(&lex, &mem, "woshiEric", &cfg);
+        assert_eq!(camel.candidates[0].text, "我是Eric");
+
+        // 开启 Emoji 开关后，本体词后挂接 Emoji 变体并受 cluster_slot_limit 约束
+        let emoji_out = run_full(&lex, &mem, "xiexie", &cfg);
+        assert!(
+            emoji_out
+                .candidates
+                .iter()
+                .any(|c| c.source == Source::Emoji && c.cluster.as_deref() == Some("谢谢")),
+            "xiexie 开启 emoji 后应挂接「谢谢」簇变体"
+        );
+
+        // 繁体模式下「中国」与原生「中國」转繁去重，保留唯一一条
+        let trad_req = DecodeRequest {
+            raw_input: "zhongguo",
+            active_pinyin: "zhongguo",
+            now_secs: 1_733_414_400,
+            datetime_unix_secs: None,
+            ascii_mode: false,
+            traditional_mode: true,
+            secure_mode: false,
+            prev_word: None,
+            neural_ctx: None,
+            compose_syls: None,
+            compose_char_first: false,
+            compose_chars_empty: true,
+            capture_shadow: false,
+            cfg: &cfg,
+        };
+        let trad_out = decode_pinyin_full(&lex, &mem, &trad_req);
+        let zg_count = trad_out
+            .candidates
+            .iter()
+            .filter(|c| c.text == "中国" || c.text == "中國")
+            .count();
+        assert_eq!(zg_count, 1, "繁体模式应合并简繁同形词");
+    }
+
+    #[test]
+    fn decode_full_in_compose_filters_non_hanzi_and_respects_char_first() {
+        let (lex, mem) = pipeline_fixture();
+        // 即使关跨句上下文，组词段内 bigram 仍生效
+        let cfg = DecodeConfig {
+            context_enabled: false,
+            emoji_enabled: true,
+            ..Default::default()
+        };
+
+        let rem_syls = vec!["ni".to_string(), "hao".to_string()];
+        let req = DecodeRequest {
+            raw_input: "nihao",
+            active_pinyin: "nihao",
+            now_secs: 1_733_414_400,
+            datetime_unix_secs: Some(1_733_414_400),
+            ascii_mode: false,
+            traditional_mode: false,
+            secure_mode: false,
+            prev_word: Some("电脑"),
+            neural_ctx: None,
+            compose_syls: Some(&rem_syls),
+            compose_char_first: true,
+            compose_chars_empty: true,
+            capture_shadow: false,
+            cfg: &cfg,
+        };
+        let out = decode_pinyin_full(&lex, &mem, &req);
+        assert!(!out.candidates.is_empty());
+        // 组词态严禁出现英文/Emoji/日期/短语，且汉字数 1..=2
+        for c in &out.candidates {
+            assert!(!matches!(
+                c.source,
+                Source::English | Source::Emoji | Source::Datetime | Source::Phrase
+            ));
+            let hc = c.text.chars().filter(|ch| is_hanzi(*ch)).count();
+            assert!((1..=2).contains(&hc), "组词候选字数越界: {}", c.text);
+        }
+        // compose_char_first && compose_chars_empty 时首位保底单字
+        assert_eq!(out.candidates[0].text.chars().count(), 1);
+    }
+
+    #[test]
+    fn decode_full_fuzzy_and_polyphone_deferral() {
+        let (lex, mem) = pipeline_fixture();
+        let mut cfg = DecodeConfig {
+            fuzzy_flags: fuzzy::FUZZY_Z_ZH,
+            ..Default::default()
+        };
+
+        // 模糊音 zang → zhang(张)
+        let fz = run_full(&lex, &mem, "zang", &cfg);
+        assert!(fz.candidates.iter().any(|c| c.text == "张"));
+
+        // 多音字误读通道（zuo → 凿）在首屏存在精确中文锚点时应压至第 2 页
+        cfg.page_size = 2;
+        let poly = run_full(&lex, &mem, "zuo", &cfg);
+        let poly_pos = poly.candidates.iter().position(|c| c.text == "凿");
+        assert!(
+            poly_pos.is_some_and(|p| p >= cfg.page_size),
+            "多音字误读候选应压至第 2 页起，实际位置={poly_pos:?}"
+        );
+    }
+
+    #[test]
+    fn first_page_protections_reposition_and_symbol_hints() {
+        let mut cands = vec![
+            Candidate::with_reason("你好吗".to_string(), Source::Completion, reason::COMPLETION),
+            Candidate::with_reason("你好".to_string(), Source::Dictionary, reason::EXACT_PINYIN),
+            Candidate::with_reason("你好呀".to_string(), Source::Completion, reason::COMPLETION),
+        ];
+        apply_first_page_protections(&mut cands, 5, false);
+        assert_eq!(cands[0].text, "你好", "补全不得独占首位");
+
+        let mut eng_mix = vec![
+            {
+                let mut e = Candidate::new("hello".to_string(), Source::English);
+                e.explicit_promoted = true;
+                e
+            },
+            Candidate::new("你好".to_string(), Source::Dictionary),
+            Candidate::new("中国".to_string(), Source::Dictionary),
+        ];
+        reposition_promoted_english(&mut eng_mix);
+        assert_eq!(eng_mix[0].text, "你好");
+        assert_eq!(eng_mix[1].text, "中国");
+        assert_eq!(eng_mix[2].text, "hello");
+
+        assert!(insert_symbol_hints(&mut eng_mix, "dian"));
+        assert!(eng_mix.iter().any(|c| c.source == Source::Symbol));
+        assert!(!insert_symbol_hints(&mut eng_mix, "not_a_symbol_key"));
+    }
+
+    #[test]
+    fn split_compose_and_lenient_syllables() {
+        let (lex, mem) = pipeline_fixture();
+        let syls = split_compose_syllables_for(&lex, &mem, 0, "nihaoa").unwrap();
+        assert_eq!(syls, vec!["ni", "hao", "a"]);
+        assert_eq!(split_syllables_lenient_str("zg"), vec!["z", "g"]);
+        assert_eq!(split_syllables_lenient_str("xi'an"), vec!["xi", "an"]);
     }
 }

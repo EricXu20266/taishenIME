@@ -42,7 +42,8 @@ pub fn nearby_keys_bytes(ch: char) -> &'static [u8] {
 }
 
 const MAX_VARIANTS: usize = 24;
-const MAX_INSERT_VARIANTS: usize = 24;
+#[cfg_attr(not(feature = "engine-compat"), allow(dead_code))]
+pub const MAX_INSERT_VARIANTS: usize = 24;
 
 fn illegal_boundary_window(input: &str) -> (usize, usize) {
     let n = input.len();
@@ -378,4 +379,36 @@ pub fn insertion_variants(input: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn correction_deletion_insertion_spelling_and_two_letter_variants() {
+        assert!(nearby_keys_bytes('p').contains(&b'o'));
+        assert!(may_need_correction("nihap"));
+        assert!(!may_need_correction("a"));
+
+        let corr = correction_variants("nihap");
+        assert!(corr.iter().any(|v| v == "nihao"));
+        let swap = correction_variants("logn");
+        assert!(swap.iter().any(|v| v == "long"));
+
+        let del = deletion_variants("zhongguoo");
+        assert!(del.iter().any(|v| v == "zhongguo"));
+        assert!(deletion_variants("ab").is_empty());
+
+        let ins = insertion_variants("meiganxi");
+        assert!(ins.len() <= MAX_INSERT_VARIANTS);
+        assert!(ins.iter().any(|v| v == "meiguanxi"));
+
+        assert!(spelling_variants("zagn").iter().any(|v| v == "zang"));
+        assert!(spelling_variants("wia").iter().any(|v| v == "wai"));
+        assert_eq!(two_letter_typo_variants("wp"), &[("wo", "我")]);
+        assert_eq!(two_letter_typo_variants("lr"), &[("le", "了")]);
+        assert_eq!(two_letter_typo_variants("dr"), &[("de", "的")]);
+        assert!(two_letter_typo_variants("ab").is_empty());
+    }
 }

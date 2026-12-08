@@ -29,4 +29,6 @@ runtime = { path = "../crates/runtime" }
 rescore = { path = "../crates/rescore" }
 # S1-3 只读知识层 LexiconSnapshot（TSDICT06/TSDOM003/TSBGRAM3/常用/多音字误读；S1-6 随 core_engine 收拢）
 dict = { path = "../crates/dict", features = ["sqlite"] }
+# S1-6 前置单真源：Engine 直接消费 core_engine 唯一召回/整句/排序管线，消除双实现漂移
+core_engine = { path = "../crates/core", features = ["engine-compat"] }
 # [profile.release] 统一在仓库根 Cargo.toml 中配置（workspace 成员级 profile 会被 Cargo 忽略）
