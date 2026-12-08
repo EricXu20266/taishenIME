@@ -275,6 +275,380 @@ fn generate_cpp_header(defs: &[SettingDef]) -> String {
     out
 }
 
+fn parse_note_number(comment_body: &str) -> Option<usize> {
+    if comment_body.starts_with('/') {
+        return None;
+    }
+    let trimmed = comment_body.trim_start();
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let after_digits = trimmed[digits_len..].trim_start();
+    if !after_digits.starts_with(':') {
+        return None;
+    }
+    trimmed[..digits_len].parse::<usize>().ok()
+}
+
+fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if bytes.get(i) == Some(&b'b') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn try_skip_string_or_char(src: &str, i: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let b = *bytes.get(i)?;
+    let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    if !prev_is_ident && (b == b'r' || b == b'b') {
+        if let Some(end) = try_skip_raw_string(bytes, i) {
+            return Some(end);
+        }
+        if b == b'b' && matches!(bytes.get(i + 1), Some(b'"' | b'\'')) {
+            return try_skip_string_or_char(src, i + 1);
+        }
+    }
+    if b == b'"' {
+        let mut p = i + 1;
+        while p < bytes.len() {
+            if bytes[p] == b'\\' {
+                p = (p + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[p] == b'"' {
+                return Some(p + 1);
+            }
+            p += 1;
+        }
+        return Some(bytes.len());
+    }
+    if b == b'\'' {
+        if bytes.get(i + 1) == Some(&b'\\') {
+            let mut p = i + 2;
+            while p < bytes.len() && bytes[p] != b'\n' {
+                if bytes[p] == b'\\' {
+                    p = (p + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[p] == b'\'' {
+                    return Some(p + 1);
+                }
+                p += 1;
+            }
+            return Some(i + 1);
+        }
+        if let Some(ch) = src[i + 1..].chars().next() {
+            let after_ch = i + 1 + ch.len_utf8();
+            if ch != '\'' && ch != '\n' && bytes.get(after_ch) == Some(&b'\'') {
+                return Some(after_ch + 1);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn try_skip_block_comment(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'/') || bytes.get(i + 1) != Some(&b'*') {
+        return None;
+    }
+    let mut p = i + 2;
+    let mut depth = 1usize;
+    while p < bytes.len() && depth > 0 {
+        if bytes[p] == b'/' && bytes.get(p + 1) == Some(&b'*') {
+            depth += 1;
+            p += 2;
+        } else if bytes[p] == b'*' && bytes.get(p + 1) == Some(&b'/') {
+            depth -= 1;
+            p += 2;
+        } else {
+            p += 1;
+        }
+    }
+    Some(p)
+}
+
+fn skip_ws_and_comments(src: &str, mut i: usize) -> usize {
+    let bytes = src.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if let Some(end) = try_skip_block_comment(bytes, i) {
+            i = end;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn read_ident(src: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = src.as_bytes();
+    let first = *bytes.get(start)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    Some((&src[start..end], end))
+}
+
+fn find_pub_enum_body_start(src: &str, enum_name: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(end) = try_skip_block_comment(bytes, i) {
+            i = end;
+            continue;
+        }
+        if let Some(end) = try_skip_string_or_char(src, i) {
+            i = end;
+            continue;
+        }
+        if let Some((ident, next)) = read_ident(src, i) {
+            if ident == "pub" {
+                let p1 = skip_ws_and_comments(src, next);
+                if let Some(("enum", after_enum)) = read_ident(src, p1) {
+                    let p2 = skip_ws_and_comments(src, after_enum);
+                    if let Some((name, after_name)) = read_ident(src, p2)
+                        && name == enum_name
+                    {
+                        let p3 = skip_ws_and_comments(src, after_name);
+                        if bytes.get(p3) == Some(&b'{') {
+                            return Some(p3 + 1);
+                        }
+                    }
+                }
+            }
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 按 `pub enum <Name> {` 定位并用大括号/圆括号/方括号深度计数解析枚举变体名顺序。
+///
+/// 交叉校验规则：若变体前存在 `// N:` 注释，则 `N` 必须严格等于真实变体索引，否则报错。
+fn parse_rust_enum_variants(src: &str, enum_name: &str) -> Result<Vec<String>, String> {
+    let body_start = find_pub_enum_body_start(src, enum_name)
+        .ok_or_else(|| format!("未找到 `pub enum {enum_name} {{` 定义"))?;
+    let bytes = src.as_bytes();
+    let mut i = body_start;
+    let mut brace_depth = 1usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut expect_variant = true;
+    let mut pending_note: Option<usize> = None;
+    let mut variants: Vec<String> = Vec::new();
+
+    while i < bytes.len() && brace_depth > 0 {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let line_start = i + 2;
+            let mut end = line_start;
+            while end < bytes.len() && bytes[end] != b'\n' {
+                end += 1;
+            }
+            if brace_depth == 1
+                && paren_depth == 0
+                && bracket_depth == 0
+                && let Some(n) = parse_note_number(&src[line_start..end])
+            {
+                pending_note = Some(n);
+            }
+            i = end;
+            continue;
+        }
+        if let Some(end) = try_skip_block_comment(bytes, i) {
+            i = end;
+            continue;
+        }
+        if let Some(end) = try_skip_string_or_char(src, i) {
+            i = end;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                brace_depth -= 1;
+                i += 1;
+                continue;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+                continue;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b',' => {
+                if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
+                    expect_variant = true;
+                }
+                i += 1;
+                continue;
+            }
+            b'#' if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 => {
+                i = skip_ws_and_comments(src, i + 1);
+                if bytes.get(i) == Some(&b'!') {
+                    i = skip_ws_and_comments(src, i + 1);
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if brace_depth == 1
+            && paren_depth == 0
+            && bracket_depth == 0
+            && expect_variant
+            && let Some((ident, next)) = read_ident(src, i)
+        {
+            if !ident.as_bytes()[0].is_ascii_uppercase() {
+                return Err(format!(
+                    "{enum_name}: 变体位置出现非大写开头标识符 `{ident}`"
+                ));
+            }
+            let after = skip_ws_and_comments(src, next);
+            if !matches!(bytes.get(after), Some(b'{' | b'(' | b',' | b'}' | b'=')) {
+                return Err(format!(
+                    "{enum_name}::{ident}: 变体后缺少合法分隔符 (`{{`, `(`, `,`, `}}`)"
+                ));
+            }
+            let idx = variants.len();
+            if let Some(note) = pending_note.take()
+                && note != idx
+            {
+                return Err(format!(
+                    "{enum_name}::{ident}: 注释编号 // {note}: 与真实变体序号 {idx} 不一致"
+                ));
+            }
+            variants.push(ident.to_string());
+            expect_variant = false;
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+
+    if brace_depth != 0 {
+        return Err(format!("`pub enum {enum_name}` 枚举体大括号未闭合"));
+    }
+    if variants.is_empty() {
+        return Err(format!("`pub enum {enum_name}` 未解析到任何变体"));
+    }
+    Ok(variants)
+}
+
+fn generate_wire_tags_header(
+    proto: &ProtocolDef,
+    req_variants: &[String],
+    resp_variants: &[String],
+) -> String {
+    let mut out = String::new();
+    out.push_str("// @generated by `cargo run -p xtask -- codegen`. DO NOT EDIT.\n");
+    out.push_str("#pragma once\n");
+    out.push_str("#include <cstdint>\n\n");
+    out.push_str("namespace taishen::wire {\n\n");
+    out.push_str(&format!(
+        "constexpr uint32_t kProtocolVersion = {};\n\n",
+        proto.version
+    ));
+    out.push_str("// RuntimeRequest（顺序即判别值，真源：crates/runtime/src/wire.rs）\n");
+    for (idx, name) in req_variants.iter().enumerate() {
+        out.push_str(&format!("constexpr uint32_t kReq{name} = {idx};\n"));
+    }
+    out.push_str("\n// RuntimeResponse\n");
+    for (idx, name) in resp_variants.iter().enumerate() {
+        out.push_str(&format!("constexpr uint32_t kResp{name} = {idx};\n"));
+    }
+    out.push_str("\n} // namespace taishen::wire\n");
+    out
+}
+
+fn generate_key_intent_tags_header(variants: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str("// @generated by `cargo run -p xtask -- codegen`. DO NOT EDIT.\n");
+    out.push_str("#pragma once\n");
+    out.push_str("#include <cstdint>\n\n");
+    out.push_str("namespace taishen::keyintent {\n\n");
+    out.push_str("// KeyIntent（顺序即判别值，真源：crates/protocol/src/lib.rs）\n");
+    for (idx, name) in variants.iter().enumerate() {
+        out.push_str(&format!("constexpr uint32_t kTag{name} = {idx};\n"));
+    }
+    out.push_str(&format!(
+        "\nconstexpr uint32_t kKeyIntentCount = {};\n",
+        variants.len()
+    ));
+    out.push_str("\n} // namespace taishen::keyintent\n");
+    out
+}
+
 fn generate_markdown(defs: &[SettingDef]) -> String {
     let mut out = String::new();
     out.push_str("<!-- @generated by `cargo run -p xtask -- codegen`. DO NOT EDIT. -->\n\n");
@@ -829,6 +1203,33 @@ fn main() -> ExitCode {
         .expect("read crates/schema/punct_fst.toml");
     let parsed_punct: PunctFstFile = toml::from_str(&punct_raw).expect("parse punct_fst.toml");
 
+    let wire_raw = fs::read_to_string(root.join("crates/runtime/src/wire.rs"))
+        .expect("read crates/runtime/src/wire.rs");
+    let req_variants = match parse_rust_enum_variants(&wire_raw, "RuntimeRequest") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[WIRE-ERR] crates/runtime/src/wire.rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let resp_variants = match parse_rust_enum_variants(&wire_raw, "RuntimeResponse") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[WIRE-ERR] crates/runtime/src/wire.rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let proto_lib_raw = fs::read_to_string(root.join("crates/protocol/src/lib.rs"))
+        .expect("read crates/protocol/src/lib.rs");
+    let key_intent_variants = match parse_rust_enum_variants(&proto_lib_raw, "KeyIntent") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[WIRE-ERR] crates/protocol/src/lib.rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let mut targets: BTreeMap<PathBuf, String> = BTreeMap::new();
     targets.insert(
         root.join("crates/protocol/src/generated_protocol.rs"),
@@ -845,6 +1246,14 @@ fn main() -> ExitCode {
     targets.insert(
         root.join("platform/windows/include/generated_settings_keys.h"),
         generate_cpp_header(&parsed_settings.setting),
+    );
+    targets.insert(
+        root.join("platform/windows/include/generated_wire_tags.h"),
+        generate_wire_tags_header(&parsed_proto.protocol, &req_variants, &resp_variants),
+    );
+    targets.insert(
+        root.join("platform/windows/include/generated_key_intent_tags.h"),
+        generate_key_intent_tags_header(&key_intent_variants),
     );
     targets.insert(
         root.join("docs/reference/settings-schema.md"),
@@ -879,13 +1288,114 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     println!(
-        "[OK] codegen {} ({} settings keys, protocol v{}, punct_fst reachability: {}/16 reachable, {} harmless unreachable, {} dead, all schemas validated)",
+        "[OK] codegen {} ({} settings keys, protocol v{}, wire req={} resp={}, keyintent={}, punct_fst reachability: {}/16 reachable, {} harmless unreachable, {} dead, all schemas validated)",
         if check_only { "verified" } else { "completed" },
         parsed_settings.setting.len(),
         parsed_proto.protocol.version,
+        req_variants.len(),
+        resp_variants.len(),
+        key_intent_variants.len(),
         punct_reach.reachable,
         punct_reach.unreachable,
         punct_reach.dead,
     );
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_enum_handles_nested_braces_multiline_attrs_and_literals() {
+        let src = r##"
+// pub enum Demo { Fake }
+pub enum Other { Ignored }
+
+/// 文档注释
+#[derive(Debug)]
+pub enum Demo {
+    // 0: 含嵌套大括号与换行的结构体变体
+    #[allow(dead_code)]
+    First {
+        arr: [u8; { 1 + 2 }],
+        brace_char: char, // '{' '}'
+        /* 块注释 { /* 嵌套块注释 } */ } */
+        wrapped:
+            SomeType,
+    },
+    // 1: 元组变体
+    Second(u64, (i32, [u8; { 2 }])),
+    // 2: 行内属性 + 单行结构体 + 字符串含花括号
+    #[doc = "contains { and } and [ and ]"]
+    Third { tag: &'static str },
+    // 3: 无尾逗号的末变体
+    Fourth
+}
+"##;
+        let variants = parse_rust_enum_variants(src, "Demo").expect("should parse Demo enum");
+        assert_eq!(variants, vec!["First", "Second", "Third", "Fourth"]);
+    }
+
+    #[test]
+    fn parse_enum_rejects_mismatched_note_comment() {
+        let src = r#"
+pub enum BadNotes {
+    // 0: ok
+    Alpha,
+    // 5: wrong index
+    Beta { x: u32 },
+}
+"#;
+        let err = parse_rust_enum_variants(src, "BadNotes").unwrap_err();
+        assert!(
+            err.contains("Beta") && err.contains("5") && err.contains("1"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_enum_rejects_missing_or_empty_enum() {
+        let missing = parse_rust_enum_variants("pub enum Foo { A }", "Bar");
+        assert!(missing.is_err());
+
+        let empty = parse_rust_enum_variants("pub enum Empty { /* nothing */ }", "Empty");
+        assert!(empty.is_err());
+
+        let unclosed = parse_rust_enum_variants("pub enum Unclosed { A,", "Unclosed");
+        assert!(unclosed.is_err());
+    }
+
+    #[test]
+    fn generate_headers_format_and_generated_marker() {
+        let proto = ProtocolDef {
+            version: 2,
+            isa_version: 1,
+            min_ipc_version: 2,
+            current_ipc_version: 4,
+            planned_ipc_version: 4,
+            edit_state_max_bytes: 2048,
+            buffer_capacity: 128,
+            rolling_cjk_capacity: 32,
+            compose_stack_capacity: 16,
+        };
+        let reqs = vec!["InitDict".to_string(), "Shutdown".to_string()];
+        let resps = vec!["Ok".to_string(), "Error".to_string()];
+        let wire_h = generate_wire_tags_header(&proto, &reqs, &resps);
+        assert!(wire_h.contains("@generated by `cargo run -p xtask -- codegen`. DO NOT EDIT."));
+        assert!(wire_h.contains("namespace taishen::wire {"));
+        assert!(wire_h.contains("constexpr uint32_t kProtocolVersion = 2;"));
+        assert!(wire_h.contains("constexpr uint32_t kReqInitDict = 0;"));
+        assert!(wire_h.contains("constexpr uint32_t kReqShutdown = 1;"));
+        assert!(wire_h.contains("constexpr uint32_t kRespOk = 0;"));
+        assert!(wire_h.contains("constexpr uint32_t kRespError = 1;"));
+
+        let ki = vec!["Char".to_string(), "PunctPair".to_string()];
+        let ki_h = generate_key_intent_tags_header(&ki);
+        assert!(ki_h.contains("@generated by `cargo run -p xtask -- codegen`. DO NOT EDIT."));
+        assert!(ki_h.contains("namespace taishen::keyintent {"));
+        assert!(ki_h.contains("constexpr uint32_t kTagChar = 0;"));
+        assert!(ki_h.contains("constexpr uint32_t kTagPunctPair = 1;"));
+        assert!(ki_h.contains("constexpr uint32_t kKeyIntentCount = 2;"));
+    }
 }
