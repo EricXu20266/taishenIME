@@ -1,7 +1,5 @@
 # Rust
 /target/
-# 旧单 crate 布局遗留目录（本地未手动清理时防污染 git 状态）
-engine/target/
 
 # C++ build
 platform/windows/build/
@@ -61,7 +59,6 @@ tools/tmp_*
 # 构建日志
 platform/windows/build_log*.txt
 platform/windows/*.log
-engine/*.log
 docs/*.log
 docs/*.log.err
 
@@ -103,7 +100,6 @@ docs/modules/input-history/DESIGN.md
 resources/lm/
 
 # 探针测试产物
-engine/tests/result.jsonl
 *.result.jsonl
 
 # 项目宪法

@@ -23,10 +23,10 @@ def repo_root() -> Path:
 def default_eval_sources(root: Path | None = None) -> tuple[list[Path], Path | None]:
     base = root or repo_root()
     tsv_paths: list[Path] = []
-    blind = base / "engine" / "tests" / "sentence-blind-500.tsv"
+    blind = base / "tools" / "eval" / "sentence-blind-500.tsv"
     if blind.exists():
         tsv_paths.append(blind)
-    exam = base / "engine" / "tests" / "exam-cases.tsv"
+    exam = base / "tools" / "eval" / "exam-cases.tsv"
     return tsv_paths, (exam if exam.exists() else None)
 
 

@@ -52,10 +52,9 @@
 
 | 工具 | 说明 | 用法 |
 |------|------|------|
-| 输入法考试 | 分级考试：正向/反向/来源/多字词/总数/窗宽断言，L1-L5 通过率矩阵 | `cargo run --release --manifest-path engine/Cargo.toml --example exam`（用例：[engine/tests/exam-cases.tsv](../engine/tests/exam-cases.tsv)；规范 [SPEC](modules/exam/SPEC.md)；报告 [REPORT](modules/exam/REPORT.md)；修复记录 [FIX-A2-SCAN](modules/exam/FIX-A2-SCAN.md)、[FIX-COMBO-SHORT](modules/exam/FIX-COMBO-SHORT.md)） |
-| 文章模式考试 | 真实文章逐词模拟输入：排名分布 + 上下文生效 + 简拼/混拼/手误命中率 | `cargo run --release --manifest-path engine/Cargo.toml --example article_exam -- --article engine/tests/article-real-2026-11-19.json`（说明 [ARTICLE-MODE](modules/exam/ARTICLE-MODE.md)；自测样例 [article-sample.json](../engine/tests/article-sample.json)） |
-| 打字基准 | 全拼 + 双拼首选/top5 命中率与单键延迟 P50/P95 | `cargo run --release --manifest-path engine/Cargo.toml --example typing_test` |
-| 自动组词审计探针 | 6 维探针（500 句分差帕累托、精确词污染、OOV 翻页成本、拆组消融、组词态与 2 音节对照） | `cargo run --release --manifest-path engine/Cargo.toml --example probe_compose_audit` |
+| 输入法考试 | 分级考试：正向/反向/来源/多字词/总数/窗宽断言，L1-L5 通过率矩阵 | `cargo run --release -p runtime --example exam -- --cases tools/eval/exam-cases.tsv`（用例：[tools/eval/exam-cases.tsv](../tools/eval/exam-cases.tsv)；规范 [SPEC](modules/exam/SPEC.md)；报告 [REPORT](modules/exam/REPORT.md)；修复记录 [FIX-A2-SCAN](modules/exam/FIX-A2-SCAN.md)、[FIX-COMBO-SHORT](modules/exam/FIX-COMBO-SHORT.md)） |
+| 语料反演评测 | 500 句盲测集 + 手误注入 + 真实文章逐词反演（Top-1/KSPC 与 95% CI 门禁） | `cargo run --release -p corpus_invert -- --baseline tools/baseline/2026-12/corpus_invert.json`（语料：[tools/eval/sentence-blind-500.tsv](../tools/eval/sentence-blind-500.tsv)、[tools/eval/article-real-2026-11-19.json](../tools/eval/article-real-2026-11-19.json)；样例 [article-sample.json](../tools/eval/article-sample.json)；说明 [ARTICLE-MODE](modules/exam/ARTICLE-MODE.md)） |
+| 延迟与内存探针 | 单键峰值延迟与私有内存基线采集 | `cargo run --release -p runtime --example lat_probe`（配合 `python tools/baseline/collect_baseline.py`） |
 | 容器探针 | AppContainer 内词库可达性与加载状态码 | `tmp/probe-appcontainer.cpp` |
 
 ## 变更日志

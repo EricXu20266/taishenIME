@@ -1,7 +1,0 @@
-# 注：S1-6 起旧 `taishen_engine` crate 已退役并由 `crates/runtime` + `crates/core` 接管；
-# 本文件暂按 P0-2 仅作为全仓产品版本号（version）唯一真源保留，S1 结束后迁入根 Cargo.toml [workspace.package]。
-[package]
-name = "taishen_engine"
-version = "0.2.4"
-edition = "2024"
-description = "泰深输入法版本号真源哨兵（S1-6 已退役旧实现，S1-7 迁入 workspace.package）"

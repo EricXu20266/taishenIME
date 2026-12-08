@@ -971,7 +971,7 @@ def main() -> int:
     p_exp.add_argument("--report-out", type=Path, default=None, help="输出完整导出与量化验收 JSON 报告")
 
     p_ci = sub.add_parser("export-ci-fixture", help="生成 <50 KB 的小型合成 TSNL0001 与黄金测试包（供 cargo test）")
-    p_ci.add_argument("--out-dir", type=Path, required=True, help="输出目录（如 engine/tests/fixtures/neural_lm）")
+    p_ci.add_argument("--out-dir", type=Path, required=True, help="输出目录（如 crates/runtime/tests/fixtures/neural_lm）")
     p_ci.add_argument("--seed", type=int, default=20261130)
 
     p_ver = sub.add_parser("verify", help="独立校验 TSNL0001 容器格式、对齐与 vocab_sha256")

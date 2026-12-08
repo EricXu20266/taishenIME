@@ -277,7 +277,7 @@ fn main() -> ExitCode {
     }
 
     // 1. sentence-blind-500.tsv
-    let blind_raw = fs::read_to_string(root.join("engine/tests/sentence-blind-500.tsv"))
+    let blind_raw = fs::read_to_string(root.join("tools/eval/sentence-blind-500.tsv"))
         .expect("read sentence-blind-500.tsv");
     let mut blind_pairs = Vec::new();
     let mut typo_pairs = Vec::new();
@@ -296,7 +296,7 @@ fn main() -> ExitCode {
     }
 
     // 2. article-real-2026-11-19.json
-    let article_raw = fs::read_to_string(root.join("engine/tests/article-real-2026-11-19.json"))
+    let article_raw = fs::read_to_string(root.join("tools/eval/article-real-2026-11-19.json"))
         .expect("read article-real-2026-11-19.json");
     let article: ArticleFile = serde_json::from_str(&article_raw).expect("parse article json");
     let mut article_pairs = Vec::new();

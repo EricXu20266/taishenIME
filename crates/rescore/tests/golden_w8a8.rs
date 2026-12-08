@@ -1,6 +1,6 @@
 //! B-2 / B-4 跨架构逐位一致黄金向量对拍测试（N5）。
 //!
-//! 锚点：`engine/tests/fixtures/neural_lm/tiny_tf_w8a8.tsnl` + `rescore_fixed_golden.json`。
+//! 锚点：`crates/runtime/tests/fixtures/neural_lm/tiny_tf_w8a8.tsnl` + `rescore_fixed_golden.json`。
 //! 在 x86_64（AVX2 + Scalar）、i686（Scalar）、aarch64（NEON + Scalar, QEMU 实跑）上，
 //! 必须与黄金 JSON 中的每一层定点中间值（`x0_q16`、`layer_out_q16`、`h_norm_q16`、
 //! `step_log_z_q16`、`step_target_logit_q16`、`step_logprob_q16`）与最终 `LogProb` 逐位相等。

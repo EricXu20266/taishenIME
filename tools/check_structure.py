@@ -592,13 +592,14 @@ def check_s1_5_core_step():
 
 
 def check_s1_6_c4_and_ffi_gates():
-    """S1-6 硬门禁（C4 + 全仓 FFI=4 + 旧 Engine/108 FFI 彻底退役）：
+    """S1-6 / S1-7 硬门禁（C4 + 全仓 FFI=4 + engine/ 目录彻底退役 + workspace 版本真源与语料落位）：
     1. crates/core/Cargo.toml 不得残留 `engine-compat` 特性；
     2. crates/core/src/lib.rs 生产区零 `pub mod`，仅公开 `classify_ref` 与 `step` 两个 `pub fn`；
     3. crates/interp/src/lib.rs 生产区零 `pub mod`，仅公开 `load` / `key` / `spec_match` 三个 `pub fn`；
     4. 全仓 `crates/*/src/**/*.rs` 导出的 `extern "C" fn` 严格等于 4 个：
        `taishen_interp_load`, `taishen_interp_key`, `taishen_interp_spec_match`, `taishen_step`；
-    5. 旧 `engine/src/lib.rs` 与 `engine/src/ffi.rs` 必须已删除。
+    5. 旧 `engine/` 目录必须整体不存在（不再空转检查旧子文件）；
+    6. 根 `Cargo.toml` 必须定义 `[workspace.package]` `version`，且 4 份评测语料位于 `tools/eval/`。
     """
     failed = 0
 
@@ -660,15 +661,33 @@ def check_s1_6_c4_and_ffi_gates():
         )
         failed += 1
 
-    # 旧 Engine 与 108 FFI 彻底退役
-    for retired in ("engine/src/lib.rs", "engine/src/ffi.rs", "engine/src/runtime_bridge.rs"):
-        if (ROOT / retired).exists():
-            print(f"[FAIL] S1-6 违规: 旧引擎源码 `{retired}` 仍存在，必须彻底拆除")
+    # 旧 Engine 与 engine/ 目录彻底退役（S1-7 整目录清零，防子文件检查在目录删除后空转）
+    if (ROOT / "engine").exists():
+        print("[FAIL] S1-7 违规: `engine/` 目录仍存在，必须彻底退役删除（版本号在根 Cargo.toml，语料在 tools/eval/）")
+        failed += 1
+
+    # 根 Cargo.toml 必须承载 [workspace.package] version 真源
+    root_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8", errors="ignore")
+    if not re.search(r"^\s*\[workspace\.package\]", root_toml, re.M) or not re.search(
+        r'^version\s*=\s*"\d+\.\d+\.\d+"', root_toml, re.M
+    ):
+        print("[FAIL] S1-7 违规: 根 Cargo.toml 缺少 `[workspace.package]` 或 `version = \"x.y.z\"` 真源")
+        failed += 1
+
+    # 评测语料必须位于 tools/eval/
+    for corpus in (
+        "tools/eval/exam-cases.tsv",
+        "tools/eval/sentence-blind-500.tsv",
+        "tools/eval/article-real-2026-11-19.json",
+        "tools/eval/article-sample.json",
+    ):
+        if not (ROOT / corpus).is_file():
+            print(f"[FAIL] S1-7 违规: 缺少评测语料 `{corpus}`")
             failed += 1
 
     if failed == 0:
         print(
-            "[OK]   S1-6: C4 极简导出（core=2 fn, interp=3 fn）、全仓 FFI=4 与旧 Engine/108 FFI 退役检查通过"
+            "[OK]   S1-6/S1-7: C4 极简导出（core=2 fn, interp=3 fn）、全仓 FFI=4、engine/ 已整目录退役、workspace 版本真源与 tools/eval 语料就绪"
         )
     return failed
 

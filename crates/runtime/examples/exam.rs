@@ -2,7 +2,7 @@
 //!
 //! 用法：
 //!   `cargo run --release -p runtime --example exam`
-//!   `cargo run --release -p runtime --example exam -- --cases engine/tests/exam-cases.tsv`
+//!   `cargo run --release -p runtime --example exam -- --cases tools/eval/exam-cases.tsv`
 //!   `cargo run --release -p runtime --example exam -- --dict <词库绝对路径> --top 9`
 //!   `cargo run --release -p runtime --example exam -- --dump zei ji nihao`
 //!   `cargo run --release -p runtime --example exam -- --dump-cases --top 9`
@@ -105,16 +105,16 @@ fn find_dict() -> Option<PathBuf> {
 
 fn default_cases_path() -> PathBuf {
     for cand in [
-        "engine/tests/exam-cases.tsv",
-        "tests/exam-cases.tsv",
-        "../../engine/tests/exam-cases.tsv",
+        "tools/eval/exam-cases.tsv",
+        "../tools/eval/exam-cases.tsv",
+        "../../tools/eval/exam-cases.tsv",
     ] {
         let pb = PathBuf::from(cand);
         if pb.is_file() {
             return pb;
         }
     }
-    PathBuf::from("engine/tests/exam-cases.tsv")
+    PathBuf::from("tools/eval/exam-cases.tsv")
 }
 
 fn split_list(raw: &str) -> Vec<String> {

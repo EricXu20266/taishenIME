@@ -123,10 +123,10 @@ git 已追踪文件（6 个）：
 
 | 文件 | 字节数 | 迁移前路径 | 迁移前 SHA-256 | 迁移后路径 | 迁移后 SHA-256 | 结论 |
 |---|---:|---|---|---|---|---|
-| `exam-cases.tsv` | 11,249 | `engine/tests/exam-cases.tsv` | `ac16c48f72e919ddb87cc4db59223cf71d6b6f61e7f5f67eadd6787a01e5592e` | `tools/eval/exam-cases.tsv` | _待阶段 2 实测回填_ | _待验证_ |
-| `sentence-blind-500.tsv` | 44,393 | `engine/tests/sentence-blind-500.tsv` | `e148a27544b899c5c2a22456116b59001c423cb61a2a8d548d26d24e10e9d56e` | `tools/eval/sentence-blind-500.tsv` | _待阶段 2 实测回填_ | _待验证_ |
-| `article-real-2026-11-19.json` | 4,647 | `engine/tests/article-real-2026-11-19.json` | `2d9733079268d1c708f9831d9cddd3d4343234b81f55c4135dc9ebfc14fd5db3` | `tools/eval/article-real-2026-11-19.json` | _待阶段 2 实测回填_ | _待验证_ |
-| `article-sample.json` | 2,091 | `engine/tests/article-sample.json` | `c8860750f9a4372c90d65555741216225f19aa356605a5d99db8cebd29d8a279` | `tools/eval/article-sample.json` | _待阶段 2 实测回填_ | _待验证_ |
+| `exam-cases.tsv` | 11,249 | `engine/tests/exam-cases.tsv` | `ac16c48f72e919ddb87cc4db59223cf71d6b6f61e7f5f67eadd6787a01e5592e` | `tools/eval/exam-cases.tsv` | `ac16c48f72e919ddb87cc4db59223cf71d6b6f61e7f5f67eadd6787a01e5592e` | **逐字节一致** |
+| `sentence-blind-500.tsv` | 44,393 | `engine/tests/sentence-blind-500.tsv` | `e148a27544b899c5c2a22456116b59001c423cb61a2a8d548d26d24e10e9d56e` | `tools/eval/sentence-blind-500.tsv` | `e148a27544b899c5c2a22456116b59001c423cb61a2a8d548d26d24e10e9d56e` | **逐字节一致** |
+| `article-real-2026-11-19.json` | 4,647 | `engine/tests/article-real-2026-11-19.json` | `2d9733079268d1c708f9831d9cddd3d4343234b81f55c4135dc9ebfc14fd5db3` | `tools/eval/article-real-2026-11-19.json` | `2d9733079268d1c708f9831d9cddd3d4343234b81f55c4135dc9ebfc14fd5db3` | **逐字节一致** |
+| `article-sample.json` | 2,091 | `engine/tests/article-sample.json` | `c8860750f9a4372c90d65555741216225f19aa356605a5d99db8cebd29d8a279` | `tools/eval/article-sample.json` | `c8860750f9a4372c90d65555741216225f19aa356605a5d99db8cebd29d8a279` | **逐字节一致** |
 
 附：已无消费方、随 `engine/` 一并移除的孤立测试文件：
 - `engine/tests/data/domain_test.txt`（131 B，SHA-256 `1cec0a95d0f1e3d03fe5b50d9bbc2eebcf885c048d9ad91830521f36b4a9ae7f`）：仅由 S1-6 已删除的 `engine/src/dictionary/mod.rs` 引用，全仓 0 引用。
@@ -144,4 +144,17 @@ git 已追踪文件（6 个）：
   - Python `collect_baseline.read_version()['cargo']` → `0.2.4`
   - `git grep -n -E "engine[/\\]Cargo\.toml" -- ':!docs/'` → 仅命中 1 处不可修改的冻结基线文件 `tools/baseline/2026-12/baseline.md:96`，其余非 `docs/` 命中清零（`docs/` 下历史文档 52 份保持原貌）。
   - `pwsh -NoProfile -File tools/check-structure.ps1` → `PASS`（新增 workspace 核心 crates 零 Windows 依赖检查通过）。
+
+### 3.2 阶段 2：评测语料迁移与 `engine/` 目录彻底退役
+
+- 使用 `git mv` 将 4 份评测语料逐字节迁入 `tools/eval/`，迁移后 SHA-256 与迁移前全部一致（见上表）。
+- 已更新全部消费方：`crates/runtime/examples/exam.rs`、`tools/corpus_invert/src/main.rs`、`tools/lm_train/{build_disc_dataset.py,decontaminate.py,test_tools.py,build_eval_sets.py,export_tsnl.py}`、`crates/rescore/tests/golden_w8a8.rs`、`crates/runtime/tests/quality_regressions.rs`、`.github/workflows/{ci-verify,engine-arm64}.yml`、`.gitignore`、`README.md`、`docs/index.md`。
+- 已移除 `engine/Cargo.toml`、`engine/tests/data/domain_test.txt` 及本地残余目录 `engine/`，并从根 `Cargo.toml` 的 `exclude` 移除 `"engine"`。
+- `tools/check_structure.py` 的 S1-6 退役检查已升级为强校验 **`(ROOT / "engine").exists() == False`**，同时校验根 `Cargo.toml` `[workspace.package]` 版本真源与 `tools/eval/` 4 份语料齐全。
+- 实测证据：
+  - `Test-Path engine` → `False`；`git ls-files engine` → 空
+  - `git grep -n -E "engine[/\\]tests" -- ':!docs/'` → 仅命中 1 处不可修改的冻结基线 `tools/baseline/2026-12/exam.txt:2`（非 `docs/` 活动文件清零）
+  - `python -m unittest tools.lm_train.test_tools.TestVocab.test_from_system_dict_save_load_and_blind_coverage` → `OK`（500 句 blind 语料读取与零 UNK 校验通过）
+  - `python tools/check_structure.py` & `pwsh -NoProfile -File tools/check-structure.ps1` → `PASS`
+
 

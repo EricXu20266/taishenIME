@@ -217,22 +217,17 @@ cargo run --release -p corpus_invert
 
 ```
 taishenIME/
-├── engine/                         # Rust 核心引擎
-│   ├── src/
-│   │   ├── lib.rs                  # Engine 主状态机（统一候选管线/增量分段/滚动上下文）
-│   │   ├── dictionary/             # 零拷贝 mmap 词库索引 + 用户词库自愈/LRU 裁剪
-│   │   ├── sentence.rs             # 字符级/双拼格整句解码（词图束搜索 + 神经重排）
-│   │   ├── lm.rs                   # 多域统计语言模型零拷贝读取（TSLM0002）
-│   │   ├── neural_lm.rs            # 纯 Rust 超轻量字级神经网络推理引擎（TSNL0001）
-│   │   ├── ranking.rs              # 统一候选排序模型
-│   │   ├── correction.rs           # 全位置邻键/漏键/重键/拼写规则纠错
-│   │   ├── shuangpin.rs            # 双拼方案与双拼词图格构建
-│   │   ├── fuzzy.rs / mistake.rs   # 9 组独立模糊音 / 错音提示
-│   │   ├── english.rs / symbol.rs  # 中英混输 / 符号与 V 模式
-│   │   ├── trad*.rs                # 简繁转换与原生繁体词库查询
-│   │   └── ffi.rs                  # C ABI 导出接口
-│   ├── examples/                   # 考试（exam）、语料盲测与延迟/内存诊断探针
-│   └── tests/                      # 集成回归测试与 500 句分层盲测集
+├── Cargo.toml                      # Workspace 根清单与 [workspace.package] 产品版本号唯一真源
+├── crates/                         # 全平台分层 Rust 内核与运行时
+│   ├── protocol/                   # #![no_std] 零逻辑纯数据契约（EditState/InputEvent/Outcome）
+│   ├── dict/                       # 只读知识层 LexiconSnapshot（零拷贝 mmap + 音节/简繁表）
+│   ├── rescore/                    # #![no_std] 全链路零浮点定点神经重排（Scalar / AVX2 / NEON）
+│   ├── core/                       # #![no_std] 唯一确定性内核（classify_ref + step，无 unsafe）
+│   ├── interp/                     # #![no_std] 冻结吞键解释器（classify.bin，薄 DLL 静态链接）
+│   ├── compiler/                   # 离线图编译器与 α 空间穷举翻译验证器
+│   ├── runtime/                    # 宿主运行时（SessionMap/UserMemory WAL/N12 语音/单一 taishen_step FFI）
+│   └── trace/                      # 全链路 span 追踪（N11 secure 零采集）
+├── tools/eval/                     # 评测语料标尺（exam-cases.tsv / sentence-blind-500.tsv / article-*.json）
 ├── platform/windows/               # Windows C++17 平台层与后台服务
 │   ├── include/                    # 模块头文件
 │   └── src/
