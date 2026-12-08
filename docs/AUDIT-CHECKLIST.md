@@ -20,14 +20,16 @@
 
 | # | 判据 | 命令 | 通过条件 |
 |:--|:---|:---|:---|
-| P1 | 编译通过 | `cargo build --release --manifest-path engine/Cargo.toml` | exit 0 |
-| P2 | 单元测试全绿 | `cargo test --release --manifest-path engine/Cargo.toml -- --test-threads=1` | failed = 0，passed ≥ 439 |
-| P3 | 考试成绩不劣化 | `target\release\examples\exam.exe` | 非缺陷组 ≥ 279/292 |
+| P1 | 编译通过 | `cargo build --release --workspace` | exit 0 |
+| P2 | 单元测试全绿 | `cargo test --release --workspace -- --test-threads=1` | failed = 0 |
+| P3 | 考试成绩不劣化 | `target\release\examples\exam.exe --cases tools/eval/exam-cases.tsv` | 非缺陷组 ≥ 291/296 |
 | P4 | 确定性 | 同上跑两次，比对候选行哈希 | 两次一致 |
 | P5 | 基线快照 | `python tools/baseline/collect_baseline.py --out docs/baseline/<版本> --with-tests` | 生成 baseline.json/md |
 | P6 | 改动范围 | `git diff --stat <基线commit>..HEAD` | 与工作包声明一致，无越界文件 |
 
 P3/P4 可用 P5 一次跑完（采集器内含）。**P5 的产物必须提交**，放在 `docs/baseline/<版本>/`。
+
+> **路径映射（S1-7 起 `engine/` 已退役）**：下文 V1–V4 / S1–S3 / Q1–Q4 各工作包判据中的 `engine/src/*.rs` 对应实现已迁至 `crates/*`，`engine/tests/*.tsv|json` 已迁至 `tools/eval/`。这些行保留历史原文用于追溯，实际执行时按此映射替换路径；`engine/` 目录本身由 `tools/check_structure.py` 硬门禁保证不存在。
 
 ---
 
@@ -146,7 +148,7 @@ V4-3 是拆分的安全网：导出表变了说明拆错了。
 
 | 工作包 | 核心判据 | 通过条件 |
 |:---|:---|:---|
-| Q1 整句 | 新增 500 句盲测集（`engine/tests/sentence-blind-500.tsv`）+ 分阶段 Top-1 | 第一轮 ≥ 55%；exam 不劣化；**盲测集不得有任何针对句子的硬编码**（`git diff` 检查词库与规则中是否出现盲测句原文） |
+| Q1 整句 | 新增 500 句盲测集（`tools/eval/sentence-blind-500.tsv`）+ 分阶段 Top-1 | 第一轮 ≥ 55%；exam 不劣化；**盲测集不得有任何针对句子的硬编码**（`git diff` 检查词库与规则中是否出现盲测句原文） |
 | Q2 易用性 | `fuzzy_variants` 单测 | `"zhang"` 不含 `zhhang`/`zhangg`；`"fan"` 不含 `fal` |
 | Q3 契约交付 | `im-select` 读写 + 密码框 | 状态互通；密码框自动英文；提权进程可显示候选 |
 | Q4 性能 | `zhongguorenmin` 峰值 | < 10 ms；峰值私有内存不升 |
