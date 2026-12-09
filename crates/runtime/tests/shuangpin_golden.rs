@@ -1,9 +1,16 @@
 //! S3-1 B5 双拼 4 方案 × 240 输入 = 960 组金标回归测试。
 //!
+//! 仓库内夹具 `tests/data/shuangpin_golden_960.txt`：
+//! - 来源：旧实现（提交 af86110）导出；导出环境前提为词库 VERSION 2026.12.03.1 + `resources/lm` 模型集；
+//! - SHA256 = `6EFEABB71ED5292ACAEC086ECF28B0F0D46CEB87FB8055027FC01B9D3DF5877D`；
+//! - B6 删除旧解码实现后，本文件是唯一可重放的等价性对照物，禁止手改。
+//!
 //! - 环境变量 `SHUANGPIN_GOLDEN_OUT=/tmp/shuangpin_golden_960.txt`：从当前实现导出 960 组金标快照并打印 SHA-256；
 //! - 环境变量 `SHUANGPIN_GOLDEN_VERIFY=/tmp/shuangpin_golden_960.txt`：逐条比对 960 组输出，要求
 //!   `(text, source, tier, match_level, consumed_syllables, reasons)` 100% 逐候选逐字段相等；
-//! - 默认直接 `cargo test`：运行 4 方案 × 240 输入确定性完整性断言与核心语义检查。
+//! - 默认直接 `cargo test`：`resources/lm/lm_ours.bin` 与 `resources/system_dict.db` 齐备时
+//!   自动与仓库内夹具逐字节比对；任一资源缺失则跳过比对（CI 不因缺模型而红），
+//!   仅运行 960 条用例头部完整性断言。
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -11,6 +18,10 @@ use std::sync::OnceLock;
 
 use protocol::ModeBits;
 use runtime::RuntimeHost;
+
+/// 仓库内 960 组金标夹具（旧实现 af86110 导出，B6 后唯一对照物，禁止手改）。
+const GOLDEN_SNAPSHOT: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/shuangpin_golden_960.txt");
 
 #[derive(Clone, Copy)]
 struct CaseSpec {
@@ -376,6 +387,44 @@ fn shuangpin_960_golden_matrix() {
     if let Ok(out_path) = std::env::var("SHUANGPIN_GOLDEN_OUT") {
         std::fs::write(&out_path, &actual).expect("write shuangpin golden snapshot");
     }
+
+    // 默认路径（未设 SHUANGPIN_GOLDEN_VERIFY）：资源齐备时自动与仓库内夹具逐字节比对。
+    if std::env::var("SHUANGPIN_GOLDEN_VERIFY").is_err() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let resources_ready = root.join("resources/lm/lm_ours.bin").exists()
+            && root.join("resources/system_dict.db").exists();
+        if resources_ready {
+            let expected = std::fs::read_to_string(GOLDEN_SNAPSHOT)
+                .expect("read in-repo shuangpin golden fixture");
+            if actual != expected {
+                let mut diff_lines = 0usize;
+                for (line_no, (a, e)) in actual.lines().zip(expected.lines()).enumerate() {
+                    if a != e {
+                        eprintln!(
+                            "DIFF line {}:\n  fixture:  {e}\n  actual:   {a}",
+                            line_no + 1
+                        );
+                        diff_lines += 1;
+                        if diff_lines >= 20 {
+                            break;
+                        }
+                    }
+                }
+                panic!(
+                    "shuangpin 960 fixture mismatch! actual_lines={} fixture_lines={}",
+                    actual.lines().count(),
+                    expected.lines().count()
+                );
+            }
+        } else {
+            println!("[skip] 960 金标比对需要 resources/lm 与 system_dict.db");
+        }
+    }
+
     if let Ok(verify_path) = std::env::var("SHUANGPIN_GOLDEN_VERIFY") {
         let expected =
             std::fs::read_to_string(&verify_path).expect("read shuangpin golden snapshot");

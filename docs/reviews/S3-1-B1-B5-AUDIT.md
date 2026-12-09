@@ -66,7 +66,7 @@
 
 | 级别 | 项 |
 |---|---|
-| P1 | 960 金标的基线快照未入库，仓库内无法重放「旧实现导出 vs 新实现」；建议 B6 前把快照文件与 SHA 校验收进 CI |
+| P1 | ✅ 已固化为 `crates/runtime/tests/data/shuangpin_golden_960.txt`（旧实现 af86110 导出，SHA256=6EFEABB7…；默认测试路径在 `resources/lm` 与 `system_dict.db` 齐备时自动逐字节比对，缺资源则跳过） |
 | P1 | `decode_shuangpin_candidates`（旧双拼）在仓库内零调用点，对比证据不可重放 |
 | P1 | Score 段未被金标覆盖：`rank_and_truncate` 的新旧 `RankKey` 等价断言仅在 `debug_assertions` 下生效，release 测试不执行 |
 | P2 | `decode_pinyin_full` shim 与 `decode` 两套编排并存，`reposition_english` 条件已分叉（当前无行为差异） |
