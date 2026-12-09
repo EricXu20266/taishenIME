@@ -1,6 +1,31 @@
 # 慢脑反事实门禁目标函数配置（IMPLEMENTATION-PLAN-OMNIPLATFORM.md S3-5 / §10.2）
+# 综合目标值采用「加权损失（越低越好）」口径，供 S3-4 慢脑优化器直接最小化：
+#   total = w_kspc * kspc_norm + w_regret * regret + w_stability * (1.0 - stability)
+# 当单次运行无法计算真实 stability（S3-5 阶段）时，不填假值，而是剔除 stability 后将
+# (kspc, regret) 权重按 kspc + regret 重新归一（默认 0.625 / 0.375）。
+
 [objective]
+# 每字按键数：越低越好。来源 corpus_invert.json[*].kspc，按三组语料均值归一化到基线。
 kspc = 0.50
+# 遗憾率：非首选带来的额外翻页代价。来源 rank_distribution，rank_4_9 取保守上界 9。
 regret = 0.30
+# 位置稳定性：跨权重配置下首选位置不变的比例。1.0 = 完全稳定；计入损失时转为 (1 - stability)。
 stability = 0.20
+# exam-cases.tsv 为硬约束：任一用例退化则整体判定失败，不参与加权（必须为 true）。
 exam_hard_constraint = true
+
+[metrics]
+# 三项指标与硬约束的机读说明（唯一真源，与 docs/modules/objective/SPEC.md 对齐）。
+kspc_description = "每字按键数（越低越好）：取 corpus_invert.json 三组（full_pinyin/typo_injected/article_words）kspc 算术均值，除以冻结基线三组均值归一化（基线 = 1.0）。"
+regret_description = "遗憾率（越低越好）：由 rank_distribution 按分桶代价加权并除以 (samples * regret_miss_weight) 归一到 [0.0, 1.0]（rank_1 恒为 0，rank_4_9 取保守上界 9），取三组算术均值。"
+stability_description = "位置稳定性（1.0 = 完全稳定）：相邻两次权重配置下同一输入集合首选（top-1）不变的比例，计入损失时取 (1.0 - stability)。S3-5 无跨权重样本，不参与加权并由前两项重归一；S3-4 启用。"
+exam_description = "exam-cases.tsv 硬约束：任一基线已通过用例退化即整体判定失败，不参与加权。"
+
+# 遗憾率（regret）分桶代价权重（rank_1 固定为 0.0）。
+# 校验不变量：0 <= rank2 <= rank3 <= rank4_9 <= rank10_plus < miss 且 miss > 0。
+regret_rank2_weight = 1.0
+regret_rank3_weight = 2.0
+regret_rank4_9_weight = 9.0
+regret_rank10_plus_weight = 10.0
+regret_miss_weight = 12.0
+
