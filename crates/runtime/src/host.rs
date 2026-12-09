@@ -7,8 +7,9 @@
 //! - 向 `wire.rs` / `ffi.rs`（Windows `taishen_step`）与进程内 Rust 调用方（macOS `nsh`、`exam`、`lat_probe`、`corpus_invert`）提供统一真源接口。
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use core_engine::{
@@ -22,11 +23,17 @@ use protocol::{
     MemoryDelta, ModeBits, PresentationModel, Provenance,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::classify_builder;
+use crate::event_recorder::{
+    DEFAULT_EVENT_LOG_RETENTION_DAYS, EVENT_LOG_KEY_NAME, EventLogError, EventRecord,
+    EventStreamRecorder, clear_all, prune_older_than, write_encrypted_session,
+};
 use crate::lexicon_store::{AppDomainProfile, LexiconStore, unix_now_ms, unix_now_secs};
 use crate::log_sink;
 use crate::neural_lm;
+use crate::secret::SecretKeyProvider;
 use crate::tuning;
 use crate::user_memory::{CompositionEpochGuard, PinnedMemoryView, UserMemoryView};
 use crate::voice::{self, VoiceError, VoiceMode, VoiceSession};
@@ -49,6 +56,8 @@ pub struct RuntimeConfig {
     pub shuangpin_full_preedit: bool,
     pub sort_mode: u8,
     pub auto_tick: bool,
+    pub event_log_enabled: bool,
+    pub event_log_retention_days: u16,
 }
 
 /// 全 9 组模糊音位掩码（与 `core_engine::fuzzy::FUZZY_ALL` 一致）。
@@ -71,6 +80,8 @@ impl Default for RuntimeConfig {
             shuangpin_full_preedit: true,
             sort_mode: 0,
             auto_tick: false,
+            event_log_enabled: true,
+            event_log_retention_days: DEFAULT_EVENT_LOG_RETENTION_DAYS,
         }
     }
 }
@@ -188,6 +199,7 @@ pub struct RuntimeSession {
     pub last_commit_ms: Option<u64>,
     pub voice_candidate: Option<String>,
     pub page_advances: u8,
+    pub(crate) event_recorder: EventStreamRecorder,
 }
 
 impl RuntimeSession {
@@ -208,6 +220,7 @@ impl RuntimeSession {
             last_commit_ms: None,
             voice_candidate: None,
             page_advances: 0,
+            event_recorder: EventStreamRecorder::in_memory(),
         }
     }
 
@@ -610,7 +623,22 @@ fn candidate_kind_to_u8(kind: CandidateKind) -> u8 {
     }
 }
 
-/// 进程/宿主级统一运行时（持有 `LexiconStore`、`SessionMap`、`VoiceSession` 与全局默认配置）。
+struct EventLogController {
+    dir: PathBuf,
+    key: Option<[u8; 32]>,
+    enabled: bool,
+    retention_days: u16,
+}
+
+impl Drop for EventLogController {
+    fn drop(&mut self) {
+        if let Some(ref mut k) = self.key {
+            k.zeroize();
+        }
+    }
+}
+
+/// 进程/宿主级统一运行时（持有 `LexiconStore`、`SessionMap`、`VoiceSession`、`EventLog` 控制器与全局默认配置）。
 pub struct RuntimeHost {
     store: Arc<LexiconStore>,
     sessions: Mutex<HashMap<u64, RuntimeSession>>,
@@ -618,6 +646,16 @@ pub struct RuntimeHost {
     default_config: RwLock<RuntimeConfig>,
     voice: Mutex<VoiceSession>,
     span_cache: RuntimeSpanCache,
+    event_log: Mutex<Option<EventLogController>>,
+    event_log_active: AtomicBool,
+}
+
+impl Drop for RuntimeHost {
+    fn drop(&mut self) {
+        if self.event_log_active.load(Ordering::Relaxed) {
+            let _ = self.flush_event_log();
+        }
+    }
 }
 
 impl Default for RuntimeHost {
@@ -646,6 +684,8 @@ impl RuntimeHost {
             default_config: RwLock::new(RuntimeConfig::default()),
             voice: Mutex::new(VoiceSession::default()),
             span_cache: RuntimeSpanCache::default(),
+            event_log: Mutex::new(None),
+            event_log_active: AtomicBool::new(false),
         };
         // 预建默认会话 0，兼容单会话宿主直连（传 session_id = 0 即可开箱使用）
         let cfg = host
@@ -701,19 +741,193 @@ impl RuntimeHost {
         id
     }
 
-    /// 销毁指定会话（保留默认会话 0 仅重置其状态）。
-    pub fn destroy_session(&self, session_id: u64) {
-        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if session_id == 0 {
-            let cfg = self
+    /// 挂载按会话分块的静态加密 EventLog（S3-3）。
+    ///
+    /// - 当 `enabled == false` 时，不触碰 `provider` 也不创建 `dir`（严格零写入）；
+    /// - 当 `enabled == true` 时，通过 `provider` 加载/创建 `event_log` 主密钥，并对已存在的 `dir` 执行一次过期滚动清理。
+    pub fn attach_event_log(
+        &self,
+        dir: PathBuf,
+        provider: &dyn SecretKeyProvider,
+        enabled: bool,
+        retention_days: u16,
+    ) -> Result<(), EventLogError> {
+        let clamped_days = retention_days.clamp(7, 90);
+        {
+            let mut def = self
                 .default_config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let epoch = self.store.memory().current_epoch();
-            map.insert(0, RuntimeSession::new(0, &cfg, epoch));
-        } else {
-            map.remove(&session_id);
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            def.event_log_enabled = enabled;
+            def.event_log_retention_days = clamped_days;
+        }
+        if !enabled {
+            {
+                let mut g = self.event_log.lock().unwrap_or_else(|e| e.into_inner());
+                *g = Some(EventLogController {
+                    dir,
+                    key: None,
+                    enabled: false,
+                    retention_days: clamped_days,
+                });
+            }
+            self.event_log_active.store(false, Ordering::Release);
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            for s in map.values_mut() {
+                s.event_recorder.clear_buffer();
+            }
+            return Ok(());
+        }
+
+        let key = provider.load_or_create(EVENT_LOG_KEY_NAME)?;
+        if dir.exists() {
+            let _ = prune_older_than(&dir, clamped_days);
+        }
+        {
+            let mut g = self.event_log.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(EventLogController {
+                dir,
+                key: Some(key),
+                enabled: true,
+                retention_days: clamped_days,
+            });
+        }
+        self.event_log_active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// 切换 EventLog 录制开关；关闭时立即清空内存未刷盘缓冲并确保后续零磁盘写入。
+    pub fn set_event_log_enabled(&self, enabled: bool) {
+        self.default_config
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_log_enabled = enabled;
+        let active_now = {
+            let mut g = self.event_log.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctrl) = g.as_mut() {
+                ctrl.enabled = enabled;
+                ctrl.enabled && ctrl.key.is_some()
+            } else {
+                false
+            }
+        };
+        self.event_log_active.store(active_now, Ordering::Release);
+        if !active_now {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            for s in map.values_mut() {
+                s.event_recorder.clear_buffer();
+            }
+        }
+    }
+
+    /// 更新 EventLog 滚动保留天数（范围对齐 `settings.toml`：`7..=90`）。
+    pub fn set_event_log_retention_days(&self, days: u16) {
+        let clamped = days.clamp(7, 90);
+        self.default_config
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_log_retention_days = clamped;
+        let mut g = self.event_log.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctrl) = g.as_mut() {
+            ctrl.retention_days = clamped;
+        }
+    }
+
+    fn flush_records_to_event_log(
+        &self,
+        chunks: Vec<Vec<EventRecord>>,
+    ) -> Result<Vec<PathBuf>, EventLogError> {
+        let g = self.event_log.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ctrl) = g.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if !ctrl.enabled {
+            return Ok(Vec::new());
+        }
+        let Some(ref key) = ctrl.key else {
+            return Ok(Vec::new());
+        };
+        let mut written = Vec::new();
+        for recs in chunks {
+            if recs.is_empty() {
+                continue;
+            }
+            let path = write_encrypted_session(&ctrl.dir, &recs, key)?;
+            written.push(path);
+        }
+        if ctrl.dir.exists() {
+            let _ = prune_older_than(&ctrl.dir, ctrl.retention_days);
+        }
+        Ok(written)
+    }
+
+    /// 将全部活跃会话当前已缓冲的 EventLog 整块加密落盘并执行过期滚动清理。
+    pub fn flush_event_log(&self) -> Result<Vec<PathBuf>, EventLogError> {
+        if !self.event_log_active.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        let chunks: Vec<Vec<EventRecord>> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.values_mut()
+                .map(|s| s.event_recorder.take_records())
+                .filter(|v| !v.is_empty())
+                .collect()
+        };
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.flush_records_to_event_log(chunks)
+    }
+
+    /// 按当前保留天数清理过期的本地 EventLog 会话文件（无需解密）。
+    pub fn prune_event_log(&self) -> io::Result<usize> {
+        let g = self.event_log.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ctrl) = g.as_ref() else {
+            return Ok(0);
+        };
+        prune_older_than(&ctrl.dir, ctrl.retention_days)
+    }
+
+    /// 一键清除入口（D4）：清空全部会话内存事件缓冲与 `events/` 目录下全部历史会话文件。
+    pub fn clear_event_log(&self) -> io::Result<usize> {
+        {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            for s in map.values_mut() {
+                s.event_recorder.clear_buffer();
+            }
+        }
+        let g = self.event_log.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ctrl) = g.as_ref() else {
+            return Ok(0);
+        };
+        clear_all(&ctrl.dir)
+    }
+
+    /// 销毁指定会话（保留默认会话 0 仅重置其状态；若启用 EventLog 则先将该会话事件整块加密落盘）。
+    pub fn destroy_session(&self, session_id: u64) {
+        let pending_records = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if session_id == 0 {
+                let recs = map
+                    .get_mut(&0)
+                    .map(|s| s.event_recorder.take_records())
+                    .unwrap_or_default();
+                let cfg = self
+                    .default_config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let epoch = self.store.memory().current_epoch();
+                map.insert(0, RuntimeSession::new(0, &cfg, epoch));
+                recs
+            } else {
+                map.remove(&session_id)
+                    .map(|mut s| s.event_recorder.take_records())
+                    .unwrap_or_default()
+            }
+        };
+        if !pending_records.is_empty() && self.event_log_active.load(Ordering::Acquire) {
+            let _ = self.flush_records_to_event_log(vec![pending_records]);
         }
     }
 
@@ -738,6 +952,7 @@ impl RuntimeHost {
         let profile = self.store.foreground_profile();
         let models_hash = self.store.models_provenance();
         let mem = self.store.memory();
+        let log_active = self.event_log_active.load(Ordering::Relaxed);
 
         self.with_session_mut(session_id, |session| {
             // 交互宿主模式：组合启动或按键时注入逻辑时钟 Tick（N9：时钟只在宿主边界注入）
@@ -777,6 +992,12 @@ impl RuntimeHost {
                 session.state.buffer.iter().collect()
             };
 
+            let state_before_hash = if log_active {
+                edit_state_hash(&session.state)
+            } else {
+                0
+            };
+
             let (mut out, meta) = {
                 let pinned_view_holder: UserMemoryView;
                 let mem_view_ref: &UserMemoryView = if let Some(ref pinned) = session.pinned_memory
@@ -806,6 +1027,16 @@ impl RuntimeHost {
                 || session.state.mode.contains(ModeBits::SECURE);
             if is_secure {
                 neural_lm::clear_global_cache();
+            }
+
+            // S3-3：按会话记录事件流（N11 安全边界由 `EventStreamRecorder::record` 最外层强制拦截）
+            if log_active {
+                let _ = session.event_recorder.record(
+                    is_secure,
+                    state_before_hash,
+                    event.clone(),
+                    &out,
+                );
             }
 
             // 应用长期记忆增量（N11 安全模式严格丢弃全部增量）
@@ -2129,5 +2360,121 @@ impl RuntimeHost {
 
     pub fn detect_taishen(&self, taishen_bin: Option<&Path>, port: i32) -> i32 {
         voice::detect_taishen(taishen_bin, port)
+    }
+}
+
+#[cfg(test)]
+mod event_log_tests {
+    use super::*;
+    use crate::event_recorder::load_encrypted_session;
+    use crate::secret::FixedKeyProvider;
+    use protocol::ContextSignal;
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
+
+    static HOST_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = HOST_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "taishen_host_eventlog_{tag}_{}_{seq}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn host_event_log_records_selection_flushes_on_destroy_and_clears_all() {
+        let dir = temp_dir("e2e");
+        let _ = fs::remove_dir_all(&dir);
+        let provider = FixedKeyProvider::deterministic_for_test();
+        let key = provider.load_or_create(EVENT_LOG_KEY_NAME).unwrap();
+
+        let host = RuntimeHost::new();
+        host.attach_event_log(dir.clone(), &provider, true, 30)
+            .expect("attach event log");
+
+        let sid = host.create_session();
+        for ch in "nihao".chars() {
+            host.process_key(sid, ch);
+        }
+        // 进入 secure 模式输入密码，必须零录制
+        host.step_event(
+            sid,
+            InputEvent::ContextUpdate(ContextSignal {
+                secure: true,
+                ..ContextSignal::default()
+            }),
+        );
+        for ch in "secretpass".chars() {
+            host.process_key(sid, ch);
+        }
+        host.step_event(
+            sid,
+            InputEvent::ContextUpdate(ContextSignal {
+                secure: false,
+                ..ContextSignal::default()
+            }),
+        );
+
+        // 正常输入并点击第 1 个候选（0-based index 0）
+        for ch in "ni".chars() {
+            host.process_key(sid, ch);
+        }
+        let reply = host.select_candidate(sid, 0);
+        assert!(reply.committed_text.is_some());
+
+        // 销毁会话自动整块加密落盘
+        host.destroy_session(sid);
+
+        let files: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("read events dir")
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "expected 1 encrypted session chunk file");
+
+        let raw = fs::read(&files[0]).unwrap();
+        assert!(!raw.windows("secretpass".len()).any(|w| w == b"secretpass"));
+        let records = load_encrypted_session(&files[0], &key).expect("decrypt session");
+        assert!(
+            records
+                .iter()
+                .any(|r| r.selected_index == Some(0) && r.select_elapsed_ms.is_some()),
+            "selection record must carry selected_index=Some(0) and select_elapsed_ms"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|r| !matches!(r.event, InputEvent::ContextUpdate(c) if c.secure)),
+            "secure context update must never appear in EventLog"
+        );
+
+        // 一键清除入口：清空 events/ 下全部文件
+        let removed = host.clear_event_log().expect("clear_event_log");
+        assert_eq!(removed, 1);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_event_log_disabled_writes_nothing() {
+        let dir = temp_dir("disabled");
+        let _ = fs::remove_dir_all(&dir);
+        let provider = FixedKeyProvider::deterministic_for_test();
+
+        let host = RuntimeHost::new();
+        host.attach_event_log(dir.clone(), &provider, false, 30)
+            .expect("attach disabled");
+        let sid = host.create_session();
+        for ch in "nihao".chars() {
+            host.process_key(sid, ch);
+        }
+        host.confirm(sid);
+        host.destroy_session(sid);
+        assert!(host.flush_event_log().unwrap().is_empty());
+        assert!(
+            !dir.exists(),
+            "events directory must not be created when event_log_enabled=false"
+        );
     }
 }

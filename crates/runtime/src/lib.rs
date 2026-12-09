@@ -35,7 +35,14 @@ pub use core_engine::{
     MemoryView, StepMetadata, classify_ref, step,
 };
 pub use dict;
-pub use event_recorder::{EventRecord, EventStreamRecorder, outcome_from_step};
+pub use event_recorder::{
+    DEFAULT_EVENT_LOG_RETENTION_DAYS, EVENT_CHUNK_FORMAT_VERSION, EVENT_CHUNK_MAGIC,
+    EVENT_LOG_KEY_NAME, EVENT_RECORD_VERSION, EventLogError, EventRecord, EventStreamRecorder,
+    clear_all, default_events_dir, extract_selected_index, format_utc_timestamp,
+    load_encrypted_session, outcome_from_step, parse_session_filename_utc, prune_older_than,
+    prune_older_than_at, seal_session_jsonl, session_filename_for_utc, unseal_session_jsonl,
+    write_encrypted_session, write_encrypted_session_at,
+};
 pub use ffi::{RuntimeHandle, taishen_step};
 pub use generated_classify_tables::{PUNCT_PAIRS, PunctPairDef};
 pub use host::{

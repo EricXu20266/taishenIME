@@ -459,6 +459,7 @@ pub fn handle_request(host: &RuntimeHost, req: RuntimeRequest) -> RuntimeRespons
             RuntimeResponse::Ok
         }
         RuntimeRequest::Shutdown => {
+            let _ = host.flush_event_log();
             host.store().shutdown();
             RuntimeResponse::Ok
         }
