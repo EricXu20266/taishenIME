@@ -97,6 +97,18 @@
       "x-affects-classify": false,
       "x-page": "basic"
     },
+    "event_log_enabled": {
+      "type": "boolean",
+      "x-affects-classify": false,
+      "x-page": "advanced"
+    },
+    "event_log_retention_days": {
+      "maximum": 90,
+      "minimum": 7,
+      "type": "integer",
+      "x-affects-classify": false,
+      "x-page": "advanced"
+    },
     "font_face": {
       "type": "string",
       "x-affects-classify": false,

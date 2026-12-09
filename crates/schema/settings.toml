@@ -1,4 +1,4 @@
-# 泰深输入法单一配置真源（共 75 项，对应 S0-1）
+# 泰深输入法单一配置真源（共 77 项，对应 S0-1 / S3-3）
 
 [[setting]]
 key = "candidate_count"
@@ -688,4 +688,23 @@ default = false
 page = "advanced"
 control = "toggle"
 i18n = "settings.debug_log"
+affects_classify = false
+
+[[setting]]
+key = "event_log_enabled"
+type = "bool"
+default = true
+page = "advanced"
+control = "toggle"
+i18n = "settings.event_log_enabled"
+affects_classify = false
+
+[[setting]]
+key = "event_log_retention_days"
+type = "int"
+default = 30
+range = [7, 90]
+page = "advanced"
+control = "number"
+i18n = "settings.event_log_retention_days"
 affects_classify = false

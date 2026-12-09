@@ -2,7 +2,7 @@
 
 # 泰深输入法设置项 Schema 清单
 
-> 单一真源：`crates/schema/settings.toml`（共 75 项）
+> 单一真源：`crates/schema/settings.toml`（共 77 项）
 
 | Key | 类型 | 默认值 | 范围 | 页面 | 控件 | 影响 classify | i18n |
 |---|---|---|---|---|---|---|---|
@@ -81,3 +81,5 @@
 | `voice_vad_silence_timeout_ds` | `int` | `18` | 5..=50 | `voice` | `number` | 否 | `settings.voice_vad_silence_timeout_ds` |
 | `voice_vad_min_speech_ds` | `int` | `8` | 3..=20 | `voice` | `number` | 否 | `settings.voice_vad_min_speech_ds` |
 | `debug_log` | `bool` | `false` | — | `advanced` | `toggle` | 否 | `settings.debug_log` |
+| `event_log_enabled` | `bool` | `true` | — | `advanced` | `toggle` | 否 | `settings.event_log_enabled` |
+| `event_log_retention_days` | `int` | `30` | 7..=90 | `advanced` | `number` | 否 | `settings.event_log_retention_days` |

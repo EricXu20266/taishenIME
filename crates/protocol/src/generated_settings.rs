@@ -80,10 +80,12 @@ pub enum SettingKey {
     VoiceVadSilenceTimeoutDs,
     VoiceVadMinSpeechDs,
     DebugLog,
+    EventLogEnabled,
+    EventLogRetentionDays,
 }
 
 impl SettingKey {
-    pub const COUNT: usize = 75;
+    pub const COUNT: usize = 77;
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -162,6 +164,8 @@ impl SettingKey {
             Self::VoiceVadSilenceTimeoutDs => "voice_vad_silence_timeout_ds",
             Self::VoiceVadMinSpeechDs => "voice_vad_min_speech_ds",
             Self::DebugLog => "debug_log",
+            Self::EventLogEnabled => "event_log_enabled",
+            Self::EventLogRetentionDays => "event_log_retention_days",
         }
     }
 
@@ -242,6 +246,8 @@ impl SettingKey {
             Self::VoiceVadSilenceTimeoutDs => false,
             Self::VoiceVadMinSpeechDs => false,
             Self::DebugLog => false,
+            Self::EventLogEnabled => false,
+            Self::EventLogRetentionDays => false,
         }
     }
 
@@ -262,6 +268,7 @@ impl SettingKey {
             Self::VoiceVadThreshold => Some((5, 200)),
             Self::VoiceVadSilenceTimeoutDs => Some((5, 50)),
             Self::VoiceVadMinSpeechDs => Some((3, 20)),
+            Self::EventLogRetentionDays => Some((7, 90)),
             _ => None,
         }
     }

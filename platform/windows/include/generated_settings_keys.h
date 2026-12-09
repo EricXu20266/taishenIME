@@ -5,7 +5,7 @@
 
 namespace taishen::schema {
 
-constexpr std::size_t kSettingCount = 75;
+constexpr std::size_t kSettingCount = 77;
 
 constexpr const char* kKeyCandidateCount = "candidate_count";
 constexpr const char* kKeySortMode = "sort_mode";
@@ -82,5 +82,7 @@ constexpr const char* kKeyVoiceVadThreshold = "voice_vad_threshold";
 constexpr const char* kKeyVoiceVadSilenceTimeoutDs = "voice_vad_silence_timeout_ds";
 constexpr const char* kKeyVoiceVadMinSpeechDs = "voice_vad_min_speech_ds";
 constexpr const char* kKeyDebugLog = "debug_log";
+constexpr const char* kKeyEventLogEnabled = "event_log_enabled";
+constexpr const char* kKeyEventLogRetentionDays = "event_log_retention_days";
 
 } // namespace taishen::schema
