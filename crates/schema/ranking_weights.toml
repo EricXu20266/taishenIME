@@ -1,0 +1,269 @@
+# 候选排序权重唯一真源（S3-1 D5.2，docs/reviews/S3-1-PIPELINE-DESIGN.md）
+# 零浮点铁律：所有对数概率/阈值/比率一律定长整数存储，严禁 f64。
+#   - Q20 定点：1.0 = 1_048_576（2^20）
+#   - 毫分比（milli）：1.0 = 1000
+# 默认值 100% 等价当前基线（8d0ba4c）。每个可调字段在 [bounds.<field>] 声明
+# { min, max, step, tunable }，供 S3-4 坐标下降优化器按整数 step 搜索并写回。
+# 本文件由 `cargo run -p xtask -- codegen` 生成 crates/protocol/src/generated_ranking_weights.rs，
+# 改动后必须重跑 codegen 并提交生成物。
+
+[meta]
+# Schema 版本号，xtask 严格校验 == 1
+schema_version = 1
+
+[invariants]
+# N10 硬锁：用户 pin/demote 永远优先于一切自动权重；false 拒绝加载
+respect_user_pin_demote = true
+
+[credibility]
+# 可信精确匹配频次阈值（Recall + Score + Filter）
+credible_exact_freq = 1600
+# 可信单字频次阈值（Score）
+credible_single_char_freq = 2500
+# 低频精确词阈值（Score）
+low_freq_exact_word_threshold = 500
+# 英文前缀 OOV 降档策略档（离散策略，不可调）
+english_prefix_demote_oov = 2
+# 是否启用生僻词降档（Score）
+enable_rare_demote = true
+# 是否启用 LM 频次校准（Score）
+enable_lm_freq_calibration = true
+
+[user_memory]
+# 单首字母用户日志缩放（Score）
+single_initial_user_log_scale = 150
+# 单首字母常用 Top100 加分（Score）
+single_initial_common_top100_bonus = 300
+
+[context]
+# 上下文加权上限（Score）
+context_weight_cap = 20
+# 内置上下文搭配权重（Score）
+context_builtin_weight = 32
+# bigram 最小共现次数（Recall + Score）
+bigram_min_count = 2
+# tier1 上下文最小提升量（Score + Filter）
+context_tier1_min_lift = 2
+
+[sentence]
+# 整句解码：缩写惩罚（Q20，4.0 * 2^20）
+abbrev_penalty_q20 = 4194304
+# 整句解码：编辑代价（Q20，8.0 * 2^20）
+edit_cost_q20 = 8388608
+# 整句解码：低频切分上限
+low_freq_cutoff = 260
+# 整句解码：低频惩罚（Q20，1.0 * 2^20）
+low_freq_penalty_q20 = 1048576
+# 整句解码：双字强词得分（Q20，-15.6 * 2^20）
+two_char_strong_score_q20 = -16357786
+# 整句解码：双字边际词得分（Q20，-17.6 * 2^20）
+two_char_margin_score_q20 = -18454938
+# 整句合池：delta 上限（Q20，2.0 * 2^20）
+sentence_delta_limit_q20 = 2097152
+# 整句合池：缩写 delta 上限（Q20，2.8 * 2^20）
+sentence_abbrev_delta_limit_q20 = 2936013
+# 整句合池：备选切分 delta 上限（Q20，3.8 * 2^20）
+sentence_alt_split_delta_limit_q20 = 3984589
+# 整句 LM 地板（Q20，-6.5 * 2^20）
+sentence_lm_floor_q20 = -6815744
+# 组词共识提升（Q20，0.6 * 2^20）
+phrase_group_consensus_lift_q20 = 629146
+
+[neural_lm]
+# 神经重排权重（毫分比，1.200）
+neural_lm_weight_milli = 1200
+# 神经重排 Top-N（延迟预算项，不可调）
+neural_rerank_top_n = 16
+# 整句束宽（延迟预算项，不可调）
+neural_beam_width = 12
+# 神经整句 LM 地板（Q20，-12.2 * 2^20）
+neural_sentence_lm_floor_q20 = -12792627
+
+[linear_tiebreak]
+# 线性决胜开关（S3-1 锁死 false，S3-4 开启）
+enabled = false
+# 用户衰减轴（毫分比，写 linear_bonus_q20）
+w_user_decay_milli = 0
+# 上下文提升轴（毫分比）
+w_ctx_lift_milli = 0
+# 词频轴（毫分比）
+w_lex_freq_milli = 0
+# 神经轴（毫分比）
+w_neural_milli = 0
+
+[filter]
+# 簇槽位上限（Filter）
+cluster_slot_limit = 2
+# 首屏整句上限
+page1_sentence_limit = 3
+# 长句上限
+long_sentence_limit = 10
+# 长句次级上限
+long_sentence_secondary_cap = 7
+# 首屏补全上限
+page1_completion_limit = 1
+# 符号直出槽位
+symbol_hint_slot = 4
+# 候选最大词长
+max_cand_word_len = 10
+
+# ---------------------------------------------------------------------------
+# 可调字段边界（S3-4 慢脑坐标下降搜索空间；min/max 与 D5.2 表逐字一致）
+# linear_tiebreak 四轴 D5.2 未指定 step，取最细粒度 1。
+# ---------------------------------------------------------------------------
+
+[bounds.credible_exact_freq]
+min = 200
+max = 10000
+step = 100
+tunable = true
+
+[bounds.credible_single_char_freq]
+min = 500
+max = 10000
+step = 100
+tunable = true
+
+[bounds.low_freq_exact_word_threshold]
+min = 0
+max = 3000
+step = 50
+tunable = true
+
+[bounds.single_initial_user_log_scale]
+min = 0
+max = 600
+step = 15
+tunable = true
+
+[bounds.single_initial_common_top100_bonus]
+min = 0
+max = 1000
+step = 25
+tunable = true
+
+[bounds.context_weight_cap]
+min = 1
+max = 100
+step = 2
+tunable = true
+
+[bounds.context_builtin_weight]
+min = 0
+max = 255
+step = 4
+tunable = true
+
+[bounds.bigram_min_count]
+min = 1
+max = 100
+step = 1
+tunable = true
+
+[bounds.context_tier1_min_lift]
+min = 1
+max = 32
+step = 1
+tunable = true
+
+[bounds.abbrev_penalty_q20]
+min = 0
+max = 31457280
+step = 262144
+tunable = true
+
+[bounds.edit_cost_q20]
+min = 0
+max = 31457280
+step = 524288
+tunable = true
+
+[bounds.low_freq_cutoff]
+min = 0
+max = 5000
+step = 20
+tunable = true
+
+[bounds.low_freq_penalty_q20]
+min = 0
+max = 20971520
+step = 262144
+tunable = true
+
+[bounds.two_char_strong_score_q20]
+min = -41943040
+max = 0
+step = 524288
+tunable = true
+
+[bounds.two_char_margin_score_q20]
+min = -41943040
+max = 0
+step = 524288
+tunable = true
+
+[bounds.sentence_delta_limit_q20]
+min = 0
+max = 20971520
+step = 262144
+tunable = true
+
+[bounds.sentence_abbrev_delta_limit_q20]
+min = 0
+max = 20971520
+step = 262144
+tunable = true
+
+[bounds.sentence_alt_split_delta_limit_q20]
+min = 0
+max = 20971520
+step = 262144
+tunable = true
+
+[bounds.sentence_lm_floor_q20]
+min = -62914560
+max = 0
+step = 524288
+tunable = true
+
+[bounds.phrase_group_consensus_lift_q20]
+min = 0
+max = 10485760
+step = 131072
+tunable = true
+
+[bounds.neural_lm_weight_milli]
+min = 0
+max = 10000
+step = 100
+tunable = true
+
+[bounds.neural_sentence_lm_floor_q20]
+min = -62914560
+max = 0
+step = 524288
+tunable = true
+
+[bounds.w_user_decay_milli]
+min = -10000
+max = 10000
+step = 1
+tunable = true
+
+[bounds.w_ctx_lift_milli]
+min = -10000
+max = 10000
+step = 1
+tunable = true
+
+[bounds.w_lex_freq_milli]
+min = -10000
+max = 10000
+step = 1
+tunable = true
+
+[bounds.w_neural_milli]
+min = -10000
+max = 10000
+step = 1
+tunable = true

@@ -127,6 +127,107 @@ struct LayoutKey {
     h: u32,
 }
 
+// ---- ranking_weights.toml（S3-1 D5.2，零浮点：全部定长整数）----
+
+#[derive(Deserialize)]
+struct RankingWeightsFile {
+    meta: RankingWeightsMeta,
+    invariants: RankingWeightsInvariants,
+    credibility: RankingCredibility,
+    user_memory: RankingUserMemory,
+    context: RankingContext,
+    sentence: RankingSentence,
+    neural_lm: RankingNeuralLm,
+    linear_tiebreak: RankingLinearTiebreak,
+    filter: RankingFilter,
+    bounds: BTreeMap<String, RankingWeightBound>,
+}
+
+#[derive(Deserialize)]
+struct RankingWeightsMeta {
+    schema_version: u32,
+}
+
+#[derive(Deserialize)]
+struct RankingWeightsInvariants {
+    respect_user_pin_demote: bool,
+}
+
+#[derive(Deserialize)]
+struct RankingCredibility {
+    credible_exact_freq: u32,
+    credible_single_char_freq: u32,
+    low_freq_exact_word_threshold: u32,
+    english_prefix_demote_oov: u32,
+    enable_rare_demote: bool,
+    enable_lm_freq_calibration: bool,
+}
+
+#[derive(Deserialize)]
+struct RankingUserMemory {
+    single_initial_user_log_scale: u32,
+    single_initial_common_top100_bonus: u32,
+}
+
+#[derive(Deserialize)]
+struct RankingContext {
+    context_weight_cap: u32,
+    context_builtin_weight: u32,
+    bigram_min_count: u32,
+    context_tier1_min_lift: u8,
+}
+
+#[derive(Deserialize)]
+struct RankingSentence {
+    abbrev_penalty_q20: i64,
+    edit_cost_q20: i64,
+    low_freq_cutoff: u32,
+    low_freq_penalty_q20: i64,
+    two_char_strong_score_q20: i64,
+    two_char_margin_score_q20: i64,
+    sentence_delta_limit_q20: i64,
+    sentence_abbrev_delta_limit_q20: i64,
+    sentence_alt_split_delta_limit_q20: i64,
+    sentence_lm_floor_q20: i64,
+    phrase_group_consensus_lift_q20: i64,
+}
+
+#[derive(Deserialize)]
+struct RankingNeuralLm {
+    neural_lm_weight_milli: i64,
+    neural_rerank_top_n: u16,
+    neural_beam_width: u16,
+    neural_sentence_lm_floor_q20: i64,
+}
+
+#[derive(Deserialize)]
+struct RankingLinearTiebreak {
+    enabled: bool,
+    w_user_decay_milli: i32,
+    w_ctx_lift_milli: i32,
+    w_lex_freq_milli: i32,
+    w_neural_milli: i32,
+}
+
+#[derive(Deserialize)]
+struct RankingFilter {
+    cluster_slot_limit: u8,
+    page1_sentence_limit: u8,
+    long_sentence_limit: u8,
+    long_sentence_secondary_cap: u8,
+    page1_completion_limit: u8,
+    symbol_hint_slot: u8,
+    max_cand_word_len: u8,
+}
+
+#[derive(Deserialize)]
+struct RankingWeightBound {
+    min: i64,
+    max: i64,
+    step: i64,
+    tunable: bool,
+}
+
 fn to_pascal_case(s: &str) -> String {
     s.split('_')
         .filter(|p| !p.is_empty())
@@ -704,6 +805,257 @@ fn generate_json_schema(defs: &[SettingDef]) -> String {
     serde_json::to_string_pretty(&serde_json::Value::Object(root)).unwrap() + "\n"
 }
 
+/// 生成 `crates/protocol/src/generated_ranking_weights.rs`（S3-1 B7a）。
+/// 字段清单与类型严格对齐 D5.2 表；BASELINE 常量取自 TOML 实际值；
+/// WEIGHT_BOUNDS 覆盖全部 `[bounds.<field>]` 条目（按名排序，保证幂等）。
+fn generate_ranking_weights_rust(f: &RankingWeightsFile) -> Result<String, String> {
+    if f.bounds.is_empty() {
+        return Err("ranking_weights.toml: [bounds] 不能为空".into());
+    }
+    // (字段名, 类型, 基线值) —— 结构体定义与 BASELINE 常量共用同一清单，防漂移
+    let fields: [(&str, &str, String); 41] = [
+        ("schema_version", "u32", f.meta.schema_version.to_string()),
+        (
+            "respect_user_pin_demote",
+            "bool",
+            f.invariants.respect_user_pin_demote.to_string(),
+        ),
+        (
+            "credible_exact_freq",
+            "u32",
+            f.credibility.credible_exact_freq.to_string(),
+        ),
+        (
+            "credible_single_char_freq",
+            "u32",
+            f.credibility.credible_single_char_freq.to_string(),
+        ),
+        (
+            "low_freq_exact_word_threshold",
+            "u32",
+            f.credibility.low_freq_exact_word_threshold.to_string(),
+        ),
+        (
+            "english_prefix_demote_oov",
+            "u32",
+            f.credibility.english_prefix_demote_oov.to_string(),
+        ),
+        (
+            "enable_rare_demote",
+            "bool",
+            f.credibility.enable_rare_demote.to_string(),
+        ),
+        (
+            "enable_lm_freq_calibration",
+            "bool",
+            f.credibility.enable_lm_freq_calibration.to_string(),
+        ),
+        (
+            "single_initial_user_log_scale",
+            "u32",
+            f.user_memory.single_initial_user_log_scale.to_string(),
+        ),
+        (
+            "single_initial_common_top100_bonus",
+            "u32",
+            f.user_memory.single_initial_common_top100_bonus.to_string(),
+        ),
+        (
+            "context_weight_cap",
+            "u32",
+            f.context.context_weight_cap.to_string(),
+        ),
+        (
+            "context_builtin_weight",
+            "u32",
+            f.context.context_builtin_weight.to_string(),
+        ),
+        (
+            "bigram_min_count",
+            "u32",
+            f.context.bigram_min_count.to_string(),
+        ),
+        (
+            "context_tier1_min_lift",
+            "u8",
+            f.context.context_tier1_min_lift.to_string(),
+        ),
+        (
+            "abbrev_penalty_q20",
+            "i64",
+            f.sentence.abbrev_penalty_q20.to_string(),
+        ),
+        ("edit_cost_q20", "i64", f.sentence.edit_cost_q20.to_string()),
+        (
+            "low_freq_cutoff",
+            "u32",
+            f.sentence.low_freq_cutoff.to_string(),
+        ),
+        (
+            "low_freq_penalty_q20",
+            "i64",
+            f.sentence.low_freq_penalty_q20.to_string(),
+        ),
+        (
+            "two_char_strong_score_q20",
+            "i64",
+            f.sentence.two_char_strong_score_q20.to_string(),
+        ),
+        (
+            "two_char_margin_score_q20",
+            "i64",
+            f.sentence.two_char_margin_score_q20.to_string(),
+        ),
+        (
+            "sentence_delta_limit_q20",
+            "i64",
+            f.sentence.sentence_delta_limit_q20.to_string(),
+        ),
+        (
+            "sentence_abbrev_delta_limit_q20",
+            "i64",
+            f.sentence.sentence_abbrev_delta_limit_q20.to_string(),
+        ),
+        (
+            "sentence_alt_split_delta_limit_q20",
+            "i64",
+            f.sentence.sentence_alt_split_delta_limit_q20.to_string(),
+        ),
+        (
+            "sentence_lm_floor_q20",
+            "i64",
+            f.sentence.sentence_lm_floor_q20.to_string(),
+        ),
+        (
+            "phrase_group_consensus_lift_q20",
+            "i64",
+            f.sentence.phrase_group_consensus_lift_q20.to_string(),
+        ),
+        (
+            "neural_lm_weight_milli",
+            "i64",
+            f.neural_lm.neural_lm_weight_milli.to_string(),
+        ),
+        (
+            "neural_rerank_top_n",
+            "u16",
+            f.neural_lm.neural_rerank_top_n.to_string(),
+        ),
+        (
+            "neural_beam_width",
+            "u16",
+            f.neural_lm.neural_beam_width.to_string(),
+        ),
+        (
+            "neural_sentence_lm_floor_q20",
+            "i64",
+            f.neural_lm.neural_sentence_lm_floor_q20.to_string(),
+        ),
+        ("enabled", "bool", f.linear_tiebreak.enabled.to_string()),
+        (
+            "w_user_decay_milli",
+            "i32",
+            f.linear_tiebreak.w_user_decay_milli.to_string(),
+        ),
+        (
+            "w_ctx_lift_milli",
+            "i32",
+            f.linear_tiebreak.w_ctx_lift_milli.to_string(),
+        ),
+        (
+            "w_lex_freq_milli",
+            "i32",
+            f.linear_tiebreak.w_lex_freq_milli.to_string(),
+        ),
+        (
+            "w_neural_milli",
+            "i32",
+            f.linear_tiebreak.w_neural_milli.to_string(),
+        ),
+        (
+            "cluster_slot_limit",
+            "u8",
+            f.filter.cluster_slot_limit.to_string(),
+        ),
+        (
+            "page1_sentence_limit",
+            "u8",
+            f.filter.page1_sentence_limit.to_string(),
+        ),
+        (
+            "long_sentence_limit",
+            "u8",
+            f.filter.long_sentence_limit.to_string(),
+        ),
+        (
+            "long_sentence_secondary_cap",
+            "u8",
+            f.filter.long_sentence_secondary_cap.to_string(),
+        ),
+        (
+            "page1_completion_limit",
+            "u8",
+            f.filter.page1_completion_limit.to_string(),
+        ),
+        (
+            "symbol_hint_slot",
+            "u8",
+            f.filter.symbol_hint_slot.to_string(),
+        ),
+        (
+            "max_cand_word_len",
+            "u8",
+            f.filter.max_cand_word_len.to_string(),
+        ),
+    ];
+
+    let mut out = String::new();
+    out.push_str("// @generated by cargo run -p xtask -- codegen. DO NOT EDIT.\n");
+    out.push_str("//! 唯一真源：`crates/schema/ranking_weights.toml`（S3-1 D5.2），手改会被 codegen 覆盖。\n");
+    out.push_str(
+        "//! 零浮点：对数概率/阈值一律定点整数（Q20：1.0 = 1_048_576；毫分比：1.0 = 1000）。\n",
+    );
+    out.push('\n');
+    out.push_str("/// 排序权重强类型（零浮点，N5）；字段名与 `ranking_weights.toml` 一致。\n");
+    out.push_str("#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n");
+    out.push_str("pub struct RankingWeights {\n");
+    for (name, ty, _) in &fields {
+        out.push_str(&format!("    pub {name}: {ty},\n"));
+    }
+    out.push_str("}\n\n");
+    out.push_str("/// 基线排序权重（100% 等价基线 8d0ba4c；CI `git diff --exit-code` 防漂移）。\n");
+    out.push_str("pub const BASELINE_RANKING_WEIGHTS: RankingWeights = RankingWeights {\n");
+    for (name, _, val) in &fields {
+        out.push_str(&format!("    {name}: {val},\n"));
+    }
+    out.push_str("};\n\n");
+    out.push_str("/// 单个可调权重的边界元数据（S3-4 坐标下降搜索空间）。\n");
+    out.push_str("pub struct WeightBound {\n");
+    out.push_str("    pub name: &'static str,\n");
+    out.push_str("    pub min: i64,\n");
+    out.push_str("    pub max: i64,\n");
+    out.push_str("    pub step: i64,\n");
+    out.push_str("    pub tunable: bool,\n");
+    out.push_str("}\n\n");
+    out.push_str("/// 全部可调权重边界表（按名排序，与 TOML `[bounds.<field>]` 一一对应）。\n");
+    out.push_str("pub const WEIGHT_BOUNDS: &[WeightBound] = &[\n");
+    for (name, b) in &f.bounds {
+        // rustfmt struct_lit_width 默认 18：超过即展开多行。生成器直接输出多行形态，
+        // 保证 codegen 输出 == rustfmt 输出（幂等 + `fmt --check` 零漂移）。
+        out.push_str(&format!("    WeightBound {{\n        name: \"{name}\",\n"));
+        out.push_str(&format!(
+            "        min: {},\n        max: {},\n",
+            b.min, b.max
+        ));
+        out.push_str(&format!(
+            "        step: {},\n        tunable: {},\n    }},\n",
+            b.step, b.tunable
+        ));
+    }
+    out.push_str("];\n");
+    Ok(out)
+}
+
 fn generate_runtime_classify_tables(
     win_km: &KeymapFile,
     mac_km: &KeymapFile,
@@ -871,6 +1223,7 @@ fn validate_all_schemas(
     root: &Path,
     proto: &ProtocolDef,
     settings: &[SettingDef],
+    ranking: &RankingWeightsFile,
 ) -> Result<PunctReachSummary, Vec<String>> {
     let mut errs = Vec::new();
 
@@ -911,6 +1264,32 @@ fn validate_all_schemas(
             errs.push(format!(
                 "settings.toml: 键 `{}` 范围非法 [{lo}, {hi}]",
                 s.key
+            ));
+        }
+    }
+
+    // 2b. ranking_weights.toml 硬校验（S3-1 B7a：N10 硬锁 + schema 版本 + bounds 合法性）
+    if ranking.meta.schema_version != 1 {
+        errs.push(format!(
+            "ranking_weights.toml: [meta].schema_version 必须为 1（实际 {}）",
+            ranking.meta.schema_version
+        ));
+    }
+    if !ranking.invariants.respect_user_pin_demote {
+        errs.push(
+            "ranking_weights.toml: [invariants].respect_user_pin_demote 必须为 true（N10 硬锁，false 拒绝加载）"
+                .into(),
+        );
+    }
+    for (name, b) in &ranking.bounds {
+        if b.min > b.max {
+            errs.push(format!(
+                "ranking_weights.toml: [bounds.{name}] min 不得大于 max"
+            ));
+        }
+        if b.step <= 0 {
+            errs.push(format!(
+                "ranking_weights.toml: [bounds.{name}] step 必须为正整数"
             ));
         }
     }
@@ -1157,17 +1536,26 @@ fn main() -> ExitCode {
         .expect("read crates/schema/protocol.toml");
     let parsed_proto: ProtocolFile = toml::from_str(&proto_raw).expect("parse protocol.toml");
 
-    let punct_reach =
-        match validate_all_schemas(&root, &parsed_proto.protocol, &parsed_settings.setting) {
-            Ok(summary) => summary,
-            Err(errs) => {
-                for e in &errs {
-                    eprintln!("[SCHEMA-ERR] {e}");
-                }
-                eprintln!("Schema validation failed ({} errors).", errs.len());
-                return ExitCode::FAILURE;
+    let rw_raw = fs::read_to_string(root.join("crates/schema/ranking_weights.toml"))
+        .expect("read crates/schema/ranking_weights.toml");
+    let parsed_rw: RankingWeightsFile =
+        toml::from_str(&rw_raw).expect("parse ranking_weights.toml");
+
+    let punct_reach = match validate_all_schemas(
+        &root,
+        &parsed_proto.protocol,
+        &parsed_settings.setting,
+        &parsed_rw,
+    ) {
+        Ok(summary) => summary,
+        Err(errs) => {
+            for e in &errs {
+                eprintln!("[SCHEMA-ERR] {e}");
             }
-        };
+            eprintln!("Schema validation failed ({} errors).", errs.len());
+            return ExitCode::FAILURE;
+        }
+    };
 
     let win_km_raw = fs::read_to_string(root.join("crates/schema/keymaps/win.toml"))
         .expect("read crates/schema/keymaps/win.toml");
@@ -1240,6 +1628,18 @@ fn main() -> ExitCode {
     targets.insert(
         root.join("crates/schema/generated/settings.schema.json"),
         generate_json_schema(&parsed_settings.setting),
+    );
+
+    let rw_code = match generate_ranking_weights_rust(&parsed_rw) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("[RW-ERR] {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    targets.insert(
+        root.join("crates/protocol/src/generated_ranking_weights.rs"),
+        rw_code,
     );
 
     let mut drift = false;
