@@ -31,9 +31,9 @@ use crate::classify::{ClassifyConfig, ClassifyKeyEvent, classify_ref_impl};
 use crate::memory::{CandidateDiag, DecodeOptions, MemoryView, StepMetadata};
 use crate::pinyin::split_first_syllable;
 use crate::pipeline::{
-    DecodeConfig, decode_pinyin_candidates, decode_pinyin_candidates_with_compose,
-    decode_shuangpin_via_channel, diag_tier, meta_tier_for_source, split_compose_syllables_for,
-    split_syllables_lenient_str,
+    DecodeConfig, PipelineCandidate, decode_pinyin_candidates,
+    decode_pinyin_candidates_with_compose, decode_shuangpin_via_channel, diag_tier,
+    meta_tier_for_source, split_compose_syllables_for, split_syllables_lenient_str,
 };
 use crate::ranking::{Form, Source, reason};
 use crate::shuangpin;
@@ -41,24 +41,6 @@ use crate::symbol;
 
 /// K4 溢出最长前缀探测上限（覆盖绝大多数多音节词条并保证确定性有界耗时）。
 const OVERFLOW_PREFIX_MAX_SCAN: usize = 32;
-
-/// 内部解码候选记录（供 `step` 分页、提交、K4 溢出与单遍元数据遥测使用）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DecodedCandidate {
-    text: String,
-    raw_word: String,
-    comment: Option<String>,
-    kind: CandidateKind,
-    source: Source,
-    tier: u8,
-    match_level: Option<u8>,
-    form: u8,
-    score: Option<i32>,
-    learnable: bool,
-    consumed_syllables: u8,
-    reasons: u32,
-    score_trace: Option<crate::pipeline::record::ScoreTrace>,
-}
 
 #[inline]
 fn effective_page_size(opts: &DecodeOptions) -> usize {
@@ -978,7 +960,7 @@ fn overflow_commit_leading_segment(
 }
 
 /// 判断候选是否为纯兜底原样英文串（无词库/整句命中，仅回显输入缓冲本身）。
-fn is_raw_english_fallback(cand: &DecodedCandidate, slice: &[char]) -> bool {
+fn is_raw_english_fallback(cand: &PipelineCandidate, slice: &[char]) -> bool {
     if cand.source != Source::English {
         return false;
     }
@@ -993,7 +975,7 @@ fn consumed_chars_for_partial(
     state: &EditState,
     opts: &DecodeOptions,
     slice: &[char],
-    cand: &DecodedCandidate,
+    cand: &PipelineCandidate,
 ) -> Option<usize> {
     let is_partial = cand.consumed_syllables > 0
         || (cand.reasons & (reason::PREFIX_WORD | reason::PREFIX_CHAR)) != 0;
@@ -1055,7 +1037,7 @@ fn select_longest_covered_prefix(
     memory: &dyn MemoryView,
     state: &EditState,
     opts: &DecodeOptions,
-) -> (usize, String, Option<DecodedCandidate>) {
+) -> (usize, String, Option<PipelineCandidate>) {
     let total_len = state.buffer.len();
     // 1. 若整串有首选非兜底候选，优先按其实际消费段提交
     let full_cands = query_candidates_for_slice(dict, memory, &state.buffer, state, opts);
@@ -1072,7 +1054,7 @@ fn select_longest_covered_prefix(
 
     // 2. 向下探测最长有候选前缀（优先精确/短语/简拼直接命中，其次非兜底前缀命中）
     let max_scan = total_len.saturating_sub(1).min(OVERFLOW_PREFIX_MAX_SCAN);
-    let mut best_fallback: Option<(usize, DecodedCandidate)> = None;
+    let mut best_fallback: Option<(usize, PipelineCandidate)> = None;
     for prefix_len in (1..=max_scan).rev() {
         let slice = &state.buffer[..prefix_len];
         let cands = query_candidates_for_slice(dict, memory, slice, state, opts);
@@ -1141,7 +1123,7 @@ fn resolve_prefix_top1(
     state: &EditState,
     opts: &DecodeOptions,
     slice: &[char],
-) -> (String, Option<DecodedCandidate>) {
+) -> (String, Option<PipelineCandidate>) {
     let cands = query_candidates_for_slice(dict, memory, slice, state, opts);
     if let Some(top) = cands.into_iter().next() {
         (top.text.clone(), Some(top))
@@ -1420,7 +1402,7 @@ fn apply_candidate_selection(
     memory: &dyn MemoryView,
     state: &mut EditState,
     opts: &DecodeOptions,
-    cand: &DecodedCandidate,
+    cand: &PipelineCandidate,
     host_tx: &mut Option<HostTransaction>,
     memory_deltas: &mut Vec<MemoryDelta>,
     composition_boundary: &mut bool,
@@ -1451,7 +1433,7 @@ fn apply_candidate_selection(
         }
         let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
         let full_text = format!("{frozen_prefix}{}", cand.text);
-        let full_cand = DecodedCandidate {
+        let full_cand = PipelineCandidate {
             text: full_text.clone(),
             raw_word: full_text,
             comment: None,
@@ -1464,7 +1446,7 @@ fn apply_candidate_selection(
             learnable: !state.mode.contains(ModeBits::ASCII),
             consumed_syllables: 0,
             reasons: 0,
-            score_trace: None,
+            score_trace: crate::pipeline::record::ScoreTrace::default(),
         };
         commit_decoded_candidate(dict, state, &full_cand, host_tx, memory_deltas);
         *composition_boundary = true;
@@ -1532,7 +1514,7 @@ fn apply_candidate_selection(
 fn commit_decoded_candidate(
     dict: &dyn LexiconSnapshot,
     state: &mut EditState,
-    cand: &DecodedCandidate,
+    cand: &PipelineCandidate,
     host_tx: &mut Option<HostTransaction>,
     memory_deltas: &mut Vec<MemoryDelta>,
 ) {
@@ -1554,7 +1536,7 @@ fn commit_decoded_candidate(
 fn emit_commit_memory_deltas(
     dict: &dyn LexiconSnapshot,
     state: &EditState,
-    cand: &DecodedCandidate,
+    cand: &PipelineCandidate,
     memory_deltas: &mut Vec<MemoryDelta>,
 ) {
     if state.mode.contains(ModeBits::SECURE) || state.mode.contains(ModeBits::ASCII) {
@@ -1591,7 +1573,7 @@ fn query_candidates(
     memory: &dyn MemoryView,
     state: &EditState,
     opts: &DecodeOptions,
-) -> Vec<DecodedCandidate> {
+) -> Vec<PipelineCandidate> {
     if state.buffer.is_empty() || state.mode.contains(ModeBits::SECURE) {
         return Vec::new();
     }
@@ -1624,31 +1606,9 @@ fn query_candidates(
             char_first,
             char_first,
             &cfg,
-        )
-        .into_iter()
-        .map(pipeline_to_decoded)
-        .collect();
+        );
     }
     query_candidates_for_slice(dict, memory, active_slice, state, opts)
-}
-
-#[inline]
-fn pipeline_to_decoded(c: crate::pipeline::PipelineCandidate) -> DecodedCandidate {
-    DecodedCandidate {
-        text: c.text,
-        raw_word: c.raw_word,
-        comment: c.comment,
-        kind: c.kind,
-        source: c.source,
-        tier: c.tier,
-        match_level: c.match_level,
-        form: c.form,
-        score: c.score,
-        learnable: c.learnable,
-        consumed_syllables: c.consumed_syllables,
-        reasons: c.reasons,
-        score_trace: c.score_trace.scored.then_some(c.score_trace),
-    }
 }
 
 fn query_candidates_for_slice(
@@ -1657,7 +1617,7 @@ fn query_candidates_for_slice(
     slice: &[char],
     state: &EditState,
     opts: &DecodeOptions,
-) -> Vec<DecodedCandidate> {
+) -> Vec<PipelineCandidate> {
     if slice.is_empty() {
         return Vec::new();
     }
@@ -1681,17 +1641,14 @@ fn query_candidates_for_slice(
             slice,
             opts.shuangpin_scheme,
             &cfg,
-        )
-        .into_iter()
-        .map(pipeline_to_decoded)
-        .collect();
+        );
     }
 
     // 3. v 符号模式（单 v = 热门符号直选；v+分类码 = 分类符号查询）
     if slice[0].eq_ignore_ascii_case(&'v') {
         if slice.len() == 1 {
             let mut out = Vec::new();
-            out.push(DecodedCandidate {
+            out.push(PipelineCandidate {
                 text: "v".to_string(),
                 raw_word: "v".to_string(),
                 comment: None,
@@ -1704,10 +1661,10 @@ fn query_candidates_for_slice(
                 learnable: false,
                 consumed_syllables: 0,
                 reasons: 0,
-                score_trace: None,
+                score_trace: crate::pipeline::record::ScoreTrace::default(),
             });
             for s in symbol::hot_symbols() {
-                out.push(DecodedCandidate {
+                out.push(PipelineCandidate {
                     text: s.to_string(),
                     raw_word: s.to_string(),
                     comment: None,
@@ -1720,7 +1677,7 @@ fn query_candidates_for_slice(
                     learnable: false,
                     consumed_syllables: 0,
                     reasons: 0,
-                    score_trace: None,
+                    score_trace: crate::pipeline::record::ScoreTrace::default(),
                 });
             }
             return out;
@@ -1728,7 +1685,7 @@ fn query_candidates_for_slice(
         let category: String = slice[1..].iter().map(|c| c.to_ascii_lowercase()).collect();
         return symbol::query(&category)
             .into_iter()
-            .map(|s| DecodedCandidate {
+            .map(|s| PipelineCandidate {
                 text: s.to_string(),
                 raw_word: s.to_string(),
                 comment: None,
@@ -1741,7 +1698,7 @@ fn query_candidates_for_slice(
                 learnable: false,
                 consumed_syllables: 0,
                 reasons: 0,
-                score_trace: None,
+                score_trace: crate::pipeline::record::ScoreTrace::default(),
             })
             .collect();
     }
@@ -1753,7 +1710,7 @@ fn query_candidates_for_slice(
         dict.lookup_radical(&parts, &mut words);
         return words
             .into_iter()
-            .map(|w| DecodedCandidate {
+            .map(|w| PipelineCandidate {
                 raw_word: w.clone(),
                 text: w,
                 comment: None,
@@ -1766,16 +1723,13 @@ fn query_candidates_for_slice(
                 learnable: false,
                 consumed_syllables: 0,
                 reasons: 0,
-                score_trace: None,
+                score_trace: crate::pipeline::record::ScoreTrace::default(),
             })
             .collect();
     }
 
     // 5. 生产对齐的纯 `#![no_std]` 全链路召回 + 整句解码 + ranking v2 + 首屏保护
     decode_pinyin_candidates(dict, memory, state, slice, &cfg)
-        .into_iter()
-        .map(pipeline_to_decoded)
-        .collect()
 }
 
 /// 计算单步只读遥测元数据（仅当 `memory.wants_step_metadata()` 时构造）。
@@ -1785,7 +1739,7 @@ fn build_step_metadata(
     state: &EditState,
     opts: &DecodeOptions,
     preedit: Option<&Preedit>,
-    all_cands: Vec<DecodedCandidate>,
+    all_cands: Vec<PipelineCandidate>,
     total_pages: usize,
 ) -> StepMetadata {
     let pinyin: String = state.buffer.iter().collect();
@@ -1849,7 +1803,7 @@ fn build_step_metadata(
             reasons: c.reasons,
             score: c.score,
             consumed_syllables: c.consumed_syllables,
-            score_trace: c.score_trace,
+            score_trace: c.score_trace.scored.then_some(c.score_trace),
         })
         .collect();
 
@@ -1998,7 +1952,7 @@ fn normalize_query_slice(slice: &[char]) -> String {
     out
 }
 
-fn unicode_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
+fn unicode_candidates(slice: &[char]) -> Vec<PipelineCandidate> {
     let hex: String = slice[1..].iter().collect();
     let Ok(cp) = u32::from_str_radix(&hex, 16) else {
         return Vec::new();
@@ -2007,7 +1961,7 @@ fn unicode_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         return Vec::new();
     };
     let text = ch.to_string();
-    vec![DecodedCandidate {
+    vec![PipelineCandidate {
         raw_word: text.clone(),
         text,
         comment: Some(format!("U+{cp:04X}")),
@@ -2020,7 +1974,7 @@ fn unicode_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         learnable: false,
         consumed_syllables: 0,
         reasons: 0,
-        score_trace: None,
+        score_trace: crate::pipeline::record::ScoreTrace::default(),
     }]
 }
 
@@ -2090,7 +2044,7 @@ fn int_to_cn_upper(num: u64) -> String {
     parts.concat()
 }
 
-fn number_upper_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
+fn number_upper_candidates(slice: &[char]) -> Vec<PipelineCandidate> {
     let raw: String = slice[1..].iter().collect();
     let input = raw.trim();
     if input.is_empty() || !input.chars().all(|c| c.is_ascii_digit() || c == '.') {
@@ -2135,7 +2089,7 @@ fn number_upper_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
 
     texts
         .into_iter()
-        .map(|t| DecodedCandidate {
+        .map(|t| PipelineCandidate {
             raw_word: t.clone(),
             text: t,
             comment: None,
@@ -2148,13 +2102,13 @@ fn number_upper_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
             learnable: false,
             consumed_syllables: 0,
             reasons: 0,
-            score_trace: None,
+            score_trace: crate::pipeline::record::ScoreTrace::default(),
         })
         .collect()
 }
 
 /// 纯 `#![no_std]` 定点算术求值器（标度 10_000，支持 `+ - * / % ^ ()`，零浮点、有界递归深度 ≤ 16）。
-fn calculator_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
+fn calculator_candidates(slice: &[char]) -> Vec<PipelineCandidate> {
     let expr: Vec<u8> = slice[1..]
         .iter()
         .filter(|c| !c.is_ascii_whitespace())
@@ -2171,7 +2125,7 @@ fn calculator_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         return Vec::new();
     }
     let formatted = format_scaled_10000(val);
-    vec![DecodedCandidate {
+    vec![PipelineCandidate {
         raw_word: formatted.clone(),
         text: formatted,
         comment: None,
@@ -2184,7 +2138,7 @@ fn calculator_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         learnable: false,
         consumed_syllables: 0,
         reasons: 0,
-        score_trace: None,
+        score_trace: crate::pipeline::record::ScoreTrace::default(),
     }]
 }
 
