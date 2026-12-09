@@ -112,18 +112,6 @@ struct KeymapBind {
 }
 
 #[derive(Deserialize)]
-struct ObjectiveFile {
-    objective: ObjectiveDef,
-}
-
-#[derive(Deserialize)]
-struct ObjectiveDef {
-    kspc: f64,
-    regret: f64,
-    stability: f64,
-}
-
-#[derive(Deserialize)]
 struct LayoutFile {
     layout: String,
     coord_max: u32,
@@ -1112,19 +1100,9 @@ fn validate_all_schemas(
         }
     }
 
-    // 6. objective.toml 权重和 = 1.0
-    let obj_raw = fs::read_to_string(root.join("crates/schema/objective.toml"))
-        .expect("read crates/schema/objective.toml");
-    let obj: ObjectiveFile = toml::from_str(&obj_raw).expect("parse objective.toml");
-    let sum = obj.objective.kspc + obj.objective.regret + obj.objective.stability;
-    if obj.objective.kspc < 0.0
-        || obj.objective.regret < 0.0
-        || obj.objective.stability < 0.0
-        || (sum - 1.0).abs() > 1e-6
-    {
-        errs.push(format!(
-            "objective.toml: 权重必须非负且总和为 1.0，实际总和={sum:.6}"
-        ));
+    // 6. objective.toml 完整校验（委托单一真源 crates/objective，含 exam_hard_constraint 与 [metrics]）
+    if let Err(e) = objective::Objective::load(&root.join("crates/schema/objective.toml")) {
+        errs.push(format!("objective.toml: {e}"));
     }
 
     // 7. layouts/android_qwerty.toml 规范坐标边界（A2）

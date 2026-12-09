@@ -4,10 +4,12 @@
 可独立运行于 Linux/macOS/Windows，也由 tools/check-structure.ps1 调用。
 """
 import json
+import math
 import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections import deque
 from pathlib import Path
 
@@ -29,7 +31,8 @@ ALLOWED_INTERNAL_DEPS = {
     "compiler": {"protocol", "core_engine", "interp", "dict", "rescore"},
     "runtime": {"protocol", "core_engine", "dict", "interp", "rescore"},
     "trace": {"protocol"},
-    "xtask": set(),
+    "objective": set(),
+    "xtask": {"objective"},
     "corpus_invert": {"runtime"},
 }
 
@@ -890,6 +893,137 @@ def check_s1_6_wire_abi_sync():
     return failed
 
 
+def check_s3_5_objective_schema():
+    """S3-5 硬门禁：校验 crates/schema/objective.toml 存在、合法、权重非负且和为 1（容差 1e-6）、
+    exam_hard_constraint == true 且 [metrics] 分桶权重满足单调不变量。
+    """
+    obj_path = ROOT / "crates/schema/objective.toml"
+    if not obj_path.is_file():
+        print(f"[FAIL] S3-5 objective.toml 缺失（期望路径: {obj_path.relative_to(ROOT).as_posix()}）")
+        return 1
+
+    try:
+        raw = obj_path.read_text(encoding="utf-8")
+        data = tomllib.loads(raw)
+    except Exception as exc:
+        print(f"[FAIL] S3-5 objective.toml 解析失败: {exc}")
+        return 1
+
+    failed = 0
+    allowed_top = {"objective", "metrics"}
+    unknown_top = sorted(set(data.keys()) - allowed_top)
+    if unknown_top:
+        print(f"[FAIL] S3-5 objective.toml 出现未知顶层段: {unknown_top}")
+        failed += 1
+
+    obj = data.get("objective")
+    if not isinstance(obj, dict):
+        print("[FAIL] S3-5 objective.toml 缺少 `[objective]` 段")
+        return failed + 1
+
+    expected_obj_keys = {"kspc", "regret", "stability", "exam_hard_constraint"}
+    unknown_obj = sorted(set(obj.keys()) - expected_obj_keys)
+    missing_obj = sorted(expected_obj_keys - set(obj.keys()))
+    if unknown_obj:
+        print(f"[FAIL] S3-5 objective.toml [objective] 出现未知键: {unknown_obj}")
+        failed += 1
+    if missing_obj:
+        print(f"[FAIL] S3-5 objective.toml [objective] 缺少必填键: {missing_obj}")
+        failed += 1
+
+    weights = {}
+    for key in ("kspc", "regret", "stability"):
+        if key not in obj:
+            continue
+        val = obj[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            print(f"[FAIL] S3-5 objective.toml [objective].{key} 必须为数值，实际类型={type(val).__name__}")
+            failed += 1
+            continue
+        fval = float(val)
+        if not math.isfinite(fval) or fval < 0.0:
+            print(f"[FAIL] S3-5 objective.toml [objective].{key} 必须为有限非负数，实际={val!r}")
+            failed += 1
+            continue
+        weights[key] = fval
+
+    if len(weights) == 3:
+        wsum = weights["kspc"] + weights["regret"] + weights["stability"]
+        if abs(wsum - 1.0) > 1e-6:
+            print(
+                f"[FAIL] S3-5 objective.toml 权重之和必须为 1.0（容差 1e-6），实际={wsum:.6f} "
+                f"(kspc={weights['kspc']}, regret={weights['regret']}, stability={weights['stability']})"
+            )
+            failed += 1
+
+    if "exam_hard_constraint" in obj:
+        ehc = obj["exam_hard_constraint"]
+        if ehc is not True:
+            print(f"[FAIL] S3-5 objective.toml exam_hard_constraint 必须严格为 true，实际={ehc!r}")
+            failed += 1
+
+    metrics = data.get("metrics")
+    if not isinstance(metrics, dict):
+        print("[FAIL] S3-5 objective.toml 缺少 `[metrics]` 段")
+        failed += 1
+    else:
+        desc_keys = {
+            "kspc_description",
+            "regret_description",
+            "stability_description",
+            "exam_description",
+        }
+        bucket_keys = (
+            "regret_rank2_weight",
+            "regret_rank3_weight",
+            "regret_rank4_9_weight",
+            "regret_rank10_plus_weight",
+            "regret_miss_weight",
+        )
+        expected_metric_keys = desc_keys | set(bucket_keys)
+        unknown_m = sorted(set(metrics.keys()) - expected_metric_keys)
+        missing_m = sorted(expected_metric_keys - set(metrics.keys()))
+        if unknown_m:
+            print(f"[FAIL] S3-5 objective.toml [metrics] 出现未知键: {unknown_m}")
+            failed += 1
+        if missing_m:
+            print(f"[FAIL] S3-5 objective.toml [metrics] 缺少必填键: {missing_m}")
+            failed += 1
+        for dk in sorted(desc_keys):
+            if dk in metrics and (not isinstance(metrics[dk], str) or not metrics[dk].strip()):
+                print(f"[FAIL] S3-5 objective.toml [metrics].{dk} 必须为非空字符串")
+                failed += 1
+        bvals = {}
+        for bk in bucket_keys:
+            if bk not in metrics:
+                continue
+            v = metrics[bk]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
+                print(f"[FAIL] S3-5 objective.toml [metrics].{bk} 必须为有限非负数，实际={v!r}")
+                failed += 1
+            else:
+                bvals[bk] = float(v)
+        if len(bvals) == len(bucket_keys):
+            if not (
+                0.0
+                <= bvals["regret_rank2_weight"]
+                <= bvals["regret_rank3_weight"]
+                <= bvals["regret_rank4_9_weight"]
+                <= bvals["regret_rank10_plus_weight"]
+                < bvals["regret_miss_weight"]
+            ):
+                print(f"[FAIL] S3-5 objective.toml [metrics] 分桶权重破坏单调不变量: {bvals}")
+                failed += 1
+
+    if failed == 0:
+        print(
+            f"[OK]   S3-5: crates/schema/objective.toml 校验通过 "
+            f"(kspc={weights['kspc']:.2f}, regret={weights['regret']:.2f}, "
+            f"stability={weights['stability']:.2f}, exam_hard_constraint=true)"
+        )
+    return failed
+
+
 def main():
     failed = 0
     failed += check_cargo_metadata()
@@ -900,6 +1034,7 @@ def main():
     failed += check_s1_5_core_step()
     failed += check_s1_6_c4_and_ffi_gates()
     failed += check_s1_6_wire_abi_sync()
+    failed += check_s3_5_objective_schema()
     failed += check_protocol_ipc_sync()
     failed += check_c1_registered_red_list()
     failed += check_interp_standalone_gate()

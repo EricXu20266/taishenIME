@@ -595,6 +595,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "objective",
  "serde",
  "serde_json",
  "toml",
