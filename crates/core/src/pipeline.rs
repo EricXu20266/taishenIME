@@ -8,7 +8,9 @@
 //!   逐阶段语义对齐；
 //! - 所有只读词库/LM/神经重排查询经 `&dyn LexiconSnapshot`，所有用户记忆查询经 `&dyn MemoryView`。
 
+pub(crate) mod channel;
 pub(crate) mod filter;
+pub(crate) mod recall_stages;
 pub(crate) mod record;
 pub(crate) mod score;
 
@@ -19,7 +21,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use dict::{ComboMetaEntry, LexiconSnapshot, WordEntry};
+use dict::LexiconSnapshot;
 use protocol::{CandidateKind, EditState, ModeBits};
 
 use crate::memory::{DecodeOptions, MemoryView};
@@ -33,7 +35,7 @@ use crate::ranking::{
 };
 use crate::recall::{self, Q_ONE, WordFact, scale_ratio_i64};
 use crate::sentence::{self, SentenceEntry, SentenceTuning, SentenceWordSpan};
-use crate::{context, correction, datetime, emoji, fuzzy, mistake, shuangpin, symbol, trad};
+use crate::{context, datetime, emoji, fuzzy, shuangpin, symbol, trad};
 
 /// 纠错变体单变体补入上限（与 `Engine::CORR_TAKE` 对齐）。
 const CORR_TAKE: usize = 3;
@@ -1361,596 +1363,56 @@ pub fn decode_pinyin_full(
     };
 
     let credible_exact_freq = cfg.credible_exact_freq;
-    let (pinyin_str, boundaries) = parse_delimited(active_pinyin);
-    let has_delims = !boundaries.is_empty();
-    let mut has_credible_chinese = false;
-    let mut reposition_english_after_cn = false;
-    let norm_str = normalize_v(&pinyin_str);
-
-    let delim_splits = if has_delims {
-        split_variants_with_boundaries(&norm_str, &boundaries, 32)
-    } else {
-        Vec::new()
+    let channel = channel::FullPinyinChannel;
+    let channel_input = channel::ChannelInput {
+        raw_input,
+        active_code: active_pinyin,
+        compose_syls: req.compose_syls,
+        compose_char_first: req.compose_char_first,
+        compose_chars_empty: req.compose_chars_empty,
+        fuzzy_flags: cfg.fuzzy_flags,
+        correction_enabled: cfg.correction_enabled,
     };
-    let (delim_syls, delim_last_prefix): (Vec<String>, bool) = if !has_delims {
-        (Vec::new(), false)
-    } else if let Some(first) = delim_splits.first() {
-        (first.clone(), false)
-    } else {
-        let mut syls = Vec::new();
-        let mut prev_b = 0usize;
-        for &b in &boundaries {
-            let seg = &norm_str[prev_b..b];
-            if let Some(sv) = syllable_split_variants(seg, 1).into_iter().next() {
-                syls.extend(sv);
-            } else {
-                syls.extend(split_syllables_lenient_str(seg));
-            }
-            prev_b = b;
-        }
-        let tail = &norm_str[prev_b..];
-        let mut last_pref = false;
-        if !tail.is_empty() {
-            if let Some(sv) = syllable_split_variants(tail, 1).into_iter().next() {
-                syls.extend(sv);
-            } else {
-                let mut rest = tail;
-                while let Some((s, r)) = split_first_syllable(rest) {
-                    syls.push(s.to_string());
-                    rest = r;
-                }
-                if !rest.is_empty() {
-                    syls.push(rest.to_string());
-                    last_pref = true;
-                }
-            }
-        }
-        (syls, last_pref)
+    let space = channel::ChannelModel::expand(&channel, &channel_input);
+    let recall_cfg = recall_stages::RecallConfig::from_decode_config(cfg);
+    let recall_ctx = recall_stages::RecallCtx {
+        dict,
+        memory,
+        now_secs,
+        datetime_unix_secs: req.datetime_unix_secs,
+        ascii_mode,
+        traditional_mode,
+        in_compose,
+        compose_syls: req.compose_syls,
+        compose_char_first: req.compose_char_first,
+        compose_chars_empty: req.compose_chars_empty,
+        prev_word,
+        neural_ctx,
     };
-
-    let is_full_pinyin = if has_delims {
-        !delim_splits.is_empty()
-    } else {
-        crate::pinyin::is_complete_pinyin(&norm_str)
-    };
-
-    // 0. 日期/时间/星期/农历简码种子（rq/sj/xq/nl/dt/ts/rqzh/rqen，增量组词与隔音符态不触发）
-    let datetime_seed: Vec<String> = if in_compose || has_delims {
-        Vec::new()
-    } else if let Some(ts) = req.datetime_unix_secs {
-        match datetime::shortcode_candidates_at(&pinyin_str, ts) {
-            Some(cands) if !user_short_hit(memory, &pinyin_str) => cands,
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-
-    // 1. 词库精确/前缀直出
-    let (mut dict_entries, mut exact_len) =
-        recall::query_with_split_meta(dict, memory, now_secs, &pinyin_str);
-    if !delim_syls.is_empty() {
-        let word_refs: Vec<&str> = dict_entries.iter().map(|e| e.word.as_str()).collect();
-        let mask =
-            recall::words_match_syllable_prefix(dict, &word_refs, &delim_syls, delim_last_prefix);
-        let mut new_exact = 0usize;
-        let mut filtered = Vec::with_capacity(dict_entries.len());
-        for (idx, (e, keep)) in dict_entries.into_iter().zip(mask).enumerate() {
-            if keep {
-                if idx < exact_len {
-                    new_exact += 1;
-                }
-                filtered.push(e);
-            }
-        }
-        dict_entries = filtered;
-        exact_len = new_exact;
-    }
-
-    let exact_n = if has_delims {
-        delim_splits.first().map(|p| p.len()).unwrap_or(0)
-    } else {
-        complete_syllable_counts(&pinyin_str)
-            .map(|c| c[0])
-            .unwrap_or(0)
-    };
-    let exact_saturated = exact_n >= 2
-        && dict_entries
-            .iter()
-            .take(exact_len.min(5))
-            .any(|e| e.word.chars().filter(|c| is_hanzi(*c)).count() == exact_n);
-
-    let mut candidates: Vec<Candidate> = dict_entries
+    let work = recall_stages::run_recall_part1(&recall_ctx, &recall_cfg, &channel, &space);
+    let pinyin_str = space.pinyin_str;
+    let boundaries = space.boundaries;
+    let has_delims = space.has_delims;
+    let norm_str = space.norm_str;
+    let delim_syls = space.delim_syls;
+    let delim_last_prefix = space.delim_last_prefix;
+    let is_full_pinyin = space.is_full_pinyin;
+    let combo_gate = space.combo_gate;
+    let exact_len = work.exact_len;
+    let eng_hits = work.eng_hits;
+    let looks_like_english_word = work.looks_like_english_word;
+    let datetime_seed = work.datetime_seed;
+    let mut has_credible_chinese = work.has_credible_chinese;
+    let mut reposition_english_after_cn = work.reposition_english_after_cn;
+    let (records, signals) = work.out.into_parts();
+    let exact_has_credible = signals.exact_has_credible;
+    let dict_has_credible_mixed = signals.dict_has_credible_mixed;
+    let suppress_pinyin_correction = signals.suppress_pinyin_correction;
+    let mut candidates: Vec<Candidate> = records
         .into_iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let r = if i < exact_len {
-                reason::EXACT_PINYIN
-            } else {
-                reason::PREFIX_EXT
-            };
-            let mut c = Candidate::with_reason(e.word, Source::Dictionary, r)
-                .with_pinyin(e.pinyin, e.pinyin_len);
-            c.dict_layer = Some(e.layer);
-            if e.freq > 0 {
-                c.dict_freq = Some(e.freq);
-            }
-            c
-        })
+        .map(record::CandidateRecord::into_legacy_candidate)
         .collect();
-
-    // 2. 精确段可信度判定（B2）
-    let exact_has_credible = {
-        let mut credible_found = false;
-        for c in candidates.iter_mut().take(exact_len) {
-            let freq_opt = dict.exact_word_freq(&norm_str, &c.text);
-            let is_user = memory.is_user_word(&c.text);
-            let is_common = dict.is_common_word(&c.text);
-            let is_high_freq = freq_opt.is_some_and(|f| f >= credible_exact_freq);
-            if is_user {
-                c.reasons |= reason::USER_WORD;
-            }
-            if is_common {
-                c.reasons |= reason::COMMON_WORD;
-            }
-            if is_high_freq {
-                c.reasons |= reason::HIGH_FREQ;
-            }
-            if let Some(f) = freq_opt {
-                c.score = Some(f as i32);
-            }
-            let is_pure_hanzi = !c.text.is_empty() && c.text.chars().all(is_hanzi);
-            let user_exact_credible = is_user
-                && (is_full_pinyin || (c.dict_layer == Some(0) && c.dict_freq.unwrap_or(0) >= 2));
-            if (user_exact_credible || is_common || is_high_freq) && is_pure_hanzi {
-                c.reasons |= reason::CREDIBLE;
-                credible_found = true;
-            }
-        }
-        credible_found
-    };
-
-    // 3. 英文精确命中预判（B5）
-    let eng_hits: Vec<String> = if cfg.mix_mode_enabled
-        && !ascii_mode
-        && !pinyin_str.is_empty()
-        && pinyin_str.chars().all(|c| c.is_ascii_alphabetic())
-    {
-        dict.lookup_english(&pinyin_str)
-    } else {
-        Vec::new()
-    };
-    let looks_like_english_word = pinyin_str.chars().count() >= 3
-        && eng_hits.iter().any(|e| e.eq_ignore_ascii_case(&pinyin_str));
-    let dict_has_credible_mixed = !is_full_pinyin
-        && split_first_syllable(&norm_str).is_some_and(|(syl, rest)| {
-            syl.len() >= 2 && !rest.is_empty() && !rest.starts_with('y') && !rest.starts_with('w')
-        })
-        && candidates.iter().take(5).any(|c| {
-            !c.text.is_empty()
-                && c.text.chars().all(is_hanzi)
-                && (dict.is_common_word(&c.text)
-                    || (c.dict_layer == Some(0)
-                        && c.dict_freq.unwrap_or(0) >= 2
-                        && memory.is_user_word(&c.text)))
-        });
-    let suppress_pinyin_correction =
-        looks_like_english_word && !exact_has_credible && !dict_has_credible_mixed;
-
     let mut cand_seen: BTreeSet<String> = candidates.iter().map(|c| c.text.clone()).collect();
-
-    // 4. 前缀补全（Completion）
-    let completion_entries: Vec<WordEntry> =
-        if in_compose || exact_saturated || !cfg.completion_enabled {
-            Vec::new()
-        } else {
-            recall::completion_candidates_meta(dict, memory, &pinyin_str, COMPLETION_TAKE)
-        };
-    for e in completion_entries {
-        if let Some(c) = candidates.iter_mut().find(|c| c.text == e.word) {
-            c.source = Source::Completion;
-            c.reasons |= reason::COMPLETION;
-            if e.pinyin.is_some() {
-                c.pinyin = e.pinyin;
-                c.pinyin_len = e.pinyin_len;
-            }
-            if c.dict_freq.is_none() && e.freq > 0 {
-                c.dict_freq = Some(e.freq);
-            }
-        } else if cand_seen.insert(e.word.clone()) {
-            let mut c = Candidate::with_reason(e.word, Source::Completion, reason::COMPLETION)
-                .with_pinyin(e.pinyin, e.pinyin_len);
-            c.dict_layer = Some(e.layer);
-            if e.freq > 0 {
-                c.dict_freq = Some(e.freq);
-            }
-            candidates.push(c);
-        }
-    }
-
-    // 5. 繁体模式补充原生繁体词条
-    if traditional_mode {
-        for e in recall::query_trad_meta(dict, &pinyin_str) {
-            if cand_seen.insert(e.word.clone()) {
-                let r = if e.pinyin.is_some() {
-                    reason::EXACT_PINYIN
-                } else {
-                    reason::PREFIX_EXT
-                };
-                let mut c = Candidate::with_reason(e.word, Source::Dictionary, r)
-                    .with_pinyin(e.pinyin, e.pinyin_len);
-                c.dict_layer = Some(e.layer);
-                candidates.push(c);
-            }
-        }
-    }
-
-    // 6. 快捷短语
-    if !in_compose
-        && cfg.phrase_enabled
-        && let Some((text, is_user_phrase)) =
-            lookup_phrase_effective(dict, memory, &pinyin_str, cfg.use_builtin_phrases)
-    {
-        let insert_at =
-            recall::user_word_count(memory, now_secs, &pinyin_str).min(candidates.len());
-        let phrase_reason = if is_user_phrase {
-            reason::USER_PHRASE
-        } else {
-            0
-        };
-        cand_seen.insert(text.to_string());
-        candidates.insert(
-            insert_at,
-            Candidate::with_reason(text.to_string(), Source::Phrase, phrase_reason),
-        );
-    }
-
-    // 7. 简拼 / 缩写+全拼 / 混拼
-    let combo_gate = crate::pinyin::is_combo_syllable_plausible(&pinyin_str);
-    let short_common_only = pinyin_str.len() <= 5 && crate::pinyin::is_keyboard_run(&pinyin_str);
-    let short_keep = |w: &str| -> bool {
-        if short_common_only && !dict.is_common_word(w) && !memory.is_user_word(w) {
-            return false;
-        }
-        !(!combo_gate && w.chars().count() > pinyin_str.chars().count() + 1)
-    };
-    let has_vowel = pinyin_str.bytes().any(|b| b"aeiouv".contains(&b));
-    let push_combo = |candidates: &mut Vec<Candidate>,
-                      cand_seen: &mut BTreeSet<String>,
-                      entries: Vec<ComboMetaEntry>| {
-        for e in entries {
-            if !short_keep(&e.word) {
-                continue;
-            }
-            if cand_seen.insert(e.word.clone()) {
-                let r = if e.is_common_for_key {
-                    reason::COMMON_WORD
-                } else {
-                    0
-                };
-                let mut c = Candidate::with_reason(e.word, Source::Combo, r);
-                c.combo_common_checked = true;
-                if e.freq > 0 {
-                    c.dict_freq = Some(e.freq);
-                }
-                candidates.push(c);
-            }
-        }
-    };
-    if !is_full_pinyin && has_vowel && pinyin_str.len() >= 3 {
-        push_combo(
-            &mut candidates,
-            &mut cand_seen,
-            recall::query_abbrev_full_meta(dict, memory, &pinyin_str),
-        );
-    }
-    if !is_full_pinyin {
-        push_combo(
-            &mut candidates,
-            &mut cand_seen,
-            recall::query_short_meta(dict, memory, now_secs, &pinyin_str),
-        );
-    }
-    if !is_full_pinyin && candidates.len() < GEN_POOL_CAP {
-        push_combo(
-            &mut candidates,
-            &mut cand_seen,
-            recall::query_mixed_meta(dict, memory, &pinyin_str),
-        );
-    }
-    if !is_full_pinyin && !has_vowel && candidates.len() < GEN_POOL_CAP {
-        push_combo(
-            &mut candidates,
-            &mut cand_seen,
-            recall::query_abbrev_full_meta(dict, memory, &pinyin_str),
-        );
-    }
-
-    // 8. 模糊音容错
-    if cfg.fuzzy_flags != 0
-        && is_full_pinyin
-        && fuzzy::may_have_fuzzy_with_flags(&pinyin_str, cfg.fuzzy_flags)
-    {
-        for variant in fuzzy::fuzzy_variants_with_flags(&pinyin_str, cfg.fuzzy_flags) {
-            let v_arc: Arc<str> = Arc::from(variant.as_str());
-            let v_len = variant.len();
-            let (v_entries, v_exact) =
-                recall::query_with_split_meta(dict, memory, now_secs, &variant);
-            for (idx, e) in v_entries.into_iter().enumerate() {
-                if cand_seen.insert(e.word.clone()) {
-                    let mut c = Candidate::new(e.word, Source::Fuzzy)
-                        .with_pinyin(Some(Arc::clone(&v_arc)), v_len);
-                    c.is_variant_prefix = idx >= v_exact;
-                    candidates.push(c);
-                }
-            }
-            for e in recall::query_short_meta(dict, memory, now_secs, &variant) {
-                if cand_seen.insert(e.word.clone()) {
-                    let mut c = Candidate::new(e.word, Source::Fuzzy)
-                        .with_pinyin(Some(Arc::clone(&v_arc)), v_len);
-                    c.is_variant_prefix = true;
-                    candidates.push(c);
-                }
-            }
-        }
-    }
-
-    // 9. 拼写纠错（spelling_variants）
-    if cfg.correction_enabled
-        && !suppress_pinyin_correction
-        && (candidates.len() < GEN_SUFFICIENT_COUNT
-            || (!exact_has_credible && !crate::pinyin::is_valid_syllable(&norm_str)))
-    {
-        let eng_strong_prefix =
-            cfg.mix_mode_enabled && dict.is_strong_english_prefix(&norm_str, 1, 2, 5000);
-        for variant in correction::spelling_variants(&pinyin_str) {
-            let is_same_len_single = variant.len() == norm_str.len()
-                && crate::pinyin::is_valid_syllable(&variant)
-                && !eng_strong_prefix;
-            let v_arc: Arc<str> = Arc::from(variant.as_str());
-            let v_len = variant.len();
-            let (v_entries, v_exact) =
-                recall::query_with_split_meta(dict, memory, now_secs, &variant);
-            let take_n = if is_same_len_single {
-                v_exact.clamp(CORR_TAKE, 6)
-            } else {
-                CORR_TAKE
-            };
-            for (idx, e) in v_entries.into_iter().take(take_n).enumerate() {
-                if cand_seen.insert(e.word.clone()) {
-                    let mut c = Candidate::new(e.word, Source::Correction)
-                        .with_pinyin(Some(Arc::clone(&v_arc)), v_len);
-                    c.is_variant_prefix = idx >= v_exact;
-                    c.is_exact_spelling_single = is_same_len_single && idx < v_exact;
-                    candidates.push(c);
-                }
-            }
-        }
-    }
-
-    // 10. 2 字母高频手滑白名单
-    if cfg.correction_enabled
-        && !suppress_pinyin_correction
-        && !in_compose
-        && !has_delims
-        && pinyin_str.len() == 2
-    {
-        for &(corr_py, target_word) in correction::two_letter_typo_variants(&pinyin_str) {
-            if cand_seen.insert(target_word.to_string()) {
-                let py_arc: Arc<str> = Arc::from(corr_py);
-                let mut c = Candidate::new(target_word.to_string(), Source::Correction)
-                    .with_pinyin(Some(py_arc), corr_py.len());
-                c.is_two_letter_typo = true;
-                candidates.push(c);
-            }
-        }
-    }
-
-    let input_syl_count = complete_syllable_counts(&norm_str)
-        .and_then(|c| c.into_iter().next())
-        .or_else(|| mixed_syllable_count(&norm_str))
-        .unwrap_or(0);
-
-    // 11. 多打字母删字容错（deletion_variants）
-    if cfg.correction_enabled
-        && !suppress_pinyin_correction
-        && has_vowel
-        && !has_delims
-        && !(is_full_pinyin && exact_len > 0)
-        && (candidates.len() < GEN_SUFFICIENT_COUNT
-            || (is_full_pinyin && !exact_has_credible && candidates.len() < GEN_POOL_CAP))
-    {
-        for variant in correction::deletion_variants(&pinyin_str) {
-            let v_arc: Arc<str> = Arc::from(variant.as_str());
-            let v_len = variant.len();
-            let v_norm = normalize_v(&variant.to_lowercase());
-            let (v_entries, v_exact) =
-                recall::query_with_split_meta(dict, memory, now_secs, &variant);
-            let take_len = if v_exact > 0 {
-                v_exact.min(CORR_TAKE * 2)
-            } else {
-                v_entries.len().min(CORR_TAKE)
-            };
-            for (idx, e) in v_entries.into_iter().take(take_len).enumerate() {
-                if v_exact == 0
-                    && input_syl_count >= 2
-                    && e.word.chars().filter(|ch| is_hanzi(*ch)).count() != input_syl_count
-                {
-                    continue;
-                }
-                let fopt = if v_exact > 0 {
-                    dict.exact_word_freq(&v_norm, &e.word)
-                } else {
-                    None
-                };
-                if cand_seen.insert(e.word.clone()) {
-                    let mut r = 0u32;
-                    if fopt.is_some_and(|f| f >= credible_exact_freq) {
-                        r |= reason::HIGH_FREQ;
-                    }
-                    let mut c = Candidate::with_reason(e.word, Source::Correction, r)
-                        .with_pinyin(Some(Arc::clone(&v_arc)), v_len);
-                    c.score = fopt.map(|f| f as i32);
-                    c.is_exact_deletion = idx < v_exact;
-                    c.is_variant_prefix = idx >= v_exact;
-                    candidates.push(c);
-                }
-            }
-        }
-    }
-
-    // 12. 邻键/相邻交换纠错（correction_variants）
-    if cfg.correction_enabled
-        && !suppress_pinyin_correction
-        && (candidates.len() < GEN_POOL_CAP || (is_full_pinyin && !exact_has_credible))
-        && correction::may_need_correction(&pinyin_str)
-    {
-        let has_dict_or_combo = candidates
-            .iter()
-            .any(|c| matches!(c.source, Source::Dictionary | Source::Combo));
-        let mut corr_cands: Vec<(String, Arc<str>, bool, bool)> = Vec::new();
-        let mut corr_seen: BTreeSet<String> = BTreeSet::new();
-        for variant in correction::correction_variants(&pinyin_str) {
-            if !crate::pinyin::is_complete_pinyin(&variant) {
-                continue;
-            }
-            let v_arc: Arc<str> = Arc::from(variant.as_str());
-            let (v_entries, v_exact) =
-                recall::query_with_split_meta(dict, memory, now_secs, &variant);
-            for (idx, e) in v_entries.into_iter().take(CORR_TAKE * 2).enumerate() {
-                let is_prefix = idx >= v_exact;
-                if is_prefix
-                    && input_syl_count >= 2
-                    && e.word.chars().filter(|ch| is_hanzi(*ch)).count() != input_syl_count
-                {
-                    continue;
-                }
-                if corr_seen.insert(e.word.clone()) {
-                    corr_cands.push((e.word, Arc::clone(&v_arc), is_prefix, false));
-                }
-            }
-            if cfg.fuzzy_flags != 0 && fuzzy::may_have_fuzzy_with_flags(&variant, cfg.fuzzy_flags) {
-                for fv in fuzzy::fuzzy_variants_with_flags(&variant, cfg.fuzzy_flags) {
-                    let fv_arc: Arc<str> = Arc::from(fv.as_str());
-                    let (fv_entries, fv_exact) =
-                        recall::query_with_split_meta(dict, memory, now_secs, &fv);
-                    for e in fv_entries.into_iter().take(fv_exact.min(CORR_TAKE)) {
-                        if corr_seen.insert(e.word.clone()) {
-                            corr_cands.push((e.word, Arc::clone(&fv_arc), false, true));
-                        }
-                    }
-                }
-            }
-        }
-        let full_dict_ready = dict.full_key_count() >= 1000;
-        let allow_sys_exact = !is_full_pinyin
-            && !exact_has_credible
-            && !has_dict_or_combo
-            && !(cfg.mix_mode_enabled && dict.is_strong_english_prefix(&norm_str, 1, 2, 5000));
-        let mut scored_corr: Vec<(String, Arc<str>, bool, bool, u32)> = corr_cands
-            .into_iter()
-            .map(|(w, py, is_prefix, is_fuzzy)| {
-                let is_comm = dict.is_common_word(&w);
-                let exact_freq = if !is_prefix && !is_fuzzy && !is_comm && allow_sys_exact {
-                    let py_norm = normalize_v(&py.to_lowercase());
-                    dict.exact_word_freq(&py_norm, &w).unwrap_or(0)
-                } else {
-                    0
-                };
-                (w, py, is_prefix, is_comm, exact_freq)
-            })
-            .filter(|(w, _, is_prefix, is_comm, exact_freq)| {
-                *is_comm
-                    || (!full_dict_ready && !*is_prefix)
-                    || (allow_sys_exact
-                        && !*is_prefix
-                        && w.chars().filter(|ch| is_hanzi(*ch)).count() >= 2
-                        && *exact_freq >= 1000)
-            })
-            .collect();
-        scored_corr.sort_by(|a, b| {
-            a.2.cmp(&b.2)
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| b.4.cmp(&a.4))
-        });
-        for (w, py, is_prefix, _, exact_freq) in scored_corr.into_iter().take(3) {
-            let py_len = py.len();
-            if cand_seen.insert(w.clone()) {
-                let mut c = Candidate::new(w, Source::Correction).with_pinyin(Some(py), py_len);
-                c.is_variant_prefix = is_prefix;
-                if exact_freq > 0 {
-                    c.score = Some(exact_freq as i32);
-                }
-                candidates.push(c);
-            } else if !is_prefix
-                && let Some(existing) = candidates
-                    .iter_mut()
-                    .find(|c| c.text == w && c.source == Source::Correction && c.is_variant_prefix)
-            {
-                existing.pinyin = Some(py);
-                existing.pinyin_len = py_len;
-                existing.is_variant_prefix = false;
-            }
-        }
-    }
-
-    // 13. 漏打字母容错（insertion_variants）
-    let input_unlikely = !is_full_pinyin
-        || (!exact_has_credible
-            && candidates
-                .iter()
-                .take(5)
-                .all(|c| !dict.is_common_word(&c.text)));
-    let head_has_common = candidates
-        .iter()
-        .any(|c| c.source == Source::Correction && dict.is_common_word(&c.text))
-        || candidates
-            .iter()
-            .take(3)
-            .any(|c| dict.is_common_word(&c.text));
-    if cfg.correction_enabled
-        && !suppress_pinyin_correction
-        && input_unlikely
-        && !head_has_common
-        && candidates.len() < GEN_POOL_CAP
-    {
-        for variant in correction::insertion_variants(&pinyin_str) {
-            let v_arc: Arc<str> = Arc::from(variant.as_str());
-            let v_len = variant.len();
-            let (v_entries, v_exact) =
-                recall::query_with_split_meta(dict, memory, now_secs, &variant);
-            for (idx, e) in v_entries.into_iter().take(CORR_TAKE).enumerate() {
-                if cand_seen.insert(e.word.clone()) {
-                    let mut c = Candidate::new(e.word, Source::Correction)
-                        .with_pinyin(Some(Arc::clone(&v_arc)), v_len);
-                    c.is_variant_prefix = idx >= v_exact;
-                    candidates.push(c);
-                }
-            }
-        }
-    }
-
-    // 14. 易错读音提示（mistake）
-    if is_full_pinyin && !suppress_pinyin_correction && candidates.len() < GEN_SUFFICIENT_COUNT {
-        for (correct_py, _word) in mistake::lookup(&pinyin_str) {
-            let py_arc: Arc<str> = Arc::from(correct_py);
-            let py_len = correct_py.len();
-            let (m_entries, _) = recall::query_with_split_meta(dict, memory, now_secs, correct_py);
-            for e in m_entries {
-                if cand_seen.insert(e.word.clone()) {
-                    candidates.push(
-                        Candidate::new(e.word, Source::Correction)
-                            .with_pinyin(Some(Arc::clone(&py_arc)), py_len),
-                    );
-                }
-            }
-        }
-    }
-
-    if candidates.len() > RANKING_CANDIDATE_BUDGET {
-        candidates.truncate(RANKING_CANDIDATE_BUDGET);
-        cand_seen = candidates.iter().map(|c| c.text.clone()).collect();
-    }
 
     // 14b. 自然语言拼音触发日期候选（riqi/shijian/nianfen 等，增量组词态不触发）
     if !in_compose

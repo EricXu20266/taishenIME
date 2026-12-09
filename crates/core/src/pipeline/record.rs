@@ -710,6 +710,49 @@ impl RecallOutput {
         self.records.iter_mut().find(|r| r.text == text)
     }
 
+    /// 顺序追加记录并同步 `seen`（用于词库初始段及允许同文不同来源并存的显式注入）。
+    #[inline]
+    pub fn push_record(&mut self, record: CandidateRecord) {
+        self.seen.insert(record.text.clone());
+        self.records.push(record);
+    }
+
+    /// 在指定位置插入记录并同步 `seen`。
+    #[inline]
+    pub fn insert_at(&mut self, idx: usize, record: CandidateRecord) {
+        self.seen.insert(record.text.clone());
+        let at = idx.min(self.records.len());
+        self.records.insert(at, record);
+    }
+
+    /// 移除指定位置记录并同步 `seen`。
+    #[inline]
+    pub fn remove_at(&mut self, idx: usize) -> CandidateRecord {
+        let rec = self.records.remove(idx);
+        if !self.records.iter().any(|r| r.text == rec.text) {
+            self.seen.remove(&rec.text);
+        }
+        rec
+    }
+
+    /// 在头部批量插入记录并同步 `seen`。
+    #[inline]
+    pub fn splice_head(&mut self, head: Vec<CandidateRecord>) {
+        for r in &head {
+            self.seen.insert(r.text.clone());
+        }
+        self.records.splice(0..0, head);
+    }
+
+    /// 按谓词查找首个匹配下标。
+    #[inline]
+    pub fn position<F>(&self, predicate: F) -> Option<usize>
+    where
+        F: FnMut(&CandidateRecord) -> bool,
+    {
+        self.records.iter().position(predicate)
+    }
+
     #[inline]
     pub fn into_parts(self) -> (Vec<CandidateRecord>, RecallSignals) {
         (self.records, self.signals)
