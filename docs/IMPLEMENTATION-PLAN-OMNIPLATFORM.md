@@ -80,7 +80,7 @@ flowchart LR
 | S0.5 | 0.4.0 | `interp` + `classify.bin` v1，DLL 中删除吞键逻辑 | 之后所有语义升级都不再受旧 DLL 约束 | ✅ 完成 |
 | S1 | 0.5.0 | `dict` / `core` / `rescore` / `runtime` 落地，108 个 FFI 收敛为 4 个 | 确定性；跨平台共用内核 | ✅ 完成（S1-1…S1-7，审计 `2026-12-08-…s1-7-retire-engine-dir-review.md`） |
 | S2 | 0.6.0 | 标点 FST 编入 `classify.bin` | D2 的实证（DLL 不变） | ✅ 完成（审计 `2026-12-08-…s2-punct-fst-review.md`） |
-| S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 | 🚧 下一阶段（执行顺序见 §3.1） |
+| S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 | 🚧 进行中（S3-5 ✅ / S3-3 ✅ / S3-1 设计定稿，待 B1–B7 分批实施） |
 | S4 | 0.8.0 | 一维网格；Windows 投机帧 | 跨平台渲染一致；关键路径零 IPC | ⏳ 待 S3 |
 | S5 | 1.0.0 | Linux / Android / iOS | 五平台 | ⏳ 待 S4 |
 | S6 | — | Windows 渲染层收敛（§11 方案 3） | 设置窗与 macOS 共用视图模型 | 🔄 S6-1 完成，S6-2…S6-4 待启 |
@@ -93,15 +93,17 @@ S3 五个工作包不是线性关系，按依赖排出的推荐顺序：
 
 | 顺序 | WP | 规模 | 依赖 | 为什么排这里 |
 |---|---|---|---|---|
-| 1 | **S3-5** `objective.toml` | S | 无 | 最小、无依赖，且是 S3-4 的前置。目标函数（`kspc/regret/stability`）定义「什么叫更好」，后续所有门禁都要引用它 |
-| 2 | **S3-3** EventLog | M | 无 | 独立于管线。它产出本地日志语料，是 **V5 回放成本**与 **V3 反射锁定**的前置（两者都需要「已积累日志」这个条件） |
-| 3 | **S3-1** 三段管线 | XL | 无（但建议先出设计） | 价值主体。27 阶段改写 + 5 张 side-table 合并成 `CandidateRecord`，一次性做完风险高，建议拆块：先 `CandidateRecord` + `ScoreTrace` 骨架，再逐段迁移 |
+| 1 | **S3-5** `objective.toml` `[✅ 已完成 2026-12-09]` | S | 无 | 最小、无依赖，且是 S3-4 的前置。目标函数（`kspc/regret/stability`）定义「什么叫更好」，后续所有门禁都要引用它 |
+| 2 | **S3-3** EventLog `[✅ 已完成 2026-12-09]` | M | 无 | 独立于管线。它产出本地日志语料，是 **V5 回放成本**与 **V3 反射锁定**的前置（两者都需要「已积累日志」这个条件） |
+| 3 | **S3-1** 三段管线 `[📝 设计定稿，待 B1–B7 实施]` | XL | 无（设计已完成） | 价值主体。27 阶段改写 + 5 张 side-table 合并成 `CandidateRecord`，一次性做完风险高，建议拆块：先 `CandidateRecord` + `ScoreTrace` 骨架，再逐段迁移 |
 | 4 | **S3-2** V1 实验 | L | S3-1 + V1 报告 | decode.bin 的引入决策依赖管线已图化，否则实验对象不成立 |
 | 5 | **S3-4** 反事实门禁 | L | S3-1（ScoreTrace）+ S3-3（日志）+ S3-5（目标函数） | 三个前置全齐才能做。它优化的是 S3-1 产出的 `ranking_weights` |
 
 **关键判断**：S3-4 必须排在 S3-1 之后，不是因为它技术上依赖，而是因为它优化的对象（`ranking_weights` 与 `ScoreTrace` 的分数结构）在 S3-1 之前还不稳定——提前做会白做一遍。
 
 **V3 的时间门槛**：V3 要求「已积累至少 4 周本地日志」。所以 S3-3 落地后要尽早开始积累，否则 V3 会卡时间而不是卡工作量。
+
+**S3-1 实施前置（2026-12-09 已解决）**：`user_memory` / `write_back` 的 4 条 sqlite/WAL 测试曾因固定临时路径（`%TEMP%/taishen_rt_usermem_*.db`）与 Windows 文件句柄未释放而 flaky——同一份代码全量跑会出现 2~4 条随机失败，单跑却通过。已由 `8ff2c0f` 修复（进程 ID + 原子序号生成唯一路径）。修复后连续 3 次全量 **203 passed / 0 failed**，B1 的「总通过数 ≥ 209」判据才真正有约束力。
 
 ---
 
@@ -209,11 +211,11 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
-| **S3-1** 三段管线 | XL | 27 个阶段改写为“信道 FST + 召回 → 打分（`ScoreTrace`）→ 过滤”；5 个 side-table 合并为 `CandidateRecord`；双拼作为信道 `S` 的一种，删除 `query_all_shuangpin`；删除 `ranking_v2` 和 `shadow_snapshot` | 每个候选的分数都能归因；exam 和语料反演不退化 |
+| **S3-1** 三段管线 `[📝 设计定稿 2026-12-09 → reviews/S3-1-PIPELINE-DESIGN.md，待 B1–B7 实施]` | XL | 27 个阶段改写为“信道 FST + 召回 → 打分（`ScoreTrace`）→ 过滤”；5 个 side-table 合并为 `CandidateRecord`；双拼作为信道 `S` 的一种，删除 `query_all_shuangpin`；删除 `ranking_v2` 和 `shadow_snapshot` | 每个候选的分数都能归因；exam 和语料反演不退化 |
 | **S3-2** V1 实验与决策 | L | 见 §5 | V1 报告给出结论：通过就引入 `decode.bin`，否则执行降级方案 |
-| **S3-3** EventLog | M | 按 N11 实现 `secure` 拦截；静态加密（Windows DPAPI、macOS Keychain）；30 天滚动保留；一键清除 | N11 属性测试；加密后的日志文件中搜不到明文 |
+| **S3-3** EventLog `[✅ 已完成 2026-12-09；审计 docs/audit/2026-12-09-omniplatform-s3-5-s3-3-review.md]` | M | 按 N11 实现 `secure` 拦截；静态加密（Windows DPAPI、macOS Keychain）；30 天滚动保留；一键清除 | N11 属性测试；加密后的日志文件中搜不到明文 |
 | **S3-4** 反事实门禁与慢脑 v0 | L | `GatedUpgrade` 类型；在本地日志加语料上，用坐标下降优化 `ranking_weights`；门禁通过后在会话间隙原子切换 | N8：在类型层面无法绕过门禁；N10：自动策略不能覆写用户的 pin/demote |
-| **S3-5** `objective.toml` | S | 落地优化目标函数配置，默认初始权重：`kspc = 0.50`、`regret = 0.30`、`stability = 0.20`（`exam-cases.tsv` 作为硬约束不可退化）；支持产品负责人随时微调重跑门禁 | schema 校验通过；用默认权重在语料反演与本地日志上跑通一轮优化与门禁 |
+| **S3-5** `objective.toml` `[✅ 已完成 2026-12-09]` | S | 落地优化目标函数配置，默认初始权重：`kspc = 0.50`、`regret = 0.30`、`stability = 0.20`（`exam-cases.tsv` 作为硬约束不可退化）；支持产品负责人随时微调重跑门禁 | schema 校验通过；用默认权重在语料反演与本地日志上跑通一轮优化与门禁 |
 
 ### S4 · 网格、渲染与投机
 
