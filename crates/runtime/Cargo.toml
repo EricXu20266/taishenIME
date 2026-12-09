@@ -11,6 +11,8 @@ crate-type = ["rlib", "staticlib"]
 default = []
 # S1-2 过渡回滚门控：保留旧版浮点神经 LM 推理路径（默认关闭，仅用于定点对照验证）
 legacy_float_neural_lm = []
+# S3-3 跨平台测试用固定密钥提供器（仅测试/回放工具按需启用，生产构建关闭）
+test-secret = []
 
 [dependencies]
 protocol = { path = "../protocol" }
@@ -18,7 +20,10 @@ core_engine = { path = "../core" }
 dict = { path = "../dict", features = ["sqlite"] }
 rescore = { path = "../rescore" }
 interp = { path = "../interp" }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+getrandom = "0.2"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }
+zeroize = "1"

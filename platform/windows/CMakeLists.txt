@@ -283,8 +283,8 @@ add_executable(test_tsf_load test/test_tsf_load.cpp)
 target_include_directories(test_tsf_load PRIVATE ${ENGINE_INCLUDE_DIR})
 target_link_libraries(test_tsf_load PRIVATE taishen_ime ole32)
 
-# Rust staticlib 在 Windows 10+ 所需系统库（新版 Rust std futex 直接静态导入 WaitOnAddress/WakeByAddress*，需要 synchronization.lib）
-set(TAISHEN_RUST_WIN_LIBS ws2_32 ntdll bcrypt userenv synchronization)
+# Rust staticlib 在 Windows 10+ 所需系统库（新版 Rust std futex 直接静态导入 WaitOnAddress/WakeByAddress*，需要 synchronization.lib；S3-3 DPAPI 需要 crypt32.lib）
+set(TAISHEN_RUST_WIN_LIBS ws2_32 ntdll bcrypt crypt32 userenv synchronization)
 
 # 中英文切换冒烟测试
 add_executable(test_ascii_mode test/test_ascii_mode.cpp ${ENGINE_SRC_FOR_TESTS})

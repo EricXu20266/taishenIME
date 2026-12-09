@@ -15,6 +15,7 @@ pub mod lexicon_store;
 pub mod log_sink;
 pub mod neural_lm;
 pub mod radical;
+pub mod secret;
 pub mod tuning;
 pub mod user_io;
 pub mod user_memory;
@@ -50,6 +51,11 @@ pub use lexicon_store::{
 };
 pub use log_sink::{LogLevel, set_log_sink};
 pub use protocol;
+#[cfg(any(test, feature = "test-secret"))]
+pub use secret::FixedKeyProvider;
+#[cfg(windows)]
+pub use secret::WindowsDpapiKeyProvider;
+pub use secret::{PlatformSecretProvider, SecretError, SecretKeyProvider, default_secrets_dir};
 pub use user_memory::{
     CompositionEpochGuard, HOT_WINDOW_SECS, InitialExtractors, PinnedMemoryView, UserMemory,
     UserMemoryView, UserWordEntry, effective_user_decay, is_recent, is_user_active,
