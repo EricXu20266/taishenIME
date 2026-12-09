@@ -750,7 +750,6 @@ impl RuntimeHost {
     ///
     /// 失败（目录缺失、`SecretError::Unsupported` / `Io` / `Platform` 等）均仅记一条 warn 并保持关闭，
     /// 不 panic、不返回错误、不阻塞输入法启动。
-    #[cfg_attr(test, allow(dead_code))]
     fn activate_event_log_with(
         &self,
         events_dir: Option<PathBuf>,
@@ -2557,5 +2556,115 @@ mod event_log_tests {
             !dir.exists(),
             "events directory must not be created when event_log_enabled=false"
         );
+    }
+
+    struct FailingKeyProvider(SecretError);
+
+    impl SecretKeyProvider for FailingKeyProvider {
+        fn load_or_create(&self, _name: &str) -> Result<[u8; 32], SecretError> {
+            Err(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn unit_test_constructors_skip_default_event_log_activation() {
+        assert!(!RuntimeHost::new().is_event_log_active());
+        assert!(!RuntimeHost::empty().is_event_log_active());
+        assert!(!RuntimeHost::new_without_event_log().is_event_log_active());
+        assert!(!RuntimeHost::with_store(Arc::new(LexiconStore::new())).is_event_log_active());
+    }
+
+    #[test]
+    fn activate_event_log_with_degrades_gracefully_and_logs_warn() {
+        use crate::log_sink::{LogLevel, set_log_sink};
+        use std::sync::OnceLock;
+
+        static CAPTURED: OnceLock<Mutex<Vec<(LogLevel, String)>>> = OnceLock::new();
+        fn capture_sink(level: LogLevel, msg: &str) {
+            let store = CAPTURED.get_or_init(|| Mutex::new(Vec::new()));
+            store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((level, msg.to_string()));
+        }
+
+        set_log_sink(capture_sink);
+        let clear_logs = || {
+            CAPTURED
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        };
+        let take_logs = || -> Vec<(LogLevel, String)> {
+            CAPTURED
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect()
+        };
+
+        let dir = temp_dir("degrade");
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. 缺省目录不可定位 -> 仅记 warn，不 panic，host 仍可用
+        clear_logs();
+        let host = RuntimeHost::new();
+        let ok_provider = FixedKeyProvider::deterministic_for_test();
+        host.activate_event_log_with(None, Ok(&ok_provider));
+        assert!(!host.is_event_log_active());
+        assert!(
+            take_logs().iter().any(|(lvl, _)| *lvl == LogLevel::Warn),
+            "missing dir must emit warn"
+        );
+
+        // 2. SecretError 三种变体（Unsupported / Io / Platform）无论在构造或 load_or_create 失败均优雅降级
+        for err in [
+            SecretError::Unsupported("non-windows unsupported"),
+            SecretError::Io("simulated io error".to_string()),
+            SecretError::Platform("simulated dpapi error".to_string()),
+        ] {
+            clear_logs();
+            let h1 = RuntimeHost::new();
+            h1.activate_event_log_with(Some(dir.clone()), Err(err.clone()));
+            assert!(!h1.is_event_log_active());
+            assert!(
+                take_logs().iter().any(|(lvl, _)| *lvl == LogLevel::Warn),
+                "provider init error must emit warn: {err}"
+            );
+
+            clear_logs();
+            let h2 = RuntimeHost::new();
+            let failing = FailingKeyProvider(err.clone());
+            h2.activate_event_log_with(Some(dir.clone()), Ok(&failing));
+            assert!(!h2.is_event_log_active());
+            assert!(
+                take_logs().iter().any(|(lvl, _)| *lvl == LogLevel::Warn),
+                "provider load_or_create error must emit warn: {err}"
+            );
+
+            // 降级后 host 仍可正常 step 并上屏
+            let sid = h2.create_session();
+            for ch in "nihao".chars() {
+                assert!(h2.process_key(sid, ch).consumed);
+            }
+            assert!(h2.confirm(sid).committed_text.is_some());
+            h2.destroy_session(sid);
+        }
+
+        // 3. 正常 provider 激活成功 -> active == true，记 info，且 set_event_log_enabled(false) 可关闭
+        clear_logs();
+        let h_ok = RuntimeHost::new();
+        h_ok.activate_event_log_with(Some(dir.clone()), Ok(&ok_provider));
+        assert!(h_ok.is_event_log_active());
+        assert!(
+            take_logs().iter().any(|(lvl, _)| *lvl == LogLevel::Info),
+            "successful activation must emit info"
+        );
+        h_ok.set_event_log_enabled(false);
+        assert!(!h_ok.is_event_log_active());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
