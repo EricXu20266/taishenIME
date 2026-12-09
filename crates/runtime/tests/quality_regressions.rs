@@ -22,7 +22,7 @@ fn shared_host_with_sysdict() -> &'static RuntimeHost {
             .unwrap()
             .parent()
             .unwrap();
-        let host = RuntimeHost::new();
+        let host = RuntimeHost::new_without_event_log();
         let dict = root.join("resources/system_dict.db");
         if dict.exists() {
             host.store().init_blocking(Some(dict.as_path()));
@@ -73,7 +73,7 @@ fn traditional_mode_converts_candidates_and_toggles_cleanly() {
 
 #[test]
 fn special_modes_symbol_calculator_number_upper_and_unicode() {
-    let host = RuntimeHost::new();
+    let host = RuntimeHost::new_without_event_log();
     let sid = host.create_session();
 
     // v 前缀符号提示态（单键 v 时 is_symbol_prefix=true；输入 v1 进入符号分类 input_mode=4）
@@ -192,7 +192,7 @@ fn take_char_cursor_navigation_and_backspace_syllable() {
 
 #[test]
 fn scoped_pin_demote_and_n11_secure_zero_learning() {
-    let host = RuntimeHost::new();
+    let host = RuntimeHost::new_without_event_log();
     let sid = host.create_session();
 
     // 先验证编码级置顶（空拼音自动取当前会话活跃编码键，取内置词库多候选单音节 `ni` 的第 2 个汉字）
@@ -276,7 +276,7 @@ fn reconvert_and_user_learning_and_bigram_sanity() {
     host.destroy_session(sid);
 
     // 独立沙箱 host 验证用户词自学习提升排名（不污染共享词库）
-    let isolated = RuntimeHost::new();
+    let isolated = RuntimeHost::new_without_event_log();
     let s = isolated.create_session();
     let c0: Vec<String> = type_str(&isolated, s, "ni")
         .into_iter()

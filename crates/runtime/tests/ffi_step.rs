@@ -31,7 +31,7 @@ fn call_step(host: &RuntimeHost, req: &RuntimeRequest) -> RuntimeResponse {
 
 #[test]
 fn ffi_step_session_lifecycle_and_edit_state_roundtrip() {
-    let host = RuntimeHost::new();
+    let host = RuntimeHost::new_without_event_log();
 
     // 1. 查询词库与构建 ID
     let status = call_step(&host, &RuntimeRequest::DictStatus);
@@ -266,7 +266,7 @@ fn ffi_step_session_lifecycle_and_edit_state_roundtrip() {
 
 #[test]
 fn ffi_step_n12_blocks_non_loopback_voice_urls() {
-    let host = RuntimeHost::new();
+    let host = RuntimeHost::new_without_event_log();
     for bad_url in [
         "http://192.168.1.5:9080",
         "https://api.example.com/v1/audio",
@@ -290,7 +290,7 @@ fn ffi_step_n12_blocks_non_loopback_voice_urls() {
 
 #[test]
 fn ffi_step_classify_graph_and_sync_fallback() {
-    let host = RuntimeHost::new();
+    let host = RuntimeHost::new_without_event_log();
     let cfg = ClassifyConfigWire {
         key_toggle_ascii_ctrl_space: true,
         key_toggle_ascii_shift: 1,
@@ -351,7 +351,7 @@ fn ffi_step_classify_graph_and_sync_fallback() {
 
 #[test]
 fn ffi_step_protocol_version_handshake() {
-    let host = RuntimeHost::new();
+    let host = RuntimeHost::new_without_event_log();
     let resp = call_step(&host, &RuntimeRequest::ProtocolVersion);
     assert_eq!(
         resp,

@@ -268,7 +268,7 @@ fn main() -> ExitCode {
         .parent()
         .unwrap();
 
-    let host = RuntimeHost::new();
+    let host = RuntimeHost::new_without_event_log();
     let dict = root.join("resources/system_dict.db");
     host.store().init_blocking(Some(dict.as_path()));
     let bigram = root.join("resources/bigram.db");

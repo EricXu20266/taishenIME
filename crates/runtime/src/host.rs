@@ -33,7 +33,7 @@ use crate::event_recorder::{
 use crate::lexicon_store::{AppDomainProfile, LexiconStore, unix_now_ms, unix_now_secs};
 use crate::log_sink;
 use crate::neural_lm;
-use crate::secret::SecretKeyProvider;
+use crate::secret::{SecretError, SecretKeyProvider};
 use crate::tuning;
 use crate::user_memory::{CompositionEpochGuard, PinnedMemoryView, UserMemoryView};
 use crate::voice::{self, VoiceError, VoiceMode, VoiceSession};
@@ -665,43 +665,72 @@ impl Default for RuntimeHost {
 }
 
 impl RuntimeHost {
-    /// 创建独立 `RuntimeHost` 实例（默认内置词库，不共享全局单例，适合单测与沙箱）。
+    /// 创建独立 `RuntimeHost` 实例（默认内置词库，不共享全局单例）。
+    ///
+    /// 经由 [`Self::with_store`] 构造；在生产构建（`not(test)`）中按默认配置自动激活加密 EventLog，
+    /// 单元测试中自动跳过默认目录激活以避免污染用户 `%LOCALAPPDATA%`。
     pub fn new() -> Self {
         Self::with_store(Arc::new(LexiconStore::new()))
     }
 
-    /// 创建空词库 `RuntimeHost`（纯单测用）。
-    pub fn empty() -> Self {
-        Self::with_store(Arc::new(LexiconStore::empty()))
+    /// 创建显式关闭 EventLog 自动激活的独立 `RuntimeHost`（供离线评测、性能探针与非 EventLog 集成测试使用，零 `%LOCALAPPDATA%` 写入）。
+    pub fn new_without_event_log() -> Self {
+        Self::with_store_and_config(
+            Arc::new(LexiconStore::new()),
+            RuntimeConfig {
+                event_log_enabled: false,
+                ..RuntimeConfig::default()
+            },
+        )
     }
 
-    /// 使用指定的 `LexiconStore` 构造 `RuntimeHost`。
+    /// 创建空词库 `RuntimeHost`（纯单测用，显式关闭 EventLog 激活）。
+    pub fn empty() -> Self {
+        Self::with_store_and_config(
+            Arc::new(LexiconStore::empty()),
+            RuntimeConfig {
+                event_log_enabled: false,
+                ..RuntimeConfig::default()
+            },
+        )
+    }
+
+    /// 使用指定的 `LexiconStore` 与默认配置构造 `RuntimeHost`。
     pub fn with_store(store: Arc<LexiconStore>) -> Self {
+        Self::with_store_and_config(store, RuntimeConfig::default())
+    }
+
+    /// 使用指定的 `LexiconStore` 与 [`RuntimeConfig`] 构造 `RuntimeHost`。
+    ///
+    /// 当 `cfg.event_log_enabled == true` 且处于非单元测试构建（`#[cfg(not(test))]`）时，
+    /// 自动尝试按平台默认路径激活静态加密 EventLog；任何密钥/目录失败均只记 warn 并优雅降级。
+    pub fn with_store_and_config(store: Arc<LexiconStore>, cfg: RuntimeConfig) -> Self {
         let host = Self {
             store,
             sessions: Mutex::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
-            default_config: RwLock::new(RuntimeConfig::default()),
+            default_config: RwLock::new(cfg.clone()),
             voice: Mutex::new(VoiceSession::default()),
             span_cache: RuntimeSpanCache::default(),
             event_log: Mutex::new(None),
             event_log_active: AtomicBool::new(false),
         };
         // 预建默认会话 0，兼容单会话宿主直连（传 session_id = 0 即可开箱使用）
-        let cfg = host
-            .default_config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let epoch = host.store.memory().current_epoch();
         host.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(0, RuntimeSession::new(0, &cfg, epoch));
+        #[cfg(not(test))]
+        if cfg.event_log_enabled {
+            host.activate_default_event_log();
+        }
         host
     }
 
-    /// 进程默认单例（供 `taishen_step(null, ...)` 与 Windows `taishen_server` 使用，默认开启 `auto_tick`）。
+    /// 进程默认单例（供 `taishen_step(null, ...)` 与 Windows `taishen_server`、macOS `nsh` 使用，默认开启 `auto_tick`）。
+    ///
+    /// 经由 `RuntimeHost::new()` → `RuntimeHost::with_store()` 构造，故首次初始化即按默认配置激活加密 EventLog。
     pub fn global() -> &'static Self {
         static GLOBAL: OnceLock<RuntimeHost> = OnceLock::new();
         GLOBAL.get_or_init(|| {
@@ -709,6 +738,58 @@ impl RuntimeHost {
             host.set_auto_tick(true);
             host
         })
+    }
+
+    /// 返回当前 EventLog 是否已激活并处于录制状态。
+    #[inline]
+    pub fn is_event_log_active(&self) -> bool {
+        self.event_log_active.load(Ordering::Acquire)
+    }
+
+    /// 按指定事件目录与密钥提供器、结合 `default_config` 尝试激活 EventLog。
+    ///
+    /// 失败（目录缺失、`SecretError::Unsupported` / `Io` / `Platform` 等）均仅记一条 warn 并保持关闭，
+    /// 不 panic、不返回错误、不阻塞输入法启动。
+    #[cfg_attr(test, allow(dead_code))]
+    fn activate_event_log_with(
+        &self,
+        events_dir: Option<PathBuf>,
+        provider: Result<&dyn SecretKeyProvider, SecretError>,
+    ) {
+        let (enabled, retention_days) = {
+            let cfg = self
+                .default_config
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            (cfg.event_log_enabled, cfg.event_log_retention_days)
+        };
+        if !enabled {
+            return;
+        }
+        let Some(dir) = events_dir else {
+            log_sink::warn("EventLog 激活失败，保持关闭: 无法确定平台默认 events 目录");
+            return;
+        };
+        let provider = match provider {
+            Ok(p) => p,
+            Err(e) => {
+                log_sink::warn(&format!("EventLog 激活失败，保持关闭: {e}"));
+                return;
+            }
+        };
+        match self.attach_event_log(dir, provider, true, retention_days) {
+            Ok(()) => log_sink::info("EventLog: 已激活加密日志"),
+            Err(e) => log_sink::warn(&format!("EventLog 激活失败，保持关闭: {e}")),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn activate_default_event_log(&self) {
+        let dir = crate::event_recorder::default_events_dir();
+        match crate::secret::PlatformSecretProvider::default_location() {
+            Ok(provider) => self.activate_event_log_with(dir, Ok(&provider)),
+            Err(e) => self.activate_event_log_with(dir, Err(e)),
+        }
     }
 
     #[inline]

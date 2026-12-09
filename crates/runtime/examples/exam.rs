@@ -727,7 +727,7 @@ fn main() {
         }
     };
 
-    let host = RuntimeHost::new();
+    let host = RuntimeHost::new_without_event_log();
     host.store().init_blocking(Some(dict.as_path()));
     if !host.store().is_ready() {
         eprintln!("词库未就绪: {}", dict.display());

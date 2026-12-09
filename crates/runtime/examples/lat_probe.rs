@@ -14,7 +14,7 @@ fn main() {
         .parent()
         .unwrap()
         .join("resources/system_dict.db");
-    let host = RuntimeHost::new();
+    let host = RuntimeHost::new_without_event_log();
     host.store().init_blocking(Some(dict.as_path()));
 
     // 预热：排除首查建页开销
