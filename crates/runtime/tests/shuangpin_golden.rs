@@ -20,8 +20,10 @@ use protocol::ModeBits;
 use runtime::RuntimeHost;
 
 /// 仓库内 960 组金标夹具（旧实现 af86110 导出，B6 后唯一对照物，禁止手改）。
-const GOLDEN_SNAPSHOT: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/shuangpin_golden_960.txt");
+const GOLDEN_SNAPSHOT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/shuangpin_golden_960.txt"
+);
 
 #[derive(Clone, Copy)]
 struct CaseSpec {
