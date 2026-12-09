@@ -861,8 +861,13 @@ pub fn clear_memory_checkpoint_meta(path: &Path) {
 mod tests {
     use super::*;
 
+    /// 测试用唯一临时库路径：进程 ID + 原子序号，避免跨进程/跨运行的同名库残留互相污染。
     fn temp_db(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(name);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let stem = name.strip_suffix(".db").unwrap_or(name);
+        let p = std::env::temp_dir().join(format!("{stem}_{}_{seq}.db", std::process::id()));
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("db-wal"));
         let _ = std::fs::remove_file(p.with_extension("db-shm"));

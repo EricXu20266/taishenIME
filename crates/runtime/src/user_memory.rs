@@ -2375,9 +2375,20 @@ pub fn memory_delta_to_op(delta: &MemoryDelta, at_secs: i64) -> MemoryOp {
 mod tests {
     use super::*;
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
     use std::time::Duration;
+
+    /// 测试用唯一临时库路径：进程 ID + 原子序号。
+    ///
+    /// 固定路径（如 `taishen_rt_usermem_crash_recovery.db`）会让两次运行、两个测试进程，
+    /// 以及 Windows 上未释放的文件句柄互相踩踏：`remove_file` 静默失败 → 旧库/WAL 被读回 →
+    /// 断言拿到上次运行的频次。独一无二的路径把这类跨进程污染从根上断掉。
+    fn unique_test_db(stem: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("{stem}_{}_{seq}.db", std::process::id()))
+    }
 
     /// 确定性 SplitMix64 伪随机数生成器（零外部依赖，跨平台同序列）。
     struct SplitMix64(u64);
@@ -2556,8 +2567,10 @@ mod tests {
             drop(ref_pin);
 
             // 2. 对抗性多线程随机调度 + 异步 WAL 延迟抖动
-            let wal_file =
-                std::env::temp_dir().join(format!("taishen_n9_sched_seed_{seed:x}.mwal"));
+            let wal_file = std::env::temp_dir().join(format!(
+                "taishen_n9_sched_seed_{seed:x}_{}.mwal",
+                std::process::id()
+            ));
             let _ = std::fs::remove_file(&wal_file);
 
             let conc_mem = Arc::new(UserMemory::new_in_memory());
@@ -2821,7 +2834,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         write_back::close();
 
-        let db = std::env::temp_dir().join("taishen_rt_usermem_crash_recovery.db");
+        let db = unique_test_db("taishen_rt_usermem_crash_recovery");
         let wal = wal_path_for_db(&db);
         for p in [
             db.clone(),
@@ -2911,7 +2924,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         write_back::close();
 
-        let db = std::env::temp_dir().join("taishen_rt_usermem_domain_rebase.db");
+        let db = unique_test_db("taishen_rt_usermem_domain_rebase");
         let wal = wal_path_for_db(&db);
         for p in [
             db.clone(),
@@ -2970,11 +2983,15 @@ mod tests {
         );
         assert!(wal.exists(), "重放成功后 .mwal 不得被删除或转存");
         let dir = std::env::temp_dir();
+        let db_name = db
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let corrupt: Vec<String> = std::fs::read_dir(&dir)
             .expect("读取临时目录")
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains("taishen_rt_usermem_domain_rebase.db.corrupt-"))
+            .filter(|n| n.starts_with(&db_name) && n.contains(".corrupt-"))
             .collect();
         assert!(
             corrupt.is_empty(),
@@ -3040,7 +3057,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         write_back::close();
 
-        let db = std::env::temp_dir().join("taishen_rt_usermem_mid_flush_crash.db");
+        let db = unique_test_db("taishen_rt_usermem_mid_flush_crash");
         let wal = wal_path_for_db(&db);
         for p in [
             db.clone(),
