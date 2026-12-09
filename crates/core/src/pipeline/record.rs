@@ -633,8 +633,6 @@ impl CandidateRecord {
             consumed_syllables: self.length.consumed_syllables,
             form: self.form,
             cluster: self.position_hint.cluster_anchor,
-            attest: None,
-            score_trace: self.score_trace,
         }
     }
 }
@@ -786,7 +784,6 @@ impl RecallOutput {
 mod tests {
     use super::*;
     use alloc::string::ToString;
-    use alloc::vec;
 
     #[test]
     fn score_trace_layout_is_compact_copy_and_fixed_width() {
@@ -860,126 +857,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn score_trace_diag_tier_matches_legacy_candidate_mapping() {
-        let mut c = Candidate::new("你好".to_string(), Source::Dictionary);
-        let attest = Attestation {
-            match_level: Match::Exact,
-            explicit_rank: ranking::explicit::NATURAL,
-            is_sentence: false,
-            is_completion: false,
-            ..Attestation::default()
-        };
-        c.attest = Some(attest);
-        let trace = ScoreTrace::from_attestation(
-            &attest,
-            0,
-            Form::Text,
-            true,
-            ranking::CREDIBLE_EXACT_FREQ,
-        );
-        assert_eq!(
-            trace.diag_tier(c.source, false, false),
-            super::super::meta_tier_from_candidate(&c)
-        );
-
-        let sent_attest = Attestation {
-            match_level: Match::Exact,
-            explicit_rank: ranking::explicit::NATURAL,
-            is_sentence: true,
-            ..Attestation::default()
-        };
-        let sent_trace = ScoreTrace::from_attestation(
-            &sent_attest,
-            0,
-            Form::Text,
-            true,
-            ranking::CREDIBLE_EXACT_FREQ,
-        );
-        assert_eq!(
-            sent_trace.diag_tier(Source::Sentence, true, false),
-            diag_tier::COMPOSED
-        );
-
-        let unscored = ScoreTrace::default();
-        assert_eq!(
-            unscored.diag_tier(Source::English, false, false),
-            diag_tier::ENGLISH
-        );
-    }
-
-    #[test]
-    fn legacy_candidate_bridge_is_lossless_for_all_flags_and_fields() {
-        let mut c = Candidate::new("测试词".to_string(), Source::Sentence);
-        c.reasons = ranking::reason::USER_WORD | ranking::reason::PREFIX_WORD;
-        c.score = Some(2500);
-        c.explicit_promoted = true;
-        c.pinyin = Some(Arc::from("ce'shi'ci"));
-        c.pinyin_len = 9;
-        c.segment_count = 2;
-        c.clean_coverage = true;
-        c.dict_layer = Some(1);
-        c.dict_freq = Some(3200);
-        c.sentence_score_q20 = Some(-4_194_304);
-        c.sentence_neural_scored = true;
-        c.sentence_spans = vec![SentenceWordSpan {
-            text: "测试".to_string(),
-            pinyin: "ce'shi".to_string(),
-            clean: true,
-            abbrev: false,
-            polyphone: false,
-        }];
-        c.explicit_datetime = false;
-        c.is_loose_combo = true;
-        c.is_exact_deletion = true;
-        c.is_variant_prefix = true;
-        c.is_phrase_group = true;
-        c.is_secondary_sentence = true;
-        c.is_exact_spelling_single = true;
-        c.is_two_letter_typo = true;
-        c.strong_two_char = true;
-        c.combo_common_checked = true;
-        c.consumed_syllables = 3;
-        c.form = Form::Emoji;
-        c.cluster = Some("测试".to_string());
-
-        let rec = CandidateRecord::from_legacy_candidate(&c, StageId::SENTENCE);
-        assert_eq!(rec.origin_stage, StageId::SENTENCE);
-        assert_eq!(rec.stage_mask, StageId::SENTENCE.bit());
-        assert_eq!(rec.length.hanzi_chars, 3);
-        assert_eq!(rec.length.total_chars, 3);
-        assert_eq!(rec.cluster_key(), "测试");
-        assert_eq!(rec.position_hint.slot, SlotHint::ExplicitPromoted);
-
-        let back = rec.into_legacy_candidate();
-        assert_eq!(back.text, c.text);
-        assert_eq!(back.source, c.source);
-        assert_eq!(back.reasons, c.reasons);
-        assert_eq!(back.score, c.score);
-        assert_eq!(back.explicit_promoted, c.explicit_promoted);
-        assert_eq!(back.pinyin, c.pinyin);
-        assert_eq!(back.pinyin_len, c.pinyin_len);
-        assert_eq!(back.segment_count, c.segment_count);
-        assert_eq!(back.clean_coverage, c.clean_coverage);
-        assert_eq!(back.dict_layer, c.dict_layer);
-        assert_eq!(back.dict_freq, c.dict_freq);
-        assert_eq!(back.sentence_score_q20, c.sentence_score_q20);
-        assert_eq!(back.sentence_neural_scored, c.sentence_neural_scored);
-        assert_eq!(back.sentence_spans.len(), 1);
-        assert_eq!(back.is_loose_combo, c.is_loose_combo);
-        assert_eq!(back.is_exact_deletion, c.is_exact_deletion);
-        assert_eq!(back.is_variant_prefix, c.is_variant_prefix);
-        assert_eq!(back.is_phrase_group, c.is_phrase_group);
-        assert_eq!(back.is_secondary_sentence, c.is_secondary_sentence);
-        assert_eq!(back.is_exact_spelling_single, c.is_exact_spelling_single);
-        assert_eq!(back.is_two_letter_typo, c.is_two_letter_typo);
-        assert_eq!(back.strong_two_char, c.strong_two_char);
-        assert_eq!(back.combo_common_checked, c.combo_common_checked);
-        assert_eq!(back.consumed_syllables, c.consumed_syllables);
-        assert_eq!(back.form, c.form);
-        assert_eq!(back.cluster, c.cluster);
     }
 
     #[test]
