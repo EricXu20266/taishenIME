@@ -410,6 +410,16 @@ pub(crate) fn filter_and_present(
         ctx.truncate_to_cap,
     );
 
+    let symbol_hint_inserted = apply_mode_guards(ctx, &mut records);
+    let candidates = present_records(records, ctx.cap_state, ctx.traditional_mode, ctx.ascii_mode);
+    PresentationModel {
+        candidates,
+        symbol_hint_inserted,
+    }
+}
+
+/// 步骤 3：模式化首屏保护 / 组词态预算，并回填 `rank_final`。返回是否插入了符号提示。
+pub(crate) fn apply_mode_guards(ctx: &FilterCtx<'_>, records: &mut Vec<CandidateRecord>) -> bool {
     let mut symbol_hint_inserted = false;
     match ctx.mode {
         FilterMode::Compose {
@@ -445,12 +455,12 @@ pub(crate) fn filter_and_present(
             reposition_english,
             allow_symbol_hints,
         } => {
-            apply_first_page_protections_records(&mut records, ctx.page_size, exact_has_credible);
+            apply_first_page_protections_records(records, ctx.page_size, exact_has_credible);
             if reposition_english {
-                reposition_promoted_english_records(&mut records);
+                reposition_promoted_english_records(records);
             }
             if allow_symbol_hints {
-                symbol_hint_inserted = insert_symbol_hints_records(&mut records, ctx.active_pinyin);
+                symbol_hint_inserted = insert_symbol_hints_records(records, ctx.active_pinyin);
             }
         }
     }
@@ -458,12 +468,7 @@ pub(crate) fn filter_and_present(
     for (idx, r) in records.iter_mut().enumerate() {
         r.score_trace.page_guard.rank_final = idx.min(usize::from(u16::MAX)) as u16;
     }
-
-    let candidates = present_records(records, ctx.cap_state, ctx.traditional_mode, ctx.ascii_mode);
-    PresentationModel {
-        candidates,
-        symbol_hint_inserted,
-    }
+    symbol_hint_inserted
 }
 
 /// 唯一展示投影（合并全拼与双拼原本重复的 44 行转换代码）。

@@ -632,6 +632,8 @@ pub struct RecallSignals {
     pub suppress_pinyin_correction: bool,
     pub dict_has_credible_mixed: bool,
     pub cn_has_common: bool,
+    pub has_credible_chinese: bool,
+    pub reposition_english_after_cn: bool,
 }
 
 /// 召回段输出容器：将 `Vec<CandidateRecord>` 与去重集 `seen: BTreeSet<String>` 封装在同一不变量下。

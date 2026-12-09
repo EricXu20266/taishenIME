@@ -30,7 +30,6 @@ use super::{
 };
 
 /// 召回段只读配置（严禁包含 `page_size` / `max_pages` / `cluster_slot_limit` / `sort_mode`）。
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RecallConfig {
     pub fuzzy_flags: u32,
@@ -74,7 +73,6 @@ impl RecallConfig {
 }
 
 /// 召回段只读上下文（物理隔离 `EditState`）。
-#[allow(dead_code)]
 pub(crate) struct RecallCtx<'a> {
     pub dict: &'a dyn LexiconSnapshot,
     pub memory: &'a dyn MemoryView,
@@ -91,7 +89,6 @@ pub(crate) struct RecallCtx<'a> {
 }
 
 /// 召回执行期工作态：承载 `RecallOutput` 与跨子阶段共享的中间信号。
-#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct RecallWorkState {
     pub out: RecallOutput,
@@ -100,8 +97,6 @@ pub(crate) struct RecallWorkState {
     pub eng_hits: Vec<String>,
     pub looks_like_english_word: bool,
     pub datetime_seed: Vec<String>,
-    pub has_credible_chinese: bool,
-    pub reposition_english_after_cn: bool,
 }
 
 /// 单个召回阶段描述符。
@@ -111,7 +106,7 @@ pub(crate) struct RecallStage {
         fn(&RecallCtx<'_>, &RecallConfig, &dyn ChannelModel, &ChannelSpace, &mut RecallWorkState),
 }
 
-/// B4a 前半段召回阶段表（阶段 `0..=14`，严格保持原执行次序）。
+/// 前半段召回阶段表（阶段 `0..=14`，严格保持原执行次序）。
 pub(crate) const RECALL_STAGES_PART1: &[RecallStage] = &[
     RecallStage {
         id: StageId::DATETIME_SHORTCODE,
@@ -171,13 +166,65 @@ pub(crate) const RECALL_STAGES_PART1: &[RecallStage] = &[
     },
 ];
 
-/// 按固定顺序执行 B4a 前半段阶段表，并施加 `RANKING_CANDIDATE_BUDGET` 硬上限。
-pub(crate) fn run_recall_part1(
+/// 后半段召回阶段表（阶段 `14b..=22b`，含整句、前缀选段与召回出口收口剪枝）。
+pub(crate) const RECALL_STAGES_PART2: &[RecallStage] = &[
+    RecallStage {
+        id: StageId::DATETIME_PINYIN,
+        run: super::recall_post::stage_datetime_pinyin,
+    },
+    RecallStage {
+        id: StageId::ENGLISH_MIX,
+        run: super::recall_post::stage_english_mix,
+    },
+    RecallStage {
+        id: StageId::SENTENCE,
+        run: super::recall_post::stage_sentence,
+    },
+    RecallStage {
+        id: StageId::POLYPHONE_MISREAD,
+        run: super::recall_post::stage_polyphone_misread,
+    },
+    RecallStage {
+        id: StageId::DELIM_CONSISTENCY_PRUNE,
+        run: super::recall_post::stage_delim_consistency_prune,
+    },
+    RecallStage {
+        id: StageId::PREFIX_COMPOSE,
+        run: super::recall_post::stage_prefix_compose,
+    },
+    RecallStage {
+        id: StageId::COMPOSE_BOUNDARY_PRUNE,
+        run: super::recall_post::stage_compose_boundary_prune,
+    },
+    RecallStage {
+        id: StageId::TRAD_EQUIV_DEDUP,
+        run: super::recall_post::stage_trad_equiv_dedup,
+    },
+    RecallStage {
+        id: StageId::EMOJI_VARIANTS,
+        run: super::recall_post::stage_emoji_variants,
+    },
+    RecallStage {
+        id: StageId::MAX_WORD_LEN_PRUNE,
+        run: super::recall_post::stage_max_word_len_prune,
+    },
+    RecallStage {
+        id: StageId::CAMEL_CN_EN,
+        run: super::recall_post::stage_camel_cn_en,
+    },
+    RecallStage {
+        id: StageId::DATETIME_SHORTCODE,
+        run: super::recall_post::stage_datetime_head_place,
+    },
+];
+
+/// 统一召回入口：按固定顺序执行全量阶段表并产出 `RecallOutput`。
+pub(crate) fn recall_candidates(
     ctx: &RecallCtx<'_>,
     cfg: &RecallConfig,
     channel: &dyn ChannelModel,
     space: &ChannelSpace,
-) -> RecallWorkState {
+) -> RecallOutput {
     let mut state = RecallWorkState::default();
     for stage in RECALL_STAGES_PART1 {
         if space.stage_enabled(stage.id) {
@@ -185,11 +232,16 @@ pub(crate) fn run_recall_part1(
         }
     }
     state.out.truncate_and_sync(RANKING_CANDIDATE_BUDGET);
-    state
+    for stage in RECALL_STAGES_PART2 {
+        if space.stage_enabled(stage.id) {
+            (stage.run)(ctx, cfg, channel, space, &mut state);
+        }
+    }
+    state.out
 }
 
 #[inline]
-fn make_record(
+pub(super) fn make_record(
     text: String,
     source: Source,
     origin_stage: StageId,
@@ -284,7 +336,6 @@ fn stage_dict_exact_and_prefix(
         state.out.push_record(rec);
     }
 
-    // 精确段可信度判定
     let mut credible_found = false;
     for rec in state.out.records_mut().iter_mut().take(exact_len) {
         let freq_opt = ctx.dict.exact_word_freq(&space.norm_str, &rec.text);
@@ -990,6 +1041,82 @@ fn stage_corr_mistake(
                 py_len,
             );
             state.out.insert_unique(rec);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::channel::{ChannelInput, FullPinyinChannel};
+    use crate::test_support::{MockLexicon, MockMemory};
+
+    #[test]
+    fn every_recalled_record_has_valid_origin_stage_and_stage_mask() {
+        let mut lex = MockLexicon::new().with_full_dict_ready();
+        lex.add_sys("ni", "你", 3900);
+        lex.add_sys("hao", "好", 3800);
+        lex.add_sys("nihao", "你好", 3700);
+        lex.add_sys("nihaoma", "你好吗", 2500);
+        lex.add_sys("woshi", "我是", 3500);
+        lex.add_sys("wo", "我", 4000);
+        lex.add_sys("shi", "是", 3900);
+        lex.add_common("nihao", "你好", 5);
+        lex.add_common("woshi", "我是", 8);
+        lex.add_english("hello", 10);
+        lex.add_english("eric", 500);
+        lex.add_polyphone("zuo", "凿", "zao", 1500);
+
+        let mut mem = MockMemory::new();
+        mem.add_phrase("mycode", "泰深输入法", true);
+
+        let cfg = RecallConfig::from_decode_config(&DecodeConfig {
+            emoji_enabled: true,
+            fuzzy_flags: 0x3FF,
+            ..DecodeConfig::default()
+        });
+        let ch = FullPinyinChannel;
+
+        for raw in ["nihao", "hello", "woshiEric", "rq", "mycode", "zuo", "nh"] {
+            let lower = raw.to_lowercase();
+            let space = ch.expand(&ChannelInput {
+                raw_input: raw,
+                active_code: &lower,
+                compose_syls: None,
+                compose_char_first: false,
+                compose_chars_empty: true,
+                fuzzy_flags: cfg.fuzzy_flags,
+                correction_enabled: cfg.correction_enabled,
+            });
+            let ctx = RecallCtx {
+                dict: &lex,
+                memory: &mem,
+                now_secs: 1_733_414_400,
+                datetime_unix_secs: Some(1_733_414_400),
+                ascii_mode: false,
+                traditional_mode: false,
+                in_compose: false,
+                compose_syls: None,
+                compose_char_first: false,
+                compose_chars_empty: true,
+                prev_word: None,
+                neural_ctx: None,
+            };
+            let out = recall_candidates(&ctx, &cfg, &ch, &space);
+            assert!(!out.is_empty(), "expected non-empty recall for {raw}");
+            for r in out.records() {
+                assert_ne!(
+                    r.origin_stage,
+                    StageId::UNKNOWN,
+                    "origin_stage must be set for {:?} ({raw})",
+                    r.text
+                );
+                assert_ne!(
+                    r.stage_mask, 0,
+                    "stage_mask must be non-zero for {:?} ({raw})",
+                    r.text
+                );
+            }
         }
     }
 }
