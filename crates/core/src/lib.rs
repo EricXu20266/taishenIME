@@ -31,6 +31,7 @@ pub use memory::{
     CandidateDiag, DecodeOptions, EmptyMemoryView, MemoryFullEntry, MemoryView, MemoryWordEntry,
     StepMetadata,
 };
+pub use pipeline::record::{FreqOrigin, GuardMoves, PageGuardTrace, ScoreTrace};
 
 /// 吞键裁决与标点 Mealy 参考实现（仅用于 `compiler` 翻译验证与 Kani 证明，不进入宿主 DLL，C4）。
 ///

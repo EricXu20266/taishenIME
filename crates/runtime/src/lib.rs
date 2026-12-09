@@ -31,8 +31,9 @@ pub use classify_builder::{
 };
 pub use core_engine;
 pub use core_engine::{
-    CandidateDiag, ClassifyConfig, ClassifyKeyEvent, DecodeOptions, EmptyMemoryView, LogicalKey,
-    MemoryView, StepMetadata, classify_ref, step,
+    CandidateDiag, ClassifyConfig, ClassifyKeyEvent, DecodeOptions, EmptyMemoryView, FreqOrigin,
+    GuardMoves, LogicalKey, MemoryView, PageGuardTrace, ScoreTrace, StepMetadata, classify_ref,
+    step,
 };
 pub use dict;
 pub use event_recorder::{

@@ -169,6 +169,7 @@ pub struct CandidateDiag {
     pub reasons: u32,
     pub score: Option<i32>,
     pub consumed_syllables: u8,
+    pub score_trace: Option<crate::pipeline::record::ScoreTrace>,
 }
 
 /// 单步 `core::step` 输出的只读辅助元数据（纯输出型遥测，绝不回流影响确定性计算）。

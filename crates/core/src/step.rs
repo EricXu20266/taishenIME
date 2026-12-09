@@ -57,6 +57,7 @@ struct DecodedCandidate {
     learnable: bool,
     consumed_syllables: u8,
     reasons: u32,
+    score_trace: Option<crate::pipeline::record::ScoreTrace>,
 }
 
 #[inline]
@@ -1463,6 +1464,7 @@ fn apply_candidate_selection(
             learnable: !state.mode.contains(ModeBits::ASCII),
             consumed_syllables: 0,
             reasons: 0,
+            score_trace: None,
         };
         commit_decoded_candidate(dict, state, &full_cand, host_tx, memory_deltas);
         *composition_boundary = true;
@@ -1645,6 +1647,7 @@ fn pipeline_to_decoded(c: crate::pipeline::PipelineCandidate) -> DecodedCandidat
         learnable: c.learnable,
         consumed_syllables: c.consumed_syllables,
         reasons: c.reasons,
+        score_trace: c.score_trace.scored.then_some(c.score_trace),
     }
 }
 
@@ -1701,6 +1704,7 @@ fn query_candidates_for_slice(
                 learnable: false,
                 consumed_syllables: 0,
                 reasons: 0,
+                score_trace: None,
             });
             for s in symbol::hot_symbols() {
                 out.push(DecodedCandidate {
@@ -1716,6 +1720,7 @@ fn query_candidates_for_slice(
                     learnable: false,
                     consumed_syllables: 0,
                     reasons: 0,
+                    score_trace: None,
                 });
             }
             return out;
@@ -1736,6 +1741,7 @@ fn query_candidates_for_slice(
                 learnable: false,
                 consumed_syllables: 0,
                 reasons: 0,
+                score_trace: None,
             })
             .collect();
     }
@@ -1760,6 +1766,7 @@ fn query_candidates_for_slice(
                 learnable: false,
                 consumed_syllables: 0,
                 reasons: 0,
+                score_trace: None,
             })
             .collect();
     }
@@ -1842,6 +1849,7 @@ fn build_step_metadata(
             reasons: c.reasons,
             score: c.score,
             consumed_syllables: c.consumed_syllables,
+            score_trace: c.score_trace,
         })
         .collect();
 
@@ -2012,6 +2020,7 @@ fn unicode_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         learnable: false,
         consumed_syllables: 0,
         reasons: 0,
+        score_trace: None,
     }]
 }
 
@@ -2139,6 +2148,7 @@ fn number_upper_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
             learnable: false,
             consumed_syllables: 0,
             reasons: 0,
+            score_trace: None,
         })
         .collect()
 }
@@ -2174,6 +2184,7 @@ fn calculator_candidates(slice: &[char]) -> Vec<DecodedCandidate> {
         learnable: false,
         consumed_syllables: 0,
         reasons: 0,
+        score_trace: None,
     }]
 }
 
@@ -2988,5 +2999,22 @@ mod tests {
                 assert!(out.view.items.iter().any(|c| c.text == "1"));
             }
         }
+    }
+
+    #[test]
+    fn n11_secure_mode_leaks_zero_candidates_and_zero_score_trace() {
+        let mut lex = MockLexicon::new().with_full_dict_ready();
+        lex.add_sys("nihao", "你好", 5000);
+        let mem = MockMemory::default();
+        let mut st = EditState::default();
+        st.mode.set(ModeBits::SECURE, true);
+        st.buffer.extend("nihao".chars());
+        let opts = DecodeOptions::default();
+        let cands = query_candidates_for_slice(&lex, &mem, &st.buffer, &st, &opts);
+        assert!(cands.is_empty());
+        let meta = build_step_metadata(&lex, &mem, &st, &opts, None, cands, 0);
+        assert!(meta.all_candidates.is_empty());
+        assert_eq!(meta.total_candidates, 0);
+        assert!(meta.all_candidates.iter().all(|c| c.score_trace.is_none()));
     }
 }

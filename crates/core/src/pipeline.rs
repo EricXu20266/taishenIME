@@ -8,6 +8,7 @@
 //!   逐阶段语义对齐；
 //! - 所有只读词库/LM/神经重排查询经 `&dyn LexiconSnapshot`，所有用户记忆查询经 `&dyn MemoryView`。
 
+pub(crate) mod filter;
 pub(crate) mod record;
 pub(crate) mod score;
 
@@ -240,6 +241,7 @@ pub struct PipelineCandidate {
     pub learnable: bool,
     pub consumed_syllables: u8,
     pub reasons: u32,
+    pub score_trace: record::ScoreTrace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -872,6 +874,7 @@ pub fn decode_pinyin_candidates_with_compose(
                 learnable,
                 consumed_syllables: c.consumed_syllables,
                 reasons: c.reasons,
+                score_trace: c.score_trace,
             }
         })
         .collect()
@@ -1321,6 +1324,7 @@ pub fn decode_shuangpin_candidates(
                 learnable,
                 consumed_syllables: c.consumed_syllables,
                 reasons: c.reasons,
+                score_trace: c.score_trace,
             }
         })
         .collect()
