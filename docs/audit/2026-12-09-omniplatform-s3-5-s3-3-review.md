@@ -144,3 +144,62 @@ event_log_active: AtomicBool  初始 host.rs:688     false
 1. 先补 S3-3 的 P1（激活路径 + 优雅降级 + 清除入口），这是**几十行的工作**，不补则整个 WP 白做。
 2. 补齐后推送，让 `engine-arm64` 验证 Linux、`windows-ctest` 验证 crypt32 链接。
 3. S3-3 真正闭环后再进 S3-1（XL，先出设计）。理由：S3-1 的 `ScoreTrace` 会消费 EventLog 的日志语料，日志不产出则 S3-1 的验收缺一半样本。
+
+---
+
+## 八、S3-3 补口复核（第二轮，2026-12-09）
+
+补口提交：`41c9cac`（D1 激活）、`d0946f7`（D2 CLI）、`3cd75e6`（D3 测试）。
+
+### 8.1 P1 已修复
+
+| 项 | 补口前 | 补口后 |
+|---|---|---|
+| 激活入口 | `configure_event_log` 零调用方 | `with_store_and_config` 在 `#[cfg(not(test))]` 且 `cfg.event_log_enabled` 时调用 `activate_default_event_log()`（`host.rs:724-727`） |
+| `global()` 路径 | 未激活 | `global() → new() → with_store() → with_store_and_config(default)` 全覆盖 |
+| 降级 | 不适用 | `Unsupported` / `Io` / `Platform` / 目录缺失四种失败均只记一条 `warn`，`event_log_active` 保持 false，不 panic、不阻塞启动 |
+| 清除入口 | 仅测试调用 | `crates/runtime/examples/event_log_cli.rs` 提供 `clear` / `prune` / `status`，**不动 `wire.rs`、不动 FFI**（FFI 仍 4 个） |
+
+### 8.2 测试隔离（四层，实测零污染）
+
+1. `RuntimeHost::empty()` 强制 `event_log_enabled: false`。
+2. crate 内单测经 `#[cfg(not(test))]` 门控——runtime 的 54 条单测零外部写入。
+3. 离线工具与集成测试改用 `new_without_event_log()`：`exam.rs:730`、`lat_probe.rs:17`、`corpus_invert/src/main.rs:271`、`tests/ffi_step.rs`（4 处）、`tests/quality_regressions.rs`（4 处）、`event_log_cli.rs`（2 处）。
+4. `tests/event_log_activation.rs` 用 `IsolatedDataDirGuard`：进程内 `ENV_LOCK` Mutex 串行化 `set_var`（Rust 2024 下为 unsafe，已带 SAFETY 注释）+ RAII 恢复原值 + 临时目录 + Drop 删除。
+
+**实测**：跑完 203 条 release 测试 + `exam.exe` + 5 次确定性回归后，`%LOCALAPPDATA%\TaishenIME\events` 与 `secrets` **均不存在**（`events=False`、`secrets=False`，前后两次检查一致）。
+
+### 8.3 独立反证（由审计方执行，非采信实现方报告）
+
+注释 `host.activate_default_event_log();` 后运行 `d3_1_default_activation_path_with_store_and_global`：
+
+```text
+thread 'd3_1_default_activation_path_with_store_and_global' panicked at crates\runtime\tests\event_log_activation.rs:
+Windows 上默认构造 RuntimeHost::with_store 必须自动激活 EventLog
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out
+EXIT=101
+```
+
+恢复后 `restored=True`（内容逐字节一致）。
+
+### 8.4 门禁（第二轮实测）
+
+| 项目 | 补口前 | 补口后 | 结果 |
+|---|---|---|---|
+| workspace 测试 | 198 | **203 passed / 0 failed**（+5：2 单测 + 3 集成） | ✅ |
+| exam | 291/296 | **291/296**（L4 70/72，与基线一致） | ✅ |
+| 确定性 | `f5abd6b070e8b316` | **`f5abd6b070e8b316`**（5 次唯一值） | ✅ |
+| fmt / clippy / i686 / codegen / check_structure | 全 0 | **全 0，codegen `Req 49 / Resp 16 / 77 settings`** | ✅ |
+| `%LOCALAPPDATA%` 污染 | — | **零**（events / secrets 均不存在） | ✅ |
+
+### 8.5 遗留下来
+
+1. **Linux 编译仍未在本机验证**：`cargo check --target x86_64-unknown-linux-gnu` 卡在 `rusqlite bundled` 缺 `x86_64-linux-gnu-gcc`。必须由 `engine-arm64` CI 给出实证。
+2. **9 个提交未推送**（S3-5 三个 + S3-3 六个 + 本轮补口三个，`origin` 停在 `cd3e764`），三条 CI 未跑。
+3. **跨会话风险**：未跟踪文件 `crates/runtime/examples/sentence_eval.rs:365` 使用 `RuntimeHost::new()`。该文件一旦合入，运行它就会往真实 `%LOCALAPPDATA%` 写加密日志并创建 DPAPI 密钥。合并时须改为 `new_without_event_log()`。
+4. 默认开启后**首日真实写入**仍需一次实机打字验证：打几个词 → 关闭宿主 → 检查 `%LOCALAPPDATA%\TaishenIME\events\` 出现 `session-*.bin`（头部应含 `TSEV` 魔数）。
+
+### 8.6 结论
+
+S3-3 的 P1 已实质修复，不再是「能力齐备、开关悬空」。库层 + 生产接线 + 测试隔离 + 降级容错四项齐全，可以随 CI 一并收口。
+
