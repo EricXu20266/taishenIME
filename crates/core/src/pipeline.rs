@@ -859,7 +859,91 @@ pub fn decode_pinyin_candidates_with_compose(
         .collect()
 }
 
-/// 双拼模式全链路候选解码入口（纯 `#![no_std]`，与原 `Engine::query_all_shuangpin` 语义逐阶段一致）。
+/// S3-1 B5 双拼信道统一管线入口（经 `ShuangpinChannel` 复用到 `pipeline::decode`）。
+pub(crate) fn decode_shuangpin_via_channel(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    state: &EditState,
+    raw_slice: &[char],
+    scheme_idx: u8,
+    cfg: &DecodeConfig,
+) -> Vec<PipelineCandidate> {
+    if raw_slice.is_empty() || state.mode.contains(ModeBits::SECURE) {
+        return Vec::new();
+    }
+    let raw_input: String = raw_slice.iter().collect();
+    let code: String = raw_input.to_lowercase();
+    let now_secs = (state.last_ts_ms / 1000) as i64;
+    let ascii_mode = state.mode.contains(ModeBits::ASCII);
+    let traditional_mode = state.mode.contains(ModeBits::TRADITIONAL);
+
+    let rolling_str: String = if cfg.context_enabled && !ascii_mode && !state.rolling_cjk.is_empty()
+    {
+        state.rolling_cjk.iter().collect()
+    } else {
+        String::new()
+    };
+    let prev_word_owned: String = if !rolling_str.is_empty() {
+        let chars: Vec<char> = rolling_str.chars().collect();
+        let take = chars.len().min(2);
+        chars[chars.len() - take..].iter().collect()
+    } else {
+        String::new()
+    };
+    let prev_word: Option<&str> = (!prev_word_owned.is_empty()).then_some(prev_word_owned.as_str());
+    let neural_ctx_owned = if !rolling_str.is_empty() {
+        sentence::sanitize_neural_context(Some(&rolling_str))
+    } else {
+        String::new()
+    };
+    let neural_ctx: Option<&str> =
+        (!neural_ctx_owned.is_empty()).then_some(neural_ctx_owned.as_str());
+
+    let req = DecodeRequest {
+        raw_input: &raw_input,
+        active_pinyin: &code,
+        now_secs,
+        datetime_unix_secs: None,
+        ascii_mode,
+        traditional_mode,
+        secure_mode: false,
+        prev_word,
+        neural_ctx,
+        compose_syls: None,
+        compose_char_first: false,
+        compose_chars_empty: true,
+        capture_shadow: false,
+        cfg,
+    };
+    let model = decode(
+        &channel::ShuangpinChannel { scheme_idx },
+        dict,
+        memory,
+        &req,
+    );
+    model
+        .candidates
+        .into_iter()
+        .map(|c| PipelineCandidate {
+            text: c.text,
+            raw_word: c.raw_word,
+            comment: c.comment,
+            kind: c.kind,
+            source: c.source,
+            tier: c.tier,
+            match_level: c.match_level,
+            form: c.form,
+            score: c.score,
+            learnable: c.learnable,
+            consumed_syllables: c.consumed_syllables,
+            reasons: c.reasons,
+            score_trace: c.score_trace,
+        })
+        .collect()
+}
+
+/// 双拼模式旧版全链路候选解码入口（B5 留作金标对照锚点，B6 专职删旧移除）。
+#[allow(dead_code)]
 pub fn decode_shuangpin_candidates(
     dict: &dyn LexiconSnapshot,
     memory: &dyn MemoryView,
@@ -1392,7 +1476,9 @@ pub(crate) fn decode(
     } else {
         filter::FilterMode::Standard {
             exact_has_credible: signals.exact_has_credible,
-            reposition_english: signals.has_credible_chinese || signals.reposition_english_after_cn,
+            reposition_english: signals.has_credible_chinese
+                || signals.reposition_english_after_cn
+                || signals.cn_has_common,
             allow_symbol_hints: space.allow_symbol_hints,
         }
     };

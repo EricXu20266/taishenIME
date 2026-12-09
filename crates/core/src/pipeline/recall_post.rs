@@ -22,7 +22,7 @@ use crate::recall::{self, scale_ratio_i64};
 use crate::sentence::{self, SentenceEntry};
 use crate::{datetime, emoji, trad};
 
-use super::channel::{ChannelModel, ChannelSpace};
+use super::channel::{ChannelId, ChannelModel, ChannelSpace};
 use super::recall_stages::{RecallConfig, RecallCtx, RecallWorkState, make_record};
 use super::record::{
     CandidateRecord, EvidenceFlags, RecallOutput, SentenceEvidence, SlotHint, StageId,
@@ -67,6 +67,63 @@ pub(super) fn stage_english_mix(
     space: &ChannelSpace,
     state: &mut RecallWorkState,
 ) {
+    if matches!(space.channel_id, ChannelId::Shuangpin { .. }) {
+        let code = space.active_code.as_str();
+        if !cfg.mix_mode_enabled
+            || ctx.ascii_mode
+            || code.is_empty()
+            || !code.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            return;
+        }
+        let eng_raw = core::mem::take(&mut state.eng_hits);
+        if state.out.signals.suppress_pinyin_correction {
+            let mut eng_cands: Vec<String> = vec![code.to_string()];
+            for e in &eng_raw {
+                if !eng_cands.iter().any(|c| c.eq_ignore_ascii_case(e)) {
+                    eng_cands.push(e.clone());
+                }
+            }
+            let cn_has_common = state
+                .out
+                .records()
+                .iter()
+                .take(5)
+                .any(|r| ctx.dict.is_common_word(&r.text));
+            state.out.signals.cn_has_common = cn_has_common;
+            eng_cands.truncate(if cn_has_common { 2 } else { 3 });
+            for (i, e) in eng_cands.into_iter().enumerate() {
+                let mut rec = make_record(
+                    e,
+                    Source::English,
+                    StageId::ENGLISH_MIX,
+                    reason::ENG_EXACT_TOP,
+                    None,
+                    0,
+                );
+                rec.evidence
+                    .flags
+                    .set(EvidenceFlags::EXPLICIT_PROMOTED, true);
+                rec.position_hint.slot = SlotHint::ExplicitPromoted;
+                rec.raw_freq.dict_freq = Some(100u32.saturating_sub(i as u32));
+                state.out.push_record(rec);
+            }
+        } else if !eng_raw.is_empty() {
+            for (i, e) in eng_raw.into_iter().take(3).enumerate() {
+                let mut rec = CandidateRecord::new(e, Source::English, StageId::ENGLISH_MIX);
+                rec.raw_freq.dict_freq = Some(100u32.saturating_sub(i as u32));
+                state.out.push_record(rec);
+            }
+        } else if state.out.is_empty() {
+            state.out.push_record(CandidateRecord::new(
+                code.to_string(),
+                Source::English,
+                StageId::ENGLISH_MIX,
+            ));
+        }
+        return;
+    }
+
     let py = space.pinyin_str.as_str();
     if ctx.in_compose
         || !cfg.mix_mode_enabled
@@ -219,6 +276,92 @@ pub(super) fn stage_sentence(
     space: &ChannelSpace,
     state: &mut RecallWorkState,
 ) {
+    if matches!(space.channel_id, ChannelId::Shuangpin { .. }) {
+        if state.out.signals.suppress_pinyin_correction {
+            return;
+        }
+        let Some(ref slots) = space.lattice_slots else {
+            return;
+        };
+        if slots.len() < 2 {
+            return;
+        }
+        let poly_on = cfg.correction_enabled && cfg.polyphone_correction_enabled;
+        let pj = space.pinyin_str.as_str();
+        let is_long_sentence = slots.len() >= 5;
+        let sp_sentence_limit = if is_long_sentence {
+            GEN_LONG_SENTENCE_LIMIT
+        } else {
+            GEN_SENTENCE_LIMIT
+        };
+        if space.tail_code.is_empty() {
+            let is_two_syl = slots.len() == 2;
+            let sentences = sentence::decode_syllable_lattice(
+                ctx.dict,
+                ctx.memory,
+                slots,
+                ctx.prev_word,
+                ctx.neural_ctx,
+                sp_sentence_limit,
+                poly_on,
+                &cfg.sentence_tuning,
+            );
+            inject_sentence_records(
+                ctx.dict,
+                cfg,
+                &mut state.out,
+                pj,
+                true,
+                is_two_syl,
+                is_long_sentence,
+                sentences,
+            );
+        } else if let Some(ref tail_init) = space.tail_initial {
+            let mut bounds = space.primary_boundaries.clone();
+            bounds.push(pj.len());
+            let mixed_py = format!("{pj}{tail_init}");
+            let mut sentences = sentence::decode_meta_with_context(
+                ctx.dict,
+                ctx.memory,
+                &mixed_py,
+                ctx.prev_word,
+                ctx.neural_ctx,
+                sp_sentence_limit,
+                &bounds,
+                false,
+                &cfg.sentence_tuning,
+            );
+            let is_complete_sent = if sentences.is_empty() && slots.len() >= 3 {
+                sentences = sentence::decode_syllable_lattice(
+                    ctx.dict,
+                    ctx.memory,
+                    slots,
+                    ctx.prev_word,
+                    ctx.neural_ctx,
+                    sp_sentence_limit,
+                    poly_on,
+                    &cfg.sentence_tuning,
+                );
+                true
+            } else {
+                false
+            };
+            if !sentences.is_empty() {
+                inject_sentence_records(
+                    ctx.dict,
+                    cfg,
+                    &mut state.out,
+                    &mixed_py,
+                    is_complete_sent,
+                    false,
+                    is_long_sentence,
+                    sentences,
+                );
+            }
+        }
+        return;
+    }
+
     let skip_sentence_in_char_compose =
         ctx.in_compose && ctx.compose_char_first && ctx.compose_chars_empty;
     if !skip_sentence_in_char_compose {
@@ -652,6 +795,26 @@ pub(super) fn stage_prefix_compose(
     space: &ChannelSpace,
     state: &mut RecallWorkState,
 ) {
+    if matches!(space.channel_id, ChannelId::Shuangpin { .. }) {
+        if !state.out.signals.suppress_pinyin_correction
+            && space.tail_code.is_empty()
+            && space.primary_syllables.len() >= 2
+        {
+            append_prefix_compose_records(
+                ctx.dict,
+                ctx.memory,
+                ctx.now_secs,
+                &mut state.out,
+                &space.primary_syllables,
+                &space.pinyin_str,
+                true,
+                false,
+                false,
+            );
+        }
+        return;
+    }
+
     let active_syls = ctx.compose_syls.map(|s| s.to_vec()).or_else(|| {
         split_compose_syllables_for(ctx.dict, ctx.memory, ctx.now_secs, &space.active_code)
     });

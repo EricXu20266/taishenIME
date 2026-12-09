@@ -5,6 +5,7 @@
 //! - **物理隔离**：零 `dict::*` 引用、零 `MemoryView` 引用、零 `EditState` 引用；
 //! - 仅依赖静态音节/模糊音/纠错/双拼表，将「键空间展开」与「词库召回闸门」彻底解耦。
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -15,13 +16,12 @@ use crate::pinyin::{
     is_valid_pinyin_prefix, mixed_syllable_count, normalize_v, parse_delimited,
     split_first_syllable, split_variants_with_boundaries, syllable_split_variants,
 };
-use crate::{correction, fuzzy, mistake};
+use crate::{correction, fuzzy, mistake, shuangpin};
 
 use super::record::StageId;
 use super::{CapState, detect_cap_state, split_cn_en_camel, split_syllables_lenient_str};
 
 /// 信道标识（全拼 / 双拼方案）。
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChannelId {
     FullPinyin,
@@ -61,7 +61,6 @@ pub(crate) struct NoiseVariant {
 }
 
 /// 模糊音触发策略（数据化对齐全拼与双拼差异）。
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FuzzyPolicy {
     AlwaysWithShort,
@@ -69,10 +68,10 @@ pub(crate) enum FuzzyPolicy {
 }
 
 /// 信道展开出的单条音节查询路径。
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PhoneticPath {
     pub pinyin: String,
+    pub syllables: Vec<String>,
     pub exact_pinyin_override: Option<Arc<str>>,
 }
 
@@ -101,6 +100,8 @@ pub(crate) struct ChannelSpace {
     pub camel_split: Option<(String, String)>,
     pub paths: Vec<PhoneticPath>,
     pub lattice_slots: Option<Vec<Vec<String>>>,
+    pub primary_syllables: Vec<String>,
+    pub primary_boundaries: Vec<usize>,
     pub tail_code: String,
     pub tail_initial: Option<String>,
     pub tail_decoded_pinyins: Vec<String>,
@@ -155,6 +156,18 @@ pub(crate) const FULL_PINYIN_ENABLED_STAGES: u32 = StageId::DATETIME_SHORTCODE.b
     | StageId::EMOJI_VARIANTS.bit()
     | StageId::MAX_WORD_LEN_PRUNE.bit()
     | StageId::CAMEL_CN_EN.bit();
+
+/// 双拼信道启用的召回阶段位图（不含 QWERTY 全拼纠错、简拼 Combo 与符号直出槽）。
+pub(crate) const SHUANGPIN_ENABLED_STAGES: u32 = StageId::DICT_EXACT_AND_PREFIX.bit()
+    | StageId::FUZZY.bit()
+    | StageId::SHUANGPIN_TAIL.bit()
+    | StageId::ENGLISH_PRECHECK.bit()
+    | StageId::SENTENCE.bit()
+    | StageId::ENGLISH_MIX.bit()
+    | StageId::PREFIX_COMPOSE.bit()
+    | StageId::TRAD_EQUIV_DEDUP.bit()
+    | StageId::EMOJI_VARIANTS.bit()
+    | StageId::MAX_WORD_LEN_PRUNE.bit();
 
 /// 全拼信道实现（纯函数，零词库/零记忆依赖）。
 #[derive(Clone, Copy, Debug, Default)]
@@ -239,6 +252,7 @@ impl ChannelModel for FullPinyinChannel {
         let raw_code_is_pinyin_like = is_full_pinyin || is_valid_pinyin_prefix(&pinyin_str);
         let paths = vec![PhoneticPath {
             pinyin: pinyin_str.clone(),
+            syllables: Vec::new(),
             exact_pinyin_override: None,
         }];
 
@@ -264,6 +278,8 @@ impl ChannelModel for FullPinyinChannel {
             camel_split,
             paths,
             lattice_slots: None,
+            primary_syllables: Vec::new(),
+            primary_boundaries: Vec::new(),
             tail_code: String::new(),
             tail_initial: None,
             tail_decoded_pinyins: Vec::new(),
@@ -353,6 +369,138 @@ impl ChannelModel for FullPinyinChannel {
     }
 }
 
+/// 双拼信道实现（将 4 套方案与音节格/尾码展开收敛为纯上游信道 `S`，零词库/零记忆依赖）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShuangpinChannel {
+    pub scheme_idx: u8,
+}
+
+impl ChannelModel for ShuangpinChannel {
+    #[inline]
+    fn id(&self) -> ChannelId {
+        ChannelId::Shuangpin {
+            scheme_idx: self.scheme_idx,
+        }
+    }
+
+    fn expand(&self, input: &ChannelInput<'_>) -> ChannelSpace {
+        let code = input.active_code;
+        let scheme = shuangpin::scheme_by_index(self.scheme_idx);
+        let chars: Vec<char> = code.chars().collect();
+        let pairs_len = chars.len() / 2 * 2;
+        let tail_code: String = chars[pairs_len..].iter().collect();
+
+        let lattice = if pairs_len == 0 {
+            None
+        } else {
+            scheme.decode_lattice(code)
+        };
+        let primary_joined: Option<String> = lattice.as_ref().map(|lat| lat.primary_joined());
+        let primary_delimited: Option<String> = lattice.as_ref().map(|lat| lat.primary_delimited());
+        let primary_arc: Option<Arc<str>> = primary_joined.as_deref().map(Arc::from);
+        let paths: Vec<PhoneticPath> = lattice
+            .as_ref()
+            .map(|lat| {
+                lat.expand_paths(8)
+                    .into_iter()
+                    .map(|(fp, _bounds, path_syls)| PhoneticPath {
+                        pinyin: fp,
+                        syllables: path_syls,
+                        exact_pinyin_override: primary_arc.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let primary_syllables = lattice
+            .as_ref()
+            .map(|lat| lat.primary_syllables())
+            .unwrap_or_default();
+        let primary_boundaries = lattice
+            .as_ref()
+            .map(|lat| lat.primary_boundaries())
+            .unwrap_or_default();
+        let tail_initial = lattice.as_ref().and_then(|lat| lat.tail_initial.clone());
+        let lattice_slots = lattice.map(|lat| lat.slots);
+        let tail_decoded_pinyins = if tail_code.is_empty() {
+            Vec::new()
+        } else {
+            scheme.decode(&tail_code)
+        };
+
+        let shape_key = if tail_code.is_empty() {
+            primary_delimited.unwrap_or_else(|| code.to_string())
+        } else if let (Some(pd), Some(ti)) = (primary_delimited, tail_initial.as_deref()) {
+            format!("{pd}'{ti}")
+        } else {
+            code.to_string()
+        };
+
+        let pinyin_str = primary_joined.unwrap_or_default();
+        let norm_str = normalize_v(&pinyin_str);
+        let raw_code_is_pinyin_like = is_complete_pinyin(code) || is_valid_pinyin_prefix(code);
+        let cap_state = detect_cap_state(input.raw_input);
+
+        ChannelSpace {
+            channel_id: self.id(),
+            raw_input: input.raw_input.to_string(),
+            active_code: code.to_string(),
+            pinyin_str,
+            norm_str,
+            boundaries: Vec::new(),
+            has_delims: false,
+            delim_splits: Vec::new(),
+            delim_syls: Vec::new(),
+            delim_last_prefix: false,
+            is_full_pinyin: !paths.is_empty() && tail_code.is_empty(),
+            exact_n: primary_syllables.len(),
+            input_syl_count: primary_syllables.len(),
+            has_vowel: code.bytes().any(|b| b"aeiouv".contains(&b)),
+            combo_gate: false,
+            short_common_only: false,
+            whole_is_single_syllable: false,
+            cap_state,
+            camel_split: None,
+            paths,
+            lattice_slots,
+            primary_syllables,
+            primary_boundaries,
+            tail_code,
+            tail_initial,
+            tail_decoded_pinyins,
+            shape_key,
+            raw_code_is_pinyin_like,
+            fuzzy_policy: FuzzyPolicy::EmptyPoolFallbackOnly,
+            allow_symbol_hints: false,
+            enabled_stages: SHUANGPIN_ENABLED_STAGES,
+            fuzzy_flags: input.fuzzy_flags,
+            correction_enabled: input.correction_enabled,
+        }
+    }
+
+    fn noise_variants(&self, space: &ChannelSpace, kind: NoiseKind) -> Vec<NoiseVariant> {
+        if kind != NoiseKind::Fuzzy || space.fuzzy_flags == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for path in &space.paths {
+            if fuzzy::may_have_fuzzy_with_flags(&path.pinyin, space.fuzzy_flags) {
+                for variant in fuzzy::fuzzy_variants_with_flags(&path.pinyin, space.fuzzy_flags) {
+                    out.push(NoiseVariant {
+                        pinyin: variant,
+                        target_word: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn fuzzy_for_variant(&self, _variant: &str, _fuzzy_flags: u32) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +527,49 @@ mod tests {
         assert!(space.allow_symbol_hints);
         assert!(space.stage_enabled(StageId::DICT_EXACT_AND_PREFIX));
         assert!(!space.stage_enabled(StageId::SHUANGPIN_TAIL));
+    }
+
+    #[test]
+    fn shuangpin_channel_expand_mspy_pairs_semicolon_and_tail() {
+        let ch = ShuangpinChannel { scheme_idx: 0 };
+        let sp_vs = ch.expand(&ChannelInput {
+            raw_input: "vs",
+            active_code: "vs",
+            compose_syls: None,
+            compose_char_first: false,
+            compose_chars_empty: true,
+            fuzzy_flags: 0,
+            correction_enabled: true,
+        });
+        assert_eq!(sp_vs.channel_id, ChannelId::Shuangpin { scheme_idx: 0 });
+        assert!(!sp_vs.allow_symbol_hints);
+        assert_eq!(sp_vs.fuzzy_policy, FuzzyPolicy::EmptyPoolFallbackOnly);
+        assert!(sp_vs.stage_enabled(StageId::SHUANGPIN_TAIL));
+        assert!(!sp_vs.stage_enabled(StageId::COMBO));
+        assert!(sp_vs.paths.iter().any(|p| p.pinyin == "zhong"));
+
+        let sp_semi = ch.expand(&ChannelInput {
+            raw_input: "l;",
+            active_code: "l;",
+            compose_syls: None,
+            compose_char_first: false,
+            compose_chars_empty: true,
+            fuzzy_flags: 0,
+            correction_enabled: true,
+        });
+        assert!(sp_semi.paths.iter().any(|p| p.pinyin == "ling"));
+
+        let sp_tail = ch.expand(&ChannelInput {
+            raw_input: "vsz",
+            active_code: "vsz",
+            compose_syls: None,
+            compose_char_first: false,
+            compose_chars_empty: true,
+            fuzzy_flags: 0,
+            correction_enabled: true,
+        });
+        assert_eq!(sp_tail.tail_code, "z");
+        assert_eq!(sp_tail.tail_initial.as_deref(), Some("z"));
+        assert!(sp_tail.shape_key.ends_with("'z"));
     }
 }

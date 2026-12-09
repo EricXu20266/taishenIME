@@ -32,7 +32,7 @@ use crate::memory::{CandidateDiag, DecodeOptions, MemoryView, StepMetadata};
 use crate::pinyin::split_first_syllable;
 use crate::pipeline::{
     DecodeConfig, decode_pinyin_candidates, decode_pinyin_candidates_with_compose,
-    decode_shuangpin_candidates, diag_tier, meta_tier_for_source, split_compose_syllables_for,
+    decode_shuangpin_via_channel, diag_tier, meta_tier_for_source, split_compose_syllables_for,
     split_syllables_lenient_str,
 };
 use crate::ranking::{Form, Source, reason};
@@ -1674,7 +1674,7 @@ fn query_candidates_for_slice(
 
     // 2. 双拼模式（v/u 在双拼中是声母，不走符号/拆字模式）
     if opts.shuangpin_mode {
-        return decode_shuangpin_candidates(
+        return decode_shuangpin_via_channel(
             dict,
             memory,
             state,

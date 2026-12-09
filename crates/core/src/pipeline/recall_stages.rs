@@ -7,6 +7,7 @@
 //! - 每条产出的 `CandidateRecord` 必须带有非 `UNKNOWN` 的 `origin_stage` 与非零 `stage_mask`。
 
 use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -15,12 +16,12 @@ use dict::{ComboMetaEntry, LexiconSnapshot, WordEntry};
 
 use crate::datetime;
 use crate::memory::MemoryView;
-use crate::pinyin::{is_hanzi, is_valid_syllable, normalize_v};
+use crate::pinyin::{is_complete_pinyin, is_hanzi, is_valid_syllable, normalize_v};
 use crate::ranking::{Source, reason};
 use crate::recall;
 use crate::sentence::SentenceTuning;
 
-use super::channel::{ChannelModel, ChannelSpace, FuzzyPolicy, NoiseKind};
+use super::channel::{ChannelId, ChannelModel, ChannelSpace, FuzzyPolicy, NoiseKind};
 use super::record::{
     CandidateRecord, EvidenceFlags, LengthProfile, RawFreqProfile, RecallOutput, SlotHint, StageId,
 };
@@ -218,6 +219,50 @@ pub(crate) const RECALL_STAGES_PART2: &[RecallStage] = &[
     },
 ];
 
+/// 双拼信道专用有序阶段表（保持双拼既有阶段顺序：词库 -> 空池模糊音 -> 尾码 -> 英文预判 -> 音节格整句 -> 英文混输 -> 前缀选段 -> 出口收口）。
+pub(crate) const RECALL_STAGES_SHUANGPIN: &[RecallStage] = &[
+    RecallStage {
+        id: StageId::DICT_EXACT_AND_PREFIX,
+        run: stage_dict_exact_and_prefix,
+    },
+    RecallStage {
+        id: StageId::FUZZY,
+        run: stage_fuzzy,
+    },
+    RecallStage {
+        id: StageId::SHUANGPIN_TAIL,
+        run: stage_shuangpin_tail,
+    },
+    RecallStage {
+        id: StageId::ENGLISH_PRECHECK,
+        run: stage_english_precheck,
+    },
+    RecallStage {
+        id: StageId::SENTENCE,
+        run: super::recall_post::stage_sentence,
+    },
+    RecallStage {
+        id: StageId::ENGLISH_MIX,
+        run: super::recall_post::stage_english_mix,
+    },
+    RecallStage {
+        id: StageId::PREFIX_COMPOSE,
+        run: super::recall_post::stage_prefix_compose,
+    },
+    RecallStage {
+        id: StageId::TRAD_EQUIV_DEDUP,
+        run: super::recall_post::stage_trad_equiv_dedup,
+    },
+    RecallStage {
+        id: StageId::EMOJI_VARIANTS,
+        run: super::recall_post::stage_emoji_variants,
+    },
+    RecallStage {
+        id: StageId::MAX_WORD_LEN_PRUNE,
+        run: super::recall_post::stage_max_word_len_prune,
+    },
+];
+
 /// 统一召回入口：按固定顺序执行全量阶段表并产出 `RecallOutput`。
 pub(crate) fn recall_candidates(
     ctx: &RecallCtx<'_>,
@@ -226,6 +271,14 @@ pub(crate) fn recall_candidates(
     space: &ChannelSpace,
 ) -> RecallOutput {
     let mut state = RecallWorkState::default();
+    if matches!(space.channel_id, ChannelId::Shuangpin { .. }) {
+        for stage in RECALL_STAGES_SHUANGPIN {
+            if space.stage_enabled(stage.id) {
+                (stage.run)(ctx, cfg, channel, space, &mut state);
+            }
+        }
+        return state.out;
+    }
     for stage in RECALL_STAGES_PART1 {
         if space.stage_enabled(stage.id) {
             (stage.run)(ctx, cfg, channel, space, &mut state);
@@ -283,6 +336,98 @@ fn stage_dict_exact_and_prefix(
     space: &ChannelSpace,
     state: &mut RecallWorkState,
 ) {
+    if matches!(space.channel_id, ChannelId::Shuangpin { .. }) {
+        let mut exact_has_credible = false;
+        for path in &space.paths {
+            let (mut entries, mut exact_len) =
+                recall::query_with_split_meta(ctx.dict, ctx.memory, ctx.now_secs, &path.pinyin);
+            if path.syllables.len() >= 2 {
+                let word_refs: Vec<&str> = entries.iter().map(|e| e.word.as_str()).collect();
+                let mask = recall::words_match_syllable_prefix(
+                    ctx.dict,
+                    &word_refs,
+                    &path.syllables,
+                    false,
+                );
+                let mut new_exact = 0usize;
+                let mut filtered = Vec::with_capacity(entries.len());
+                for (idx, (e, keep)) in entries.into_iter().zip(mask).enumerate() {
+                    if keep {
+                        if idx < exact_len {
+                            new_exact += 1;
+                        }
+                        filtered.push(e);
+                    }
+                }
+                entries = filtered;
+                exact_len = new_exact;
+            }
+            let exact_texts: Vec<&str> = entries
+                .iter()
+                .take(exact_len)
+                .map(|e| e.word.as_str())
+                .collect();
+            let norm_fp = normalize_v(&path.pinyin);
+            let exact_freqs = ctx.dict.exact_word_freqs(&norm_fp, &exact_texts);
+            for (idx, e) in entries.into_iter().enumerate() {
+                if state.out.contains_text(&e.word) {
+                    continue;
+                }
+                let is_exact = idx < exact_len;
+                let mut reasons = if is_exact {
+                    reason::EXACT_PINYIN
+                } else {
+                    reason::PREFIX_EXT
+                };
+                let py = if is_exact {
+                    path.exact_pinyin_override.clone()
+                } else {
+                    None
+                };
+                let mut rec = make_record(
+                    e.word,
+                    Source::Dictionary,
+                    StageId::DICT_EXACT_AND_PREFIX,
+                    reasons,
+                    py,
+                    e.pinyin_len,
+                );
+                rec.raw_freq.dict_layer = Some(e.layer);
+                if e.freq > 0 {
+                    rec.raw_freq.dict_freq = Some(e.freq);
+                }
+                if is_exact {
+                    let fopt = exact_freqs.get(idx).copied().flatten();
+                    let is_user = ctx.memory.is_user_word(&rec.text);
+                    let is_common = ctx.dict.is_common_word(&rec.text);
+                    let is_high_freq = fopt.is_some_and(|f| f >= cfg.credible_exact_freq);
+                    if is_user {
+                        reasons |= reason::USER_WORD;
+                    }
+                    if is_common {
+                        reasons |= reason::COMMON_WORD;
+                    }
+                    if is_high_freq {
+                        reasons |= reason::HIGH_FREQ;
+                    }
+                    if let Some(f) = fopt {
+                        rec.raw_freq.exact_key_freq = Some(f);
+                    }
+                    let is_pure_hanzi =
+                        !rec.text.is_empty() && rec.length.hanzi_chars == rec.length.total_chars;
+                    if (is_user || is_common || is_high_freq) && is_pure_hanzi {
+                        reasons |= reason::CREDIBLE;
+                        exact_has_credible = true;
+                    }
+                    rec.evidence.reasons = reasons;
+                }
+                state.out.insert_unique(rec);
+            }
+        }
+        state.out.signals.exact_has_credible = exact_has_credible;
+        return;
+    }
+
     let (mut dict_entries, mut exact_len) =
         recall::query_with_split_meta(ctx.dict, ctx.memory, ctx.now_secs, &space.pinyin_str);
     if !space.delim_syls.is_empty() {
@@ -376,6 +521,26 @@ fn stage_english_precheck(
     space: &ChannelSpace,
     state: &mut RecallWorkState,
 ) {
+    if matches!(space.channel_id, ChannelId::Shuangpin { .. }) {
+        let code = space.active_code.as_str();
+        let eng_raw: Vec<String> = if cfg.mix_mode_enabled
+            && !ctx.ascii_mode
+            && !code.is_empty()
+            && code.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            ctx.dict.lookup_english(code)
+        } else {
+            Vec::new()
+        };
+        let has_exact_eng =
+            code.chars().count() >= 3 && eng_raw.iter().any(|e| e.eq_ignore_ascii_case(code));
+        state.eng_hits = eng_raw;
+        state.looks_like_english_word = has_exact_eng;
+        state.out.signals.suppress_pinyin_correction =
+            has_exact_eng && !space.raw_code_is_pinyin_like;
+        return;
+    }
+
     let py = space.pinyin_str.as_str();
     let eng_hits: Vec<String> = if cfg.mix_mode_enabled
         && !ctx.ascii_mode
@@ -614,6 +779,32 @@ fn stage_fuzzy(
             }
         }
     }
+    if space.fuzzy_policy == FuzzyPolicy::EmptyPoolFallbackOnly {
+        for v in channel.noise_variants(space, NoiseKind::Fuzzy) {
+            let (entries, _) =
+                recall::query_with_split_meta(ctx.dict, ctx.memory, ctx.now_secs, &v.pinyin);
+            for e in entries {
+                if state.out.contains_text(&e.word) {
+                    continue;
+                }
+                let mut rec = make_record(
+                    e.word,
+                    Source::Fuzzy,
+                    StageId::FUZZY,
+                    0,
+                    e.pinyin,
+                    e.pinyin_len,
+                );
+                rec.raw_freq.dict_layer = Some(e.layer);
+                if e.freq > 0 {
+                    rec.raw_freq.dict_freq = Some(e.freq);
+                }
+                state.out.insert_unique(rec);
+            }
+        }
+        return;
+    }
+
     for v in channel.noise_variants(space, NoiseKind::Fuzzy) {
         let v_arc: Arc<str> = Arc::from(v.pinyin.as_str());
         let v_len = v.pinyin.len();
@@ -636,22 +827,93 @@ fn stage_fuzzy(
                 .set(EvidenceFlags::VARIANT_PREFIX, idx >= v_exact);
             state.out.insert_unique(rec);
         }
-        if space.fuzzy_policy == FuzzyPolicy::AlwaysWithShort {
-            for e in recall::query_short_meta(ctx.dict, ctx.memory, ctx.now_secs, &v.pinyin) {
-                if state.out.contains_text(&e.word) {
-                    continue;
-                }
-                let mut rec = make_record(
-                    e.word,
-                    Source::Fuzzy,
-                    StageId::FUZZY,
-                    0,
-                    Some(Arc::clone(&v_arc)),
-                    v_len,
-                );
-                rec.evidence.flags.set(EvidenceFlags::VARIANT_PREFIX, true);
-                state.out.insert_unique(rec);
+        for e in recall::query_short_meta(ctx.dict, ctx.memory, ctx.now_secs, &v.pinyin) {
+            if state.out.contains_text(&e.word) {
+                continue;
             }
+            let mut rec = make_record(
+                e.word,
+                Source::Fuzzy,
+                StageId::FUZZY,
+                0,
+                Some(Arc::clone(&v_arc)),
+                v_len,
+            );
+            rec.evidence.flags.set(EvidenceFlags::VARIANT_PREFIX, true);
+            state.out.insert_unique(rec);
+        }
+    }
+}
+
+// 8b. 双拼奇数码尾声母与单键展开召回
+fn stage_shuangpin_tail(
+    ctx: &RecallCtx<'_>,
+    _cfg: &RecallConfig,
+    _channel: &dyn ChannelModel,
+    space: &ChannelSpace,
+    state: &mut RecallWorkState,
+) {
+    if space.tail_code.is_empty() {
+        return;
+    }
+    if !space.pinyin_str.is_empty()
+        && let Some(ref tail_init) = space.tail_initial
+    {
+        let mut prefix_syls = space.primary_syllables.clone();
+        prefix_syls.push(tail_init.clone());
+        let combined = format!("{}{tail_init}", space.pinyin_str);
+        let (entries, _) =
+            recall::query_with_split_meta(ctx.dict, ctx.memory, ctx.now_secs, &combined);
+        let word_refs: Vec<&str> = entries.iter().map(|e| e.word.as_str()).collect();
+        let mask = recall::words_match_syllable_prefix(ctx.dict, &word_refs, &prefix_syls, true);
+        for (e, keep) in entries.into_iter().zip(mask) {
+            if !keep || state.out.contains_text(&e.word) {
+                continue;
+            }
+            let mut rec = make_record(
+                e.word,
+                Source::Dictionary,
+                StageId::SHUANGPIN_TAIL,
+                reason::PREFIX_EXT,
+                None,
+                e.pinyin_len,
+            );
+            rec.raw_freq.dict_layer = Some(e.layer);
+            if e.freq > 0 {
+                rec.raw_freq.dict_freq = Some(e.freq);
+            }
+            state.out.insert_unique(rec);
+        }
+    }
+    let single_key_complete = space.pinyin_str.is_empty() && is_complete_pinyin(&space.active_code);
+    for fp in &space.tail_decoded_pinyins {
+        let (entries, exact_len) =
+            recall::query_with_split_meta(ctx.dict, ctx.memory, ctx.now_secs, fp);
+        for (idx, e) in entries.into_iter().enumerate() {
+            if state.out.contains_text(&e.word) {
+                continue;
+            }
+            let is_single_exact =
+                single_key_complete && idx < exact_len && fp == &space.active_code;
+            let reasons = if is_single_exact {
+                reason::EXACT_PINYIN
+            } else {
+                reason::PREFIX_EXT
+            };
+            let py = if is_single_exact { e.pinyin } else { None };
+            let mut rec = make_record(
+                e.word,
+                Source::Dictionary,
+                StageId::SHUANGPIN_TAIL,
+                reasons,
+                py,
+                e.pinyin_len,
+            );
+            rec.raw_freq.dict_layer = Some(e.layer);
+            if e.freq > 0 {
+                rec.raw_freq.dict_freq = Some(e.freq);
+            }
+            state.out.insert_unique(rec);
         }
     }
 }
