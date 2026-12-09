@@ -3013,8 +3013,36 @@ mod tests {
         let cands = query_candidates_for_slice(&lex, &mem, &st.buffer, &st, &opts);
         assert!(cands.is_empty());
         let meta = build_step_metadata(&lex, &mem, &st, &opts, None, cands, 0);
-        assert!(meta.all_candidates.is_empty());
+        assert_eq!(meta.all_candidates.len(), 0);
         assert_eq!(meta.total_candidates, 0);
-        assert!(meta.all_candidates.iter().all(|c| c.score_trace.is_none()));
+
+        // 管线入口本身必须 fail-closed：不查词库、不产出候选、不产出 ScoreTrace。
+        let cfg = crate::pipeline::DecodeConfig::from_options(&opts);
+        let req = crate::pipeline::DecodeRequest {
+            raw_input: "nihao",
+            active_pinyin: "nihao",
+            now_secs: 0,
+            datetime_unix_secs: None,
+            ascii_mode: false,
+            traditional_mode: false,
+            secure_mode: true,
+            prev_word: None,
+            neural_ctx: None,
+            compose_syls: None,
+            compose_char_first: false,
+            compose_chars_empty: false,
+            capture_shadow: false,
+            cfg: &cfg,
+        };
+        let model = crate::pipeline::decode(
+            &crate::pipeline::channel::FullPinyinChannel,
+            &lex,
+            &mem,
+            &req,
+        );
+        assert!(
+            model.candidates.is_empty(),
+            "SECURE 模式下管线入口不得产出任何候选"
+        );
     }
 }

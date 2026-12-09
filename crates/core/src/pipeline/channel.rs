@@ -76,6 +76,10 @@ pub(crate) struct PhoneticPath {
 }
 
 /// 信道段输出空间 Ω（供 Recall / Score / Filter 只读消费）。
+///
+/// 注：`raw_input`、`delim_splits`、`correction_enabled` 为契约完整性与诊断预留字段。
+/// 校正门控在 `RecallConfig.correction_enabled` 内落实（见 `recall_stages` / `recall_post`），
+/// 信道段不重复门控，故本结构不读该字段。
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct ChannelSpace {
@@ -155,7 +159,8 @@ pub(crate) const FULL_PINYIN_ENABLED_STAGES: u32 = StageId::DATETIME_SHORTCODE.b
     | StageId::TRAD_EQUIV_DEDUP.bit()
     | StageId::EMOJI_VARIANTS.bit()
     | StageId::MAX_WORD_LEN_PRUNE.bit()
-    | StageId::CAMEL_CN_EN.bit();
+    | StageId::CAMEL_CN_EN.bit()
+    | StageId::DATETIME_HEAD_PLACE.bit();
 
 /// 双拼信道启用的召回阶段位图（不含 QWERTY 全拼纠错、简拼 Combo 与符号直出槽）。
 pub(crate) const SHUANGPIN_ENABLED_STAGES: u32 = StageId::DICT_EXACT_AND_PREFIX.bit()

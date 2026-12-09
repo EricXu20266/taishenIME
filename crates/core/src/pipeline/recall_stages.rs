@@ -214,7 +214,7 @@ pub(crate) const RECALL_STAGES_PART2: &[RecallStage] = &[
         run: super::recall_post::stage_camel_cn_en,
     },
     RecallStage {
-        id: StageId::DATETIME_SHORTCODE,
+        id: StageId::DATETIME_HEAD_PLACE,
         run: super::recall_post::stage_datetime_head_place,
     },
 ];

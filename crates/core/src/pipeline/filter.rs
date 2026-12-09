@@ -219,6 +219,13 @@ pub(crate) fn apply_first_page_protections_records(
             .page_guard
             .moves
             .set(GuardMoves::PROMOTED_OVER_COMPLETION);
+        // 被压下的首位候选同样是「让位」的参与者，必须留下归因位，
+        // 否则 `rank_final != rank_after_score` 的候选会出现无可解释位移。
+        records[0]
+            .score_trace
+            .page_guard
+            .moves
+            .set(GuardMoves::PROMOTED_OVER_COMPLETION);
         records.insert(0, promoted);
     }
 
@@ -467,6 +474,17 @@ pub(crate) fn apply_mode_guards(ctx: &FilterCtx<'_>, records: &mut Vec<Candidate
 
     for (idx, r) in records.iter_mut().enumerate() {
         r.score_trace.page_guard.rank_final = idx.min(usize::from(u16::MAX)) as u16;
+        // 兜底归因：任何位置变化都必须能从 `GuardMoves` 读出原因。
+        // 具体规则（提权/推迟/让位/手误/符号槽）已在执行现场置位；这里只补
+        // 「由其他候选的整体移动被动带位移」的条目。
+        if r.score_trace.page_guard.rank_final != r.score_trace.page_guard.rank_after_score
+            && r.score_trace.page_guard.moves.0 == 0
+        {
+            r.score_trace
+                .page_guard
+                .moves
+                .set(GuardMoves::POSITION_SHIFTED);
+        }
     }
     symbol_hint_inserted
 }
@@ -586,14 +604,41 @@ mod tests {
         let any_displaced = model.candidates.iter().any(|c| {
             c.score_trace.page_guard.rank_final != c.score_trace.page_guard.rank_after_score
         });
-        let any_guard_move = model
-            .candidates
-            .iter()
-            .any(|c| c.score_trace.page_guard.moves.0 != 0);
-        assert!(any_displaced);
         assert!(
-            any_guard_move,
-            "every displacement must be explained by at least one GuardMoves bit"
+            any_displaced,
+            "构造样例应至少触发一条首页位移，否则本测试失去意义"
+        );
+
+        // 逐条归因：凡发生位移的候选，必须至少有一个 GuardMoves 位解释其位移。
+        for c in &model.candidates {
+            let displaced =
+                c.score_trace.page_guard.rank_final != c.score_trace.page_guard.rank_after_score;
+            if displaced {
+                assert!(
+                    c.score_trace.page_guard.moves.0 != 0,
+                    "候选 {:?} 位移了却没有 GuardMoves 归因",
+                    c.text
+                );
+            }
+        }
+
+        // 插入位（符号/组词首字）不能单独充当位移归因：位移候选必须带位移类位。
+        const DISPLACEMENT_MOVES: u16 = GuardMoves::PROMOTED_OVER_COMPLETION
+            | GuardMoves::POLYPHONE_DEFERRED
+            | GuardMoves::SECONDARY_SENTENCE_DEFERRED
+            | GuardMoves::COMPLETION_DEFERRED
+            | GuardMoves::VARIANT_DEFERRED
+            | GuardMoves::TYPO_REPOSITIONED
+            | GuardMoves::ENGLISH_REPOSITIONED
+            | GuardMoves::DEMOTED_TAIL
+            | GuardMoves::POSITION_SHIFTED;
+        let displaced_with_move_bit = model.candidates.iter().filter(|c| {
+            c.score_trace.page_guard.rank_final != c.score_trace.page_guard.rank_after_score
+                && c.score_trace.page_guard.moves.0 & DISPLACEMENT_MOVES != 0
+        });
+        assert!(
+            displaced_with_move_bit.count() > 0,
+            "位移动因必须落在位移类 GuardMoves 位上，而不是仅靠插入位"
         );
         // 核对符号槽位标记与提权英文标记
         assert!(model.candidates.iter().any(|c| {

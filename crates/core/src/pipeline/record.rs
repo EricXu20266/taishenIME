@@ -52,6 +52,8 @@ impl StageId {
     pub const CAMEL_CN_EN: Self = Self(25);
     pub const SHUANGPIN_TAIL: Self = Self(26);
     pub const SYMBOL_HINT: Self = Self(27);
+    /// 日期/时间候选的首页前置摆放（与 `DATETIME_SHORTCODE` 的种子生成是两个独立阶段）。
+    pub const DATETIME_HEAD_PLACE: Self = Self(28);
 
     #[inline]
     pub const fn bit(self) -> u32 {
@@ -159,6 +161,11 @@ pub enum SlotHint {
     FixedPageSlot(u8) = 4,
 }
 
+/// 位置提示与形态簇锚点（合并原 `candidate_cluster` 侧表）。
+///
+/// `slot` 在 B1–B5 期间仅由互转桥写入、尚未被 Filter 段读取；固定槽位
+/// （`SlotHint::FixedPageSlot`）与 `DatetimeHead` 的呈现消费在 B6 迁移
+/// `PresentationModel` 时接线。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PositionHint {
     pub slot: SlotHint,
@@ -220,6 +227,9 @@ impl GuardMoves {
     pub const SYMBOL_INSERTED: u16 = 1 << 7;
     pub const COMPOSE_CHAR_FIRST: u16 = 1 << 8;
     pub const DEMOTED_TAIL: u16 = 1 << 9;
+    /// 由其他规则（提权英文/手误前移/配额裁剪等）引起的整体位置变化，
+    /// 在无更具体归因位时由 Filter 末尾统一补记。
+    pub const POSITION_SHIFTED: u16 = 1 << 10;
 
     #[inline]
     pub const fn has(self, bit: u16) -> bool {
@@ -241,6 +251,10 @@ pub struct PageGuardTrace {
 }
 
 /// 单候选完整定点分数归因（≤ 112 字节，`Copy`，零浮点，零 `usize`）。
+///
+/// 诊断面预留字段（S3-1 仅写入、不参与排序，供 S3-4 慢脑归因与 `exam --explain` 消费）：
+/// `oov_demoted`、`user_raw_freq`、`base_freq`、`freq_origin`、`lm_calib_delta`、`linear_bonus_q20`。
+/// 这些字段保留在网络契约里以免 B6 删旧批后再次变更布局；读取方接入时移除对应 `dead_code` 许可。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScoreTrace {
     pub scored: bool,
@@ -1058,7 +1072,7 @@ mod tests {
         assert!(natural.to_rank_key() < demoted.to_rank_key());
 
         let mut seen_bits = 0u32;
-        for id in 0..=27u8 {
+        for id in 0..=28u8 {
             let bit = StageId(id).bit();
             assert_eq!(seen_bits & bit, 0, "duplicate StageId bit for {id}");
             seen_bits |= bit;
