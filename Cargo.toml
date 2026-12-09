@@ -9,6 +9,7 @@ members = [
     "crates/compiler",
     "crates/runtime",
     "crates/trace",
+    "crates/objective",
     "xtask",
     "tools/corpus_invert",
 ]
