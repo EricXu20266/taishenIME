@@ -1,10 +1,10 @@
-//! S3-1 数据契约骨架：`CandidateRecord`、`ScoreTrace`、`PageGuardTrace`、`RecallOutput` 与临时无损互转桥。
+//! S3-1 数据契约骨架：`CandidateRecord`、`ScoreTrace`、`PageGuardTrace`、`RecallOutput`。
 //!
 //! 约束：
 //! - 严格 `#![no_std] + alloc`、`#![forbid(unsafe_code)]`；
 //! - 零 `f32`/`f64`、零平台字长相关的 `usize`（保证 `i686` 与 `x86_64`/`aarch64` 字段语义完全一致）；
 //! - `ScoreTrace` 实现 `Copy` 且内存尺寸 `<= 112` 字节；
-//! - B1–B5 保留 `Candidate ↔ CandidateRecord` 临时无损桥，于 B6 专职删旧批次彻底移除。
+//! - `Candidate ↔ CandidateRecord` 临时无损桥已于 B6b-2 彻底移除。
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -16,7 +16,7 @@ use crate::pinyin::is_hanzi;
 use crate::ranking::{self, Attestation, Form, Match, RankKey, Source};
 use crate::sentence::SentenceWordSpan;
 
-use super::{Candidate, diag_tier, meta_tier_for_source};
+use super::{diag_tier, meta_tier_for_source};
 
 /// 召回子阶段稳定编号（0..=31），用于 `origin_stage` 与 `stage_mask` 位图溯源。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -502,138 +502,6 @@ impl CandidateRecord {
     pub fn is_sentence(&self) -> bool {
         self.source == Source::Sentence
             && !self.evidence.flags.has(EvidenceFlags::EXPLICIT_PROMOTED)
-    }
-
-    /// 临时无损桥：由旧 `Candidate` 转为 `CandidateRecord`（B6 删除）。
-    pub fn from_legacy_candidate(c: &Candidate, origin_stage: StageId) -> Self {
-        let mut flags = EvidenceFlags::default();
-        flags.set(EvidenceFlags::EXPLICIT_PROMOTED, c.explicit_promoted);
-        flags.set(EvidenceFlags::EXPLICIT_DATETIME, c.explicit_datetime);
-        flags.set(EvidenceFlags::LOOSE_COMBO, c.is_loose_combo);
-        flags.set(EvidenceFlags::EXACT_DELETION, c.is_exact_deletion);
-        flags.set(EvidenceFlags::VARIANT_PREFIX, c.is_variant_prefix);
-        flags.set(EvidenceFlags::PHRASE_GROUP, c.is_phrase_group);
-        flags.set(EvidenceFlags::SECONDARY_SENTENCE, c.is_secondary_sentence);
-        flags.set(
-            EvidenceFlags::EXACT_SPELLING_SINGLE,
-            c.is_exact_spelling_single,
-        );
-        flags.set(EvidenceFlags::TWO_LETTER_TYPO, c.is_two_letter_typo);
-        flags.set(EvidenceFlags::STRONG_TWO_CHAR, c.strong_two_char);
-        flags.set(EvidenceFlags::COMBO_COMMON_CHECKED, c.combo_common_checked);
-        flags.set(EvidenceFlags::CLEAN_COVERAGE, c.clean_coverage);
-
-        let slot = if c.explicit_datetime {
-            SlotHint::DatetimeHead
-        } else if c.source == Source::Phrase {
-            SlotHint::PhraseHead
-        } else if c.explicit_promoted {
-            SlotHint::ExplicitPromoted
-        } else {
-            SlotHint::Natural
-        };
-
-        let sentence = if c.sentence_score_q20.is_some()
-            || c.sentence_neural_scored
-            || !c.sentence_spans.is_empty()
-        {
-            Some(SentenceEvidence {
-                lattice_score_q20: c.sentence_score_q20.unwrap_or(0),
-                channel_penalty_q20: 0,
-                neural_logprob: if c.sentence_neural_scored {
-                    Some(0)
-                } else {
-                    None
-                },
-                neural_contrib_q20: 0,
-                phrase_group_lift_q20: 0,
-                total_score_q20: c.sentence_score_q20.unwrap_or(0),
-                ref_score_q20: 0,
-                delta_to_top_q20: 0,
-                abbrev_edges: 0,
-                seg_mask: 0,
-                spans: c.sentence_spans.clone(),
-            })
-        } else {
-            None
-        };
-
-        let exact_key_freq = c.score.and_then(|s| u32::try_from(s).ok());
-        let length =
-            LengthProfile::from_text(&c.text, c.pinyin_len, c.segment_count, c.consumed_syllables);
-
-        Self {
-            text: c.text.clone(),
-            source: c.source,
-            form: c.form,
-            origin_stage,
-            stage_mask: origin_stage.bit(),
-            raw_freq: RawFreqProfile {
-                dict_freq: c.dict_freq,
-                exact_key_freq,
-                dict_layer: c.dict_layer,
-            },
-            length,
-            position_hint: PositionHint {
-                slot,
-                cluster_anchor: c.cluster.clone(),
-            },
-            evidence: RecallEvidence {
-                matched_pinyin: c.pinyin.clone(),
-                reasons: c.reasons,
-                flags,
-                sentence,
-            },
-            score_trace: ScoreTrace::default(),
-        }
-    }
-
-    /// 临时无损桥：由 `CandidateRecord` 还原旧 `Candidate`（B6 删除）。
-    pub fn into_legacy_candidate(self) -> Candidate {
-        let flags = self.evidence.flags;
-        let (sentence_score_q20, sentence_neural_scored, sentence_spans) =
-            match self.evidence.sentence {
-                Some(se) => (
-                    Some(se.total_score_q20),
-                    se.neural_logprob.is_some(),
-                    se.spans,
-                ),
-                None => (None, false, Vec::new()),
-            };
-        let score = self
-            .raw_freq
-            .exact_key_freq
-            .map(|f| f.min(i32::MAX as u32) as i32);
-
-        Candidate {
-            text: self.text,
-            source: self.source,
-            reasons: self.evidence.reasons,
-            score,
-            explicit_promoted: flags.has(EvidenceFlags::EXPLICIT_PROMOTED),
-            pinyin: self.evidence.matched_pinyin,
-            pinyin_len: usize::from(self.length.pinyin_bytes),
-            segment_count: self.length.segment_count,
-            clean_coverage: flags.has(EvidenceFlags::CLEAN_COVERAGE),
-            dict_layer: self.raw_freq.dict_layer,
-            dict_freq: self.raw_freq.dict_freq,
-            sentence_score_q20,
-            sentence_neural_scored,
-            sentence_spans,
-            explicit_datetime: flags.has(EvidenceFlags::EXPLICIT_DATETIME),
-            is_loose_combo: flags.has(EvidenceFlags::LOOSE_COMBO),
-            is_exact_deletion: flags.has(EvidenceFlags::EXACT_DELETION),
-            is_variant_prefix: flags.has(EvidenceFlags::VARIANT_PREFIX),
-            is_phrase_group: flags.has(EvidenceFlags::PHRASE_GROUP),
-            is_secondary_sentence: flags.has(EvidenceFlags::SECONDARY_SENTENCE),
-            is_exact_spelling_single: flags.has(EvidenceFlags::EXACT_SPELLING_SINGLE),
-            is_two_letter_typo: flags.has(EvidenceFlags::TWO_LETTER_TYPO),
-            strong_two_char: flags.has(EvidenceFlags::STRONG_TWO_CHAR),
-            combo_common_checked: flags.has(EvidenceFlags::COMBO_COMMON_CHECKED),
-            consumed_syllables: self.length.consumed_syllables,
-            form: self.form,
-            cluster: self.position_hint.cluster_anchor,
-        }
     }
 }
 

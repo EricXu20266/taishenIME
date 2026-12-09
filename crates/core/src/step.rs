@@ -3031,7 +3031,6 @@ mod tests {
             compose_syls: None,
             compose_char_first: false,
             compose_chars_empty: false,
-            capture_shadow: false,
             cfg: &cfg,
         };
         let model = crate::pipeline::decode(

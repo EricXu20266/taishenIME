@@ -16,7 +16,6 @@ pub(crate) mod record;
 pub(crate) mod score;
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use dict::LexiconSnapshot;
@@ -27,9 +26,9 @@ use crate::pinyin::{
     complete_syllable_counts, is_hanzi, normalize_v, parse_delimited, split_first_syllable,
     split_variants_with_boundaries, syllable_split_variants,
 };
-use crate::ranking::{CREDIBLE_EXACT_FREQ, Form, InputShape, Source};
+use crate::ranking::{CREDIBLE_EXACT_FREQ, InputShape, Source};
 use crate::recall::{self, Q_ONE};
-use crate::sentence::{self, SentenceTuning, SentenceWordSpan};
+use crate::sentence::{self, SentenceTuning};
 
 /// 纠错变体单变体补入上限（与 `Engine::CORR_TAKE` 对齐）。
 const CORR_TAKE: usize = 3;
@@ -370,103 +369,6 @@ fn shape_common_lm_freq(lp_q20: i32) -> u32 {
     rounded.min(3800) as u32
 }
 
-/// 内部管线候选结构体（与 `Engine::Candidate` 字段逐一对应，全整数零浮点）。
-#[derive(Debug, Clone)]
-pub struct Candidate {
-    pub text: String,
-    pub source: Source,
-    pub reasons: u32,
-    pub score: Option<i32>,
-    pub explicit_promoted: bool,
-    pub pinyin: Option<Arc<str>>,
-    pub pinyin_len: usize,
-    pub segment_count: u8,
-    pub clean_coverage: bool,
-    pub dict_layer: Option<u8>,
-    pub dict_freq: Option<u32>,
-    pub sentence_score_q20: Option<i64>,
-    pub sentence_neural_scored: bool,
-    pub sentence_spans: Vec<SentenceWordSpan>,
-    pub explicit_datetime: bool,
-    pub is_loose_combo: bool,
-    pub is_exact_deletion: bool,
-    pub is_variant_prefix: bool,
-    pub is_phrase_group: bool,
-    pub is_secondary_sentence: bool,
-    pub is_exact_spelling_single: bool,
-    pub is_two_letter_typo: bool,
-    pub strong_two_char: bool,
-    pub combo_common_checked: bool,
-    pub consumed_syllables: u8,
-    pub form: Form,
-    pub cluster: Option<String>,
-}
-
-impl Default for Candidate {
-    fn default() -> Self {
-        Self::new(String::new(), Source::Dictionary)
-    }
-}
-
-impl Candidate {
-    pub fn new(text: String, source: Source) -> Self {
-        Self {
-            text,
-            source,
-            reasons: 0,
-            score: None,
-            explicit_promoted: false,
-            pinyin: None,
-            pinyin_len: 0,
-            segment_count: 1,
-            clean_coverage: false,
-            dict_layer: None,
-            dict_freq: None,
-            sentence_score_q20: None,
-            sentence_neural_scored: false,
-            sentence_spans: Vec::new(),
-            explicit_datetime: false,
-            is_loose_combo: false,
-            is_exact_deletion: false,
-            is_variant_prefix: false,
-            is_phrase_group: false,
-            is_secondary_sentence: false,
-            is_exact_spelling_single: false,
-            is_two_letter_typo: false,
-            strong_two_char: false,
-            combo_common_checked: false,
-            consumed_syllables: 0,
-            form: Form::Text,
-            cluster: None,
-        }
-    }
-}
-
-impl core::ops::Deref for Candidate {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.text
-    }
-}
-
-impl PartialEq<str> for Candidate {
-    fn eq(&self, other: &str) -> bool {
-        self.text == other
-    }
-}
-
-impl PartialEq<&str> for Candidate {
-    fn eq(&self, other: &&str) -> bool {
-        self.text == *other
-    }
-}
-
-impl PartialEq<String> for Candidate {
-    fn eq(&self, other: &String) -> bool {
-        self.text == *other
-    }
-}
 pub fn split_syllables_lenient_str(py: &str) -> Vec<String> {
     const INITIALS: &[&str] = &[
         "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
@@ -630,18 +532,7 @@ pub struct DecodeRequest<'a> {
     pub compose_syls: Option<&'a [String]>,
     pub compose_char_first: bool,
     pub compose_chars_empty: bool,
-    #[allow(dead_code)]
-    pub capture_shadow: bool,
     pub cfg: &'a DecodeConfig,
-}
-
-/// 统一拼音管线完整输出（供 `Engine` 与 `core::step` 共用）。
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct PipelineOutput {
-    pub candidates: Vec<Candidate>,
-    #[allow(dead_code)]
-    pub shadow_snapshot: Option<(InputShape, Vec<Candidate>)>,
 }
 
 /// 统一拼音候选解码入口（`core::step` 非组词态薄包装）。
@@ -723,7 +614,6 @@ pub fn decode_pinyin_candidates_with_compose(
         compose_syls,
         compose_char_first,
         compose_chars_empty,
-        capture_shadow: false,
         cfg,
     };
     let _ = cap_state;
@@ -802,7 +692,6 @@ pub(crate) fn decode_shuangpin_via_channel(
         compose_syls: None,
         compose_char_first: false,
         compose_chars_empty: true,
-        capture_shadow: false,
         cfg,
     };
     let model = decode(
