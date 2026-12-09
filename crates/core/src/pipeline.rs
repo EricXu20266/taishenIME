@@ -9,6 +9,7 @@
 //! - 所有只读词库/LM/神经重排查询经 `&dyn LexiconSnapshot`，所有用户记忆查询经 `&dyn MemoryView`。
 
 pub(crate) mod record;
+pub(crate) mod score;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -460,6 +461,7 @@ pub struct Candidate {
     pub form: Form,
     pub cluster: Option<String>,
     pub attest: Option<ranking::Attestation>,
+    pub score_trace: record::ScoreTrace,
 }
 
 impl Default for Candidate {
@@ -499,6 +501,7 @@ impl Candidate {
             form: Form::Text,
             cluster: None,
             attest: None,
+            score_trace: record::ScoreTrace::default(),
         }
     }
 
@@ -2925,6 +2928,53 @@ pub fn rank_and_truncate(
         }
     }
 
+    let records: Vec<record::CandidateRecord> = candidates
+        .iter()
+        .map(|c| record::CandidateRecord::from_legacy_candidate(c, record::StageId::UNKNOWN))
+        .collect();
+    let score_cfg = score::ScoreConfig::from_decode_config(cfg);
+    let score_ctx = score::ScoreCtx {
+        dict,
+        memory,
+        now_secs,
+        traditional_mode,
+        shape,
+        prev_word,
+    };
+    let score_batch = score::score_candidates_with_reasons(&score_ctx, &score_cfg, &records);
+    #[cfg(debug_assertions)]
+    {
+        let legacy_exact_has_credible = candidates.iter().any(|c| {
+            c.source == Source::Dictionary
+                && c.attest.as_ref().is_some_and(|a| {
+                    a.match_level == Match::Exact
+                        && a.credible_with(cfg.credible_exact_freq)
+                        && a.char_count > 0
+                })
+        });
+        let sort_mode = cfg.sort_mode.min(2);
+        for (c, trace) in candidates.iter().zip(score_batch.traces.iter()) {
+            if let Some(a) = c.attest {
+                let pr = ranking::pref_rank(sort_mode, a.char_count, c.source == Source::English);
+                let legacy_rk = a.rank_key_with(
+                    pr,
+                    c.form,
+                    legacy_exact_has_credible,
+                    cfg.credible_exact_freq,
+                );
+                debug_assert_eq!(
+                    trace.to_rank_key(),
+                    legacy_rk,
+                    "ScoreTrace vs Attestation RankKey mismatch for {:?}",
+                    c.text
+                );
+            }
+        }
+    }
+    for (c, trace) in candidates.iter_mut().zip(score_batch.traces) {
+        c.score_trace = trace;
+    }
+
     let order = rank_v2_order(cfg, candidates);
     permute_all(candidates, &order);
 
@@ -3476,14 +3526,14 @@ pub fn rank_v2_order(cfg: &DecodeConfig, candidates: &[Candidate]) -> Vec<usize>
     let has_clusters = candidates.iter().any(|c| c.cluster.is_some());
     ranking::cluster_sort_order(candidates.len(), has_clusters, |i| {
         let c = &candidates[i];
-        let a = c.attest.unwrap_or_default();
-        let pref = ranking::pref_rank(sort_mode, a.char_count, c.source == Source::English);
-        (
-            c.text.as_str(),
-            c.cluster_key(),
-            c.form,
-            a.rank_key_with(pref, c.form, exact_has_credible, credible_exact_freq),
-        )
+        let rk = if c.score_trace.scored {
+            c.score_trace.to_rank_key()
+        } else {
+            let a = c.attest.unwrap_or_default();
+            let pref = ranking::pref_rank(sort_mode, a.char_count, c.source == Source::English);
+            a.rank_key_with(pref, c.form, exact_has_credible, credible_exact_freq)
+        };
+        (c.text.as_str(), c.cluster_key(), c.form, rk)
     })
 }
 

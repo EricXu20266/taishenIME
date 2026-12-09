@@ -151,6 +151,16 @@ pub struct SentenceEntry {
     pub text: String,
     pub score_q20: i64,
     pub ref_score_q20: i64,
+    #[allow(dead_code)]
+    pub lattice_score_q20: i64,
+    #[allow(dead_code)]
+    pub channel_penalty_q20: i64,
+    #[allow(dead_code)]
+    pub neural_logprob: Option<protocol::LogProb>,
+    #[allow(dead_code)]
+    pub neural_contrib_q20: i64,
+    #[allow(dead_code)]
+    pub phrase_group_lift_q20: i64,
     pub seg_mask: u64,
     pub segment_count: u8,
     pub clean_coverage: bool,
@@ -585,6 +595,11 @@ pub fn decode_syllable_lattice(
                 text,
                 score_q20,
                 ref_score_q20: best_all_score.max(score_q20),
+                lattice_score_q20: score_q20,
+                channel_penalty_q20: 0,
+                neural_logprob: None,
+                neural_contrib_q20: 0,
+                phrase_group_lift_q20: 0,
                 seg_mask,
                 segment_count: words.min(u8::MAX as usize) as u8,
                 clean_coverage: clean,
@@ -711,8 +726,11 @@ where
     let mut best_all = best_reranked_ref;
     for (e, &nn_lp) in entries[..rerank_n].iter_mut().zip(nn_scores.iter()) {
         let nn_q20 = i64::from(nn_lp) << 10;
-        e.score_q20 += scale_ratio_i64(nn_q20, w_nn_milli, 1000);
+        let nn_contrib = scale_ratio_i64(nn_q20, w_nn_milli, 1000);
+        e.score_q20 += nn_contrib;
         e.neural_scored = true;
+        e.neural_logprob = Some(nn_lp);
+        e.neural_contrib_q20 = nn_contrib;
         if e.score_q20 > best_all {
             best_all = e.score_q20;
         }
@@ -844,6 +862,11 @@ pub fn decode_two_syllables(
                         text: format!("{w1}{w2}"),
                         score_q20: total,
                         ref_score_q20: total,
+                        lattice_score_q20: total,
+                        channel_penalty_q20: 0,
+                        neural_logprob: None,
+                        neural_contrib_q20: 0,
+                        phrase_group_lift_q20: 0,
                         seg_mask: 1u64 << (w1.chars().count().min(63)),
                         segment_count: 2,
                         clean_coverage: true,
@@ -1454,6 +1477,11 @@ fn char_graph(
                 text,
                 score_q20,
                 ref_score_q20: best_all_score.max(score_q20),
+                lattice_score_q20: score_q20,
+                channel_penalty_q20: 0,
+                neural_logprob: None,
+                neural_contrib_q20: 0,
+                phrase_group_lift_q20: 0,
                 seg_mask,
                 segment_count: words.min(u8::MAX as usize) as u8,
                 clean_coverage: clean,
@@ -2126,6 +2154,11 @@ mod tests {
             text: "我们去备京".to_string(),
             score_q20: entries[0].score_q20 - Q_ONE,
             ref_score_q20: entries[0].ref_score_q20 - Q_ONE,
+            lattice_score_q20: entries[0].score_q20 - Q_ONE,
+            channel_penalty_q20: 0,
+            neural_logprob: None,
+            neural_contrib_q20: 0,
+            phrase_group_lift_q20: 0,
             seg_mask: entries[0].seg_mask,
             segment_count: entries[0].segment_count,
             clean_coverage: true,
@@ -2174,6 +2207,11 @@ mod tests {
             text: "甲乙".to_string(),
             score_q20: -5 * Q_ONE,
             ref_score_q20: -5 * Q_ONE,
+            lattice_score_q20: -5 * Q_ONE,
+            channel_penalty_q20: 0,
+            neural_logprob: None,
+            neural_contrib_q20: 0,
+            phrase_group_lift_q20: 0,
             seg_mask: 0,
             segment_count: 1,
             clean_coverage: true,
@@ -2186,6 +2224,11 @@ mod tests {
             text: "丙丁".to_string(),
             score_q20: -5 * Q_ONE,
             ref_score_q20: -5 * Q_ONE,
+            lattice_score_q20: -5 * Q_ONE,
+            channel_penalty_q20: 0,
+            neural_logprob: None,
+            neural_contrib_q20: 0,
+            phrase_group_lift_q20: 0,
             seg_mask: 0,
             segment_count: 1,
             clean_coverage: true,

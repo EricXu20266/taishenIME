@@ -620,6 +620,7 @@ impl CandidateRecord {
             form: self.form,
             cluster: self.position_hint.cluster_anchor,
             attest: None,
+            score_trace: self.score_trace,
         }
     }
 }
