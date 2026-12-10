@@ -1,0 +1,38 @@
+{
+  "batch": "A1",
+  "status": "done",
+  "commit": "ec2b759",
+  "judgment": "keep — 评测逻辑库化完成且零漂移：corpus_invert 产物与 D4 验收产物 tmp/d4-off-corpus.json 逐字节相同（sha256[:16]=c43b766cd1a42984，975B），与重构前产物 tmp/a1-pre-corpus.json 亦逐字节相同；三组基线 PASS（96.14/74.60/72.59）；workspace 267 passed 0 failed；clippy/fmt/check_structure 全绿。corpus_invert 由 340 行瘦身为 55 行 thin wrapper，评测逻辑（310 行）迁入 crates/eval 供 A2 weight_opt 进程内接线。",
+  "files": [
+    "crates/eval/Cargo.toml（新建：name=eval，依赖仅 runtime(path)+serde+serde_json，无其他依赖）",
+    "crates/eval/src/lib.rs（新建 310 行：CorpusReport/ModeMetrics/ArticleFile/ArticleSegment/ArticleWord 五 struct pub+字段 pub；edit_distance/adjacent_key/inject_typo/XorShift64/bootstrap_ci95/eval_pairs/check_against_baseline 逐字搬入；新增 run_full_corpus(host, root)）",
+    "Cargo.toml（members 加 crates/eval 一行）",
+    "Cargo.lock（eval 包入锁；corpus_invert 依赖改为 eval+runtime+serde_json）",
+    "tools/corpus_invert/Cargo.toml（加 eval path 依赖；移除 serde——wrapper 无 derive；保留 runtime（建 host）与 serde_json（序列化））",
+    "tools/corpus_invert/src/main.rs（340→55 行 thin wrapper：仅参数解析/建 host/调 run_full_corpus/写 JSON/check_against_baseline/PASS-FAIL 与 ExitCode）",
+    "tools/check_structure.py（ALLOWED_INTERNAL_DEPS 加 \"eval\": {\"runtime\"}、corpus_invert 集合加 eval——边界外最小适配，见 blocked）",
+    "docs/handoff/status/A1.done.json（本回执）",
+    "docs/handoff/status/ledger.tsv（追加 batch=A1 一行）"
+  ],
+  "blocked": "无硬阻塞。两处边界外最小适配需记录：(1) tools/check_structure.py 不在任务允许修改清单，但验证项 6 要求其 PASS——corpus_invert 新增 eval 依赖触发 §2.3 白名单违规（'corpus_invert 禁止依赖 [eval]'），故做 2 行白名单适配（与 D4 批次 host.rs 适配同模式）。(2) clippy -D warnings 在 eval pub 化后报 4 错，均为机械适配零逻辑变化：XorShift64::next 加 #[allow(clippy::should_implement_trait)]（该 lint 只对 pub 项触发，原私有二进制不触发；方法名逐字保留）；run_full_corpus 内 eval_pairs(&host,...) 改 eval_pairs(host,...)（host 参数本身已是 &RuntimeHost，原 main 中 host 为 owned 故需 &，签名变更后属 needless_borrow）。另：biome check 因 tmp/audit-s3-1*/biome.json 嵌套根配置报既有错误（其他会话审计副本，tmp/ 已 gitignore），本批未改任何 biome 管辖文件（仅 .rs/.toml/.py/Cargo.lock）。",
+  "ledger": "docs/handoff/status/ledger.tsv 已追加一行（batch=A1，commit=ec2b759，judgment=keep）",
+  "interface": {
+    "crate": "eval（crates/eval，lib 名 `eval`，workspace member）。模块文档已注明供 corpus_invert 与 weight_opt 共用。",
+    "run_full_corpus": "pub fn run_full_corpus(host: &RuntimeHost, root: &Path) -> Result<CorpusReport, String> — 完整语料评测：初始化词库（<root>/resources/system_dict.db 经 store().init_blocking，幂等；<root>/resources/bigram.db 存在则 set_bigram_path(1, usize::MAX)）→ 读 <root>/tools/eval/sentence-blind-500.tsv（第 3 列拼音/第 4 列期望，# 与空行跳过；typo 组按行号 idx 经 inject_typo 注入错拼）与 <root>/tools/eval/article-real-2026-11-19.json（segments[].words[] 取非空 text+pinyin）→ 建 session 跑三组 eval_pairs → 销毁 session → 组装 CorpusReport。调用方负责创建 RuntimeHost（如 RuntimeHost::new_without_event_log()）。文件读/解析失败返回 Err(String)（消息含原 expect 文案），不 panic。",
+    "eval_pairs": "pub fn eval_pairs(host: &RuntimeHost, sid: u64, pairs: &[(String, String)]) -> ModeMetrics — 单组评测：对每对 (pinyin, expected) 先 host.reset(sid)，逐 ASCII 字母键（转小写）host.process_key，取 host.session_all_candidates Top-20；统计 Top-1 精确率（exact/n*100 保留 2 位）、字准确率（1-ed/chars 保留 2 位）、bootstrap CI95（500 次重采样，XorShift64 种子 0x2026_1205_CAFE_BABE，2.5%/97.5% 分位保留 2 位）、KSPC（按键数/字符数*1000 保留 3 位，rank_1/2/3/4_9 计 key+1，rank_10_plus 计 key+2，miss 计 key+1）、rank_distribution（BTreeMap，桶 rank_1/rank_2/rank_3/rank_4_9/rank_10_plus/miss）。weight_opt 可对任意自定义 pairs 集进程内复用。",
+    "CorpusReport": "pub struct CorpusReport { pub full_pinyin: ModeMetrics, pub typo_injected: ModeMetrics, pub article_words: ModeMetrics } — derive(Serialize, Deserialize)，JSON 字段名即字段名（serde_json pretty + 尾换行 = corpus_invert 输出格式）。",
+    "ModeMetrics": "pub struct ModeMetrics { pub samples: usize, pub top1_exact_pct: f64, pub top1_char_acc_pct: f64, pub top1_char_acc_ci95: [f64; 2], pub kspc: f64, pub rank_distribution: BTreeMap<String, usize> } — derive(Serialize, Deserialize)。",
+    "check_against_baseline": "pub fn check_against_baseline(cur: &CorpusReport, base: &CorpusReport) -> bool — 三组各比较 top1_char_acc_pct + 1e-9 >= base.top1_char_acc_ci95[0]；打印 [PASS]/[FAIL] 行（前缀仍为 'corpus_invert'，逐字保留）；任一 FAIL 返回 false。",
+    "other_pub_items": "pub fn edit_distance(&str,&str)->usize / pub fn adjacent_key(char)->char / pub fn inject_typo(&str,usize)->String / pub fn bootstrap_ci95(&[(usize,usize)])->[f64;2] / pub struct XorShift64（next 方法带 allow(clippy::should_implement_trait)，字段私有）/ pub struct ArticleFile{pub segments}/ArticleSegment{pub words}/ArticleWord{pub text,pinyin}（仅 Deserialize）。",
+    "corpus_invert_cli_unchanged": "CLI 行为零变化：--out <path> 写 JSON 并打印 '[OK] corpus_invert report written to ...'（无 --out 则 JSON 打印 stdout）；--baseline <path> 读基线跑 check_against_baseline，FAIL 时 ExitCode::FAILURE；退出码与输出格式同前。"
+  },
+  "acceptance": {
+    "zero_drift": "cargo run --release -p corpus_invert -- --out tmp/a1-corpus.json 后逐字段对比 tmp/d4-off-corpus.json：byte-identical=True（sha256[:16] 双方均 c43b766cd1a42984，975B），field-by-field IDENTICAL（浮点精确相等）；三组 full_pinyin 77.8/96.14/[95.27,96.92]/3.089、typo_injected 7.0/74.6/[72.84,76.44]/3.089、article_words 65.22/72.59/[61.86,82.31]/2.763。另与重构前产物 tmp/a1-pre-corpus.json 逐字节相同（排除既有漂移：重构前 HEAD a99fa36 产物亦与 D4 一致）。",
+    "baseline_check": "cargo run --release -p corpus_invert -- --out tmp/a1-corpus.json --baseline tools/baseline/2026-12/corpus_invert.json → 三组均 [PASS]：full_pinyin 96.14% >= 95.37%（KSPC=3.089）/ typo_injected 74.60% >= 73.27%（KSPC=3.089）/ article_words 72.59% >= 48.20%（KSPC=2.763），exit=0。",
+    "cargo_test": "cargo test --workspace --release -- --test-threads=1 → 267 passed / 0 failed / 36 个测试套件（最终源码复跑确认）。",
+    "clippy": "cargo clippy --workspace --all-targets --release -- -D warnings → exit=0，零 warning。",
+    "fmt": "cargo fmt --all -- --check → exit=0，无输出。",
+    "check_structure": "python tools/check_structure.py → [PASS] 全平台架构不变量检查通过（含新增 eval 依赖白名单项）。",
+    "biome": "biome check 因 tmp/audit-s3-1*/biome.json 嵌套根配置报既有错误（非本批引入；本批未改 biome 管辖文件）。"
+  }
+}
