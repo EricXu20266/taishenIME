@@ -59,10 +59,16 @@ pub struct OptResult {
     pub base_score_q20: i64,
     /// 最优权重的门禁综合分（Q20）。
     pub best_score_q20: i64,
+    /// 基线权重的 Top-1 字准确率（万分之一）。
+    pub base_corpus_top1_char_acc: i64,
+    /// 最优权重的 Top-1 字准确率（万分之一）。
+    pub best_corpus_top1_char_acc: i64,
     /// 每次被接受的扰动步（按接受顺序）。
     pub improvements: Vec<StepRecord>,
     /// 实际执行的轮数（含触发收敛的最后一无改进轮）。
     pub rounds: usize,
+    /// 实际调用评测器的次数（成本指标：每次约 15.7s/100 条）。
+    pub evaluations: usize,
     /// N8 门禁结果：`Ok(())` 放行升级；`Err` 拒绝（best 不变，仅标记）。
     pub gate: Result<(), GateError>,
 }
@@ -158,8 +164,23 @@ pub fn coordinate_descent<E: Evaluator>(
     base: RankingWeights,
     max_rounds: usize,
 ) -> OptResult {
+    coordinate_descent_filtered(eval, base, max_rounds, &[])
+}
+
+/// 与 [`coordinate_descent`] 相同，但跳过 `skip` 列出的字段（不扰动、不评测）。
+///
+/// 用途（A2b）：[`UNMAPPED_TUNABLE_FIELDS`] 里的 11 个字段在 `DecodeOptions` 无同名承载，
+/// 扰动它们不会改变评测结果——不跳过就是纯烧预算（22 次白评测 ≈ 5.7 分钟）。
+/// `coordinate_descent` 传空切片，行为与改造前逐字一致。
+pub fn coordinate_descent_filtered<E: Evaluator>(
+    eval: &mut E,
+    base: RankingWeights,
+    max_rounds: usize,
+    skip: &[&str],
+) -> OptResult {
     let base_result = eval.evaluate(&base);
     let base_score = base_result.objective_score_q20;
+    let mut evaluations = 1usize;
 
     let mut best = base;
     let mut best_score = base_score;
@@ -171,7 +192,7 @@ pub fn coordinate_descent<E: Evaluator>(
     for _ in 0..max_rounds {
         let mut improved = false;
         for bound in WEIGHT_BOUNDS {
-            if !bound.tunable || bound.step <= 0 {
+            if !bound.tunable || bound.step <= 0 || skip.contains(&bound.name) {
                 continue;
             }
             let cur = match get_field(&best, bound.name) {
@@ -189,6 +210,7 @@ pub fn coordinate_descent<E: Evaluator>(
                     continue;
                 }
                 let result = eval.evaluate(&cand);
+                evaluations += 1;
                 if !result.exam_passed {
                     continue;
                 }
@@ -233,8 +255,11 @@ pub fn coordinate_descent<E: Evaluator>(
         best,
         base_score_q20: base_score,
         best_score_q20: best_score,
+        base_corpus_top1_char_acc: base_result.corpus_top1_char_acc,
+        best_corpus_top1_char_acc: best_acc,
         improvements,
         rounds,
+        evaluations,
         gate,
     }
 }
@@ -287,6 +312,97 @@ pub fn decode_options_for(weights: &RankingWeights) -> DecodeOptions {
         neural_beam_width: weights.neural_beam_width.clamp(4, 64),
         ..DecodeOptions::default()
     }
+}
+
+/// 把权重序列化成 `crates/schema/ranking_weights.toml` 同构的 TOML 文本。
+///
+/// 只写 `runtime::tuning::Tuning::parse_toml` 会消费的 19 个键（分节名逐字一致），
+/// 外加 `[meta].schema_version = 1` 与 `[invariants].respect_user_pin_demote = true`
+/// （缺这两项 `parse_toml` 会拒绝加载或回退默认值）。`[bounds.*]` 不写——
+/// 搜索空间真源仍在 schema 文件，产物只承载数值。
+pub fn to_toml(w: &RankingWeights) -> String {
+    format!(
+        r#"# 泰深输入法候选排序权重（weight_opt 坐标下降产出）
+# 由 tools/weight_opt --bin optimize 生成；分节与 crates/schema/ranking_weights.toml 同构，
+# 可被 runtime::tuning::parse_toml 解析。零浮点：Q20 = 1_048_576，milli = 1000。
+
+[meta]
+schema_version = 1
+
+[invariants]
+respect_user_pin_demote = true
+
+[credibility]
+credible_exact_freq = {credible_exact_freq}
+english_prefix_demote_oov = {english_prefix_demote_oov}
+
+[context]
+context_weight_cap = {context_weight_cap}
+context_builtin_weight = {context_builtin_weight}
+bigram_min_count = {bigram_min_count}
+
+[sentence]
+abbrev_penalty_q20 = {abbrev_penalty_q20}
+edit_cost_q20 = {edit_cost_q20}
+low_freq_cutoff = {low_freq_cutoff}
+low_freq_penalty_q20 = {low_freq_penalty_q20}
+two_char_strong_score_q20 = {two_char_strong_score_q20}
+two_char_margin_score_q20 = {two_char_margin_score_q20}
+sentence_delta_limit_q20 = {sentence_delta_limit_q20}
+sentence_abbrev_delta_limit_q20 = {sentence_abbrev_delta_limit_q20}
+sentence_lm_floor_q20 = {sentence_lm_floor_q20}
+
+[neural_lm]
+neural_lm_weight_milli = {neural_lm_weight_milli}
+neural_rerank_top_n = {neural_rerank_top_n}
+neural_beam_width = {neural_beam_width}
+neural_sentence_lm_floor_q20 = {neural_sentence_lm_floor_q20}
+
+[filter]
+cluster_slot_limit = {cluster_slot_limit}
+"#,
+        credible_exact_freq = w.credible_exact_freq,
+        english_prefix_demote_oov = w.english_prefix_demote_oov,
+        context_weight_cap = w.context_weight_cap,
+        context_builtin_weight = w.context_builtin_weight,
+        bigram_min_count = w.bigram_min_count,
+        abbrev_penalty_q20 = w.abbrev_penalty_q20,
+        edit_cost_q20 = w.edit_cost_q20,
+        low_freq_cutoff = w.low_freq_cutoff,
+        low_freq_penalty_q20 = w.low_freq_penalty_q20,
+        two_char_strong_score_q20 = w.two_char_strong_score_q20,
+        two_char_margin_score_q20 = w.two_char_margin_score_q20,
+        sentence_delta_limit_q20 = w.sentence_delta_limit_q20,
+        sentence_abbrev_delta_limit_q20 = w.sentence_abbrev_delta_limit_q20,
+        sentence_lm_floor_q20 = w.sentence_lm_floor_q20,
+        neural_lm_weight_milli = w.neural_lm_weight_milli,
+        neural_rerank_top_n = w.neural_rerank_top_n,
+        neural_beam_width = w.neural_beam_width,
+        neural_sentence_lm_floor_q20 = w.neural_sentence_lm_floor_q20,
+        cluster_slot_limit = w.cluster_slot_limit,
+    )
+}
+
+/// 原子切换：先写 `<path>.tmp`，`fs::sync_all` 后 `fs::rename` 覆盖目标。
+///
+/// `rename` 在同一目录内是原子的（Windows 走 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`），
+/// 因此目标文件要么是旧内容、要么是完整新内容，不会出现半截写。
+pub fn write_optimized_toml(path: &Path, w: &RankingWeights) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(to_toml(w).as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
 }
 
 /// 读 `<root>/tools/eval/sentence-blind-500.tsv` 前 `limit` 条，返回 `(pinyin, expected)`。
@@ -690,5 +806,160 @@ mod tests {
             ma.top1_char_acc_pct, mb.top1_char_acc_pct,
             "基线权重注入与默认 tuning 路径必须完全等价"
         );
+    }
+
+    /// 记录「本次评测的权重与基线有哪些字段不同」的 mock（验证 skip 生效）。
+    struct FieldRecorder {
+        seen: Vec<&'static str>,
+    }
+
+    impl Evaluator for FieldRecorder {
+        fn evaluate(&mut self, weights: &RankingWeights) -> EvalResult {
+            for bound in WEIGHT_BOUNDS {
+                if !bound.tunable || bound.step <= 0 {
+                    continue;
+                }
+                let (Some(a), Some(b)) = (
+                    get_field(weights, bound.name),
+                    get_field(&BASELINE_RANKING_WEIGHTS, bound.name),
+                ) else {
+                    continue;
+                };
+                if a != b && !self.seen.contains(&bound.name) {
+                    self.seen.push(bound.name);
+                }
+            }
+            EvalResult {
+                exam_passed: true,
+                corpus_top1_char_acc: 9000,
+                objective_score_q20: 1000,
+            }
+        }
+    }
+
+    /// A2b：`coordinate_descent_filtered` 跳过 UNMAPPED 字段——不得有任何评测
+    /// 携带这 11 个字段的扰动（跳过 = 不烧预算）。
+    #[test]
+    fn filtered_descent_skips_unmapped_fields() {
+        let mut eval = FieldRecorder { seen: Vec::new() };
+        let _ = coordinate_descent_filtered(
+            &mut eval,
+            BASELINE_RANKING_WEIGHTS,
+            1,
+            UNMAPPED_TUNABLE_FIELDS,
+        );
+        for name in UNMAPPED_TUNABLE_FIELDS {
+            assert!(
+                !eval.seen.contains(name),
+                "{name} 在 UNMAPPED 名单中，不应被扰动评测"
+            );
+        }
+        // 15 个已映射字段必须都真的被扰动过（含反向），证明过滤没有误杀。
+        for bound in WEIGHT_BOUNDS {
+            if !bound.tunable || bound.step <= 0 || UNMAPPED_TUNABLE_FIELDS.contains(&bound.name) {
+                continue;
+            }
+            assert!(
+                eval.seen.contains(&bound.name),
+                "已映射字段 {} 应被扰动评测",
+                bound.name
+            );
+        }
+    }
+
+    /// A2b：空 skip 与 `coordinate_descent` 逐字等价（改造不动原函数行为）。
+    #[test]
+    fn filtered_with_empty_skip_matches_unfiltered() {
+        let mut a = QuadMock;
+        let mut b = QuadMock;
+        assert_eq!(
+            coordinate_descent(&mut a, BASELINE_RANKING_WEIGHTS, 3),
+            coordinate_descent_filtered(&mut b, BASELINE_RANKING_WEIGHTS, 3, &[])
+        );
+    }
+
+    /// A2b：`max_rounds = 0` 不改进 → 门禁必须拒绝，且 best 保持基线。
+    #[test]
+    fn zero_rounds_is_rejected_by_gate() {
+        let mut eval = QuadMock;
+        let opt = coordinate_descent_filtered(&mut eval, BASELINE_RANKING_WEIGHTS, 0, &[]);
+        assert_eq!(opt.gate, Err(GateError::ObjectiveNotImproved));
+        assert_eq!(opt.best, BASELINE_RANKING_WEIGHTS);
+        assert!(opt.improvements.is_empty());
+        assert_eq!(opt.evaluations, 1, "零轮只应有一次基线评测");
+        assert_eq!(opt.rounds, 0);
+    }
+
+    /// A2b 验证项 3：`to_toml` 产物必须能被 `runtime::tuning::parse_toml` 解析，
+    /// 且解析结果与权重数值逐字段一致（基线 → Tuning::default()；扰动 → 对应变化）。
+    #[test]
+    fn to_toml_roundtrips_through_parse_toml() {
+        let dumped = to_toml(&BASELINE_RANKING_WEIGHTS);
+        let (parsed, warnings) = runtime::tuning::Tuning::parse_toml(&dumped);
+        assert!(warnings.is_empty(), "解析不应有告警: {warnings:?}");
+        assert_eq!(parsed, runtime::tuning::Tuning::default());
+
+        let mut w = BASELINE_RANKING_WEIGHTS;
+        assert!(set_field(&mut w, "context_weight_cap", 22));
+        assert!(set_field(&mut w, "sentence_lm_floor_q20", -7340032));
+        assert!(set_field(&mut w, "credible_exact_freq", 1700));
+        let (parsed, warnings) = runtime::tuning::Tuning::parse_toml(&to_toml(&w));
+        assert!(warnings.is_empty(), "解析不应有告警: {warnings:?}");
+        assert_eq!(parsed.context_weight_cap, 22);
+        assert_eq!(parsed.sentence_lm_floor_q20, -7340032);
+        assert_eq!(parsed.credible_exact_freq, 1700);
+        assert_ne!(parsed, runtime::tuning::Tuning::default());
+    }
+
+    /// A2b 验证项 3 附加：`to_toml` 写出的 19 个键必须覆盖 `parse_toml` 消费的全部键，
+    /// 否则产物会静默丢字段。
+    #[test]
+    fn to_toml_covers_all_parse_toml_keys() {
+        let dumped = to_toml(&BASELINE_RANKING_WEIGHTS);
+        for key in [
+            "credible_exact_freq",
+            "english_prefix_demote_oov",
+            "context_weight_cap",
+            "context_builtin_weight",
+            "bigram_min_count",
+            "abbrev_penalty_q20",
+            "edit_cost_q20",
+            "low_freq_cutoff",
+            "low_freq_penalty_q20",
+            "two_char_strong_score_q20",
+            "two_char_margin_score_q20",
+            "sentence_delta_limit_q20",
+            "sentence_abbrev_delta_limit_q20",
+            "sentence_lm_floor_q20",
+            "neural_lm_weight_milli",
+            "neural_rerank_top_n",
+            "neural_beam_width",
+            "neural_sentence_lm_floor_q20",
+            "cluster_slot_limit",
+        ] {
+            assert!(
+                dumped.lines().any(|l| l.starts_with(&format!("{key} = "))),
+                "to_toml 缺少 parse_toml 会消费的键 {key}"
+            );
+        }
+    }
+
+    /// A2b：原子切换（写 tmp → rename 覆盖），二次写入必须替换旧内容且不留 .tmp。
+    #[test]
+    fn write_optimized_toml_replaces_atomically() {
+        let dir = std::env::temp_dir().join(format!("weight_opt_a2b_{}", std::process::id()));
+        let path = dir.join("optimized.toml");
+        let mut w = BASELINE_RANKING_WEIGHTS;
+        write_optimized_toml(&path, &w).expect("首次写入");
+        assert_eq!(std::fs::read_to_string(&path).expect("读取"), to_toml(&w));
+
+        assert!(set_field(&mut w, "bigram_min_count", 3));
+        write_optimized_toml(&path, &w).expect("覆盖写入");
+        let text = std::fs::read_to_string(&path).expect("读取");
+        assert!(text.contains("bigram_min_count = 3"), "必须覆盖为最新内容");
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        assert!(!PathBuf::from(tmp).exists(), "rename 后不应残留 .tmp");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
