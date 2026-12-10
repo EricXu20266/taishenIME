@@ -8,10 +8,12 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use serde::{Deserialize, Serialize};
 
+pub mod decode_graph;
 pub mod generated_protocol;
 pub mod generated_ranking_weights;
 pub mod generated_settings;
 
+pub use decode_graph::*;
 pub use generated_protocol::*;
 pub use generated_ranking_weights::*;
 
