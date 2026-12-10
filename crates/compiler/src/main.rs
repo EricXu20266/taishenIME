@@ -6,6 +6,8 @@
 use compiler::{
     CLASSIFY_RULE_SPEC, SchemaBundle, TargetPlatform, compile_and_verify, standard_config_profiles,
 };
+use dict::LexiconSnapshot;
+use protocol::DecodeChannelKind;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -33,13 +35,17 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] != "classify" {
-        return Err(
-            "用法: cargo run --release -p compiler -- classify [--platform win|mac|all] [--out <dir>] [--max-seconds <f64>]"
+    match args.first().map(String::as_str) {
+        Some("classify") => run_classify(&args),
+        Some("decode") => run_decode(&args),
+        _ => Err(
+            "用法: cargo run --release -p compiler -- classify [--platform win|mac|all] [--out <dir>] [--max-seconds <f64>]\n      cargo run --release -p compiler -- decode [--dict <system_dict.db>] [--out <decode.bin>]"
                 .to_string(),
-        );
+        ),
     }
+}
 
+fn run_classify(args: &[String]) -> Result<(), String> {
     let mut platforms = vec![TargetPlatform::Windows, TargetPlatform::MacOs];
     let mut out_dir: Option<PathBuf> = None;
     let mut max_seconds: f64 = 10.0;
@@ -163,5 +169,69 @@ fn run() -> Result<(), String> {
             "穷举翻译验证耗时 {total_secs:.3}s 超过门禁上限 {max_seconds:.1}s"
         ));
     }
+    Ok(())
+}
+
+fn run_decode(args: &[String]) -> Result<(), String> {
+    let mut dict_path = PathBuf::from("resources/system_dict.db");
+    let mut out_path = PathBuf::from("tmp/decode.bin");
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dict" => {
+                i += 1;
+                dict_path = PathBuf::from(args.get(i).ok_or("--dict 缺少参数")?);
+            }
+            "--out" => {
+                i += 1;
+                out_path = PathBuf::from(args.get(i).ok_or("--out 缺少参数")?);
+            }
+            other => return Err(format!("未知参数: `{other}`")),
+        }
+        i += 1;
+    }
+
+    let t0 = Instant::now();
+    println!("=== 泰深 decode.bin 生成（D1：全拼信道） ===");
+    println!("词库: {}", dict_path.display());
+    let lex = compiler::decode::load_lexicon_from_sqlite(&dict_path)?;
+    println!(
+        "      词库已加载: {} 词条, content_hash={}",
+        lex.entry_count(),
+        fmt_hash(&lex.content_hash128())
+    );
+
+    let graph = compiler::decode::build_decode_graph(&lex);
+    graph
+        .validate()
+        .map_err(|e| format!("DecodeGraph 结构校验失败: {e:?}"))?;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建输出目录 {} 失败: {e}", parent.display()))?;
+    }
+    compiler::decode::write_decode_bin(&graph, &out_path)
+        .map_err(|e| format!("写入 {} 失败: {e}", out_path.display()))?;
+
+    let ch = graph
+        .channel(DecodeChannelKind::FullPinyin)
+        .ok_or("缺少 FullPinyin 信道")?;
+    let bytes = fs::metadata(&out_path)
+        .map_err(|e| format!("读取输出文件元数据失败: {e}"))?
+        .len();
+    println!(
+        "[OK] states={} arcs={} words={} syllables={} file={}B ({:.2} MiB) elapsed={:.3}s",
+        ch.nodes.len(),
+        ch.edges.len(),
+        ch.words.len(),
+        graph.syllables.len(),
+        bytes,
+        bytes as f64 / (1024.0 * 1024.0),
+        t0.elapsed().as_secs_f64(),
+    );
+    println!("       -> 已输出 {}", out_path.display());
     Ok(())
 }

@@ -3,6 +3,7 @@
 //! 本 crate 仅供离线构建与测试工具使用，严禁被任何运行时 crate 依赖（架构 §2.3）。
 
 pub mod codegen;
+pub mod decode;
 pub mod platform;
 pub mod schema;
 pub mod tscg;
