@@ -64,7 +64,7 @@ pub const MAX_NEURAL_CONTEXT_CHARS: usize = 16;
 
 /// 全局只读神经 LM 单例：`None` 表示未启用、文件缺失或校验失败（静默回退纯 n-gram）。
 static NEURAL_LM: OnceLock<Option<NeuralLm>> = OnceLock::new();
-/// 全局单线程复用推理会话（承载 512 槽跨按键 LRU，仅在 `neural_lm_weight > 0` 首次打分时惰性分配）。
+/// 全局单线程复用推理会话（承载 512 槽跨按键 LRU，仅在 `neural_lm_weight_milli > 0` 首次打分时惰性分配）。
 static GLOBAL_SESSION: OnceLock<Mutex<Option<NeuralLmSession>>> = OnceLock::new();
 /// 紧急环境变量熔断开关：`TS_NEURAL_LM_OFF` 存在时强制关闭。
 static NEURAL_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -125,7 +125,7 @@ pub fn sanitize_context(prev: Option<&str>) -> String {
 /// 初始化全局神经 LM（幂等）。
 ///
 /// 严格遵守手册 §7.3：
-/// - `tuning().neural_lm_weight <= 0.0` 时立即返回，**不做磁盘 IO、不 `mmap`、不分配任何缓存**；
+/// - `tuning().neural_lm_weight_milli <= 0` 时立即返回，**不做磁盘 IO、不 `mmap`、不分配任何缓存**；
 /// - 显式指定 `TAISHEN_NEURAL_LM_FILE` 时 fail-closed（失败报 ERROR 且不回退默认文件）；
 /// - 默认路径缺文件或校验失败时记录 WARN 并静默降级纯 n-gram，绝不 panic。
 pub fn init(lm_dir: &Path) {
@@ -134,7 +134,7 @@ pub fn init(lm_dir: &Path) {
         ONCE.call_once(|| crate::log_sink::info("[neural_lm] 已禁用（TS_NEURAL_LM_OFF）"));
         return;
     }
-    if crate::tuning::tuning().neural_lm_weight <= 0.0 {
+    if crate::tuning::tuning().neural_lm_weight_milli <= 0 {
         return;
     }
     let loaded = NEURAL_LM.get_or_init(|| {
@@ -225,7 +225,7 @@ pub fn init(lm_dir: &Path) {
 #[inline]
 pub fn available() -> bool {
     env_enabled()
-        && crate::tuning::tuning().neural_lm_weight > 0.0
+        && crate::tuning::tuning().neural_lm_weight_milli > 0
         && matches!(NEURAL_LM.get(), Some(Some(_)))
 }
 
