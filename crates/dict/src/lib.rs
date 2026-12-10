@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+mod generated_syllables;
 pub mod hash;
 pub mod pinyin;
 pub mod snapshot;

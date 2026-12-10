@@ -250,6 +250,30 @@ struct SchemeDef {
     key_to_yunmu: BTreeMap<String, Vec<String>>,
 }
 
+/// S3-1 B7c-2：syllables.toml / stages.toml 共用的元信息头。
+#[derive(Deserialize)]
+struct SchemaMeta {
+    schema_version: u32,
+}
+
+#[derive(Deserialize)]
+struct SyllablesFile {
+    meta: SchemaMeta,
+    syllables: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct StagesFile {
+    meta: SchemaMeta,
+    full_pinyin: ChannelStages,
+    shuangpin: ChannelStages,
+}
+
+#[derive(Deserialize)]
+struct ChannelStages {
+    stages: Vec<String>,
+}
+
 fn to_pascal_case(s: &str) -> String {
     s.split('_')
         .filter(|p| !p.is_empty())
@@ -1078,6 +1102,213 @@ fn generate_ranking_weights_rust(f: &RankingWeightsFile) -> Result<String, Strin
     Ok(out)
 }
 
+/// 校验 syllables.toml（S3-1 B7c-2）：非空、无重复、全小写 ASCII 字母、严格字典序递增。
+fn validate_syllables(f: &SyllablesFile) -> Result<(), String> {
+    if f.meta.schema_version != 1 {
+        return Err(format!(
+            "syllables.toml: 不支持的 schema_version {}",
+            f.meta.schema_version
+        ));
+    }
+    if f.syllables.is_empty() {
+        return Err("syllables.toml: syllables 不能为空".into());
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut prev: Option<&str> = None;
+    for s in &f.syllables {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Err(format!(
+                "syllables.toml: 音节 {s:?} 必须为非空全小写 ASCII 字母"
+            ));
+        }
+        if !seen.insert(s) {
+            return Err(format!("syllables.toml: 重复音节 {s:?}"));
+        }
+        if let Some(p) = prev
+            && p >= s.as_str()
+        {
+            return Err(format!(
+                "syllables.toml: 音节须严格字典序递增：{p:?} >= {s:?}"
+            ));
+        }
+        prev = Some(s.as_str());
+    }
+    Ok(())
+}
+
+/// 从 record.rs 解析全部 StageId 常量名（匹配 `pub const <NAME>: Self = Self(<数字>);`）。
+fn parse_stage_id_names(record_rs: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in record_rs.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("pub const ") else {
+            continue;
+        };
+        let Some((name, tail)) = rest.split_once(": Self = Self(") else {
+            continue;
+        };
+        let Some(num) = tail.strip_suffix(");") else {
+            continue;
+        };
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            names.insert(name.to_string());
+        }
+    }
+    names
+}
+
+/// 校验 stages.toml（S3-1 B7c-2）：每个阶段名须在 record.rs 有对应 pub const，
+/// 两列表各自无重复，且不得包含 UNKNOWN。
+fn validate_stages(st: &StagesFile, record_rs: &str) -> Result<(), String> {
+    if st.meta.schema_version != 1 {
+        return Err(format!(
+            "stages.toml: 不支持的 schema_version {}",
+            st.meta.schema_version
+        ));
+    }
+    let names = parse_stage_id_names(record_rs);
+    if names.is_empty() {
+        return Err("stages.toml: 未能从 record.rs 解析出任何 StageId 常量".into());
+    }
+    for (channel, list) in [
+        ("full_pinyin", &st.full_pinyin.stages),
+        ("shuangpin", &st.shuangpin.stages),
+    ] {
+        if list.is_empty() {
+            return Err(format!("stages.toml: [{channel}].stages 不能为空"));
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for name in list {
+            if name == "UNKNOWN" {
+                return Err(format!("stages.toml: [{channel}].stages 不得包含 UNKNOWN"));
+            }
+            if !names.contains(name.as_str()) {
+                return Err(format!(
+                    "stages.toml: [{channel}].stages 含未知阶段 {name:?}（record.rs 无对应 pub const）"
+                ));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(format!("stages.toml: [{channel}].stages 重复阶段 {name:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验 settings.toml 与 shuangpin.toml 一致性（S3-1 B7c-2）：
+/// `shuangpin_scheme` 的 default 必须是某方案 id，且 `shuangpin` 键存在。
+fn validate_settings_scheme(settings: &[SettingDef], sp: &ShuangpinFile) -> Result<(), String> {
+    let mut scheme_default: Option<String> = None;
+    let mut has_shuangpin = false;
+    for s in settings {
+        match s.key.as_str() {
+            "shuangpin_scheme" => match &s.default {
+                toml::Value::String(v) => scheme_default = Some(v.clone()),
+                other => {
+                    return Err(format!(
+                        "settings.toml: shuangpin_scheme default 必须为字符串，得到 {other}"
+                    ));
+                }
+            },
+            "shuangpin" => has_shuangpin = true,
+            _ => {}
+        }
+    }
+    let Some(def) = scheme_default else {
+        return Err("settings.toml: 缺少 key = \"shuangpin_scheme\"".into());
+    };
+    if !sp.schemes.contains_key(&def) {
+        return Err(format!(
+            "settings.toml: shuangpin_scheme default {def:?} 不是 shuangpin.toml 中的方案 id"
+        ));
+    }
+    if !has_shuangpin {
+        return Err("settings.toml: 缺少 key = \"shuangpin\"".into());
+    }
+    Ok(())
+}
+
+/// 全音节闭合性检查（纯静态，S3-1 B7c-2）：对每套方案、每个音节，剥掉最长声母后
+/// 余下韵母必须存在于该方案 yunmu_to_key 键集中。声母剥离规则与
+/// `crates/core/src/shuangpin.rs` 的 `Scheme::split` 一致：zh/ch/sh 优先（长 2），
+/// 否则首字母在 SINGLE_SHENGMU 中剥 1 字符，零声母音节整串当韵母。
+fn validate_syllable_closure(syllables: &[String], sp: &ShuangpinFile) -> Result<(), String> {
+    const SINGLE_SHENGMU: &[u8] = b"bpmfdtnlgkhjqxrzcsyw";
+    let mut failures: Vec<String> = Vec::new();
+    for (scheme_name, scheme) in &sp.schemes {
+        for syl in syllables {
+            let bytes = syl.as_bytes();
+            let yunmu = if bytes.len() > 2
+                && (syl.starts_with("zh") || syl.starts_with("ch") || syl.starts_with("sh"))
+            {
+                &syl[2..]
+            } else if bytes.len() > 1 && SINGLE_SHENGMU.contains(&bytes[0]) {
+                &syl[1..]
+            } else {
+                syl.as_str()
+            };
+            if !scheme.yunmu_to_key.contains_key(yunmu) {
+                failures.push(format!(
+                    "{scheme_name}: {syl} -> 韵母 {yunmu:?} 不在 yunmu_to_key"
+                ));
+            }
+        }
+    }
+    if !failures.is_empty() {
+        let shown: Vec<&str> = failures.iter().take(10).map(String::as_str).collect();
+        return Err(format!(
+            "音节闭合性检查失败（共 {} 条，列出前 10）：{}",
+            failures.len(),
+            shown.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+/// 生成 `crates/dict/src/generated_syllables.rs`（S3-1 B7c-2）。
+/// 校验门见 [`validate_syllables`]；数组体按 rustfmt 实测贪心换行（行宽 ≤ 99）输出，
+/// 保证 codegen 产物 == rustfmt 输出（幂等 + `fmt --check` 零漂移）。
+fn generate_syllables_rust(f: &SyllablesFile) -> Result<String, String> {
+    validate_syllables(f)?;
+    let mut out = String::new();
+    out.push_str("// @generated by `cargo run -p xtask -- codegen`. DO NOT EDIT.\n");
+    out.push_str("// 单一真源：crates/schema/channels/syllables.toml\n\n");
+    out.push_str("/// 全部合法拼音音节表（含词库实际使用的边缘音节）。\n");
+    out.push_str("pub const VALID_SYLLABLES: &[&str] = &[\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::from("    ");
+    let mut cur_w = 4usize;
+    for s in &f.syllables {
+        let rendered = format!("{s:?},");
+        let first_on_line = cur == "    ";
+        let mut add = if first_on_line {
+            rendered.len()
+        } else {
+            rendered.len() + 1
+        };
+        if !first_on_line && cur_w + add > 99 {
+            lines.push(std::mem::take(&mut cur));
+            cur = String::from("    ");
+            cur_w = 4;
+            add = rendered.len();
+        }
+        if cur != "    " {
+            cur.push(' ');
+        }
+        cur.push_str(&rendered);
+        cur_w += add;
+    }
+    if cur != "    " {
+        lines.push(cur);
+    }
+    for l in &lines {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out.push_str("];\n");
+    Ok(out)
+}
+
 /// 生成 `crates/core/src/generated_channels.rs`（S3-1 B7c-1）。
 ///
 /// 校验门（任一不满足即返回 Err，codegen 退出码非 0）：
@@ -1088,8 +1319,14 @@ fn generate_ranking_weights_rust(f: &RankingWeightsFile) -> Result<String, Strin
 ///    - y2k→k2y 严格：y2k 每个 (yunmu, key) 必须出现在 k2y[key]；
 ///    - k2y→y2k 允许「双键可达扩展项」（如 mspy 'v' 键挂 ve/ue，其主键 't'
 ///      的 k2y 列表亦覆盖），其余情况必须存在 (yunmu, key)；
-/// 4. 三套方案 yunmu 集合完全相同（集合相等，允许映射到不同键）。
-fn generate_channels_rust(f: &ShuangpinFile) -> Result<String, String> {
+/// 4. 三套方案 yunmu 集合完全相同（集合相等，允许映射到不同键）；
+/// 5. （S3-1 B7c-2）stages.toml 每个阶段名须在 record.rs 有对应 pub const、
+///    两列表各自无重复、不含 UNKNOWN（见 [`validate_stages`]）。
+fn generate_channels_rust(
+    f: &ShuangpinFile,
+    st: &StagesFile,
+    record_rs: &str,
+) -> Result<String, String> {
     if f.meta.schema_version != 1 {
         return Err(format!(
             "shuangpin.toml: 不支持的 schema_version {}",
@@ -1173,10 +1410,12 @@ fn generate_channels_rust(f: &ShuangpinFile) -> Result<String, String> {
     if yunmu_sets[0] != yunmu_sets[1] || yunmu_sets[1] != yunmu_sets[2] {
         return Err("shuangpin.toml: 三套方案 yunmu 集合不相同".into());
     }
+    validate_stages(st, record_rs)?;
 
     let mut out = String::new();
     out.push_str("// @generated by `cargo run -p xtask -- codegen`. DO NOT EDIT.\n");
-    out.push_str("// 单一真源：crates/schema/channels/shuangpin.toml\n\n");
+    out.push_str("// 单一真源：crates/schema/channels/shuangpin.toml, crates/schema/channels/stages.toml\n\n");
+    out.push_str("use crate::pipeline::record::StageId;\n\n");
 
     out.push_str("/// 声母表（zh/ch/sh 映射，微软系通用）\n");
     // 单行输出，与 rustfmt 一致（3 条目不超宽，rustfmt 会折叠为单行）
@@ -1221,7 +1460,19 @@ fn generate_channels_rust(f: &ShuangpinFile) -> Result<String, String> {
         }
         out.push_str("];\n\n");
     }
-    out.pop();
+    // S3-1 B7c-2：追加信道阶段位图（单一真源：stages.toml）。
+    out.push_str("/// 全拼信道启用的召回阶段。\n");
+    out.push_str("pub(crate) const FULL_PINYIN_STAGES: &[StageId] = &[\n");
+    for name in &st.full_pinyin.stages {
+        out.push_str(&format!("    StageId::{name},\n"));
+    }
+    out.push_str("];\n\n");
+    out.push_str("/// 双拼信道启用的召回阶段（不含 QWERTY 全拼纠错、简拼 Combo 与符号直出槽）。\n");
+    out.push_str("pub(crate) const SHUANGPIN_STAGES: &[StageId] = &[\n");
+    for name in &st.shuangpin.stages {
+        out.push_str(&format!("    StageId::{name},\n"));
+    }
+    out.push_str("];\n");
     Ok(out)
 }
 
@@ -1814,7 +2065,41 @@ fn main() -> ExitCode {
     let sp_raw = fs::read_to_string(root.join("crates/schema/channels/shuangpin.toml"))
         .expect("read crates/schema/channels/shuangpin.toml");
     let parsed_sp: ShuangpinFile = toml::from_str(&sp_raw).expect("parse shuangpin.toml");
-    let sp_code = match generate_channels_rust(&parsed_sp) {
+
+    // S3-1 B7c-2：syllables.toml → generated_syllables.rs（dict 音节表单一真源）。
+    let syl_raw = fs::read_to_string(root.join("crates/schema/channels/syllables.toml"))
+        .expect("read crates/schema/channels/syllables.toml");
+    let parsed_syl: SyllablesFile = toml::from_str(&syl_raw).expect("parse syllables.toml");
+    let syl_code = match generate_syllables_rust(&parsed_syl) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("[SYL-ERR] {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    targets.insert(
+        root.join("crates/dict/src/generated_syllables.rs"),
+        syl_code,
+    );
+
+    // S3-1 B7c-2：stages.toml → 追加进 generated_channels.rs（阶段名对照 record.rs 校验）。
+    let st_raw = fs::read_to_string(root.join("crates/schema/channels/stages.toml"))
+        .expect("read crates/schema/channels/stages.toml");
+    let parsed_st: StagesFile = toml::from_str(&st_raw).expect("parse stages.toml");
+    let record_raw = fs::read_to_string(root.join("crates/core/src/pipeline/record.rs"))
+        .expect("read crates/core/src/pipeline/record.rs");
+
+    // 跨文件一致性门：settings 方案默认值 + 全音节闭合性（任一失败即退出码非 0）。
+    if let Err(e) = validate_settings_scheme(&parsed_settings.setting, &parsed_sp) {
+        eprintln!("[SETTINGS-ERR] {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = validate_syllable_closure(&parsed_syl.syllables, &parsed_sp) {
+        eprintln!("[CLOSE-ERR] {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let sp_code = match generate_channels_rust(&parsed_sp, &parsed_st, &record_raw) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("[SP-ERR] {e}");
@@ -1970,23 +2255,44 @@ pub enum BadNotes {
         s
     }
 
+    /// S3-1 B7c-2 测试用最小 stages.toml（阶段名均见于 sample_record_rs）。
+    fn sample_stages_toml() -> String {
+        "[meta]\nschema_version = 1\n\n[full_pinyin]\nstages = [\"DATETIME_SHORTCODE\", \"FUZZY\"]\n\n[shuangpin]\nstages = [\"FUZZY\", \"SHUANGPIN_TAIL\"]\n"
+            .to_string()
+    }
+
+    /// S3-1 B7c-2 测试用最小 record.rs 片段（StageId 常量）。
+    fn sample_record_rs() -> String {
+        "pub const UNKNOWN: Self = Self(0);\npub const DATETIME_SHORTCODE: Self = Self(1);\npub const FUZZY: Self = Self(8);\npub const SHUANGPIN_TAIL: Self = Self(26);\n"
+            .to_string()
+    }
+
     #[test]
     fn generate_channels_rust_accepts_valid_file() {
         let f: ShuangpinFile = toml::from_str(&sample_shuangpin_toml()).expect("parse");
-        let code = generate_channels_rust(&f).expect("valid file should generate");
+        let st: StagesFile = toml::from_str(&sample_stages_toml()).expect("parse");
+        let code = generate_channels_rust(&f, &st, &sample_record_rs())
+            .expect("valid file should generate");
         assert!(code.contains("// @generated by `cargo run -p xtask -- codegen`. DO NOT EDIT."));
         assert!(code.contains("pub(crate) static SM_MS"));
         assert!(code.contains("pub(crate) static MSPY_Y2K"));
         assert!(code.contains("pub(crate) static MSPY_K2Y"));
         assert!(code.contains("pub(crate) static FY_Y2K"));
         assert!(code.contains("pub(crate) static ZR_K2Y"));
+        // S3-1 B7c-2：阶段位图与 StageId 导入。
+        assert!(code.contains("use crate::pipeline::record::StageId;"));
+        assert!(code.contains("pub(crate) const FULL_PINYIN_STAGES: &[StageId] = &["));
+        assert!(code.contains("    StageId::DATETIME_SHORTCODE,"));
+        assert!(code.contains("pub(crate) const SHUANGPIN_STAGES: &[StageId] = &["));
+        assert!(code.contains("    StageId::SHUANGPIN_TAIL,"));
     }
 
     #[test]
     fn generate_channels_rust_rejects_k2y_without_y2k_anchor() {
         let raw = sample_shuangpin_toml().replace("a = [\"a\"]", "a = [\"a\", \"zz\"]");
         let f: ShuangpinFile = toml::from_str(&raw).expect("parse");
-        let err = generate_channels_rust(&f).unwrap_err();
+        let st: StagesFile = toml::from_str(&sample_stages_toml()).expect("parse");
+        let err = generate_channels_rust(&f, &st, &sample_record_rs()).unwrap_err();
         assert!(err.contains("zz"), "unexpected error: {err}");
     }
 
@@ -2039,6 +2345,131 @@ a = ["a", "b"]
 t = ["b"]
 "#;
         let f: ShuangpinFile = toml::from_str(raw).expect("parse");
-        assert!(generate_channels_rust(&f).is_ok());
+        let st: StagesFile = toml::from_str(&sample_stages_toml()).expect("parse");
+        assert!(generate_channels_rust(&f, &st, &sample_record_rs()).is_ok());
+    }
+
+    // ---- S3-1 B7c-2 新增校验门测试 ----
+
+    #[test]
+    fn generate_syllables_rust_rejects_invalid_input() {
+        // 注：syllables 是顶层键，须先于表头；meta 用内联表（与真实 syllables.toml 同构）。
+        // 重复音节
+        let f: SyllablesFile =
+            toml::from_str("meta = { schema_version = 1 }\n\nsyllables = [\"a\", \"a\"]\n")
+                .expect("parse");
+        assert!(generate_syllables_rust(&f).unwrap_err().contains("重复"));
+        // 非严格递增
+        let f: SyllablesFile =
+            toml::from_str("meta = { schema_version = 1 }\n\nsyllables = [\"b\", \"a\"]\n")
+                .expect("parse");
+        assert!(generate_syllables_rust(&f).unwrap_err().contains("递增"));
+        // 非小写
+        let f: SyllablesFile =
+            toml::from_str("meta = { schema_version = 1 }\n\nsyllables = [\"A\"]\n")
+                .expect("parse");
+        assert!(generate_syllables_rust(&f).unwrap_err().contains("小写"));
+        // 空表
+        let f: SyllablesFile =
+            toml::from_str("meta = { schema_version = 1 }\n\nsyllables = []\n").expect("parse");
+        assert!(
+            generate_syllables_rust(&f)
+                .unwrap_err()
+                .contains("不能为空")
+        );
+    }
+
+    #[test]
+    fn generate_syllables_rust_wraps_within_99_and_preserves_order() {
+        let raw = "meta = { schema_version = 1 }\n\nsyllables = [\"a\", \"ai\", \"an\", \"ang\", \"ao\", \"ba\", \"bai\", \"ban\", \"bang\", \"bao\", \"bei\", \"ben\", \"beng\", \"bi\", \"bian\"]\n";
+        let f: SyllablesFile = toml::from_str(raw).expect("parse");
+        let code = generate_syllables_rust(&f).expect("generate");
+        assert!(code.contains("// @generated by `cargo run -p xtask -- codegen`. DO NOT EDIT."));
+        assert!(code.contains("// 单一真源：crates/schema/channels/syllables.toml"));
+        assert!(code.contains("pub const VALID_SYLLABLES: &[&str] = &["));
+        for line in code.lines() {
+            assert!(line.chars().count() <= 99, "行宽超 99: {line:?}");
+        }
+        for s in [
+            "a", "ai", "an", "ang", "ao", "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng",
+            "bi", "bian",
+        ] {
+            assert!(code.contains(&format!("\"{s}\",")), "missing {s}");
+        }
+    }
+
+    #[test]
+    fn validate_stages_rejects_unknown_duplicate_and_unknown_token() {
+        // 未知阶段名
+        let st: StagesFile = toml::from_str(
+            "[meta]\nschema_version = 1\n\n[full_pinyin]\nstages = [\"NOPE\"]\n\n[shuangpin]\nstages = [\"FUZZY\"]\n",
+        )
+        .expect("parse");
+        assert!(
+            validate_stages(&st, &sample_record_rs())
+                .unwrap_err()
+                .contains("NOPE")
+        );
+        // 重复
+        let st: StagesFile = toml::from_str(
+            "[meta]\nschema_version = 1\n\n[full_pinyin]\nstages = [\"FUZZY\", \"FUZZY\"]\n\n[shuangpin]\nstages = [\"FUZZY\"]\n",
+        )
+        .expect("parse");
+        assert!(
+            validate_stages(&st, &sample_record_rs())
+                .unwrap_err()
+                .contains("重复")
+        );
+        // UNKNOWN
+        let st: StagesFile = toml::from_str(
+            "[meta]\nschema_version = 1\n\n[full_pinyin]\nstages = [\"UNKNOWN\"]\n\n[shuangpin]\nstages = [\"FUZZY\"]\n",
+        )
+        .expect("parse");
+        assert!(
+            validate_stages(&st, &sample_record_rs())
+                .unwrap_err()
+                .contains("UNKNOWN")
+        );
+    }
+
+    #[test]
+    fn validate_syllable_closure_catches_unencodable_yunmu() {
+        // sample_shuangpin_toml 仅有韵母 "a"，故 "ai"（韵母 ai）无法编码
+        let sp: ShuangpinFile = toml::from_str(&sample_shuangpin_toml()).expect("parse");
+        let err = validate_syllable_closure(&["a".to_string(), "ai".to_string()], &sp).unwrap_err();
+        assert!(err.contains("ai"), "unexpected: {err}");
+        // "a" 可编码（韵母 a），单独通过
+        assert!(validate_syllable_closure(&["a".to_string()], &sp).is_ok());
+    }
+
+    #[test]
+    fn validate_settings_scheme_checks_default_and_presence() {
+        let sp: ShuangpinFile = toml::from_str(&sample_shuangpin_toml()).expect("parse");
+        let head = "[[setting]]\nkey = \"shuangpin\"\ntype = \"bool\"\ndefault = false\npage = \"input\"\ncontrol = \"toggle\"\ni18n = \"x\"\naffects_classify = true\n\n";
+        let scheme = |def: &str| {
+            format!(
+                "{head}[[setting]]\nkey = \"shuangpin_scheme\"\ntype = \"string\"\ndefault = \"{def}\"\npage = \"input\"\ncontrol = \"select\"\ni18n = \"x\"\naffects_classify = true\n"
+            )
+        };
+        // 正常：default=mspy 合法 + shuangpin 存在（[[setting]] 是具名表，须解析成 SettingsFile）
+        let ok = toml::from_str::<SettingsFile>(&scheme("mspy")).expect("parse");
+        assert!(validate_settings_scheme(&ok.setting, &sp).is_ok());
+        // default 非合法方案 id
+        let bad = toml::from_str::<SettingsFile>(&scheme("nosuch")).expect("parse");
+        assert!(
+            validate_settings_scheme(&bad.setting, &sp)
+                .unwrap_err()
+                .contains("nosuch")
+        );
+        // 缺 shuangpin 键
+        let missing = toml::from_str::<SettingsFile>(
+            "[[setting]]\nkey = \"shuangpin_scheme\"\ntype = \"string\"\ndefault = \"mspy\"\npage = \"input\"\ncontrol = \"select\"\ni18n = \"x\"\naffects_classify = true\n",
+        )
+        .expect("parse");
+        assert!(
+            validate_settings_scheme(&missing.setting, &sp)
+                .unwrap_err()
+                .contains("shuangpin")
+        );
     }
 }

@@ -1,0 +1,49 @@
+[meta]
+schema_version = 1
+
+# 全拼信道启用的召回阶段（与 crates/core/src/pipeline/channel.rs 原 FULL_PINYIN_ENABLED_STAGES 位图逐项一致）。
+# 阶段名必须能在 crates/core/src/pipeline/record.rs 的 StageId 常量中找到对应 pub const。
+[full_pinyin]
+stages = [
+  "DATETIME_SHORTCODE",
+  "DICT_EXACT_AND_PREFIX",
+  "ENGLISH_PRECHECK",
+  "COMPLETION",
+  "NATIVE_TRAD",
+  "PHRASE",
+  "COMBO",
+  "FUZZY",
+  "CORR_SPELLING",
+  "CORR_TWO_LETTER",
+  "CORR_DELETION",
+  "CORR_NEIGHBOR",
+  "CORR_INSERTION",
+  "CORR_MISTAKE",
+  "DATETIME_PINYIN",
+  "ENGLISH_MIX",
+  "SENTENCE",
+  "POLYPHONE_MISREAD",
+  "DELIM_CONSISTENCY_PRUNE",
+  "PREFIX_COMPOSE",
+  "COMPOSE_BOUNDARY_PRUNE",
+  "TRAD_EQUIV_DEDUP",
+  "EMOJI_VARIANTS",
+  "MAX_WORD_LEN_PRUNE",
+  "CAMEL_CN_EN",
+  "DATETIME_HEAD_PLACE",
+]
+
+# 双拼信道启用的召回阶段（不含 QWERTY 全拼纠错、简拼 Combo 与符号直出槽）。
+[shuangpin]
+stages = [
+  "DICT_EXACT_AND_PREFIX",
+  "FUZZY",
+  "SHUANGPIN_TAIL",
+  "ENGLISH_PRECHECK",
+  "SENTENCE",
+  "ENGLISH_MIX",
+  "PREFIX_COMPOSE",
+  "TRAD_EQUIV_DEDUP",
+  "EMOJI_VARIANTS",
+  "MAX_WORD_LEN_PRUNE",
+]

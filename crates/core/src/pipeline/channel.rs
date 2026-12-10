@@ -134,45 +134,24 @@ pub(crate) trait ChannelModel {
     fn fuzzy_for_variant(&self, variant: &str, fuzzy_flags: u32) -> Vec<String>;
 }
 
+/// 将阶段列表折叠为位图（const 求值；阶段列表由 xtask codegen 从 stages.toml 生成）。
+const fn stage_mask(stages: &[StageId]) -> u32 {
+    let mut mask = 0u32;
+    let mut i = 0usize;
+    while i < stages.len() {
+        mask |= stages[i].bit();
+        i += 1;
+    }
+    mask
+}
+
 /// 全拼信道启用的召回阶段位图。
-pub(crate) const FULL_PINYIN_ENABLED_STAGES: u32 = StageId::DATETIME_SHORTCODE.bit()
-    | StageId::DICT_EXACT_AND_PREFIX.bit()
-    | StageId::ENGLISH_PRECHECK.bit()
-    | StageId::COMPLETION.bit()
-    | StageId::NATIVE_TRAD.bit()
-    | StageId::PHRASE.bit()
-    | StageId::COMBO.bit()
-    | StageId::FUZZY.bit()
-    | StageId::CORR_SPELLING.bit()
-    | StageId::CORR_TWO_LETTER.bit()
-    | StageId::CORR_DELETION.bit()
-    | StageId::CORR_NEIGHBOR.bit()
-    | StageId::CORR_INSERTION.bit()
-    | StageId::CORR_MISTAKE.bit()
-    | StageId::DATETIME_PINYIN.bit()
-    | StageId::ENGLISH_MIX.bit()
-    | StageId::SENTENCE.bit()
-    | StageId::POLYPHONE_MISREAD.bit()
-    | StageId::DELIM_CONSISTENCY_PRUNE.bit()
-    | StageId::PREFIX_COMPOSE.bit()
-    | StageId::COMPOSE_BOUNDARY_PRUNE.bit()
-    | StageId::TRAD_EQUIV_DEDUP.bit()
-    | StageId::EMOJI_VARIANTS.bit()
-    | StageId::MAX_WORD_LEN_PRUNE.bit()
-    | StageId::CAMEL_CN_EN.bit()
-    | StageId::DATETIME_HEAD_PLACE.bit();
+pub(crate) const FULL_PINYIN_ENABLED_STAGES: u32 =
+    stage_mask(crate::generated_channels::FULL_PINYIN_STAGES);
 
 /// 双拼信道启用的召回阶段位图（不含 QWERTY 全拼纠错、简拼 Combo 与符号直出槽）。
-pub(crate) const SHUANGPIN_ENABLED_STAGES: u32 = StageId::DICT_EXACT_AND_PREFIX.bit()
-    | StageId::FUZZY.bit()
-    | StageId::SHUANGPIN_TAIL.bit()
-    | StageId::ENGLISH_PRECHECK.bit()
-    | StageId::SENTENCE.bit()
-    | StageId::ENGLISH_MIX.bit()
-    | StageId::PREFIX_COMPOSE.bit()
-    | StageId::TRAD_EQUIV_DEDUP.bit()
-    | StageId::EMOJI_VARIANTS.bit()
-    | StageId::MAX_WORD_LEN_PRUNE.bit();
+pub(crate) const SHUANGPIN_ENABLED_STAGES: u32 =
+    stage_mask(crate::generated_channels::SHUANGPIN_STAGES);
 
 /// 全拼信道实现（纯函数，零词库/零记忆依赖）。
 #[derive(Clone, Copy, Debug, Default)]
