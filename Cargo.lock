@@ -111,7 +111,9 @@ name = "compiler"
 version = "0.1.0"
 dependencies = [
  "core_engine",
+ "dict",
  "interp",
+ "postcard",
  "protocol",
  "runtime",
  "serde",
@@ -177,6 +179,7 @@ name = "dict"
 version = "0.1.0"
 dependencies = [
  "memmap2",
+ "postcard",
  "protocol",
  "rusqlite",
 ]

@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+pub mod decode_graph_lexicon;
 mod generated_syllables;
 pub mod hash;
 pub mod pinyin;
@@ -37,6 +38,7 @@ pub mod polyphone;
 #[cfg(feature = "std")]
 pub mod system;
 
+pub use decode_graph_lexicon::{LoadError, StaticGraphLexicon};
 pub use hash::{Sha256, combine_lexicon_provenance, sha256_trunc128};
 pub use snapshot::{
     ComboMetaEntry, EmptyLexicon, LM_Q_ONE, LM_Q_SHIFT, LexiconEntry, LexiconSnapshot,

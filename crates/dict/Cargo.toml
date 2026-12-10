@@ -14,5 +14,7 @@ sqlite = ["std", "dep:rusqlite"]
 
 [dependencies]
 protocol = { path = "../protocol" }
+# decode.bin 静态图反序列化（no_std 兼容，与 interp 同款配置；D2 加载器）
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 memmap2 = { version = "0.9", optional = true }
 rusqlite = { version = "0.31", features = ["bundled"], optional = true }
