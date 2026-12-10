@@ -1,0 +1,39 @@
+{
+  "batch": "D4",
+  "status": "done",
+  "commit": "e4b5537",
+  "judgment": "keep — 两组对比结论：B 组（TAISHEN_DECODE_BIN 开启）与 A 组（关闭）逐项完全一致：(1) exam 均 291/296，失败题号集合完全相同（5 条：nihaoshj/dianjishiyong/nihaoa/nihao@no_src=Fuzzy/xswl），exam 完整日志排除 cargo 计时行后逐字一致；(2) corpus_invert 三组数值相同（96.14/74.60/72.59，KSPC 3.089/3.089/2.763），且 A/B 两份 corpus JSON 逐字节相同；(3) 确定性哈希两组均 run1=run2=f5abd6b070e8b316（unique_hashes=1，307 用例 × Top-9，datetime_slots_normalized=0）。D3 已知的 3 条同频并列序差异（jiyou/duoqi/liqiu）未在本评测集显现（--dump top-20 探针 on/off 逐字一致）。按任务实现规格，默认值保持关闭。",
+  "files": [
+    "crates/runtime/src/lexicon_store.rs（StoreLayers.snapshot 改 Arc<dyn LexiconSnapshot + Send + Sync>；build_snapshot 增 TAISHEN_DECODE_BIN 开关与回退；新增 load_decode_graph；LexiconStore::snapshot 返回 trait object；模块文档同步）",
+    "crates/runtime/src/host.rs（仅 1 行：build_snapshot_with 参数 &dict::ReadOnlyLexicon → &dyn LexiconSnapshot，附 D4 注释——任务边界清单未列 host.rs，但 snapshot 返回类型变更后此处为编译必需的最小适配，详见 blocked）",
+    "docs/handoff/status/D4.done.json（本回执）",
+    "docs/handoff/status/ledger.tsv（追加 batch=D4 一行）"
+  ],
+  "blocked": "无硬阻塞。一处与任务边界清单的偏离需记录：任务硬边界写「只允许修改 lexicon_store.rs、必要时 lib.rs」，但 LexiconStore::snapshot 返回类型改为 trait object 后，host.rs:1271 build_snapshot_with 的具体类型参数 &dict::ReadOnlyLexicon 无法接受 &dyn LexiconSnapshot，编译失败。任务第 1 步同时要求「适配全部调用点」，二者冲突时以「适配全部调用点」为准——host.rs 仅改 1 行参数类型（该函数只消费 word_domain 这一 trait 方法，无 inherent 方法依赖），不改任何逻辑。lib.rs 无需改动（dict 已导出 HybridLexicon/StaticGraphLexicon，runtime 已依赖 dict[sqlite]）。",
+  "ledger": "docs/handoff/status/ledger.tsv 已追加一行（batch=D4，commit=e4b5537，judgment=keep）",
+  "interface": {
+    "switch": "环境变量 TAISHEN_DECODE_BIN（默认未设置=关闭）。未设置或 trim 后为空 → 纯 SQLite 快照（ReadOnlyLexicon），行为与 D4 前完全一致；设置且文件存在且加载成功 → HybridLexicon（全拼路径 lookup_full/exact_word_freq/for_each_full_entry/entry_count/content_hash128 走 decode.bin 静态图，其余 65 个 LexiconSnapshot 方法委托 SQLite）；设置但文件缺失或加载失败 → log_sink::error 记录后回退纯 SQLite，绝不 panic。",
+    "type_change": "StoreLayers.snapshot 与 LexiconStore::snapshot() 返回类型由 Arc<ReadOnlyLexicon> 改为 Arc<dyn LexiconSnapshot + Send + Sync>（trait 已含 Send+Sync 超trait，D2 有 object-safe 断言 lexicon_snapshot_trait_is_object_safe_and_complete）。调用点 host.rs 5 处 store.snapshot() 均经 lex.as_ref() 或 trait 方法消费，仅 build_snapshot_with 参数类型需适配（1 行）。",
+    "new_fn": "fn load_decode_graph() -> Option<StaticGraphLexicon>（lexicon_store.rs 私有自由函数，读环境变量 + 文件存在性检查 + StaticGraphLexicon::load，失败只记 log_sink::error）",
+    "content_hash_divergence": "HybridLexicon::content_hash128 返回静态图 lexicon_hash（只覆盖全拼信道），与 ReadOnlyLexicon 的 SQLite 六表容器哈希不是同一指纹——开启开关后 Provenance 口径变化，D4 评测未消费该哈希（确定性哈希来自候选列表，与词库哈希无关），后续 Provenance 批次须分列记录。",
+    "memory_cost": "开启后 lat_probe 峰值私有内存 181.52 MB vs 关闭 22.87 MB（+158.65 MB ≈ 静态图内存足迹，states=1070812/arcs=1070811/words=371885）。rebuild_snapshot 每次重建都重新加载 decode.bin（init 期间约 2-3 次），开启时有额外启动延迟与瞬时双图共存——实验开关可接受，若转正需加图缓存。",
+    "tie_break_fix_proposal": "本批未修（任务要求）。D3 已知 3 条同频并列序差异（jiyou/duoqi/liqiu，图按词升序、SQLite 按 rowid 序）在本评测集未显现，但属潜在漂移源。修正方案：让图侧 lookup_full 的同频排序对齐 SQLite 的现有序——即 D1 建图时对同频词按源快照 rowid 序（而非词升序）存储，或在 HybridLexicon::lookup_full 中对同频段做稳定归并回 SQLite 序。需改 crates/dict（D1 生成器或 D3 Hybrid），超出本批边界，留待后续批次。"
+  },
+  "acceptance": {
+    "group_a_switch_off": {
+      "cargo_test": "cargo test --workspace --release -- --test-threads=1 → 258 passed / 0 failed（34 个测试套件全绿，含 dict sqlite 等价性 31 passed）",
+      "exam": "291/296（98.3%）；L1 101/101 / L2 60/60 / L3 12/14 / L4 70/72（不含已知缺陷 59/61）/ L5 59/60；已知缺陷 11/11。5 条失败明细与 tools/baseline/2026-12/baseline.json 的 failed_cases 逐字相同：[L3-A] nihaoshj 你好世界 / [L3-B] dianjishiyong 电机使用 / [L4-A] nihaoa 鸟氨酸 / [L4-B] nihao @no_src=Fuzzy / [L5-B] xswl 笑死我了",
+      "corpus_invert": "三组 PASS：full_pinyin 96.14%（KSPC 3.089）/ typo_injected 74.60%（KSPC 3.089）/ article_words 72.59%（KSPC 2.763），均 >= 基线 CI95 下界",
+      "collect_baseline": "determinism run1=run2=f5abd6b070e8b316，unique_hashes=1，identical=true，cases_covered=307，top_n=9，datetime_slots_normalized=0；峰值内存 22.87 MB"
+    },
+    "group_b_switch_on": {
+      "precondition": "cargo run --release -p compiler -- decode --out tmp/decode-d1.bin → states=1070812 arcs=1070811 words=371885 syllables=412 file=17221299B（与 D1/D3 台账逐位一致）；$env:TAISHEN_DECODE_BIN='tmp/decode-d1.bin'",
+      "exam": "291/296（98.3%），分级与失败题号集合与 A 组完全相同；exam 完整日志（排除 cargo 计时行）与 A 组逐字一致（Compare-Object 零差异）",
+      "corpus_invert": "三组 PASS，数值与 A 组相同（96.14/74.60/72.59，KSPC 3.089/3.089/2.763）；tmp/d4-on-corpus.json 与 tmp/d4-off-corpus.json 逐字节相同",
+      "collect_baseline": "determinism run1=run2=f5abd6b070e8b316，unique_hashes=1，identical=true；峰值内存 181.52 MB（+158.65 MB = 静态图足迹，开关生效的内存证据）",
+      "switch_active_evidence": "log_sink 无宿主接收器不输出日志，故生效证据为：(1) B 组 lat_probe 峰值内存 181.52 MB vs A 组 22.87 MB（图已加载并持有）；(2) 环境变量在 shell 显式设置且 cargo run/python 子进程继承；(3) decode.bin 文件存在且 D3 等价性测试已证明该文件可被 StaticGraphLexicon::load 成功解析；(4) --dump jiyou/duoqi/liqiu --top 20 探针 on/off 逐字一致（tie-break 未显现，与确定性哈希一致）。"
+    },
+    "dod_checks": "cargo build --workspace --release exit=0；cargo fmt --all -- --check exit=0；cargo clippy --workspace --all-targets --release -- -D warnings exit=0（零 warning）；python tools/check_structure.py → [PASS]（H2 保持）",
+    "conclusion_rule": "任务结论规则「B 组任一项与 A 组不一致 → 不得开启默认值」未触发（两组逐项一致）；但按任务实现规格「默认关闭」，TAISHEN_DECODE_BIN 默认仍为关闭。3 条 tie-break 差异属潜在漂移（本评测集未显现），默认值转正应由后续批次在 tie-break 对齐后决策。"
+  }
+}
