@@ -28,6 +28,8 @@ pub mod domain;
 #[cfg(feature = "std")]
 pub mod english;
 #[cfg(feature = "std")]
+pub mod hybrid_lexicon;
+#[cfg(feature = "std")]
 pub mod lexicon;
 #[cfg(feature = "std")]
 pub mod lm;
@@ -52,6 +54,8 @@ pub use bigram::BigramLexicon;
 pub use common::CommonLexicon;
 #[cfg(feature = "std")]
 pub use domain::DomainLexicon;
+#[cfg(feature = "std")]
+pub use hybrid_lexicon::HybridLexicon;
 #[cfg(feature = "std")]
 pub use lexicon::ReadOnlyLexicon;
 #[cfg(feature = "std")]
