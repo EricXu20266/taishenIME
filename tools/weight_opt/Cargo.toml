@@ -10,3 +10,4 @@ gated = { path = "../../crates/gated" }
 eval = { path = "../../crates/eval" }
 runtime = { path = "../../crates/runtime" }
 core_engine = { path = "../../crates/core" }
+serde_json = "1"

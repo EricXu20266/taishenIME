@@ -1,0 +1,275 @@
+//! 权重敏感度扫描（A4b）。
+//!
+//! 目的：A2b 发现 15 个可注入 tunable 字段里，只有 `neural_lm_weight_milli`
+//! 在 100 条全拼子集上有梯度，其余 14 个 ±1 step 完全零影响。但全拼组零梯度
+//! 不代表错拼组零梯度——本工具对同一批字段在指定语料组上逐一扰动，报出
+//! `acc / kspc / objective` 三项的实测 delta，用来决定下一轮坐标下降的字段范围。
+//!
+//! 用法：
+//!   `cargo run --release -p weight_opt --bin sensitivity -- --mode typo --cases 100 --out tmp/sens-typo-100.json`
+//!   `cargo run --release -p weight_opt --bin sensitivity -- --mode full --cases 100 --fields neural_lm_weight_milli,edit_cost_q20`
+//!
+//! 硬边界：只写 `--out` 指定的文件，不触碰任何权重配置。
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use protocol::{BASELINE_RANKING_WEIGHTS, RankingWeights, WEIGHT_BOUNDS};
+use weight_opt::{CorpusEvaluator, EvalMode, UNMAPPED_TUNABLE_FIELDS, get_field, set_field};
+
+fn usage() -> &'static str {
+    "用法: sensitivity [--mode typo|full] [--cases N] [--out PATH] [--fields a,b,c]"
+}
+
+struct Args {
+    mode: EvalMode,
+    cases: usize,
+    out: Option<PathBuf>,
+    fields: Vec<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut mode = EvalMode::TypoInjected;
+    let mut cases = 100usize;
+    let mut out: Option<PathBuf> = None;
+    let mut fields: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--mode" => {
+                let v = argv
+                    .get(i + 1)
+                    .ok_or_else(|| format!("--mode 需要值\n{}", usage()))?;
+                mode = match v.as_str() {
+                    "typo" | "typo_injected" => EvalMode::TypoInjected,
+                    "full" | "full_pinyin" => EvalMode::FullPinyin,
+                    other => return Err(format!("未知 --mode {other}\n{}", usage())),
+                };
+                i += 2;
+            }
+            "--cases" => {
+                let v = argv
+                    .get(i + 1)
+                    .ok_or_else(|| format!("--cases 需要值\n{}", usage()))?;
+                cases = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("--cases 非法: {e}"))?;
+                i += 2;
+            }
+            "--out" => {
+                let v = argv
+                    .get(i + 1)
+                    .ok_or_else(|| format!("--out 需要值\n{}", usage()))?;
+                out = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--fields" => {
+                let v = argv
+                    .get(i + 1)
+                    .ok_or_else(|| format!("--fields 需要值\n{}", usage()))?;
+                fields = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                i += 2;
+            }
+            "-h" | "--help" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other => return Err(format!("未知参数 {other}\n{}", usage())),
+        }
+    }
+    if cases == 0 {
+        return Err("--cases 必须 ≥ 1".to_string());
+    }
+    Ok(Args {
+        mode,
+        cases,
+        out,
+        fields,
+    })
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("[sensitivity] 失败: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().unwrap_or(root);
+
+    let ev = CorpusEvaluator::with_mode(&root, args.cases, true, args.mode)
+        .map_err(|e| format!("构造评测器: {e}"))?;
+    println!(
+        "[sensitivity] root={} mode={} cases={} samples={}",
+        root.display(),
+        args.mode.as_str(),
+        args.cases,
+        ev.samples()
+    );
+    println!(
+        "[sensitivity] 跳过 {} 个无 DecodeOptions 承载的 tunable 字段: {}",
+        UNMAPPED_TUNABLE_FIELDS.len(),
+        UNMAPPED_TUNABLE_FIELDS.join(", ")
+    );
+
+    let t0 = Instant::now();
+    let base = ev.evaluate_metrics(&BASELINE_RANKING_WEIGHTS);
+    let base_elapsed = t0.elapsed();
+    println!(
+        "[sensitivity] baseline acc={:.2}% kspc={:.3} score_q20={} ({:.1?})",
+        base.top1_char_acc_pct, base.kspc, base.objective_score_q20, base_elapsed
+    );
+
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut evaluated = 1usize;
+    let mut scanned_fields: Vec<&'static str> = Vec::new();
+
+    for bound in WEIGHT_BOUNDS {
+        if !bound.tunable || bound.step <= 0 {
+            continue;
+        }
+        if UNMAPPED_TUNABLE_FIELDS.contains(&bound.name) {
+            continue;
+        }
+        if !args.fields.is_empty() && !args.fields.iter().any(|f| f == bound.name) {
+            continue;
+        }
+        let cur = match get_field(&BASELINE_RANKING_WEIGHTS, bound.name) {
+            Some(v) => v,
+            None => continue,
+        };
+        scanned_fields.push(bound.name);
+
+        for delta in [bound.step, -bound.step] {
+            let val = cur.saturating_add(delta).clamp(bound.min, bound.max);
+            if val == cur {
+                rows.push(serde_json::json!({
+                    "field": bound.name,
+                    "from": cur,
+                    "to": val,
+                    "delta": 0,
+                    "clamped": true,
+                }));
+                continue;
+            }
+            let mut w: RankingWeights = BASELINE_RANKING_WEIGHTS;
+            if !set_field(&mut w, bound.name, val) {
+                continue;
+            }
+            let m = ev.evaluate_metrics(&w);
+            evaluated += 1;
+            let d_acc = m.top1_char_acc_pct - base.top1_char_acc_pct;
+            let d_kspc = m.kspc - base.kspc;
+            let d_score = m.objective_score_q20 - base.objective_score_q20;
+            println!(
+                "[sensitivity] #{:<3} {:<36} {:>+6} acc={:>7.2}% (Δ{:+.2}) kspc={:.3} (Δ{:+.3}) score={} (Δ{:+})",
+                evaluated,
+                bound.name,
+                val - cur,
+                m.top1_char_acc_pct,
+                d_acc,
+                m.kspc,
+                d_kspc,
+                m.objective_score_q20,
+                d_score
+            );
+            rows.push(serde_json::json!({
+                "field": bound.name,
+                "from": cur,
+                "to": val,
+                "delta": val - cur,
+                "clamped": false,
+                "top1_char_acc_pct": m.top1_char_acc_pct,
+                "kspc": m.kspc,
+                "objective_score_q20": m.objective_score_q20,
+                "d_acc": d_acc,
+                "d_kspc": d_kspc,
+                "d_score": d_score,
+                "changed": d_score != 0 || d_acc.abs() > 1e-9 || d_kspc.abs() > 1e-9,
+            }));
+        }
+    }
+
+    let mut gradient: Vec<&str> = Vec::new();
+    let mut flat: Vec<&str> = Vec::new();
+    for field in &scanned_fields {
+        let changed = rows.iter().any(|r| {
+            r.get("field").and_then(|v| v.as_str()) == Some(field)
+                && r.get("changed").and_then(|v| v.as_bool()).unwrap_or(false)
+        });
+        if changed {
+            gradient.push(field)
+        } else {
+            flat.push(field)
+        }
+    }
+
+    println!();
+    println!(
+        "[sensitivity] 扫描完成：{} 字段 × 2 方向，评测 {} 次，耗时 {:.1?}",
+        scanned_fields.len(),
+        evaluated,
+        t0.elapsed()
+    );
+    println!(
+        "[sensitivity] 有梯度 {} 个：{}",
+        gradient.len(),
+        if gradient.is_empty() {
+            "（无）".to_string()
+        } else {
+            gradient.join(", ")
+        }
+    );
+    println!(
+        "[sensitivity] 零梯度 {} 个：{}",
+        flat.len(),
+        if flat.is_empty() {
+            "（无）".to_string()
+        } else {
+            flat.join(", ")
+        }
+    );
+
+    let report = serde_json::json!({
+        "mode": args.mode.as_str(),
+        "requested_cases": args.cases,
+        "samples": ev.samples(),
+        "baseline": {
+            "top1_char_acc_pct": base.top1_char_acc_pct,
+            "kspc": base.kspc,
+            "objective_score_q20": base.objective_score_q20,
+        },
+        "evaluations": evaluated,
+        "elapsed_seconds": t0.elapsed().as_secs_f64(),
+        "scanned_fields": scanned_fields,
+        "gradient_fields": gradient,
+        "flat_fields": flat,
+        "rows": rows,
+    });
+
+    let out = args.out.unwrap_or_else(|| {
+        PathBuf::from(format!(
+            "tmp/sens-{}-{}.json",
+            args.mode.as_str(),
+            args.cases
+        ))
+    });
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("建目录 {}: {e}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&report).map_err(|e| format!("序列化: {e}"))? + "\n";
+    std::fs::write(&out, text).map_err(|e| format!("写 {}: {e}", out.display()))?;
+    println!("[sensitivity] 报告写入 {}", out.display());
+    Ok(())
+}

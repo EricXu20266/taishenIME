@@ -781,6 +781,7 @@ dependencies = [
  "gated",
  "protocol",
  "runtime",
+ "serde_json",
 ]
 
 [[package]]

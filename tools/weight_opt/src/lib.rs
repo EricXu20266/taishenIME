@@ -410,11 +410,42 @@ pub fn write_optimized_toml(path: &Path, w: &RankingWeights) -> std::io::Result<
 /// 列解析与 `eval::run_full_corpus` 相同：跳过 `#` 注释与空行，要求 ≥4 个 tab 列，
 /// 第 3 列为拼音、第 4 列为期望文本。
 pub fn load_cases(root: &Path, limit: usize) -> Result<Vec<(String, String)>, String> {
+    load_cases_with_mode(root, limit, EvalMode::FullPinyin)
+}
+
+/// 评测模式（A4b）：决定 `sentence-blind-500.tsv` 的拼音列是否注入错拼。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalMode {
+    /// 原始全拼，对应 `CorpusReport::full_pinyin`。
+    FullPinyin,
+    /// 逐行注入邻键错拼，对应 `CorpusReport::typo_injected`。
+    TypoInjected,
+}
+
+impl EvalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvalMode::FullPinyin => "full_pinyin",
+            EvalMode::TypoInjected => "typo_injected",
+        }
+    }
+}
+
+/// 按 `mode` 读前 `limit` 条。
+///
+/// `TypoInjected` 的种子取 `raw.lines().enumerate()` 的原始行号（含注释与空行），
+/// 与 `eval::run_full_corpus` 的 `inject_typo(&py, idx)` 完全同口径——种子差一行就会
+/// 得到不同的错拼串，两边指标不可比。
+pub fn load_cases_with_mode(
+    root: &Path,
+    limit: usize,
+    mode: EvalMode,
+) -> Result<Vec<(String, String)>, String> {
     let path = root.join("tools/eval/sentence-blind-500.tsv");
     let raw =
         std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut cases = Vec::new();
-    for line in raw.lines() {
+    for (idx, line) in raw.lines().enumerate() {
         if cases.len() >= limit {
             break;
         }
@@ -424,7 +455,11 @@ pub fn load_cases(root: &Path, limit: usize) -> Result<Vec<(String, String)>, St
         }
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() >= 4 {
-            cases.push((cols[2].to_string(), cols[3].to_string()));
+            let pinyin = match mode {
+                EvalMode::FullPinyin => cols[2].to_string(),
+                EvalMode::TypoInjected => eval::inject_typo(cols[2], idx),
+            };
+            cases.push((pinyin, cols[3].to_string()));
         }
     }
     Ok(cases)
@@ -447,20 +482,51 @@ pub struct CorpusEvaluator {
     root: PathBuf,
     cases: Vec<(String, String)>,
     exam_passed: bool,
+    mode: EvalMode,
+}
+
+/// 单次评测的完整指标（A4b：敏感度扫描需要同时看准确率与 KSPC）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EvalMetrics {
+    /// Top-1 字准确率（百分数，如 96.14）。
+    pub top1_char_acc_pct: f64,
+    /// 每字符键击数。
+    pub kspc: f64,
+    /// 门禁综合分（Q20 定点）。
+    pub objective_score_q20: i64,
 }
 
 impl CorpusEvaluator {
-    /// 构造评测器：读 `<root>/tools/eval/sentence-blind-500.tsv` 前 `limit` 条。
+    /// 构造评测器：读 `<root>/tools/eval/sentence-blind-500.tsv` 前 `limit` 条（全拼模式）。
     ///
     /// `exam_passed` 为调用方传入的硬约束标志——本批未接 exam 评测，
     /// 优化器把它当作门禁开关（true 时候选仅按综合分严格改进接受）。
     pub fn new(root: &Path, limit: usize, exam_passed: bool) -> Result<Self, String> {
-        let cases = load_cases(root, limit)?;
+        Self::with_mode(root, limit, exam_passed, EvalMode::FullPinyin)
+    }
+
+    /// 按指定模式构造（A4b）：`TypoInjected` 走邻键错拼语料。
+    pub fn with_mode(
+        root: &Path,
+        limit: usize,
+        exam_passed: bool,
+        mode: EvalMode,
+    ) -> Result<Self, String> {
+        let cases = load_cases_with_mode(root, limit, mode)?;
         Ok(Self {
             root: root.to_path_buf(),
             cases,
             exam_passed,
+            mode,
         })
+    }
+
+    pub fn mode(&self) -> EvalMode {
+        self.mode
+    }
+
+    pub fn samples(&self) -> usize {
+        self.cases.len()
     }
 
     /// 构造注入 DecodeOptions 的评测 host（显式关闭 EventLog，零 `%LOCALAPPDATA%` 写入）。
@@ -471,6 +537,22 @@ impl CorpusEvaluator {
             ..RuntimeConfig::default()
         };
         RuntimeHost::with_store_and_config(Arc::new(LexiconStore::new()), cfg)
+    }
+
+    /// 跑一次评测，返回完整指标（A4b 敏感度扫描用）。
+    pub fn evaluate_metrics(&self, weights: &RankingWeights) -> EvalMetrics {
+        let host = self.build_host(decode_options_for(weights));
+        init_eval_dict(&host, &self.root);
+        let sid = host.create_session();
+        let metrics = eval_pairs(&host, sid, &self.cases);
+        host.destroy_session(sid);
+        let acc_q20 = (metrics.top1_char_acc_pct / 100.0 * 1_048_576.0).round() as i64;
+        let kspc_q20 = (metrics.kspc / 10.0 * 1_048_576.0).round() as i64;
+        EvalMetrics {
+            top1_char_acc_pct: metrics.top1_char_acc_pct,
+            kspc: metrics.kspc,
+            objective_score_q20: acc_q20 - kspc_q20,
+        }
     }
 }
 
@@ -483,17 +565,11 @@ impl Evaluator for CorpusEvaluator {
     /// - `objective_score_q20`：`Q20(top1_char_acc_pct / 100) − Q20(kspc / 10)`，
     ///   其中 `Q20(x) = round(x × 1_048_576)`；字准确率越高、每字符键击越少，分越高。
     fn evaluate(&mut self, weights: &RankingWeights) -> EvalResult {
-        let host = self.build_host(decode_options_for(weights));
-        init_eval_dict(&host, &self.root);
-        let sid = host.create_session();
-        let metrics = eval_pairs(&host, sid, &self.cases);
-        host.destroy_session(sid);
-        let acc_q20 = (metrics.top1_char_acc_pct / 100.0 * 1_048_576.0).round() as i64;
-        let kspc_q20 = (metrics.kspc / 10.0 * 1_048_576.0).round() as i64;
+        let m = self.evaluate_metrics(weights);
         EvalResult {
             exam_passed: self.exam_passed,
-            corpus_top1_char_acc: (metrics.top1_char_acc_pct * 100.0) as i64,
-            objective_score_q20: acc_q20 - kspc_q20,
+            corpus_top1_char_acc: (m.top1_char_acc_pct * 100.0) as i64,
+            objective_score_q20: m.objective_score_q20,
         }
     }
 }
@@ -503,6 +579,67 @@ mod tests {
     use super::*;
     use protocol::BASELINE_RANKING_WEIGHTS;
     use std::time::Instant;
+
+    /// 测试用仓库根（`tools/weight_opt` → 上两级）。
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// A4b：typo 模式的种子必须是原始行号（含注释/空行），与 `eval::run_full_corpus` 同口径。
+    #[test]
+    fn typo_mode_uses_raw_line_index_as_seed() {
+        let root = repo_root();
+        let raw = std::fs::read_to_string(root.join("tools/eval/sentence-blind-500.tsv"))
+            .expect("read sentence-blind-500.tsv");
+        let mut expected: Vec<(String, String)> = Vec::new();
+        for (idx, line) in raw.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 4 {
+                expected.push((eval::inject_typo(cols[2], idx), cols[3].to_string()));
+                if expected.len() == 5 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(expected.len(), 5, "语料不足 5 条");
+
+        let got = load_cases_with_mode(&root, 5, EvalMode::TypoInjected).expect("load typo cases");
+        assert_eq!(got, expected);
+
+        let full = load_cases_with_mode(&root, 5, EvalMode::FullPinyin).expect("load full cases");
+        assert_eq!(full.len(), 5);
+        assert_eq!(full[0].1, expected[0].1, "期望文本两模式应一致");
+    }
+
+    /// A4b：两种模式取同一批行，只有拼音列不同。
+    #[test]
+    fn typo_mode_only_rewrites_pinyin_column() {
+        let root = repo_root();
+        let full = load_cases_with_mode(&root, 20, EvalMode::FullPinyin).expect("full");
+        let typo = load_cases_with_mode(&root, 20, EvalMode::TypoInjected).expect("typo");
+        assert_eq!(full.len(), typo.len());
+        for (f, t) in full.iter().zip(typo.iter()) {
+            assert_eq!(f.1, t.1);
+            assert_eq!(f.0.len(), t.0.len(), "注入只换字符，不改变长度");
+        }
+        assert!(
+            full.iter().zip(typo.iter()).any(|(f, t)| f.0 != t.0),
+            "20 条里至少应有 1 条拼音被注入错拼"
+        );
+    }
+
+    /// 评测器构造：样本数等于 limit（受语料行数上限约束）。
+    #[test]
+    fn evaluator_samples_respect_limit() {
+        let root = repo_root();
+        let ev = CorpusEvaluator::with_mode(&root, 7, true, EvalMode::TypoInjected).expect("ctor");
+        assert_eq!(ev.samples(), 7);
+        assert_eq!(ev.mode(), EvalMode::TypoInjected);
+    }
 
     /// 二次型 mock：objective = -(a-100)^2 - (b-50)^2，a/b 为真实 tunable 字段。
     struct QuadMock;
