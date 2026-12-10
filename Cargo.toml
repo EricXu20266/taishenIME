@@ -11,6 +11,7 @@ members = [
     "crates/trace",
     "crates/objective",
     "crates/gated",
+    "crates/eval",
     "xtask",
     "tools/corpus_invert",
     "tools/weight_opt",

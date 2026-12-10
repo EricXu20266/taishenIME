@@ -33,7 +33,8 @@ ALLOWED_INTERNAL_DEPS = {
     "trace": {"protocol"},
     "objective": set(),
     "xtask": {"objective"},
-    "corpus_invert": {"runtime"},
+    "eval": {"runtime"},
+    "corpus_invert": {"runtime", "eval"},
 }
 
 # N2: protocol 源码禁用平台键码标识符
