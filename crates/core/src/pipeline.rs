@@ -10,6 +10,8 @@
 
 pub(crate) mod channel;
 pub(crate) mod filter;
+#[cfg(test)]
+mod n10_tests;
 pub(crate) mod recall_post;
 pub(crate) mod recall_stages;
 pub(crate) mod record;
