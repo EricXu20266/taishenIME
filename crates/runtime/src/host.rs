@@ -1268,7 +1268,8 @@ impl RuntimeHost {
     fn build_snapshot_with(
         &self,
         session: &RuntimeSession,
-        lex: &dict::ReadOnlyLexicon,
+        // D4：store 快照为 trait object（可能是 HybridLexicon），此处只消费 LexiconSnapshot 方法
+        lex: &dyn LexiconSnapshot,
         mem_view: &UserMemoryView,
     ) -> SessionSnapshot {
         let page_size = session.opts.page_size.clamp(1, 9);

@@ -3,7 +3,9 @@
 //! 职责：
 //! - 管理全部只读知识层（`SystemLexicon`、`CommonLexicon`、`DomainLexicon`、`BigramLexicon`、
 //!   `PolyphoneMisreadTable`、`NgramLm`、`neural_lm`、`radical`）与多版本用户记忆（`UserMemory`）；
-//! - 缓存进程级 `Arc<ReadOnlyLexicon>`，使按键热路径仅需一次 O(1) `Arc::clone` 且复用 `OnceLock<Hash128>`；
+//! - 缓存进程级只读快照 trait object（`Arc<dyn LexiconSnapshot + Send + Sync>`，D4 起
+//!   `TAISHEN_DECODE_BIN` 开启时为 `HybridLexicon`，否则为 `ReadOnlyLexicon`），
+//!   使按键热路径仅需一次 O(1) `Arc::clone` 且复用 `OnceLock<Hash128>`；
 //! - 负责 `.bin` 缓存读写（经 `cache_io::write_bin_atomic`）、SQLite 首启建索引、异步并行加载与用户词库幂等自愈；
 //! - 负责 `resolve_learn_pinyin`、`canonical_pinyin_for_word`、`AppDomainProfile` 与 `user_io` 桥接。
 
@@ -19,8 +21,8 @@ use dict::pinyin;
 use dict::system::{dict_pinyin, sort_by_exact_then_freq};
 use dict::trad;
 use dict::{
-    BigramLexicon, CommonLexicon, DomainLexicon, FullMapRef, LexiconSnapshot, NgramLm,
-    PolyphoneMisreadTable, ReadOnlyLexicon, SystemLexicon,
+    BigramLexicon, CommonLexicon, DomainLexicon, FullMapRef, HybridLexicon, LexiconSnapshot,
+    NgramLm, PolyphoneMisreadTable, ReadOnlyLexicon, StaticGraphLexicon, SystemLexicon,
 };
 use protocol::Hash128;
 use rusqlite::Connection;
@@ -774,6 +776,39 @@ fn load_system_and_common(
     Ok((sys, common, poly))
 }
 
+/// D4 开关：读取 `TAISHEN_DECODE_BIN` 并加载 decode.bin 静态图。
+///
+/// 返回 `None`（调用方回退纯 SQLite）的情形：
+/// 变量未设置 / trim 后为空 / 文件不存在 / 加载或结构校验失败。
+/// 全部失败路径只记 `log_sink::error`，绝不 panic。
+fn load_decode_graph() -> Option<StaticGraphLexicon> {
+    let Ok(raw) = std::env::var("TAISHEN_DECODE_BIN") else {
+        return None;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        log_sink::error(&format!(
+            "[decode] TAISHEN_DECODE_BIN={} 文件不存在，回退 SQLite",
+            path.display()
+        ));
+        return None;
+    }
+    match StaticGraphLexicon::load(&path) {
+        Ok(graph) => Some(graph),
+        Err(e) => {
+            log_sink::error(&format!(
+                "[decode] TAISHEN_DECODE_BIN={} 加载失败，回退 SQLite: {e}",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
 struct StoreLayers {
     system: Arc<SystemLexicon>,
     common: Arc<CommonLexicon>,
@@ -781,7 +816,9 @@ struct StoreLayers {
     bigram: Arc<BigramLexicon>,
     polyphone: Arc<PolyphoneMisreadTable>,
     lm: Option<Arc<NgramLm>>,
-    snapshot: Arc<ReadOnlyLexicon>,
+    /// D4：trait object 快照。`TAISHEN_DECODE_BIN` 开启时为 `HybridLexicon`（全拼走静态图），
+    /// 关闭或加载失败时为 `ReadOnlyLexicon`（纯 SQLite，行为与 D4 前完全一致）。
+    snapshot: Arc<dyn LexiconSnapshot + Send + Sync>,
 }
 
 impl StoreLayers {
@@ -803,6 +840,19 @@ impl StoreLayers {
         }
     }
 
+    /// 构建只读快照（D4：`TAISHEN_DECODE_BIN` 开关）。
+    ///
+    /// 开关语义与回退策略：
+    /// - `TAISHEN_DECODE_BIN` 未设置或 trim 后为空 → 纯 SQLite 快照（[`ReadOnlyLexicon`]），
+    ///   行为与 D4 前完全一致（默认路径，零行为变化）；
+    /// - 设置且文件存在且加载成功 → [`HybridLexicon`]：全拼路径走 decode.bin 静态图
+    ///   （`lookup_full` / `exact_word_freq` / `for_each_full_entry` / `entry_count` /
+    ///   `content_hash128`），其余全部路径（简拼 / 常用 / 领域 / bigram / 多音字 / LM /
+    ///   神经重排 / 拆字）仍委托 SQLite；
+    /// - 设置但文件缺失或加载失败 → `log_sink::error` 记录后回退纯 SQLite（绝不 panic）。
+    ///
+    /// 注意：`HybridLexicon::content_hash128` 返回静态图 `lexicon_hash`（只覆盖全拼信道词表），
+    /// 与 SQLite 六表容器哈希不是同一指纹，Provenance 不得互换（见 dict 模块文档）。
     fn build_snapshot(
         system: &Arc<SystemLexicon>,
         common: &Arc<CommonLexicon>,
@@ -810,19 +860,25 @@ impl StoreLayers {
         bigram: &Arc<BigramLexicon>,
         polyphone: &Arc<PolyphoneMisreadTable>,
         lm: &Option<Arc<NgramLm>>,
-    ) -> Arc<ReadOnlyLexicon> {
-        Arc::new(
-            ReadOnlyLexicon::new(
-                Arc::clone(system),
-                Arc::clone(common),
-                Arc::clone(domain),
-                Arc::clone(bigram),
-                Arc::clone(polyphone),
-            )
-            .with_lm(lm.clone())
-            .with_neural_scorer(Some(Arc::new(GlobalNeuralScorer)))
-            .with_radical_lookup(Some(Arc::new(GlobalRadicalLookup))),
+    ) -> Arc<dyn LexiconSnapshot + Send + Sync> {
+        let lex = ReadOnlyLexicon::new(
+            Arc::clone(system),
+            Arc::clone(common),
+            Arc::clone(domain),
+            Arc::clone(bigram),
+            Arc::clone(polyphone),
         )
+        .with_lm(lm.clone())
+        .with_neural_scorer(Some(Arc::new(GlobalNeuralScorer)))
+        .with_radical_lookup(Some(Arc::new(GlobalRadicalLookup)));
+        if let Some(graph) = load_decode_graph() {
+            log_sink::info(&format!(
+                "[decode] 已启用 decode.bin 静态图：{} 词条（全拼路径走图，其余委托 SQLite）",
+                graph.entry_count()
+            ));
+            return Arc::new(HybridLexicon::new(graph, lex));
+        }
+        Arc::new(lex)
     }
 
     fn rebuild_snapshot(&mut self) {
@@ -891,8 +947,11 @@ impl LexiconStore {
     }
 
     /// O(1) 返回当前只读知识快照（热路径零哈希重算）。
+    ///
+    /// D4：返回 trait object——`TAISHEN_DECODE_BIN` 开启且加载成功时为 [`HybridLexicon`]
+    /// （全拼走静态图），否则为 [`ReadOnlyLexicon`]（纯 SQLite，默认）。
     #[inline]
-    pub fn snapshot(&self) -> Arc<ReadOnlyLexicon> {
+    pub fn snapshot(&self) -> Arc<dyn LexiconSnapshot + Send + Sync> {
         let g = self.layers.read().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&g.snapshot)
     }
