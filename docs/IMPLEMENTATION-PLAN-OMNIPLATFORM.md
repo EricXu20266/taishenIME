@@ -95,7 +95,7 @@ S3 五个工作包不是线性关系，按依赖排出的推荐顺序：
 |---|---|---|---|---|
 | 1 | **S3-5** `objective.toml` `[✅ 已完成 2026-12-09]` | S | 无 | 最小、无依赖，且是 S3-4 的前置。目标函数（`kspc/regret/stability`）定义「什么叫更好」，后续所有门禁都要引用它 |
 | 2 | **S3-3** EventLog `[✅ 已完成 2026-12-09]` | M | 无 | 独立于管线。它产出本地日志语料，是 **V5 回放成本**与 **V3 反射锁定**的前置（两者都需要「已积累日志」这个条件） |
-| 3 | **S3-1** 三段管线 `[📝 设计定稿，待 B1–B7 实施]` | XL | 无（设计已完成） | 价值主体。27 阶段改写 + 5 张 side-table 合并成 `CandidateRecord`，一次性做完风险高，建议拆块：先 `CandidateRecord` + `ScoreTrace` 骨架，再逐段迁移 |
+| 3 | **S3-1** 三段管线 `[✅ 已完成 2026-12-10；收口审计 docs/reviews/S3-1-CLOSEOUT.md]` | XL | 无（设计已完成） | 价值主体。27 阶段改写 + 5 张 side-table 合并成 `CandidateRecord`，一次性做完风险高，建议拆块：先 `CandidateRecord` + `ScoreTrace` 骨架，再逐段迁移 |
 | 4 | **S3-2** V1 实验 | L | S3-1 + V1 报告 | decode.bin 的引入决策依赖管线已图化，否则实验对象不成立 |
 | 5 | **S3-4** 反事实门禁 | L | S3-1（ScoreTrace）+ S3-3（日志）+ S3-5（目标函数） | 三个前置全齐才能做。它优化的是 S3-1 产出的 `ranking_weights` |
 
@@ -211,7 +211,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
-| **S3-1** 三段管线 `[📝 设计定稿 2026-12-09 → reviews/S3-1-PIPELINE-DESIGN.md，待 B1–B7 实施]` | XL | 27 个阶段改写为“信道 FST + 召回 → 打分（`ScoreTrace`）→ 过滤”；5 个 side-table 合并为 `CandidateRecord`；双拼作为信道 `S` 的一种，删除 `query_all_shuangpin`；删除 `ranking_v2` 和 `shadow_snapshot` | 每个候选的分数都能归因；exam 和语料反演不退化 |
+| **S3-1** 三段管线 `[✅ 已完成 2026-12-10 → 设计 reviews/S3-1-PIPELINE-DESIGN.md，收口 reviews/S3-1-CLOSEOUT.md]` | XL | 27 个阶段改写为“信道 FST + 召回 → 打分（`ScoreTrace`）→ 过滤”；5 个 side-table 合并为 `CandidateRecord`；双拼作为信道 `S` 的一种，删除 `query_all_shuangpin`；删除 `ranking_v2` 和 `shadow_snapshot` | 每个候选的分数都能归因；exam 和语料反演不退化 |
 | **S3-2** V1 实验与决策 | L | 见 §5 | V1 报告给出结论：通过就引入 `decode.bin`，否则执行降级方案 |
 | **S3-3** EventLog `[✅ 已完成 2026-12-09；审计 docs/audit/2026-12-09-omniplatform-s3-5-s3-3-review.md]` | M | 按 N11 实现 `secure` 拦截；静态加密（Windows DPAPI、macOS Keychain）；30 天滚动保留；一键清除 | N11 属性测试；加密后的日志文件中搜不到明文 |
 | **S3-4** 反事实门禁与慢脑 v0 | L | `GatedUpgrade` 类型；在本地日志加语料上，用坐标下降优化 `ranking_weights`；门禁通过后在会话间隙原子切换 | N8：在类型层面无法绕过门禁；N10：自动策略不能覆写用户的 pin/demote |
