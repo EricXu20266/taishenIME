@@ -1,0 +1,16 @@
+{
+  "batch": "S34-2",
+  "status": "done",
+  "commit": "105a36b411da855498428b30d90f936ef20353d5",
+  "judgment": "weight_opt 单测 7/7（二次型收敛 a=100/b=50、exam 守门 a<=80、门禁拒绝 ObjectiveNotImproved、同 mock 两次确定性、上界 clamp、get/set 往返、26 tunable 字段全覆盖）；workspace release 236 passed 0 failed；clippy -D warnings 0；fmt --check 无输出；check_structure PASS。biome 既有本地报错（gitignored tmp/audit-s3-1* 审计副本嵌套配置），与本批无关，本批无 JS/TS/JSON/MD 改动",
+  "files": [
+    "tools/weight_opt/Cargo.toml",
+    "tools/weight_opt/src/lib.rs",
+    "Cargo.toml",
+    "Cargo.lock"
+  ],
+  "blocked": null,
+  "ledger": "appended",
+  "interface": "Evaluator trait（evaluate(&mut self, &RankingWeights) -> EvalResult{exam_passed, corpus_top1_char_acc, objective_score_q20}）；coordinate_descent(eval, base, max_rounds) -> OptResult{best, base_score_q20, best_score_q20, improvements: Vec<StepRecord{field,from,to,score}>, rounds, gate}；get_field/set_field 手写 match 覆盖 26 个 tunable 字段（非 tunable 返回 None/false，越界拒绝）；最终 best 经 gated::GatedUpgrade::approve 做 N8 门禁，gate: Result<(), GateError>",
+  "acceptance": "无 UI 改动"
+}
