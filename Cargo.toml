@@ -13,6 +13,7 @@ members = [
     "crates/gated",
     "xtask",
     "tools/corpus_invert",
+    "tools/weight_opt",
 ]
 exclude = [
     "platform/macos/nsh",
