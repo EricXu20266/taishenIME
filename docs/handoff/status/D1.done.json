@@ -1,0 +1,30 @@
+{
+  "batch": "D1",
+  "status": "done",
+  "commit": "914bf31",
+  "judgment": "生成器全绿：decode 单测 3/3（mini 图往返+坏魔数拒绝 / 真实词库往返 validate+PartialEq+重建确定性 / 截断拒绝）；scale states=1070812 arcs=1070811 words=371885 syllables=412 file=17221299B (16.42 MiB) elapsed≈5.8s（states/arcs 与 S3-2-2 参考值 1070812/1070811 逐位一致，words 比参考 371902 少 17 条，来源为 dict 侧 from_sqlite_readonly 的 (pinyin,word) 去重 + 繁转简）；确定性双跑 sha256 一致 CB796AE776F5414610C6BD8F1488487B2AA58E76C889216A7C7AAC150A19E8C0；文件 16.42 MiB ≤ 100 MB；D2 加载器交叉验证通过（StaticGraphLexicon::load 读本批产物 entry_count=371885，lookup_full(\"nihao\")→你好）；workspace release --test-threads=1 256 passed 0 failed（34 个 test 二进制汇总，含 compiler 千万级穷举）；clippy --workspace --all-targets --release -D warnings 0；cargo fmt --all -- --check 无 diff；check_structure PASS",
+  "files": [
+    "crates/compiler/src/decode.rs",
+    "crates/compiler/src/lib.rs",
+    "crates/compiler/src/main.rs",
+    "crates/compiler/Cargo.toml"
+  ],
+  "blocked": null,
+  "ledger": "appended",
+  "interface": {
+    "write_decode_bin": "pub fn write_decode_bin(graph: &DecodeGraph, path: &Path) -> io::Result<()>",
+    "read_decode_bin": "pub fn read_decode_bin(path: &Path) -> io::Result<DecodeGraph>",
+    "build_decode_graph": "pub fn build_decode_graph(lex: &dyn LexiconSnapshot) -> DecodeGraph",
+    "load_lexicon_from_sqlite": "pub fn load_lexicon_from_sqlite(db_path: &Path) -> Result<ReadOnlyLexicon, String>",
+    "header_len_const": "pub const DECODE_BIN_HEADER_LEN: usize = 16",
+    "file_format": "MAGIC(4B ASCII \"TSDG\") + version(u32 LE) + payload_len(u64 LE) + payload(postcard DecodeGraph)；payload_len 为 payload 字节数，读侧要求 payload_len == 文件剩余字节数，且 postcard 反序列化后无未消费尾部",
+    "validation_chain": "read_decode_bin: 长度≥16 → magic==b\"TSDG\" → version==DECODE_GRAPH_VERSION(1) → payload_len 一致性 → postcard::take_from_bytes 无残留 → DecodeGraph::validate()",
+    "error_kind": "read_decode_bin 全部失败路径统一为 io::ErrorKind::InvalidData（除 fs::read 的 IO 错误原样返回），消息前缀区分魔数/版本/payload_len/反序列化/结构校验",
+    "graph_layout": "channels[0].kind=FullPinyin；nodes[0]=根；node.edge_start..+edge_len 指向 edges 连续区间（同节点内 label 升序）；node.word_start..+word_len 指向 words 连续区间（同节点内 freq 降序、词升序）",
+    "determinism": "条目插入前按 (路径字节升序, freq 降序, 词升序) 全序排序；节点号=首次访问序；边序列=节点号序×标签升序；词序列=节点号序×（freq 降序, 词升序）",
+    "syllables_source": "crates/schema/channels/syllables.toml 的 syllables 数组（412 条），由 crate::schema::default_schema_dir() 定位",
+    "lexicon_hash": "lex.content_hash128()（ReadOnlyLexicon 聚合哈希，本批仅 system 层非空）",
+    "cli": "cargo run --release -p compiler -- decode [--dict resources/system_dict.db] [--out tmp/decode.bin]"
+  },
+  "acceptance": "本批只生成全拼信道；双拼三方案（mspy/flypy/zrm）留后续批次。产物仅写 tmp/，未写 resources/。Cargo.lock 的 compiler 依赖条目随并行会话 D2 的 a5c6371 一并入库（当时 lock 已含本批新增依赖），本批 commit 不再包含 lock 改动。"
+}
