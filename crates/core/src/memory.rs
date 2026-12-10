@@ -103,7 +103,11 @@ impl Default for DecodeOptions {
             bigram_min_count: 2,
             two_char_strong_score_q20: -16_357_786,
             two_char_margin_score_q20: -18_454_938,
-            neural_lm_weight_milli: 1200,
+            // Why: core 为 no_std、不能依赖 protocol 的 codegen 常量，此值与
+            // `crates/schema/ranking_weights.toml` 真源手工同步；`tuning::tests`
+            // 的 default_matches_decode_options_defaults 会在二者漂移时直接失败。
+            // 2026-12-11 A4a：1200 → 800。
+            neural_lm_weight_milli: 800,
             neural_rerank_top_n: 16,
             neural_beam_width: 12,
         }

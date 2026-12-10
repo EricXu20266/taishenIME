@@ -70,8 +70,10 @@ sentence_lm_floor_q20 = -6815744
 phrase_group_consensus_lift_q20 = 629146
 
 [neural_lm]
-# 神经重排权重（毫分比，1.200）
-neural_lm_weight_milli = 1200
+# 神经重排权重（毫分比，0.800）
+# 2026-12-11 A4a：1200→800。500 条双组实测 typo +2.73pp / full +0.24pp（CI 见
+# docs/reviews/LM-WEIGHT-CURVE-A4a-2026-12-11.md）；降到 0 两组均退化，故非归零。
+neural_lm_weight_milli = 800
 # 神经重排 Top-N（延迟预算项，不可调）
 neural_rerank_top_n = 16
 # 整句束宽（延迟预算项，不可调）

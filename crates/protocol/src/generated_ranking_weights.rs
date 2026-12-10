@@ -75,7 +75,7 @@ pub const BASELINE_RANKING_WEIGHTS: RankingWeights = RankingWeights {
     sentence_alt_split_delta_limit_q20: 3984589,
     sentence_lm_floor_q20: -6815744,
     phrase_group_consensus_lift_q20: 629146,
-    neural_lm_weight_milli: 1200,
+    neural_lm_weight_milli: 800,
     neural_rerank_top_n: 16,
     neural_beam_width: 12,
     neural_sentence_lm_floor_q20: -12792627,

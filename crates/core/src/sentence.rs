@@ -51,7 +51,9 @@ pub const BIGRAM_MIN_COUNT: u32 = 2;
 pub const TWO_CHAR_STRONG_SCORE_Q20: i64 = -16_357_786; // -15.6
 pub const TWO_CHAR_MARGIN_SCORE_Q20: i64 = -18_454_938; // -17.6
 const TWO_CHAR_STRONG_MARGIN_Q20: i64 = 2 * Q_ONE; // 2.0
-pub const NEURAL_LM_WEIGHT_MILLI: i64 = 1200; // 1.2
+// Why: 与 `crates/schema/ranking_weights.toml` 真源手工同步（core 为 no_std 不能引用 protocol）。
+// 2026-12-11 A4a：1200 → 800。
+pub const NEURAL_LM_WEIGHT_MILLI: i64 = 800; // 0.8
 pub const NEURAL_RERANK_TOP_N: usize = 16;
 pub const NEURAL_BEAM_WIDTH: usize = 12;
 

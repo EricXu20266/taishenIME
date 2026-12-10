@@ -80,7 +80,7 @@ flowchart LR
 | S0.5 | 0.4.0 | `interp` + `classify.bin` v1，DLL 中删除吞键逻辑 | 之后所有语义升级都不再受旧 DLL 约束 | ✅ 完成 |
 | S1 | 0.5.0 | `dict` / `core` / `rescore` / `runtime` 落地，108 个 FFI 收敛为 4 个 | 确定性；跨平台共用内核 | ✅ 完成（S1-1…S1-7，审计 `2026-12-08-…s1-7-retire-engine-dir-review.md`） |
 | S2 | 0.6.0 | 标点 FST 编入 `classify.bin` | D2 的实证（DLL 不变） | ✅ 完成（审计 `2026-12-08-…s2-punct-fst-review.md`） |
-| S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 | 🚧 进行中（S3-5 ✅ / S3-3 ✅ / S3-1 ✅ / S3-2 ✅；S3-4 接近完成，A3 复核后判据待扩到全量三组） |
+| S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 | 🚧 进行中（S3-5 ✅ / S3-3 ✅ / S3-1 ✅ / S3-2 ✅；**S3-4 门禁与优化闭环已跑通**——首个产物经 A3 否决后，A4b/A4c/A4a 三轮定位到 `neural_lm_weight_milli` 1200→800 并落盘；V5 回放未测） |
 | S4 | 0.8.0 | 一维网格；Windows 投机帧 | 跨平台渲染一致；关键路径零 IPC | ⏳ 待 S3 |
 | S5 | 1.0.0 | Linux / Android / iOS | 五平台 | ⏳ 待 S4 |
 | S6 | — | Windows 渲染层收敛（§11 方案 3） | 设置窗与 macOS 共用视图模型 | 🔄 S6-1 完成，S6-2…S6-4 待启 |
@@ -97,7 +97,7 @@ S3 五个工作包不是线性关系，按依赖排出的推荐顺序：
 | 2 | **S3-3** EventLog `[✅ 已完成 2026-12-09]` | M | 无 | 独立于管线。它产出本地日志语料，是 **V5 回放成本**与 **V3 反射锁定**的前置（两者都需要「已积累日志」这个条件） |
 | 3 | **S3-1** 三段管线 `[✅ 已完成 2026-12-10；收口审计 docs/reviews/S3-1-CLOSEOUT.md]` | XL | 无（设计已完成） | 价值主体。27 阶段改写 + 5 张 side-table 合并成 `CandidateRecord`，一次性做完风险高，建议拆块：先 `CandidateRecord` + `ScoreTrace` 骨架，再逐段迁移 |
 | 4 | **S3-2** V1 实验 `[✅ 已完成 2026-12-10 → VERIFY-V1 + VERIFY-V1-B]` | L | S3-1 + V1 报告 | 判「降级」后按 B 实施：`decode.bin` 27.49 MiB、峰值 56.05 MB、exam/corpus/哈希零漂移；默认关闭待转正决策 |
-| 5 | **S3-4** 反事实门禁 `[🚧 接近完成 2026-12-10：N8 类型层 / N10 属性测试(100/100) / 评测库化 / runtime 权重注入 / 坐标下降 / 门禁原子切换全部落地并跑通；**A3 全量复核否决首次优化产物**（neural_lm_weight 1300 使 typo 组 −2.46pp），objective 与门禁判据须扩到全量三组；A4b 敏感度探测 / A4a 重跑待续；V5 回放未测]` | L | S3-1（ScoreTrace）+ S3-3（日志）+ S3-5（目标函数） | 三个前置全齐才能做。它优化的是 S3-1 产出的 `ranking_weights` |
+| 5 | **S3-4** 反事实门禁 `[✅ 闭环 2026-12-11：N8 类型层 / N10 属性测试(100/100) / 评测库化 / runtime 权重注入 / 坐标下降 / 门禁原子切换全部落地；**首个产物经 A3 全量复核否决**（1300 使 typo −2.46pp）→ A4b 敏感度探测 → A4c 500 条复核（小样本把方向判反）→ A4a 12 档曲线定 **1200→800**（typo +2.73pp / full +0.24pp / article −0.74pp CI 内），已落盘 schema 并 codegen；**遗留**：V5 回放未测、sensitivity 未覆盖 article_words、objective 三组联合门禁待补]` | L | S3-1（ScoreTrace）+ S3-3（日志）+ S3-5（目标函数） | 三个前置全齐才能做。它优化的是 S3-1 产出的 `ranking_weights` |
 
 **关键判断**：S3-4 必须排在 S3-1 之后，不是因为它技术上依赖，而是因为它优化的对象（`ranking_weights` 与 `ScoreTrace` 的分数结构）在 S3-1 之前还不稳定——提前做会白做一遍。
 
@@ -214,7 +214,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | **S3-1** 三段管线 `[✅ 已完成 2026-12-10 → 设计 reviews/S3-1-PIPELINE-DESIGN.md，收口 reviews/S3-1-CLOSEOUT.md]` | XL | 27 个阶段改写为“信道 FST + 召回 → 打分（`ScoreTrace`）→ 过滤”；5 个 side-table 合并为 `CandidateRecord`；双拼作为信道 `S` 的一种，删除 `query_all_shuangpin`；删除 `ranking_v2` 和 `shadow_snapshot` | 每个候选的分数都能归因；exam 和语料反演不退化 |
 | **S3-2** V1 实验与决策 `[✅ 已完成 2026-12-10 → reviews/VERIFY-V1-2026-12-10.md；B 方案实施验证 → reviews/VERIFY-V1-B-2026-12-10.md]` | L | 见 §5 | 结论：判「降级」后用户定走 B（词典层静态化）。D0–E1 六批实施完成：`decode.bin` 27.49 MiB、开启组峰值 56.05 MB、exam/corpus/确定性哈希零漂移；默认开关关闭，转正待产品决策 |
 | **S3-3** EventLog `[✅ 已完成 2026-12-09；审计 docs/audit/2026-12-09-omniplatform-s3-5-s3-3-review.md]` | M | 按 N11 实现 `secure` 拦截；静态加密（Windows DPAPI、macOS Keychain）；30 天滚动保留；一键清除 | N11 属性测试；加密后的日志文件中搜不到明文 |
-| **S3-4** 反事实门禁与慢脑 v0 `[🚧 接近完成 2026-12-10 → 编排 docs/handoff/handoff-2026-12-10-S3-2-S3-4-编排.md]` | L | `GatedUpgrade` 类型；在本地日志加语料上，用坐标下降优化 `ranking_weights`；门禁通过后在会话间隙原子切换 | N8 类型层 + N10 属性测试已过；A3 全量复核证伪首次优化产物（typo 组 −2.46pp）→ **判据须扩至全量三组**，A4b/A4a 待续；V5 回放成本未测 |
+| **S3-4** 反事实门禁与慢脑 v0 `[✅ 闭环 2026-12-11 → 编排 docs/handoff/handoff-2026-12-10-S3-2-S3-4-编排.md；报告 reviews/LM-WEIGHT-CURVE-A4a-2026-12-11.md]` | L | `GatedUpgrade` 类型；在本地日志加语料上，用坐标下降优化 `ranking_weights`；门禁通过后在会话间隙原子切换 | N8 类型层 + N10 属性测试已过；首个优化产物（`neural_lm_weight_milli` 1300）经 A3 全量复核否决（typo −2.46pp）；A4b/A4c/A4a 三轮重跑后定为 **1200→800**（500 条双组：typo +2.73pp、full +0.24pp；生产路径三组：full +0.24 / typo +2.73 / article −0.74，69 样本 CI 内），已落 `crates/schema/ranking_weights.toml` 并经 codegen 再生；**遗留**：V5 回放成本未测、`sensitivity` 未覆盖 `article_words`、objective 三组联合门禁待补 |
 | **S3-5** `objective.toml` `[✅ 已完成 2026-12-09]` | S | 落地优化目标函数配置，默认初始权重：`kspc = 0.50`、`regret = 0.30`、`stability = 0.20`（`exam-cases.tsv` 作为硬约束不可退化）；支持产品负责人随时微调重跑门禁 | schema 校验通过；用默认权重在语料反演与本地日志上跑通一轮优化与门禁 |
 
 ### S4 · 网格、渲染与投机

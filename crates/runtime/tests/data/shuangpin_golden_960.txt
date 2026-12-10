@@ -3497,6 +3497,7 @@ S0#110|wouivugorf|f=0|t=0|n=17
   斡	Dictionary	3	3	1	131072
   踒	Dictionary	3	3	1	131072
 S0#111|jmtmtmqi|f=0|t=0|n=8
+  见天天气	Sentence	4	0	0	0
   见天	Dictionary	3	3	2	16384
   见	Dictionary	3	3	1	131076
   间	Dictionary	3	3	1	131076
@@ -3504,7 +3505,6 @@ S0#111|jmtmtmqi|f=0|t=0|n=8
   建	Dictionary	3	3	1	131076
   兼	Dictionary	3	3	1	131076
   舰	Dictionary	3	3	1	131076
-  见天天气	Sentence	5	6	0	0
 S0#112|nihcouije|f=0|t=0|n=56
   嗯	Dictionary	1	2	0	32772
   饿	Dictionary	1	2	0	32772
@@ -3562,7 +3562,10 @@ S0#112|nihcouije|f=0|t=0|n=56
   饵	Dictionary	1	2	0	32768
   二世	Dictionary	1	2	0	32768
   而后	Dictionary	1	2	0	32768
-S0#113|vugorfm;|f=0|t=0|n=8
+S0#113|vugorfm;|f=0|t=0|n=10
+  住过人命	Sentence	4	0	0	0
+  住过人名	Sentence	4	0	0	0
+  诸国人名	Sentence	4	0	0	0
   诸国	Dictionary	3	3	2	16388
   住	Dictionary	3	3	1	131076
   主	Dictionary	3	3	1	131076
@@ -3570,8 +3573,10 @@ S0#113|vugorfm;|f=0|t=0|n=8
   术	Dictionary	3	3	1	131072
   朱	Dictionary	3	3	1	131072
   驻	Dictionary	3	3	1	131072
-  住过人命	Sentence	5	6	0	0
-S0#114|dmjmuiys|f=0|t=0|n=8
+S0#114|dmjmuiys|f=0|t=0|n=10
+  电建使用	Sentence	4	0	0	0
+  点检使用	Sentence	4	0	0	0
+  垫肩使用	Sentence	4	0	0	0
   电键	Dictionary	3	3	2	16384
   点	Dictionary	3	3	1	131076
   电	Dictionary	3	3	1	131072
@@ -3579,12 +3584,12 @@ S0#114|dmjmuiys|f=0|t=0|n=8
   店	Dictionary	3	3	1	131072
   典	Dictionary	3	3	1	131072
   垫	Dictionary	3	3	1	131072
-  电建使用	Sentence	5	6	0	0
 S0#115|woxhxuxi|f=0|t=0|n=1
   woxhxuxi	English	5	6	0	0
 S0#116|kckxmfle|f=0|t=0|n=1
   kckxmfle	English	5	6	0	0
 S0#117|tcuifuru|f=0|t=0|n=8
+  调试佛如	Sentence	4	0	0	0
   调试	Dictionary	3	3	2	16384
   条	Dictionary	3	3	1	131076
   调	Dictionary	3	3	1	131076
@@ -3592,7 +3597,6 @@ S0#117|tcuifuru|f=0|t=0|n=8
   挑	Dictionary	3	3	1	131072
   祧	Dictionary	3	3	1	131072
   龆	Dictionary	3	3	1	131072
-  调试佛如	Sentence	5	6	0	0
 S0#118|x;qiyimf|f=0|t=0|n=10
   星期一门	Sentence	4	0	0	0
   星期一们	Sentence	4	0	0	0
@@ -3604,7 +3608,10 @@ S0#118|x;qiyimf|f=0|t=0|n=10
   省	Dictionary	3	3	1	131076
   饧	Dictionary	3	3	1	131072
   形	Dictionary	3	3	1	131072
-S0#119|vsvkdkli|f=0|t=0|n=8
+S0#119|vsvkdkli|f=0|t=0|n=10
+  中找到李	Sentence	4	0	0	0
+  中找到里	Sentence	4	0	0	0
+  中找到离	Sentence	4	0	0	0
   中招	Dictionary	3	3	2	16384
   中	Dictionary	3	3	1	131076
   种	Dictionary	3	3	1	131076
@@ -3612,7 +3619,6 @@ S0#119|vsvkdkli|f=0|t=0|n=8
   众	Dictionary	3	3	1	131076
   终	Dictionary	3	3	1	131076
   钟	Dictionary	3	3	1	131072
-  中找到李	Sentence	5	6	0	0
 S0#120|womfyiqi|f=0|t=0|n=11
   我们一起	Sentence	4	0	0	0
   我们一起玩	Dictionary	1	2	0	32768
@@ -3639,9 +3645,10 @@ S0#123|uijmhenk|f=0|t=0|n=9
   事	Dictionary	3	3	1	131076
   市	Dictionary	3	3	1	131076
   十	Dictionary	3	3	1	131076
-S0#124|bujddmjm|f=0|t=0|n=9
+S0#124|bujddmjm|f=0|t=0|n=10
   不降低案件	Sentence	4	0	0	0
   不降低按键	Sentence	4	0	0	0
+  不降低安检	Sentence	4	0	0	0
   部将	Dictionary	3	3	2	16388
   不	Dictionary	3	3	1	131076
   布	Dictionary	3	3	1	131076
@@ -3681,8 +3688,8 @@ S0#131|jmtmtmqihc|f=0|t=0|n=1
 S0#132|nihcouijew|f=0|t=0|n=1
   nihcouijew	English	5	6	0	0
 S0#133|womfyiqiqv|f=0|t=0|n=17
-  我们一起确	Sentence	4	0	0	0
   我们一起去哦	Sentence	4	0	0	0
+  我们一起确	Sentence	4	0	0	0
   我们一起去阿	Sentence	4	0	0	0
   我们	Dictionary	3	3	2	16388
   我	Dictionary	3	3	1	131076
@@ -3694,19 +3701,19 @@ S0#133|womfyiqiqv|f=0|t=0|n=17
   我们一起去饿	Sentence	4	0	0	0
   我们一起去额	Sentence	4	0	0	0
   我们一起阙	Sentence	4	0	0	0
-  我们一起去恶	Sentence	4	0	0	0
+  我们一起瘸	Sentence	4	0	0	0
   卧	Dictionary	3	3	1	131072
   斡	Dictionary	3	3	1	131072
   踒	Dictionary	3	3	1	131072
 S0#134|dmjmuiysfa|f=0|t=0|n=17
   点见识用法	Sentence	4	0	0	0
   电监视用法	Sentence	4	0	0	0
-  点件适用法	Sentence	4	0	0	0
+  电建使用发	Sentence	4	0	0	0
   电键	Dictionary	3	3	2	16384
   点	Dictionary	3	3	1	131076
   电	Dictionary	3	3	1	131072
   殿	Dictionary	3	3	1	131072
-  电建使用发	Sentence	4	0	0	0
+  点件适用法	Sentence	4	0	0	0
   点检使用发	Sentence	4	0	0	0
   点监视用法	Sentence	4	0	0	0
   垫肩使用发	Sentence	4	0	0	0
@@ -3719,15 +3726,15 @@ S0#134|dmjmuiysfa|f=0|t=0|n=17
 S0#135|tcuifurufa|f=0|t=0|n=17
   调试佛如法	Sentence	4	0	0	0
   调试佛入法	Sentence	4	0	0	0
-  调试佛如发	Sentence	4	0	0	0
+  条师父如法	Sentence	4	0	0	0
   调试	Dictionary	3	3	2	16384
   条	Dictionary	3	3	1	131076
   调	Dictionary	3	3	1	131076
   跳	Dictionary	3	3	1	131072
-  条师父如法	Sentence	4	0	0	0
+  调试佛如发	Sentence	4	0	0	0
   条师父入法	Sentence	4	0	0	0
-  条师傅入法	Sentence	4	0	0	0
   跳师父如法	Sentence	4	0	0	0
+  条师傅入法	Sentence	4	0	0	0
   条师父如发	Sentence	4	0	0	0
   调试妇孺发	Sentence	4	0	0	0
   调试佛如罚	Sentence	4	0	0	0
@@ -3745,10 +3752,10 @@ S0#136|vugorfm;ys|f=0|t=0|n=17
   住过人命永	Sentence	4	0	0	0
   诸国任命永	Sentence	4	0	0	0
   住过人名永	Sentence	4	0	0	0
-  诸国任命勇	Sentence	4	0	0	0
   住过人命勇	Sentence	4	0	0	0
-  住过人命涌	Sentence	4	0	0	0
+  诸国任命勇	Sentence	4	0	0	0
   住过人名勇	Sentence	4	0	0	0
+  住过人名涌	Sentence	4	0	0	0
   术	Dictionary	3	3	1	131072
   朱	Dictionary	3	3	1	131072
   驻	Dictionary	3	3	1	131072
@@ -3765,9 +3772,9 @@ S0#138|uijmhenkdk|f=0|t=0|n=17
   时间和脑道	Sentence	4	0	0	0
   时间和脑倒	Sentence	4	0	0	0
   时间和闹道	Sentence	4	0	0	0
-  实践和脑岛	Sentence	4	0	0	0
-  时间和脑刀	Sentence	4	0	0	0
   时间和恼到	Sentence	4	0	0	0
+  时间和脑刀	Sentence	4	0	0	0
+  实践和脑岛	Sentence	4	0	0	0
   时间和恼道	Sentence	4	0	0	0
   事	Dictionary	3	3	1	131076
   市	Dictionary	3	3	1	131076
@@ -3775,16 +3782,16 @@ S0#138|uijmhenkdk|f=0|t=0|n=17
 S0#139|bujddmjmuu|f=0|t=0|n=17
   不讲点简述	Sentence	4	0	0	0
   不降低案件数	Sentence	4	0	0	0
-  不讲点件数	Sentence	4	0	0	0
+  不讲点建树	Sentence	4	0	0	0
   部将	Dictionary	3	3	2	16388
   不	Dictionary	3	3	1	131076
   布	Dictionary	3	3	1	131076
   部	Dictionary	3	3	1	131076
   不讲点剑术	Sentence	4	0	0	0
-  不讲点建树	Sentence	4	0	0	0
+  不讲点件数	Sentence	4	0	0	0
   不讲点减数	Sentence	4	0	0	0
-  不降低案件树	Sentence	4	0	0	0
   不降点建树	Sentence	4	0	0	0
+  不降低案件树	Sentence	4	0	0	0
   不强点建树	Sentence	4	0	0	0
   不讲点间数	Sentence	4	0	0	0
   步	Dictionary	3	3	1	131076
@@ -5834,6 +5841,9 @@ S0#184|dmjmu|f=0|t=0|n=56
   世界杯	Dictionary	1	1	0	32768
   手工业	Dictionary	1	1	0	32768
   电监会	Dictionary	1	1	0	32768
+  电建时候	Sentence	4	5	0	0
+  点建社会	Sentence	4	5	0	0
+  点检时候	Sentence	4	5	0	0
   是	Dictionary	1	2	0	32772
   时	Dictionary	1	2	0	32772
   使	Dictionary	1	2	0	32772
@@ -5843,9 +5853,6 @@ S0#184|dmjmu|f=0|t=0|n=56
   说	Dictionary	1	2	0	32772
   上	Dictionary	1	2	0	32772
   少	Dictionary	1	2	0	32772
-  睡	Dictionary	1	2	0	32772
-  身	Dictionary	1	2	0	32772
-  甚	Dictionary	1	2	0	32772
 S0#185|tcuif|f=0|t=0|n=56
   方法论	Dictionary	1	1	0	32772
   凡尔赛	Dictionary	1	1	0	32772
@@ -6159,8 +6166,8 @@ S0#190|wouivug|f=0|t=0|n=56
   恩古巴尼	Dictionary	1	1	0	32768
   恩格尔曼	Dictionary	1	1	0	32768
   我是猪哥	Sentence	4	5	0	0
-  我是猪狗	Sentence	4	5	0	0
   我是住过	Sentence	4	5	0	0
+  我是猪狗	Sentence	4	5	0	0
   嗯	Dictionary	1	2	0	32772
   个	Dictionary	1	2	0	32772
   给	Dictionary	1	2	0	32772
@@ -6204,6 +6211,9 @@ S0#191|jmtmtmq|f=0|t=0|n=56
   企业管理	Dictionary	1	1	0	32768
   千万不要	Dictionary	1	1	0	32768
   前所未有	Dictionary	1	1	0	32768
+  见天天去	Sentence	4	5	0	0
+  见天天气	Sentence	4	5	0	0
+  见天天请	Sentence	4	5	0	0
   去	Dictionary	1	2	0	32772
   其	Dictionary	1	2	0	32772
   起	Dictionary	1	2	0	32772
@@ -6242,9 +6252,6 @@ S0#191|jmtmtmq|f=0|t=0|n=56
   全拼	Dictionary	1	2	0	32772
   全部	Dictionary	1	2	0	32772
   其中	Dictionary	1	2	0	32772
-  其他	Dictionary	1	2	0	32772
-  切换	Dictionary	1	2	0	32772
-  前面	Dictionary	1	2	0	32772
 S0#192|nihcoui|f=0|t=0|n=56
   吃	Dictionary	1	2	0	32772
   出	Dictionary	1	2	0	32772
@@ -6330,6 +6337,9 @@ S0#193|dmjmuiy|f=0|t=0|n=56
   有限公司	Dictionary	1	1	0	32768
   与此同时	Dictionary	1	1	0	32768
   伊斯兰教	Dictionary	1	1	0	32768
+  点见识也	Sentence	4	5	0	0
+  点见识呀	Sentence	4	5	0	0
+  点见识有	Sentence	4	5	0	0
   有	Dictionary	1	2	0	32772
   也	Dictionary	1	2	0	32772
   要	Dictionary	1	2	0	32772
@@ -6356,9 +6366,6 @@ S0#193|dmjmuiy|f=0|t=0|n=56
   语	Dictionary	1	2	0	32772
   鱼	Dictionary	1	2	0	32772
   也是	Dictionary	1	2	0	32772
-  有的	Dictionary	1	2	0	32772
-  有个	Dictionary	1	2	0	32772
-  以	Dictionary	1	2	0	32772
 S0#194|tcuifur|f=0|t=0|n=56
   让我重新	Dictionary	1	1	0	32772
   人民政府	Dictionary	1	1	0	32768
@@ -7767,6 +7774,7 @@ S0#237|jmtm|f=0|t=1|n=10
   兼	Dictionary	3	3	1	131076
   艦	Dictionary	3	3	1	131076
 S0#238|tcuifuru|f=0|t=1|n=8
+  調試佛如	Sentence	4	0	0	0
   調試	Dictionary	3	3	2	16384
   條	Dictionary	3	3	1	131076
   調	Dictionary	3	3	1	131076
@@ -7774,7 +7782,6 @@ S0#238|tcuifuru|f=0|t=1|n=8
   挑	Dictionary	3	3	1	131072
   祧	Dictionary	3	3	1	131072
   龆	Dictionary	3	3	1	131072
-  調試佛如	Sentence	5	6	0	0
 S0#239|vsz|f=0|t=1|n=56
   怎麼	Dictionary	1	1	0	32772
   知道	Dictionary	1	1	0	32772
@@ -11891,6 +11898,7 @@ S1#110|wouivugorf|f=0|t=0|n=17
   斡	Dictionary	3	3	1	131072
   踒	Dictionary	3	3	1	131072
 S1#111|jmtmtmqi|f=0|t=0|n=8
+  见天天气	Sentence	4	0	0	0
   见天	Dictionary	3	3	2	16384
   见	Dictionary	3	3	1	131076
   间	Dictionary	3	3	1	131076
@@ -11898,9 +11906,10 @@ S1#111|jmtmtmqi|f=0|t=0|n=8
   建	Dictionary	3	3	1	131076
   兼	Dictionary	3	3	1	131076
   舰	Dictionary	3	3	1	131076
-  见天天气	Sentence	5	6	0	0
 S1#112|nihcouije|f=0|t=0|n=56
   你好欧单哦	Sentence	4	0	0	0
+  你好偶单哦	Sentence	4	0	0	0
+  你好欧单阿	Sentence	4	0	0	0
   厄尔尼诺现象	Dictionary	1	2	0	32768
   嗯	Dictionary	1	2	0	32772
   饿	Dictionary	1	2	0	32772
@@ -11954,8 +11963,6 @@ S1#112|nihcouije|f=0|t=0|n=56
   儿女	Dictionary	1	2	0	32768
   额头	Dictionary	1	2	0	32768
   二位	Dictionary	1	2	0	32768
-  耳边	Dictionary	1	2	0	32768
-  摁住	Dictionary	1	2	0	32768
 S1#113|vugorfm;|f=0|t=0|n=56
   马马虎虎	Dictionary	1	1	0	32772
   吗	Dictionary	0	2	0	33028
@@ -11976,6 +11983,9 @@ S1#113|vugorfm;|f=0|t=0|n=56
   民主主义	Dictionary	1	1	0	32768
   民主党派	Dictionary	1	1	0	32768
   民族主义	Dictionary	1	1	0	32768
+  住过人们	Sentence	4	5	0	0
+  住过人吗	Sentence	4	5	0	0
+  住过人么	Sentence	4	5	0	0
   没	Dictionary	1	2	0	32772
   们	Dictionary	1	2	0	32772
   买	Dictionary	1	2	0	32772
@@ -12010,10 +12020,10 @@ S1#113|vugorfm;|f=0|t=0|n=56
   没啥	Dictionary	1	2	0	32772
   每轮	Dictionary	1	2	0	32772
   没办法	Dictionary	1	2	0	32772
-  买点	Dictionary	1	2	0	32772
-  免费	Dictionary	1	2	0	32772
-  敏感	Dictionary	1	2	0	32772
-S1#114|dmjmuiys|f=0|t=0|n=8
+S1#114|dmjmuiys|f=0|t=0|n=10
+  电建使用	Sentence	4	0	0	0
+  点检使用	Sentence	4	0	0	0
+  垫肩使用	Sentence	4	0	0	0
   电键	Dictionary	3	3	2	16384
   点	Dictionary	3	3	1	131076
   电	Dictionary	3	3	1	131072
@@ -12021,7 +12031,6 @@ S1#114|dmjmuiys|f=0|t=0|n=8
   店	Dictionary	3	3	1	131072
   典	Dictionary	3	3	1	131072
   垫	Dictionary	3	3	1	131072
-  电建使用	Sentence	5	6	0	0
 S1#115|woxhxuxi|f=0|t=0|n=1
   woxhxuxi	English	5	6	0	0
 S1#116|kckxmfle|f=0|t=0|n=7
@@ -12032,7 +12041,9 @@ S1#116|kckxmfle|f=0|t=0|n=7
   拷	Dictionary	3	3	1	131072
   考跨门了	Sentence	5	6	0	0
   㸆	Dictionary	3	3	1	132096
-S1#117|tcuifuru|f=0|t=0|n=8
+S1#117|tcuifuru|f=0|t=0|n=9
+  陶师傅如	Sentence	4	0	0	0
+  陶师傅入	Sentence	4	0	0	0
   陶式	Dictionary	3	3	2	16384
   逃	Dictionary	3	3	1	131072
   套	Dictionary	3	3	1	131072
@@ -12040,7 +12051,6 @@ S1#117|tcuifuru|f=0|t=0|n=8
   叨	Dictionary	3	3	1	131072
   焘	Dictionary	3	3	1	131072
   桃	Dictionary	3	3	1	131072
-  陶师傅如	Sentence	5	6	0	0
 S1#118|x;qiyimf|f=0|t=0|n=56
   发展中国家	Dictionary	1	1	0	32768
   费耶阿本德	Dictionary	1	1	0	32768
@@ -12130,8 +12140,10 @@ S1#121|nihcmawo|f=0|t=0|n=9
   逆	Dictionary	3	3	1	131072
 S1#122|jmtmwkuj|f=0|t=0|n=1
   jmtmwkuj	English	5	6	0	0
-S1#123|uijmhenk|f=0|t=0|n=8
+S1#123|uijmhenk|f=0|t=0|n=10
   时间和宁	Sentence	4	0	0	0
+  时间和凝	Sentence	4	0	0	0
+  时间和柠	Sentence	4	0	0	0
   时间	Dictionary	3	3	2	16388
   是	Dictionary	3	3	1	131076
   时	Dictionary	3	3	1	131076
@@ -12305,12 +12317,12 @@ S1#133|womfyiqiqv|f=0|t=0|n=9
 S1#134|dmjmuiysfa|f=0|t=0|n=17
   点见识用法	Sentence	4	0	0	0
   电监视用法	Sentence	4	0	0	0
-  点件适用法	Sentence	4	0	0	0
+  电建使用发	Sentence	4	0	0	0
   电键	Dictionary	3	3	2	16384
   点	Dictionary	3	3	1	131076
   电	Dictionary	3	3	1	131072
   殿	Dictionary	3	3	1	131072
-  电建使用发	Sentence	4	0	0	0
+  点件适用法	Sentence	4	0	0	0
   点检使用发	Sentence	4	0	0	0
   点监视用法	Sentence	4	0	0	0
   垫肩使用发	Sentence	4	0	0	0
@@ -12332,9 +12344,9 @@ S1#135|tcuifurufa|f=0|t=0|n=17
   陶师傅入发	Sentence	4	0	0	0
   套师父入法	Sentence	4	0	0	0
   套师傅入法	Sentence	4	0	0	0
+  涛师父如法	Sentence	4	0	0	0
   陶师傅如罚	Sentence	4	0	0	0
   陶师傅如伐	Sentence	4	0	0	0
-  涛师父如法	Sentence	4	0	0	0
   叨	Dictionary	3	3	1	131072
   焘	Dictionary	3	3	1	131072
   桃	Dictionary	3	3	1	131072
@@ -12397,14 +12409,14 @@ S1#136|vugorfm;ys|f=0|t=0|n=56
   莎	Dictionary	1	2	0	32768
 S1#137|kckxmflema|f=0|t=0|n=13
   考跨门了吗	Sentence	4	0	0	0
-  考跨门了嘛	Sentence	4	0	0	0
   考夸们了吗	Sentence	4	0	0	0
+  考跨门了嘛	Sentence	4	0	0	0
   考	Dictionary	3	3	1	131076
   靠	Dictionary	3	3	1	131072
   烤	Dictionary	3	3	1	131072
   洘	Dictionary	3	3	1	131072
-  考夸们了嘛	Sentence	4	0	0	0
   考夸门了吗	Sentence	4	0	0	0
+  考夸们了嘛	Sentence	4	0	0	0
   考夸门了嘛	Sentence	4	0	0	0
   考跨门了马	Sentence	4	0	0	0
   拷	Dictionary	3	3	1	131072
@@ -12419,24 +12431,26 @@ S1#138|uijmhenkdk|f=0|t=0|n=17
   使	Dictionary	3	3	1	131076
   时间和凝顶	Sentence	4	0	0	0
   时间和拧定	Sentence	4	0	0	0
-  时间和拧顶	Sentence	4	0	0	0
   时间和宁顶	Sentence	4	0	0	0
   时间和宁订	Sentence	4	0	0	0
-  时间和宁鼎	Sentence	4	0	0	0
+  时间和拧顶	Sentence	4	0	0	0
   时间和宁盯	Sentence	4	0	0	0
+  时间和宁鼎	Sentence	4	0	0	0
   事	Dictionary	3	3	1	131076
   市	Dictionary	3	3	1	131076
   十	Dictionary	3	3	1	131076
 S1#139|bujddmjmuu|f=0|t=0|n=1
   bujddmjmuu	English	5	6	0	0
-S1#140|nihoaaan|f=0|t=0|n=7
+S1#140|nihoaaan|f=0|t=0|n=9
+  你活啊俺	Sentence	4	0	0	0
+  你活啊安	Sentence	4	0	0	0
+  你火啊俺	Sentence	4	0	0	0
   你	Dictionary	3	3	1	131076
   呢	Dictionary	3	3	1	131072
   泥	Dictionary	3	3	1	131072
   尼	Dictionary	3	3	1	131072
   拟	Dictionary	3	3	1	131072
   逆	Dictionary	3	3	1	131072
-  你活啊俺	Sentence	5	6	0	0
 S1#141|vsgox;fu|f=0|t=0|n=56
   是	Dictionary	1	2	0	32772
   时	Dictionary	1	2	0	32772
@@ -14480,6 +14494,9 @@ S1#184|dmjmu|f=0|t=0|n=56
   世界杯	Dictionary	1	1	0	32768
   手工业	Dictionary	1	1	0	32768
   电监会	Dictionary	1	1	0	32768
+  电建时候	Sentence	4	5	0	0
+  点建社会	Sentence	4	5	0	0
+  点检时候	Sentence	4	5	0	0
   是	Dictionary	1	2	0	32772
   时	Dictionary	1	2	0	32772
   使	Dictionary	1	2	0	32772
@@ -14489,9 +14506,6 @@ S1#184|dmjmu|f=0|t=0|n=56
   说	Dictionary	1	2	0	32772
   上	Dictionary	1	2	0	32772
   少	Dictionary	1	2	0	32772
-  睡	Dictionary	1	2	0	32772
-  身	Dictionary	1	2	0	32772
-  甚	Dictionary	1	2	0	32772
 S1#185|tcuif|f=0|t=0|n=56
   方法论	Dictionary	1	1	0	32772
   凡尔赛	Dictionary	1	1	0	32772
@@ -14650,6 +14664,9 @@ S1#187|gcvku|f=0|t=0|n=56
   十五年	Dictionary	1	1	0	32768
   世界杯	Dictionary	1	1	0	32768
   手工业	Dictionary	1	1	0	32768
+  高转社会	Sentence	4	5	0	0
+  高转时候	Sentence	4	5	0	0
+  高转生活	Sentence	4	5	0	0
   是	Dictionary	1	2	0	32772
   时	Dictionary	1	2	0	32772
   使	Dictionary	1	2	0	32772
@@ -14660,9 +14677,6 @@ S1#187|gcvku|f=0|t=0|n=56
   上	Dictionary	1	2	0	32772
   少	Dictionary	1	2	0	32772
   睡	Dictionary	1	2	0	32772
-  身	Dictionary	1	2	0	32772
-  甚	Dictionary	1	2	0	32772
-  神	Dictionary	1	2	0	32772
 S1#188|vsvsv|f=0|t=0|n=56
   找不到	Dictionary	1	1	0	32772
   这句话	Dictionary	1	1	0	32772
@@ -14805,8 +14819,8 @@ S1#190|wouivug|f=0|t=0|n=56
   恩古巴尼	Dictionary	1	1	0	32768
   恩格尔曼	Dictionary	1	1	0	32768
   我是猪哥	Sentence	4	5	0	0
-  我是猪狗	Sentence	4	5	0	0
   我是住过	Sentence	4	5	0	0
+  我是猪狗	Sentence	4	5	0	0
   嗯	Dictionary	1	2	0	32772
   个	Dictionary	1	2	0	32772
   给	Dictionary	1	2	0	32772
@@ -14850,6 +14864,9 @@ S1#191|jmtmtmq|f=0|t=0|n=56
   企业管理	Dictionary	1	1	0	32768
   千万不要	Dictionary	1	1	0	32768
   前所未有	Dictionary	1	1	0	32768
+  见天天去	Sentence	4	5	0	0
+  见天天气	Sentence	4	5	0	0
+  见天天请	Sentence	4	5	0	0
   去	Dictionary	1	2	0	32772
   其	Dictionary	1	2	0	32772
   起	Dictionary	1	2	0	32772
@@ -14888,9 +14905,6 @@ S1#191|jmtmtmq|f=0|t=0|n=56
   全拼	Dictionary	1	2	0	32772
   全部	Dictionary	1	2	0	32772
   其中	Dictionary	1	2	0	32772
-  其他	Dictionary	1	2	0	32772
-  切换	Dictionary	1	2	0	32772
-  前面	Dictionary	1	2	0	32772
 S1#192|nihcoui|f=0|t=0|n=56
   冲高回落	Dictionary	1	1	0	32772
   吃瓜群众	Dictionary	1	1	0	32772
@@ -14905,6 +14919,7 @@ S1#192|nihcoui|f=0|t=0|n=56
   赤德祖赞	Dictionary	1	1	0	32768
   差额选举	Dictionary	1	1	0	32768
   长治久安	Dictionary	1	1	0	32768
+  你好欧出	Sentence	4	5	0	0
   吃	Dictionary	1	2	0	32772
   出	Dictionary	1	2	0	32772
   冲	Dictionary	1	2	0	32772
@@ -14947,7 +14962,6 @@ S1#192|nihcoui|f=0|t=0|n=56
   查看	Dictionary	1	2	0	32772
   程序	Dictionary	1	2	0	32772
   窗口	Dictionary	1	2	0	32772
-  重启	Dictionary	1	2	0	32772
 S1#193|dmjmuiy|f=0|t=0|n=56
   一针见血	Dictionary	1	1	0	32772
   一步一停	Dictionary	1	1	0	32772
@@ -14976,6 +14990,9 @@ S1#193|dmjmuiy|f=0|t=0|n=56
   有限公司	Dictionary	1	1	0	32768
   与此同时	Dictionary	1	1	0	32768
   伊斯兰教	Dictionary	1	1	0	32768
+  点见识也	Sentence	4	5	0	0
+  点见识呀	Sentence	4	5	0	0
+  点见识有	Sentence	4	5	0	0
   有	Dictionary	1	2	0	32772
   也	Dictionary	1	2	0	32772
   要	Dictionary	1	2	0	32772
@@ -15002,9 +15019,6 @@ S1#193|dmjmuiy|f=0|t=0|n=56
   语	Dictionary	1	2	0	32772
   鱼	Dictionary	1	2	0	32772
   也是	Dictionary	1	2	0	32772
-  有的	Dictionary	1	2	0	32772
-  有个	Dictionary	1	2	0	32772
-  以	Dictionary	1	2	0	32772
 S1#194|tcuifur|f=0|t=0|n=56
   让我重新	Dictionary	1	1	0	32772
   人民政府	Dictionary	1	1	0	32768
@@ -16486,7 +16500,9 @@ S1#237|jmtm|f=0|t=1|n=10
   建	Dictionary	3	3	1	131076
   兼	Dictionary	3	3	1	131076
   艦	Dictionary	3	3	1	131076
-S1#238|tcuifuru|f=0|t=1|n=8
+S1#238|tcuifuru|f=0|t=1|n=9
+  陶師傅如	Sentence	4	0	0	0
+  陶師傅入	Sentence	4	0	0	0
   陶式	Dictionary	3	3	2	16384
   逃	Dictionary	3	3	1	131072
   套	Dictionary	3	3	1	131072
@@ -16494,7 +16510,6 @@ S1#238|tcuifuru|f=0|t=1|n=8
   叨	Dictionary	3	3	1	131072
   焘	Dictionary	3	3	1	131072
   桃	Dictionary	3	3	1	131072
-  陶師傅如	Sentence	5	6	0	0
 S1#239|vsz|f=0|t=1|n=56
   怎麼	Dictionary	1	1	0	32772
   知道	Dictionary	1	1	0	32772
@@ -20051,6 +20066,7 @@ S2#110|wouivugorf|f=0|t=0|n=17
   斡	Dictionary	3	3	1	131072
   踒	Dictionary	3	3	1	131072
 S2#111|jmtmtmqi|f=0|t=0|n=8
+  见天天气	Sentence	4	0	0	0
   见天	Dictionary	3	3	2	16384
   见	Dictionary	3	3	1	131076
   间	Dictionary	3	3	1	131076
@@ -20058,7 +20074,6 @@ S2#111|jmtmtmqi|f=0|t=0|n=8
   建	Dictionary	3	3	1	131076
   兼	Dictionary	3	3	1	131076
   舰	Dictionary	3	3	1	131076
-  见天天气	Sentence	5	6	0	0
 S2#112|nihcouije|f=0|t=0|n=56
   嗯	Dictionary	1	2	0	32772
   饿	Dictionary	1	2	0	32772
@@ -20116,7 +20131,10 @@ S2#112|nihcouije|f=0|t=0|n=56
   饵	Dictionary	1	2	0	32768
   二世	Dictionary	1	2	0	32768
   而后	Dictionary	1	2	0	32768
-S2#113|vugorfm;|f=0|t=0|n=8
+S2#113|vugorfm;|f=0|t=0|n=10
+  住过人命	Sentence	4	0	0	0
+  住过人名	Sentence	4	0	0	0
+  诸国人名	Sentence	4	0	0	0
   诸国	Dictionary	3	3	2	16388
   住	Dictionary	3	3	1	131076
   主	Dictionary	3	3	1	131076
@@ -20124,8 +20142,10 @@ S2#113|vugorfm;|f=0|t=0|n=8
   术	Dictionary	3	3	1	131072
   朱	Dictionary	3	3	1	131072
   驻	Dictionary	3	3	1	131072
-  住过人命	Sentence	5	6	0	0
-S2#114|dmjmuiys|f=0|t=0|n=8
+S2#114|dmjmuiys|f=0|t=0|n=10
+  电建使用	Sentence	4	0	0	0
+  点检使用	Sentence	4	0	0	0
+  垫肩使用	Sentence	4	0	0	0
   电键	Dictionary	3	3	2	16384
   点	Dictionary	3	3	1	131076
   电	Dictionary	3	3	1	131072
@@ -20133,12 +20153,12 @@ S2#114|dmjmuiys|f=0|t=0|n=8
   店	Dictionary	3	3	1	131072
   典	Dictionary	3	3	1	131072
   垫	Dictionary	3	3	1	131072
-  电建使用	Sentence	5	6	0	0
 S2#115|woxhxuxi|f=0|t=0|n=1
   woxhxuxi	English	5	6	0	0
 S2#116|kckxmfle|f=0|t=0|n=1
   kckxmfle	English	5	6	0	0
 S2#117|tcuifuru|f=0|t=0|n=8
+  调试佛如	Sentence	4	0	0	0
   调试	Dictionary	3	3	2	16384
   条	Dictionary	3	3	1	131076
   调	Dictionary	3	3	1	131076
@@ -20146,7 +20166,6 @@ S2#117|tcuifuru|f=0|t=0|n=8
   挑	Dictionary	3	3	1	131072
   祧	Dictionary	3	3	1	131072
   龆	Dictionary	3	3	1	131072
-  调试佛如	Sentence	5	6	0	0
 S2#118|x;qiyimf|f=0|t=0|n=10
   星期一门	Sentence	4	0	0	0
   星期一们	Sentence	4	0	0	0
@@ -20158,7 +20177,10 @@ S2#118|x;qiyimf|f=0|t=0|n=10
   省	Dictionary	3	3	1	131076
   饧	Dictionary	3	3	1	131072
   形	Dictionary	3	3	1	131072
-S2#119|vsvkdkli|f=0|t=0|n=8
+S2#119|vsvkdkli|f=0|t=0|n=10
+  中找到李	Sentence	4	0	0	0
+  中找到里	Sentence	4	0	0	0
+  中找到离	Sentence	4	0	0	0
   中招	Dictionary	3	3	2	16384
   中	Dictionary	3	3	1	131076
   种	Dictionary	3	3	1	131076
@@ -20166,7 +20188,6 @@ S2#119|vsvkdkli|f=0|t=0|n=8
   众	Dictionary	3	3	1	131076
   终	Dictionary	3	3	1	131076
   钟	Dictionary	3	3	1	131072
-  中找到李	Sentence	5	6	0	0
 S2#120|womfyiqi|f=0|t=0|n=11
   我们一起	Sentence	4	0	0	0
   我们一起玩	Dictionary	1	2	0	32768
@@ -20193,9 +20214,10 @@ S2#123|uijmhenk|f=0|t=0|n=9
   事	Dictionary	3	3	1	131076
   市	Dictionary	3	3	1	131076
   十	Dictionary	3	3	1	131076
-S2#124|bujddmjm|f=0|t=0|n=9
+S2#124|bujddmjm|f=0|t=0|n=10
   不降低案件	Sentence	4	0	0	0
   不降低按键	Sentence	4	0	0	0
+  不降低安检	Sentence	4	0	0	0
   部将	Dictionary	3	3	2	16388
   不	Dictionary	3	3	1	131076
   布	Dictionary	3	3	1	131076
@@ -20235,8 +20257,8 @@ S2#131|jmtmtmqihc|f=0|t=0|n=1
 S2#132|nihcouijew|f=0|t=0|n=1
   nihcouijew	English	5	6	0	0
 S2#133|womfyiqiqv|f=0|t=0|n=17
-  我们一起确	Sentence	4	0	0	0
   我们一起去哦	Sentence	4	0	0	0
+  我们一起确	Sentence	4	0	0	0
   我们一起去阿	Sentence	4	0	0	0
   我们	Dictionary	3	3	2	16388
   我	Dictionary	3	3	1	131076
@@ -20248,19 +20270,19 @@ S2#133|womfyiqiqv|f=0|t=0|n=17
   我们一起去饿	Sentence	4	0	0	0
   我们一起去额	Sentence	4	0	0	0
   我们一起阙	Sentence	4	0	0	0
-  我们一起去恶	Sentence	4	0	0	0
+  我们一起瘸	Sentence	4	0	0	0
   卧	Dictionary	3	3	1	131072
   斡	Dictionary	3	3	1	131072
   踒	Dictionary	3	3	1	131072
 S2#134|dmjmuiysfa|f=0|t=0|n=17
   点见识用法	Sentence	4	0	0	0
   电监视用法	Sentence	4	0	0	0
-  点件适用法	Sentence	4	0	0	0
+  电建使用发	Sentence	4	0	0	0
   电键	Dictionary	3	3	2	16384
   点	Dictionary	3	3	1	131076
   电	Dictionary	3	3	1	131072
   殿	Dictionary	3	3	1	131072
-  电建使用发	Sentence	4	0	0	0
+  点件适用法	Sentence	4	0	0	0
   点检使用发	Sentence	4	0	0	0
   点监视用法	Sentence	4	0	0	0
   垫肩使用发	Sentence	4	0	0	0
@@ -20273,15 +20295,15 @@ S2#134|dmjmuiysfa|f=0|t=0|n=17
 S2#135|tcuifurufa|f=0|t=0|n=17
   调试佛如法	Sentence	4	0	0	0
   调试佛入法	Sentence	4	0	0	0
-  调试佛如发	Sentence	4	0	0	0
+  条师父如法	Sentence	4	0	0	0
   调试	Dictionary	3	3	2	16384
   条	Dictionary	3	3	1	131076
   调	Dictionary	3	3	1	131076
   跳	Dictionary	3	3	1	131072
-  条师父如法	Sentence	4	0	0	0
+  调试佛如发	Sentence	4	0	0	0
   条师父入法	Sentence	4	0	0	0
-  条师傅入法	Sentence	4	0	0	0
   跳师父如法	Sentence	4	0	0	0
+  条师傅入法	Sentence	4	0	0	0
   条师父如发	Sentence	4	0	0	0
   调试妇孺发	Sentence	4	0	0	0
   调试佛如罚	Sentence	4	0	0	0
@@ -20299,10 +20321,10 @@ S2#136|vugorfm;ys|f=0|t=0|n=17
   住过人命永	Sentence	4	0	0	0
   诸国任命永	Sentence	4	0	0	0
   住过人名永	Sentence	4	0	0	0
-  诸国任命勇	Sentence	4	0	0	0
   住过人命勇	Sentence	4	0	0	0
-  住过人命涌	Sentence	4	0	0	0
+  诸国任命勇	Sentence	4	0	0	0
   住过人名勇	Sentence	4	0	0	0
+  住过人名涌	Sentence	4	0	0	0
   术	Dictionary	3	3	1	131072
   朱	Dictionary	3	3	1	131072
   驻	Dictionary	3	3	1	131072
@@ -20319,9 +20341,9 @@ S2#138|uijmhenkdk|f=0|t=0|n=17
   时间和脑道	Sentence	4	0	0	0
   时间和脑倒	Sentence	4	0	0	0
   时间和闹道	Sentence	4	0	0	0
-  实践和脑岛	Sentence	4	0	0	0
-  时间和脑刀	Sentence	4	0	0	0
   时间和恼到	Sentence	4	0	0	0
+  时间和脑刀	Sentence	4	0	0	0
+  实践和脑岛	Sentence	4	0	0	0
   时间和恼道	Sentence	4	0	0	0
   事	Dictionary	3	3	1	131076
   市	Dictionary	3	3	1	131076
@@ -20329,16 +20351,16 @@ S2#138|uijmhenkdk|f=0|t=0|n=17
 S2#139|bujddmjmuu|f=0|t=0|n=17
   不讲点简述	Sentence	4	0	0	0
   不降低案件数	Sentence	4	0	0	0
-  不讲点件数	Sentence	4	0	0	0
+  不讲点建树	Sentence	4	0	0	0
   部将	Dictionary	3	3	2	16388
   不	Dictionary	3	3	1	131076
   布	Dictionary	3	3	1	131076
   部	Dictionary	3	3	1	131076
   不讲点剑术	Sentence	4	0	0	0
-  不讲点建树	Sentence	4	0	0	0
+  不讲点件数	Sentence	4	0	0	0
   不讲点减数	Sentence	4	0	0	0
-  不降低案件树	Sentence	4	0	0	0
   不降点建树	Sentence	4	0	0	0
+  不降低案件树	Sentence	4	0	0	0
   不强点建树	Sentence	4	0	0	0
   不讲点间数	Sentence	4	0	0	0
   步	Dictionary	3	3	1	131076
@@ -22388,6 +22410,9 @@ S2#184|dmjmu|f=0|t=0|n=56
   世界杯	Dictionary	1	1	0	32768
   手工业	Dictionary	1	1	0	32768
   电监会	Dictionary	1	1	0	32768
+  电建时候	Sentence	4	5	0	0
+  点建社会	Sentence	4	5	0	0
+  点检时候	Sentence	4	5	0	0
   是	Dictionary	1	2	0	32772
   时	Dictionary	1	2	0	32772
   使	Dictionary	1	2	0	32772
@@ -22397,9 +22422,6 @@ S2#184|dmjmu|f=0|t=0|n=56
   说	Dictionary	1	2	0	32772
   上	Dictionary	1	2	0	32772
   少	Dictionary	1	2	0	32772
-  睡	Dictionary	1	2	0	32772
-  身	Dictionary	1	2	0	32772
-  甚	Dictionary	1	2	0	32772
 S2#185|tcuif|f=0|t=0|n=56
   方法论	Dictionary	1	1	0	32772
   凡尔赛	Dictionary	1	1	0	32772
@@ -22713,8 +22735,8 @@ S2#190|wouivug|f=0|t=0|n=56
   恩古巴尼	Dictionary	1	1	0	32768
   恩格尔曼	Dictionary	1	1	0	32768
   我是猪哥	Sentence	4	5	0	0
-  我是猪狗	Sentence	4	5	0	0
   我是住过	Sentence	4	5	0	0
+  我是猪狗	Sentence	4	5	0	0
   嗯	Dictionary	1	2	0	32772
   个	Dictionary	1	2	0	32772
   给	Dictionary	1	2	0	32772
@@ -22758,6 +22780,9 @@ S2#191|jmtmtmq|f=0|t=0|n=56
   企业管理	Dictionary	1	1	0	32768
   千万不要	Dictionary	1	1	0	32768
   前所未有	Dictionary	1	1	0	32768
+  见天天去	Sentence	4	5	0	0
+  见天天气	Sentence	4	5	0	0
+  见天天请	Sentence	4	5	0	0
   去	Dictionary	1	2	0	32772
   其	Dictionary	1	2	0	32772
   起	Dictionary	1	2	0	32772
@@ -22796,9 +22821,6 @@ S2#191|jmtmtmq|f=0|t=0|n=56
   全拼	Dictionary	1	2	0	32772
   全部	Dictionary	1	2	0	32772
   其中	Dictionary	1	2	0	32772
-  其他	Dictionary	1	2	0	32772
-  切换	Dictionary	1	2	0	32772
-  前面	Dictionary	1	2	0	32772
 S2#192|nihcoui|f=0|t=0|n=56
   吃	Dictionary	1	2	0	32772
   出	Dictionary	1	2	0	32772
@@ -22884,6 +22906,9 @@ S2#193|dmjmuiy|f=0|t=0|n=56
   有限公司	Dictionary	1	1	0	32768
   与此同时	Dictionary	1	1	0	32768
   伊斯兰教	Dictionary	1	1	0	32768
+  点见识也	Sentence	4	5	0	0
+  点见识呀	Sentence	4	5	0	0
+  点见识有	Sentence	4	5	0	0
   有	Dictionary	1	2	0	32772
   也	Dictionary	1	2	0	32772
   要	Dictionary	1	2	0	32772
@@ -22910,9 +22935,6 @@ S2#193|dmjmuiy|f=0|t=0|n=56
   语	Dictionary	1	2	0	32772
   鱼	Dictionary	1	2	0	32772
   也是	Dictionary	1	2	0	32772
-  有的	Dictionary	1	2	0	32772
-  有个	Dictionary	1	2	0	32772
-  以	Dictionary	1	2	0	32772
 S2#194|tcuifur|f=0|t=0|n=56
   让我重新	Dictionary	1	1	0	32772
   人民政府	Dictionary	1	1	0	32768
@@ -24321,6 +24343,7 @@ S2#237|jmtm|f=0|t=1|n=10
   兼	Dictionary	3	3	1	131076
   艦	Dictionary	3	3	1	131076
 S2#238|tcuifuru|f=0|t=1|n=8
+  調試佛如	Sentence	4	0	0	0
   調試	Dictionary	3	3	2	16384
   條	Dictionary	3	3	1	131076
   調	Dictionary	3	3	1	131076
@@ -24328,7 +24351,6 @@ S2#238|tcuifuru|f=0|t=1|n=8
   挑	Dictionary	3	3	1	131072
   祧	Dictionary	3	3	1	131072
   龆	Dictionary	3	3	1	131072
-  調試佛如	Sentence	5	6	0	0
 S2#239|vsz|f=0|t=1|n=56
   怎麼	Dictionary	1	1	0	32772
   知道	Dictionary	1	1	0	32772
@@ -28547,6 +28569,7 @@ S3#110|wouivugorf|f=0|t=0|n=17
   斡	Dictionary	3	3	1	131072
   踒	Dictionary	3	3	1	131072
 S3#111|jmtmtmqi|f=0|t=0|n=8
+  见天天气	Sentence	4	0	0	0
   见天	Dictionary	3	3	2	16384
   见	Dictionary	3	3	1	131076
   间	Dictionary	3	3	1	131076
@@ -28554,7 +28577,6 @@ S3#111|jmtmtmqi|f=0|t=0|n=8
   建	Dictionary	3	3	1	131076
   兼	Dictionary	3	3	1	131076
   舰	Dictionary	3	3	1	131076
-  见天天气	Sentence	5	6	0	0
 S3#112|nihcouije|f=0|t=0|n=56
   嗯	Dictionary	1	2	0	32772
   饿	Dictionary	1	2	0	32772
@@ -28632,6 +28654,9 @@ S3#113|vugorfm;|f=0|t=0|n=56
   民主主义	Dictionary	1	1	0	32768
   民主党派	Dictionary	1	1	0	32768
   民族主义	Dictionary	1	1	0	32768
+  住过人们	Sentence	4	5	0	0
+  住过人吗	Sentence	4	5	0	0
+  住过人么	Sentence	4	5	0	0
   没	Dictionary	1	2	0	32772
   们	Dictionary	1	2	0	32772
   买	Dictionary	1	2	0	32772
@@ -28666,10 +28691,10 @@ S3#113|vugorfm;|f=0|t=0|n=56
   没啥	Dictionary	1	2	0	32772
   每轮	Dictionary	1	2	0	32772
   没办法	Dictionary	1	2	0	32772
-  买点	Dictionary	1	2	0	32772
-  免费	Dictionary	1	2	0	32772
-  敏感	Dictionary	1	2	0	32772
-S3#114|dmjmuiys|f=0|t=0|n=8
+S3#114|dmjmuiys|f=0|t=0|n=10
+  电建使用	Sentence	4	0	0	0
+  点检使用	Sentence	4	0	0	0
+  垫肩使用	Sentence	4	0	0	0
   电键	Dictionary	3	3	2	16384
   点	Dictionary	3	3	1	131076
   电	Dictionary	3	3	1	131072
@@ -28677,12 +28702,12 @@ S3#114|dmjmuiys|f=0|t=0|n=8
   店	Dictionary	3	3	1	131072
   典	Dictionary	3	3	1	131072
   垫	Dictionary	3	3	1	131072
-  电建使用	Sentence	5	6	0	0
 S3#115|woxhxuxi|f=0|t=0|n=1
   woxhxuxi	English	5	6	0	0
 S3#116|kckxmfle|f=0|t=0|n=1
   kckxmfle	English	5	6	0	0
 S3#117|tcuifuru|f=0|t=0|n=8
+  调试佛如	Sentence	4	0	0	0
   调试	Dictionary	3	3	2	16384
   条	Dictionary	3	3	1	131076
   调	Dictionary	3	3	1	131076
@@ -28690,7 +28715,6 @@ S3#117|tcuifuru|f=0|t=0|n=8
   挑	Dictionary	3	3	1	131072
   祧	Dictionary	3	3	1	131072
   龆	Dictionary	3	3	1	131072
-  调试佛如	Sentence	5	6	0	0
 S3#118|x;qiyimf|f=0|t=0|n=56
   发展中国家	Dictionary	1	1	0	32768
   费耶阿本德	Dictionary	1	1	0	32768
@@ -28748,7 +28772,10 @@ S3#118|x;qiyimf|f=0|t=0|n=56
   分别	Dictionary	1	2	0	32772
   分子	Dictionary	1	2	0	32772
   分布	Dictionary	1	2	0	32772
-S3#119|vsvkdkli|f=0|t=0|n=8
+S3#119|vsvkdkli|f=0|t=0|n=10
+  中找到李	Sentence	4	0	0	0
+  中找到里	Sentence	4	0	0	0
+  中找到离	Sentence	4	0	0	0
   中招	Dictionary	3	3	2	16384
   中	Dictionary	3	3	1	131076
   种	Dictionary	3	3	1	131076
@@ -28756,7 +28783,6 @@ S3#119|vsvkdkli|f=0|t=0|n=8
   众	Dictionary	3	3	1	131076
   终	Dictionary	3	3	1	131076
   钟	Dictionary	3	3	1	131072
-  中找到李	Sentence	5	6	0	0
 S3#120|womfyiqi|f=0|t=0|n=11
   我们一起	Sentence	4	0	0	0
   我们一起玩	Dictionary	1	2	0	32768
@@ -28783,9 +28809,10 @@ S3#123|uijmhenk|f=0|t=0|n=9
   事	Dictionary	3	3	1	131076
   市	Dictionary	3	3	1	131076
   十	Dictionary	3	3	1	131076
-S3#124|bujddmjm|f=0|t=0|n=9
+S3#124|bujddmjm|f=0|t=0|n=10
   不降低案件	Sentence	4	0	0	0
   不降低按键	Sentence	4	0	0	0
+  不降低安检	Sentence	4	0	0	0
   部将	Dictionary	3	3	2	16388
   不	Dictionary	3	3	1	131076
   布	Dictionary	3	3	1	131076
@@ -28941,12 +28968,12 @@ S3#133|womfyiqiqv|f=0|t=0|n=9
 S3#134|dmjmuiysfa|f=0|t=0|n=17
   点见识用法	Sentence	4	0	0	0
   电监视用法	Sentence	4	0	0	0
-  点件适用法	Sentence	4	0	0	0
+  电建使用发	Sentence	4	0	0	0
   电键	Dictionary	3	3	2	16384
   点	Dictionary	3	3	1	131076
   电	Dictionary	3	3	1	131072
   殿	Dictionary	3	3	1	131072
-  电建使用发	Sentence	4	0	0	0
+  点件适用法	Sentence	4	0	0	0
   点检使用发	Sentence	4	0	0	0
   点监视用法	Sentence	4	0	0	0
   垫肩使用发	Sentence	4	0	0	0
@@ -28959,15 +28986,15 @@ S3#134|dmjmuiysfa|f=0|t=0|n=17
 S3#135|tcuifurufa|f=0|t=0|n=17
   调试佛如法	Sentence	4	0	0	0
   调试佛入法	Sentence	4	0	0	0
-  调试佛如发	Sentence	4	0	0	0
+  条师父如法	Sentence	4	0	0	0
   调试	Dictionary	3	3	2	16384
   条	Dictionary	3	3	1	131076
   调	Dictionary	3	3	1	131076
   跳	Dictionary	3	3	1	131072
-  条师父如法	Sentence	4	0	0	0
+  调试佛如发	Sentence	4	0	0	0
   条师父入法	Sentence	4	0	0	0
-  条师傅入法	Sentence	4	0	0	0
   跳师父如法	Sentence	4	0	0	0
+  条师傅入法	Sentence	4	0	0	0
   条师父如发	Sentence	4	0	0	0
   调试妇孺发	Sentence	4	0	0	0
   调试佛如罚	Sentence	4	0	0	0
@@ -28977,6 +29004,9 @@ S3#135|tcuifurufa|f=0|t=0|n=17
 S3#136|vugorfm;ys|f=0|t=0|n=56
   上下文工程	Dictionary	1	1	0	32772
   输入指示器	Dictionary	1	1	0	32772
+  住过人命是	Sentence	4	5	0	0
+  诸国人命是	Sentence	4	5	0	0
+  住过人名是	Sentence	4	5	0	0
   是	Dictionary	1	2	0	32772
   时	Dictionary	1	2	0	32772
   使	Dictionary	1	2	0	32772
@@ -29028,9 +29058,6 @@ S3#136|vugorfm;ys|f=0|t=0|n=56
   苏宁	Dictionary	1	2	0	32772
   搜狐	Dictionary	1	2	0	32772
   首都	Dictionary	1	2	0	32772
-  社死	Dictionary	1	2	0	32772
-  社恐	Dictionary	1	2	0	32772
-  社牛	Dictionary	1	2	0	32772
 S3#137|kckxmflema|f=0|t=0|n=1
   kckxmflema	English	5	6	0	0
 S3#138|uijmhenkdk|f=0|t=0|n=17
@@ -29044,9 +29071,9 @@ S3#138|uijmhenkdk|f=0|t=0|n=17
   时间和脑道	Sentence	4	0	0	0
   时间和脑倒	Sentence	4	0	0	0
   时间和闹道	Sentence	4	0	0	0
-  实践和脑岛	Sentence	4	0	0	0
-  时间和脑刀	Sentence	4	0	0	0
   时间和恼到	Sentence	4	0	0	0
+  时间和脑刀	Sentence	4	0	0	0
+  实践和脑岛	Sentence	4	0	0	0
   时间和恼道	Sentence	4	0	0	0
   事	Dictionary	3	3	1	131076
   市	Dictionary	3	3	1	131076
@@ -29054,29 +29081,31 @@ S3#138|uijmhenkdk|f=0|t=0|n=17
 S3#139|bujddmjmuu|f=0|t=0|n=17
   不讲点简述	Sentence	4	0	0	0
   不降低案件数	Sentence	4	0	0	0
-  不讲点件数	Sentence	4	0	0	0
+  不讲点建树	Sentence	4	0	0	0
   部将	Dictionary	3	3	2	16388
   不	Dictionary	3	3	1	131076
   布	Dictionary	3	3	1	131076
   部	Dictionary	3	3	1	131076
   不讲点剑术	Sentence	4	0	0	0
-  不讲点建树	Sentence	4	0	0	0
+  不讲点件数	Sentence	4	0	0	0
   不讲点减数	Sentence	4	0	0	0
-  不降低案件树	Sentence	4	0	0	0
   不降点建树	Sentence	4	0	0	0
+  不降低案件树	Sentence	4	0	0	0
   不强点建树	Sentence	4	0	0	0
   不讲点间数	Sentence	4	0	0	0
   步	Dictionary	3	3	1	131076
   补	Dictionary	3	3	1	131076
   卜	Dictionary	3	3	1	131072
-S3#140|nihoaaan|f=0|t=0|n=7
+S3#140|nihoaaan|f=0|t=0|n=9
+  你活啊俺	Sentence	4	0	0	0
+  你活啊安	Sentence	4	0	0	0
+  你火啊俺	Sentence	4	0	0	0
   你	Dictionary	3	3	1	131076
   呢	Dictionary	3	3	1	131072
   泥	Dictionary	3	3	1	131072
   尼	Dictionary	3	3	1	131072
   拟	Dictionary	3	3	1	131072
   逆	Dictionary	3	3	1	131072
-  你活啊俺	Sentence	5	6	0	0
 S3#141|vsgox;fu|f=0|t=0|n=56
   是	Dictionary	1	2	0	32772
   时	Dictionary	1	2	0	32772
@@ -31120,6 +31149,9 @@ S3#184|dmjmu|f=0|t=0|n=56
   世界杯	Dictionary	1	1	0	32768
   手工业	Dictionary	1	1	0	32768
   电监会	Dictionary	1	1	0	32768
+  电建时候	Sentence	4	5	0	0
+  点建社会	Sentence	4	5	0	0
+  点检时候	Sentence	4	5	0	0
   是	Dictionary	1	2	0	32772
   时	Dictionary	1	2	0	32772
   使	Dictionary	1	2	0	32772
@@ -31129,9 +31161,6 @@ S3#184|dmjmu|f=0|t=0|n=56
   说	Dictionary	1	2	0	32772
   上	Dictionary	1	2	0	32772
   少	Dictionary	1	2	0	32772
-  睡	Dictionary	1	2	0	32772
-  身	Dictionary	1	2	0	32772
-  甚	Dictionary	1	2	0	32772
 S3#185|tcuif|f=0|t=0|n=56
   方法论	Dictionary	1	1	0	32772
   凡尔赛	Dictionary	1	1	0	32772
@@ -31445,8 +31474,8 @@ S3#190|wouivug|f=0|t=0|n=56
   恩古巴尼	Dictionary	1	1	0	32768
   恩格尔曼	Dictionary	1	1	0	32768
   我是猪哥	Sentence	4	5	0	0
-  我是猪狗	Sentence	4	5	0	0
   我是住过	Sentence	4	5	0	0
+  我是猪狗	Sentence	4	5	0	0
   嗯	Dictionary	1	2	0	32772
   个	Dictionary	1	2	0	32772
   给	Dictionary	1	2	0	32772
@@ -31490,6 +31519,9 @@ S3#191|jmtmtmq|f=0|t=0|n=56
   企业管理	Dictionary	1	1	0	32768
   千万不要	Dictionary	1	1	0	32768
   前所未有	Dictionary	1	1	0	32768
+  见天天去	Sentence	4	5	0	0
+  见天天气	Sentence	4	5	0	0
+  见天天请	Sentence	4	5	0	0
   去	Dictionary	1	2	0	32772
   其	Dictionary	1	2	0	32772
   起	Dictionary	1	2	0	32772
@@ -31528,9 +31560,6 @@ S3#191|jmtmtmq|f=0|t=0|n=56
   全拼	Dictionary	1	2	0	32772
   全部	Dictionary	1	2	0	32772
   其中	Dictionary	1	2	0	32772
-  其他	Dictionary	1	2	0	32772
-  切换	Dictionary	1	2	0	32772
-  前面	Dictionary	1	2	0	32772
 S3#192|nihcoui|f=0|t=0|n=56
   吃	Dictionary	1	2	0	32772
   出	Dictionary	1	2	0	32772
@@ -31616,6 +31645,9 @@ S3#193|dmjmuiy|f=0|t=0|n=56
   有限公司	Dictionary	1	1	0	32768
   与此同时	Dictionary	1	1	0	32768
   伊斯兰教	Dictionary	1	1	0	32768
+  点见识也	Sentence	4	5	0	0
+  点见识呀	Sentence	4	5	0	0
+  点见识有	Sentence	4	5	0	0
   有	Dictionary	1	2	0	32772
   也	Dictionary	1	2	0	32772
   要	Dictionary	1	2	0	32772
@@ -31642,9 +31674,6 @@ S3#193|dmjmuiy|f=0|t=0|n=56
   语	Dictionary	1	2	0	32772
   鱼	Dictionary	1	2	0	32772
   也是	Dictionary	1	2	0	32772
-  有的	Dictionary	1	2	0	32772
-  有个	Dictionary	1	2	0	32772
-  以	Dictionary	1	2	0	32772
 S3#194|tcuifur|f=0|t=0|n=56
   让我重新	Dictionary	1	1	0	32772
   人民政府	Dictionary	1	1	0	32768
@@ -33129,6 +33158,7 @@ S3#237|jmtm|f=0|t=1|n=10
   兼	Dictionary	3	3	1	131076
   艦	Dictionary	3	3	1	131076
 S3#238|tcuifuru|f=0|t=1|n=8
+  調試佛如	Sentence	4	0	0	0
   調試	Dictionary	3	3	2	16384
   條	Dictionary	3	3	1	131076
   調	Dictionary	3	3	1	131076
@@ -33136,7 +33166,6 @@ S3#238|tcuifuru|f=0|t=1|n=8
   挑	Dictionary	3	3	1	131072
   祧	Dictionary	3	3	1	131072
   龆	Dictionary	3	3	1	131072
-  調試佛如	Sentence	5	6	0	0
 S3#239|vsz|f=0|t=1|n=56
   怎麼	Dictionary	1	1	0	32772
   知道	Dictionary	1	1	0	32772
