@@ -776,12 +776,31 @@ fn load_system_and_common(
     Ok((sys, common, poly))
 }
 
+/// E1：decode.bin 静态图缓存（单槽；一进程一个 decode.bin 路径）。
+///
+/// Why: `rebuild_snapshot` 在 init 期间重建 2-4 次。无缓存时每次重建都重读文件，
+/// 且重建瞬间新旧两份图共存（2 × 27.49 MB）+ `Arc::from(Vec)` 瞬时拷贝，
+/// 实测峰值 100.54 MB（超 63 MB 门禁）。缓存后后续重建复用同一 `Arc<[u8]>`
+/// 字节缓冲（clone 仅 bump 引用计数，零字节拷贝），新旧快照共享同一图字节
+/// → 峰值降到单图足迹。decode.bin 是构建产物、进程生命周期内不变，缓存安全。
+static DECODE_GRAPH_CACHE: Mutex<Option<StaticGraphLexicon>> = Mutex::new(None);
+
 /// D4 开关：读取 `TAISHEN_DECODE_BIN` 并加载 decode.bin 静态图。
 ///
 /// 返回 `None`（调用方回退纯 SQLite）的情形：
 /// 变量未设置 / trim 后为空 / 文件不存在 / 加载或结构校验失败。
 /// 全部失败路径只记 `log_sink::error`，绝不 panic。
+///
+/// E1 加载链：v2 紧凑布局（零拷贝）优先；v2 失败回退 v1 postcard 全量反序列化；
+/// 再失败回退 SQLite。E1 图缓存：v2 加载成功后缓存，后续 rebuild 复用（消除双份共存）。
 fn load_decode_graph() -> Option<StaticGraphLexicon> {
+    // E1 缓存命中：复用已加载图（v2 为 Arc clone，零字节拷贝）
+    {
+        let cache = DECODE_GRAPH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.as_ref() {
+            return Some(cached.clone());
+        }
+    }
     let Ok(raw) = std::env::var("TAISHEN_DECODE_BIN") else {
         return None;
     };
@@ -797,16 +816,32 @@ fn load_decode_graph() -> Option<StaticGraphLexicon> {
         ));
         return None;
     }
-    match StaticGraphLexicon::load(&path) {
+    let loaded = match StaticGraphLexicon::load_v2(&path) {
         Ok(graph) => Some(graph),
-        Err(e) => {
-            log_sink::error(&format!(
-                "[decode] TAISHEN_DECODE_BIN={} 加载失败，回退 SQLite: {e}",
-                path.display()
-            ));
-            None
+        Err(e_v2) => {
+            log_sink::warn(&format!("[decode] v2 加载失败，回退 v1: {e_v2}"));
+            match StaticGraphLexicon::load(&path) {
+                Ok(graph) => Some(graph),
+                Err(e_v1) => {
+                    log_sink::error(&format!(
+                        "[decode] TAISHEN_DECODE_BIN={} 加载失败，回退 SQLite: v1={e_v1}; v2={e_v2}",
+                        path.display()
+                    ));
+                    None
+                }
+            }
         }
+    };
+    // E1 缓存回填：仅缓存 v2 存储（`graph()` 为 None）。v1 回退不缓存——
+    // v1 是 DecodeGraph 全量结构，clone 为深拷贝（~158 MB），缓存反而放大开销；
+    // v1 路径保持每次重载（与 E1 前行为一致，无回归）。
+    if let Some(ref graph) = loaded
+        && graph.graph().is_none()
+    {
+        let mut cache = DECODE_GRAPH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some(graph.clone());
     }
+    loaded
 }
 
 struct StoreLayers {

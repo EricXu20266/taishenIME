@@ -23,8 +23,9 @@ use dict::{
     ReadOnlyLexicon, SystemLexicon,
 };
 use protocol::{
-    DECODE_GRAPH_MAGIC, DECODE_GRAPH_VERSION, DecodeChannel, DecodeChannelKind, DecodeEdge,
-    DecodeGraph, DecodeNode, DecodeWord,
+    DECODE_GRAPH_MAGIC, DECODE_GRAPH_VERSION, DECODE_LAYOUT_V2_HEADER_LEN,
+    DECODE_LAYOUT_V2_LAYOUT_VERSION, DECODE_LAYOUT_V2_MAGIC, DecodeChannel, DecodeChannelKind,
+    DecodeEdge, DecodeGraph, DecodeNode, DecodeWord,
 };
 
 /// 文件头长度：MAGIC(4) + version(4) + payload_len(8)。
@@ -87,6 +88,80 @@ pub fn write_decode_bin(graph: &DecodeGraph, path: &Path) -> io::Result<()> {
     buf.extend_from_slice(&DECODE_GRAPH_VERSION.to_le_bytes());
     buf.extend_from_slice(&payload_len.to_le_bytes());
     buf.extend_from_slice(&payload);
+    fs::write(path, buf)
+}
+
+/// 按 v2 紧凑布局写盘（E1：零拷贝消费，解决 v1 postcard 反序列化的内存放大）。
+///
+/// 字节布局（与 `protocol::parse_v2` / `DECODE_LAYOUT_V2_HEADER_LEN` 共享契约）：
+/// Header(44B) + nodes(16B×N) + edges(5B×M) + word_off(4B×(K+1)) + word_buf + word_freq(4B×K)。
+/// 词按 `graph.words` 原序写出，`word_off` 为累计字节偏移（首项 0）。
+/// v1 的 [`write_decode_bin`] 保留不动（D3 等价性测试仍消费 `tmp/decode-d1.bin`）。
+pub fn write_decode_bin_v2(graph: &DecodeGraph, path: &Path) -> io::Result<()> {
+    let ch = graph
+        .channel(DecodeChannelKind::FullPinyin)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DecodeGraph 缺少 FullPinyin 信道，无法写 v2 布局",
+            )
+        })?;
+    let node_count = u32::try_from(ch.nodes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "节点数超出 u32"))?;
+    let edge_count = u32::try_from(ch.edges.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "边数超出 u32"))?;
+    let word_count = u32::try_from(ch.words.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "词数超出 u32"))?;
+    let word_bytes: usize = ch.words.iter().map(|w| w.text.len()).sum();
+
+    let mut buf = Vec::with_capacity(
+        DECODE_LAYOUT_V2_HEADER_LEN
+            + node_count as usize * 16
+            + edge_count as usize * 5
+            + (word_count as usize + 1) * 4
+            + word_bytes
+            + word_count as usize * 4,
+    );
+    // Header(44B)
+    buf.extend_from_slice(&DECODE_LAYOUT_V2_MAGIC);
+    buf.extend_from_slice(&DECODE_LAYOUT_V2_LAYOUT_VERSION.to_le_bytes());
+    buf.extend_from_slice(&graph.version.to_le_bytes());
+    buf.extend_from_slice(&(ch.kind as u32).to_le_bytes());
+    buf.extend_from_slice(&node_count.to_le_bytes());
+    buf.extend_from_slice(&edge_count.to_le_bytes());
+    buf.extend_from_slice(&word_count.to_le_bytes());
+    buf.extend_from_slice(&graph.lexicon_hash);
+    // nodes：16B × N
+    for n in &ch.nodes {
+        buf.extend_from_slice(&n.edge_start.to_le_bytes());
+        buf.extend_from_slice(&n.edge_len.to_le_bytes());
+        buf.extend_from_slice(&n.word_start.to_le_bytes());
+        buf.extend_from_slice(&n.word_len.to_le_bytes());
+    }
+    // edges：5B × M（label u8 + target u32 LE）
+    for e in &ch.edges {
+        buf.push(e.label);
+        buf.extend_from_slice(&e.target.to_le_bytes());
+    }
+    // word_off：4B × (K+1)，累计字节偏移，首项 0
+    let mut acc = 0u32;
+    buf.extend_from_slice(&acc.to_le_bytes());
+    for w in &ch.words {
+        let wlen = u32::try_from(w.text.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "单词字节长度超出 u32"))?;
+        acc = acc
+            .checked_add(wlen)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "词表总字节超出 u32"))?;
+        buf.extend_from_slice(&acc.to_le_bytes());
+    }
+    // word_buf：UTF-8 拼接
+    for w in &ch.words {
+        buf.extend_from_slice(w.text.as_bytes());
+    }
+    // word_freq：4B × K
+    for w in &ch.words {
+        buf.extend_from_slice(&w.freq.to_le_bytes());
+    }
     fs::write(path, buf)
 }
 
@@ -382,6 +457,94 @@ mod tests {
         fs::write(&path, &bytes[..half]).expect("写截断文件");
         let err = read_decode_bin(&path).expect_err("截断文件必须被拒绝");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(&path).ok();
+    }
+
+    // ---- E1：v2 紧凑布局 ----
+
+    /// E1 验证 2：同一 graph 写 v2 再读回，node/edge/word 与 v1 graph 逐项相等。
+    #[test]
+    fn v2_roundtrip_node_edge_word_match_graph() {
+        let graph = mini_graph();
+        assert_eq!(graph.validate(), Ok(()));
+        let ch = graph
+            .channel(DecodeChannelKind::FullPinyin)
+            .expect("FullPinyin 信道");
+
+        let path = std::env::temp_dir().join("taishen_e1_test_mini_v2.bin");
+        write_decode_bin_v2(&graph, &path).expect("写 mini v2");
+        let bytes = fs::read(&path).expect("读回 v2 文件");
+        let view = protocol::parse_v2(&bytes).expect("parse_v2 mini v2");
+
+        // 头部字段
+        assert_eq!(view.graph_version(), DECODE_GRAPH_VERSION);
+        assert_eq!(view.channel_kind(), DecodeChannelKind::FullPinyin as u32);
+        assert_eq!(view.lexicon_hash(), graph.lexicon_hash);
+        assert_eq!(view.node_count() as usize, ch.nodes.len());
+        assert_eq!(view.edge_count() as usize, ch.edges.len());
+        assert_eq!(view.word_count() as usize, ch.words.len());
+
+        // node 逐项
+        for (i, n) in ch.nodes.iter().enumerate() {
+            assert_eq!(
+                view.node(i),
+                Some((n.edge_start, n.edge_len, n.word_start, n.word_len)),
+                "node[{i}] 不一致"
+            );
+        }
+        // edge 逐项
+        for (i, e) in ch.edges.iter().enumerate() {
+            assert_eq!(view.edge(i), Some((e.label, e.target)), "edge[{i}] 不一致");
+        }
+        // word 逐项
+        for (i, w) in ch.words.iter().enumerate() {
+            assert_eq!(
+                view.word(i),
+                Some((w.text.as_str(), w.freq)),
+                "word[{i}] 不一致"
+            );
+        }
+        fs::remove_file(&path).ok();
+    }
+
+    /// E1：真实词库 graph 写 v2 → parse_v2 → 全量逐项比对（371885 词 / 1070812 节点）。
+    #[test]
+    fn real_dict_v2_roundtrip_matches_graph() {
+        let db = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/system_dict.db");
+        assert!(db.exists(), "词库缺失: {}", db.display());
+        let lex = load_lexicon_from_sqlite(&db).expect("加载 system_dict.db");
+        let graph = build_decode_graph(&lex);
+        assert_eq!(graph.validate(), Ok(()));
+        let ch = graph
+            .channel(DecodeChannelKind::FullPinyin)
+            .expect("FullPinyin 信道");
+
+        let path = std::env::temp_dir().join("taishen_e1_test_real_v2.bin");
+        write_decode_bin_v2(&graph, &path).expect("写真实 v2");
+        let bytes = fs::read(&path).expect("读回 v2 文件");
+        let view = protocol::parse_v2(&bytes).expect("parse_v2 真实 v2");
+
+        assert_eq!(view.lexicon_hash(), graph.lexicon_hash);
+        assert_eq!(view.node_count() as usize, ch.nodes.len());
+        assert_eq!(view.edge_count() as usize, ch.edges.len());
+        assert_eq!(view.word_count() as usize, ch.words.len());
+        for (i, n) in ch.nodes.iter().enumerate() {
+            assert_eq!(
+                view.node(i),
+                Some((n.edge_start, n.edge_len, n.word_start, n.word_len)),
+                "node[{i}] 不一致"
+            );
+        }
+        for (i, e) in ch.edges.iter().enumerate() {
+            assert_eq!(view.edge(i), Some((e.label, e.target)), "edge[{i}] 不一致");
+        }
+        for (i, w) in ch.words.iter().enumerate() {
+            assert_eq!(
+                view.word(i),
+                Some((w.text.as_str(), w.freq)),
+                "word[{i}] 不一致"
+            );
+        }
         fs::remove_file(&path).ok();
     }
 }

@@ -39,7 +39,7 @@ fn run() -> Result<(), String> {
         Some("classify") => run_classify(&args),
         Some("decode") => run_decode(&args),
         _ => Err(
-            "用法: cargo run --release -p compiler -- classify [--platform win|mac|all] [--out <dir>] [--max-seconds <f64>]\n      cargo run --release -p compiler -- decode [--dict <system_dict.db>] [--out <decode.bin>]"
+            "用法: cargo run --release -p compiler -- classify [--platform win|mac|all] [--out <dir>] [--max-seconds <f64>]\n      cargo run --release -p compiler -- decode [--dict <system_dict.db>] [--out <decode.bin>] [--layout v1|v2（默认 v2）]"
                 .to_string(),
         ),
     }
@@ -175,6 +175,7 @@ fn run_classify(args: &[String]) -> Result<(), String> {
 fn run_decode(args: &[String]) -> Result<(), String> {
     let mut dict_path = PathBuf::from("resources/system_dict.db");
     let mut out_path = PathBuf::from("tmp/decode.bin");
+    let mut layout = "v2";
 
     let mut i = 1;
     while i < args.len() {
@@ -187,14 +188,18 @@ fn run_decode(args: &[String]) -> Result<(), String> {
                 i += 1;
                 out_path = PathBuf::from(args.get(i).ok_or("--out 缺少参数")?);
             }
+            "--layout" => {
+                i += 1;
+                layout = args.get(i).ok_or("--layout 缺少参数")?;
+            }
             other => return Err(format!("未知参数: `{other}`")),
         }
         i += 1;
     }
 
     let t0 = Instant::now();
-    println!("=== 泰深 decode.bin 生成（D1：全拼信道） ===");
-    println!("词库: {}", dict_path.display());
+    println!("=== 泰深 decode.bin 生成（D1：全拼信道；E1：默认 v2 紧凑布局） ===");
+    println!("词库: {}  布局: {layout}", dict_path.display());
     let lex = compiler::decode::load_lexicon_from_sqlite(&dict_path)?;
     println!(
         "      词库已加载: {} 词条, content_hash={}",
@@ -213,8 +218,15 @@ fn run_decode(args: &[String]) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建输出目录 {} 失败: {e}", parent.display()))?;
     }
-    compiler::decode::write_decode_bin(&graph, &out_path)
-        .map_err(|e| format!("写入 {} 失败: {e}", out_path.display()))?;
+    match layout {
+        "v1" => compiler::decode::write_decode_bin(&graph, &out_path)
+            .map_err(|e| format!("写入 {} 失败: {e}", out_path.display()))?,
+        "v2" => compiler::decode::write_decode_bin_v2(&graph, &out_path)
+            .map_err(|e| format!("写入 {} 失败: {e}", out_path.display()))?,
+        other => {
+            return Err(format!("未知 --layout: `{other}`（可选 v1|v2）"));
+        }
+    }
 
     let ch = graph
         .channel(DecodeChannelKind::FullPinyin)

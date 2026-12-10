@@ -16,11 +16,12 @@
 //! 键形态（如 `nihao`）一致，compiler 消费时可无损往返。
 
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use protocol::{
     DECODE_GRAPH_MAGIC, DECODE_GRAPH_VERSION, DecodeChannel, DecodeChannelKind, DecodeGraph,
-    DecodeGraphError, Hash128,
+    DecodeGraphError, DecodeGraphView, Hash128, parse_v2,
 };
 
 use crate::snapshot::{LexiconEntry, LexiconSnapshot, PolyphoneEntry, SuffixLexiconEntry};
@@ -61,14 +62,39 @@ impl core::fmt::Display for LoadError {
 
 impl core::error::Error for LoadError {}
 
-/// 静态图只读词库快照（D2：`decode.bin` 加载器）。
+/// v2 解析错误 → [`LoadError`] 映射（魔数/版本/截断对齐 v1 口径，其余入 `Invalid`）。
+fn map_v2_load_error(e: DecodeGraphError) -> LoadError {
+    match e {
+        DecodeGraphError::BadMagicV2 => LoadError::BadMagic,
+        DecodeGraphError::BadLayoutVersion | DecodeGraphError::VersionMismatch => {
+            LoadError::BadVersion
+        }
+        DecodeGraphError::TruncatedV2 => LoadError::Truncated,
+        other => LoadError::Invalid(other),
+    }
+}
+
+/// 静态图底层存储形态：v1 postcard 全量反序列化（D2）或 v2 紧凑布局整文件字节（E1）。
+#[derive(Debug, Clone, PartialEq)]
+enum GraphInner {
+    /// v1：`DecodeGraph` 全量结构（postcard 反序列化；371885 个 `String` 放大足迹 ~158 MB）。
+    V1(DecodeGraph),
+    /// v2：整文件字节（`Arc` 共享所有权，零拷贝解析，无内存放大 ~16.42 MiB）。
+    ///
+    /// Why: 视图按需从字节重建（[`parse_v2`] 纯索引结构，无堆分配），避免自引用结构；
+    /// `Arc` 可在旧快照替换时释放，不用 `Box::leak`（生产 init 路径会重建快照 2-4 次，
+    /// 泄漏会累积）。
+    V2(Arc<[u8]>),
+}
+
+/// 静态图只读词库快照（D2：`decode.bin` 加载器；E1：v2 紧凑布局零拷贝）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticGraphLexicon {
-    graph: DecodeGraph,
+    inner: GraphInner,
 }
 
 impl StaticGraphLexicon {
-    /// 从内存字节解析（`no_std + alloc` 可用）。
+    /// 从内存字节解析 v1 格式（`no_std + alloc` 可用）。
     ///
     /// 校验链：魔数 → 文件头版本 → `payload_len` 一致性 → postcard 反序列化
     /// → `DecodeGraph::validate` 结构校验。
@@ -104,10 +130,25 @@ impl StaticGraphLexicon {
             )));
         }
         graph.validate().map_err(LoadError::Invalid)?;
-        Ok(Self { graph })
+        Ok(Self {
+            inner: GraphInner::V1(graph),
+        })
     }
 
-    /// 从文件路径读取并解析（std 门控，只读）。
+    /// 从 v2 紧凑布局字节解析（E1，`no_std + alloc` 可用）。
+    ///
+    /// 校验链：魔数(`TSD2`) → layout_version → graph_version → channel_kind
+    /// → lexicon_hash 非零 → node_count 非零 → 五区总长足够（[`parse_v2`]）。
+    /// 持有策略：字节拷入 `Arc<[u8]>` 所有权（结构须无生命周期参数，供 `HybridLexicon`
+    /// 与 `Arc<dyn LexiconSnapshot>` 消费）；一次性拷贝，无泄漏、无放大。
+    pub fn from_bytes_v2(bytes: &'static [u8]) -> Result<Self, LoadError> {
+        parse_v2(bytes).map_err(map_v2_load_error)?;
+        Ok(Self {
+            inner: GraphInner::V2(Arc::from(bytes.to_vec())),
+        })
+    }
+
+    /// 从文件路径读取并解析 v1 格式（std 门控，只读）。
     ///
     /// 文件读取失败以 [`LoadError::Postcard`] 承载（枚举中唯一带负载的变体），
     /// 消息前缀 `文件读取失败:` 以便与反序列化错误区分。
@@ -118,22 +159,58 @@ impl StaticGraphLexicon {
         Self::from_bytes(&bytes)
     }
 
-    /// 借用底层静态图（供 D3/runtime 读取 `lexicon_hash`、`syllables` 等）。
+    /// 从文件路径读取并按 v2 紧凑布局零拷贝加载（E1，std 门控，只读）。
+    ///
+    /// 读整个文件到 `Vec<u8>`，`Vec → Arc<[u8]>` 复用堆分配（零拷贝）；
+    /// 视图按需从字节重建，无自引用结构、无内存放大。
+    #[cfg(feature = "std")]
+    pub fn load_v2(path: &std::path::Path) -> Result<Self, LoadError> {
+        let bytes =
+            std::fs::read(path).map_err(|e| LoadError::Postcard(format!("文件读取失败: {e}")))?;
+        parse_v2(&bytes).map_err(map_v2_load_error)?;
+        let arc: Arc<[u8]> = Arc::from(bytes);
+        Ok(Self {
+            inner: GraphInner::V2(arc),
+        })
+    }
+
+    /// 借用底层静态图（仅 v1 存储；v2 紧凑布局无 `DecodeGraph` 实例，返回 `None`）。
     #[inline]
-    pub fn graph(&self) -> &DecodeGraph {
-        &self.graph
+    pub fn graph(&self) -> Option<&DecodeGraph> {
+        match &self.inner {
+            GraphInner::V1(graph) => Some(graph),
+            GraphInner::V2(_) => None,
+        }
+    }
+
+    /// v2 零拷贝视图（v1 存储返回 `None`）。
+    ///
+    /// 重建成本 ≈ 头部读取与偏移计算（纯索引结构，无堆分配）；
+    /// 加载期已经 [`parse_v2`] 校验，此处解析不会失败。
+    #[inline]
+    fn view(&self) -> Option<DecodeGraphView<'_>> {
+        match &self.inner {
+            GraphInner::V2(bytes) => parse_v2(bytes).ok(),
+            GraphInner::V1(_) => None,
+        }
     }
 }
 
 impl LexiconSnapshot for StaticGraphLexicon {
     fn entry_count(&self) -> usize {
-        self.graph
-            .channel(DecodeChannelKind::FullPinyin)
-            .map_or(0, |ch| ch.words.len())
+        match &self.inner {
+            GraphInner::V1(graph) => graph
+                .channel(DecodeChannelKind::FullPinyin)
+                .map_or(0, |ch| ch.words.len()),
+            GraphInner::V2(_) => self.view().map_or(0, |v| v.word_count() as usize),
+        }
     }
 
     fn content_hash128(&self) -> Hash128 {
-        self.graph.lexicon_hash
+        match &self.inner {
+            GraphInner::V1(graph) => graph.lexicon_hash,
+            GraphInner::V2(_) => self.view().map_or([0u8; 16], |v| v.lexicon_hash()),
+        }
     }
 
     /// 完整拼音精确查询：去 `'` 分隔符后在 FullPinyin trie 上走完，推入终止词。
@@ -141,57 +218,136 @@ impl LexiconSnapshot for StaticGraphLexicon {
     /// `pinyin_len` 为去分隔符后的紧凑拼音字节数。输入须已完成小写与 `v→ü` 规范化
     /// （与 trait 契约一致）；图内标签为小写 ASCII。
     fn lookup_full(&self, pinyin: &str, out: &mut Vec<LexiconEntry>) {
-        let Some(ch) = self.graph.channel(DecodeChannelKind::FullPinyin) else {
-            return;
-        };
-        let mut node = 0usize;
-        let mut matched = 0usize;
-        for &b in pinyin.as_bytes() {
-            if b == b'\'' {
-                continue;
+        match &self.inner {
+            GraphInner::V1(graph) => {
+                let Some(ch) = graph.channel(DecodeChannelKind::FullPinyin) else {
+                    return;
+                };
+                let mut node = 0usize;
+                let mut matched = 0usize;
+                for &b in pinyin.as_bytes() {
+                    if b == b'\'' {
+                        continue;
+                    }
+                    let n = &ch.nodes[node];
+                    let es = n.edge_start as usize;
+                    let Some(edge) = ch.edges[es..es + n.edge_len as usize]
+                        .iter()
+                        .find(|e| e.label == b)
+                    else {
+                        return;
+                    };
+                    node = edge.target as usize;
+                    matched += 1;
+                }
+                let n = &ch.nodes[node];
+                let ws = n.word_start as usize;
+                for w in &ch.words[ws..ws + n.word_len as usize] {
+                    out.push(LexiconEntry {
+                        word: w.text.clone(),
+                        freq: w.freq,
+                        pinyin_len: matched,
+                    });
+                }
             }
-            let n = &ch.nodes[node];
-            let es = n.edge_start as usize;
-            let Some(edge) = ch.edges[es..es + n.edge_len as usize]
-                .iter()
-                .find(|e| e.label == b)
-            else {
-                return;
-            };
-            node = edge.target as usize;
-            matched += 1;
-        }
-        let n = &ch.nodes[node];
-        let ws = n.word_start as usize;
-        for w in &ch.words[ws..ws + n.word_len as usize] {
-            out.push(LexiconEntry {
-                word: w.text.clone(),
-                freq: w.freq,
-                pinyin_len: matched,
-            });
+            GraphInner::V2(_) => {
+                let Some(view) = self.view() else {
+                    return;
+                };
+                let mut node = 0usize;
+                let mut matched = 0usize;
+                for &b in pinyin.as_bytes() {
+                    if b == b'\'' {
+                        continue;
+                    }
+                    let Some((es, el, _, _)) = view.node(node) else {
+                        return;
+                    };
+                    let mut target = None;
+                    for k in 0..el {
+                        let Some((label, t)) = view.edge(es as usize + k as usize) else {
+                            return;
+                        };
+                        if label == b {
+                            target = Some(t);
+                            break;
+                        }
+                    }
+                    let Some(t) = target else {
+                        return;
+                    };
+                    node = t as usize;
+                    matched += 1;
+                }
+                let Some((_, _, ws, wl)) = view.node(node) else {
+                    return;
+                };
+                for k in 0..wl {
+                    if let Some((text, freq)) = view.word(ws as usize + k as usize) {
+                        out.push(LexiconEntry {
+                            word: text.to_string(),
+                            freq,
+                            pinyin_len: matched,
+                        });
+                    }
+                }
+            }
         }
     }
 
     fn exact_word_freq(&self, pinyin: &str, word: &str) -> Option<u32> {
-        let ch = self.graph.channel(DecodeChannelKind::FullPinyin)?;
-        let mut node = 0usize;
-        for &b in pinyin.as_bytes() {
-            if b == b'\'' {
-                continue;
+        match &self.inner {
+            GraphInner::V1(graph) => {
+                let ch = graph.channel(DecodeChannelKind::FullPinyin)?;
+                let mut node = 0usize;
+                for &b in pinyin.as_bytes() {
+                    if b == b'\'' {
+                        continue;
+                    }
+                    let n = &ch.nodes[node];
+                    let es = n.edge_start as usize;
+                    let edge = ch.edges[es..es + n.edge_len as usize]
+                        .iter()
+                        .find(|e| e.label == b)?;
+                    node = edge.target as usize;
+                }
+                let n = &ch.nodes[node];
+                let ws = n.word_start as usize;
+                ch.words[ws..ws + n.word_len as usize]
+                    .iter()
+                    .find(|w| w.text == word)
+                    .map(|w| w.freq)
             }
-            let n = &ch.nodes[node];
-            let es = n.edge_start as usize;
-            let edge = ch.edges[es..es + n.edge_len as usize]
-                .iter()
-                .find(|e| e.label == b)?;
-            node = edge.target as usize;
+            GraphInner::V2(_) => {
+                let view = self.view()?;
+                let mut node = 0usize;
+                for &b in pinyin.as_bytes() {
+                    if b == b'\'' {
+                        continue;
+                    }
+                    let (es, el, _, _) = view.node(node)?;
+                    let mut target = None;
+                    for k in 0..el {
+                        let (label, t) = view.edge(es as usize + k as usize)?;
+                        if label == b {
+                            target = Some(t);
+                            break;
+                        }
+                    }
+                    node = target? as usize;
+                }
+                let (_, _, ws, wl) = view.node(node)?;
+                for k in 0..wl {
+                    let Some((text, freq)) = view.word(ws as usize + k as usize) else {
+                        continue;
+                    };
+                    if text == word {
+                        return Some(freq);
+                    }
+                }
+                None
+            }
         }
-        let n = &ch.nodes[node];
-        let ws = n.word_start as usize;
-        ch.words[ws..ws + n.word_len as usize]
-            .iter()
-            .find(|w| w.text == word)
-            .map(|w| w.freq)
     }
 
     /// 只读有序遍历 FullPinyin 信道全部叶节点词。
@@ -199,11 +355,22 @@ impl LexiconSnapshot for StaticGraphLexicon {
     /// 遍历序为确定性 DFS 前序（节点索引序 + 边数组序），**非字典序**。
     /// 拼音为紧凑形式（见模块文档）。回调返回 `false` 提前终止。
     fn for_each_full_entry(&self, f: &mut dyn FnMut(&str, &str, u32) -> bool) {
-        let Some(ch) = self.graph.channel(DecodeChannelKind::FullPinyin) else {
-            return;
-        };
-        let mut path: Vec<u8> = Vec::new();
-        visit_channel(ch, 0, &mut path, f);
+        match &self.inner {
+            GraphInner::V1(graph) => {
+                let Some(ch) = graph.channel(DecodeChannelKind::FullPinyin) else {
+                    return;
+                };
+                let mut path: Vec<u8> = Vec::new();
+                visit_channel(ch, 0, &mut path, f);
+            }
+            GraphInner::V2(_) => {
+                let Some(view) = self.view() else {
+                    return;
+                };
+                let mut path: Vec<u8> = Vec::new();
+                visit_channel_v2(&view, 0, &mut path, f);
+            }
+        }
     }
 
     // ---- 以下为空实现：D2 只承载 FullPinyin 信道，其余层走 SQLite 路径 ----
@@ -298,6 +465,43 @@ fn visit_channel(
     for e in &ch.edges[es..es + n.edge_len as usize] {
         path.push(e.label);
         let cont = visit_channel(ch, e.target, path, f);
+        path.pop();
+        if !cont {
+            return false;
+        }
+    }
+    true
+}
+
+/// v2 零拷贝视图上的 DFS 前序遍历（E1）；遍历序与 [`visit_channel`] 严格一致
+/// （节点索引序 + 边数组序，先词后边），保证 `for_each_full_entry` 输出逐条相同。
+fn visit_channel_v2(
+    view: &DecodeGraphView<'_>,
+    node: usize,
+    path: &mut Vec<u8>,
+    f: &mut dyn FnMut(&str, &str, u32) -> bool,
+) -> bool {
+    if path.len() >= MAX_PATH_LEN {
+        return true;
+    }
+    let Some((es, el, ws, wl)) = view.node(node) else {
+        return true;
+    };
+    let py = core::str::from_utf8(path).unwrap_or("");
+    for k in 0..wl {
+        let Some((text, freq)) = view.word(ws as usize + k as usize) else {
+            continue;
+        };
+        if !f(py, text, freq) {
+            return false;
+        }
+    }
+    for k in 0..el {
+        let Some((label, target)) = view.edge(es as usize + k as usize) else {
+            continue;
+        };
+        path.push(label);
+        let cont = visit_channel_v2(view, target as usize, path, f);
         path.pop();
         if !cont {
             return false;
@@ -425,8 +629,9 @@ mod tests {
         let lex = loaded();
         assert_eq!(lex.entry_count(), 2);
         assert_eq!(lex.content_hash128(), LEX_HASH);
-        assert_eq!(lex.graph().version, DECODE_GRAPH_VERSION);
-        assert_eq!(lex.graph().lexicon_hash, LEX_HASH);
+        let graph = lex.graph().expect("v1 存储应有 DecodeGraph");
+        assert_eq!(graph.version, DECODE_GRAPH_VERSION);
+        assert_eq!(graph.lexicon_hash, LEX_HASH);
     }
 
     #[test]
@@ -625,5 +830,336 @@ mod tests {
         let mut out = Vec::new();
         snap.lookup_full("ni", &mut out);
         assert_eq!(out[0].word, "你");
+    }
+
+    // ---- E1：v2 紧凑布局 ----
+
+    /// 手工拼 v2 文件字节（与 `mini_graph()` 同构；镜像 compiler `write_decode_bin_v2` 布局）。
+    ///
+    /// Why: dict 不能依赖 compiler（循环依赖），测试侧独立拼字节验证加载器。
+    fn encode_v2(graph: &DecodeGraph) -> Vec<u8> {
+        use protocol::{DECODE_LAYOUT_V2_LAYOUT_VERSION, DECODE_LAYOUT_V2_MAGIC};
+        let ch = graph
+            .channel(DecodeChannelKind::FullPinyin)
+            .expect("FullPinyin 信道");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&DECODE_LAYOUT_V2_MAGIC);
+        buf.extend_from_slice(&DECODE_LAYOUT_V2_LAYOUT_VERSION.to_le_bytes());
+        buf.extend_from_slice(&graph.version.to_le_bytes());
+        buf.extend_from_slice(&(ch.kind as u32).to_le_bytes());
+        buf.extend_from_slice(&(ch.nodes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(ch.edges.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(ch.words.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&graph.lexicon_hash);
+        for n in &ch.nodes {
+            buf.extend_from_slice(&n.edge_start.to_le_bytes());
+            buf.extend_from_slice(&n.edge_len.to_le_bytes());
+            buf.extend_from_slice(&n.word_start.to_le_bytes());
+            buf.extend_from_slice(&n.word_len.to_le_bytes());
+        }
+        for e in &ch.edges {
+            buf.push(e.label);
+            buf.extend_from_slice(&e.target.to_le_bytes());
+        }
+        let mut acc = 0u32;
+        buf.extend_from_slice(&acc.to_le_bytes());
+        for w in &ch.words {
+            acc += w.text.len() as u32;
+            buf.extend_from_slice(&acc.to_le_bytes());
+        }
+        for w in &ch.words {
+            buf.extend_from_slice(w.text.as_bytes());
+        }
+        for w in &ch.words {
+            buf.extend_from_slice(&w.freq.to_le_bytes());
+        }
+        buf
+    }
+
+    /// v2 加载后 5 个走图方法与 v1 逐项一致（mini 图）。
+    #[test]
+    fn v2_mini_loads_and_matches_v1() {
+        let graph = mini_graph();
+        let v1 = StaticGraphLexicon::from_bytes(&encode(&graph)).expect("v1 加载");
+        let leaked: &'static [u8] = Box::leak(encode_v2(&graph).into_boxed_slice());
+        let v2 = StaticGraphLexicon::from_bytes_v2(leaked).expect("v2 加载");
+
+        assert_eq!(v1.entry_count(), v2.entry_count());
+        assert_eq!(v2.entry_count(), 2);
+        assert_eq!(v1.content_hash128(), v2.content_hash128());
+        assert_eq!(v2.content_hash128(), LEX_HASH);
+        // v2 存储无 DecodeGraph 实例
+        assert!(v2.graph().is_none());
+        assert!(v1.graph().is_some());
+
+        // lookup_full 逐条一致（含分隔符剥离 / 未命中 / 空输入）
+        for py in ["ni", "nihao", "ni'hao", "nihaoo", ""] {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            v1.lookup_full(py, &mut a);
+            v2.lookup_full(py, &mut b);
+            assert_eq!(a, b, "lookup_full({py}) v1/v2 不一致");
+        }
+
+        // exact_word_freq 一致
+        assert_eq!(v2.exact_word_freq("ni", "你"), Some(NI_FREQ));
+        assert_eq!(v2.exact_word_freq("nihao", "你好"), Some(NIHAO_FREQ));
+        assert_eq!(v2.exact_word_freq("ni'hao", "你好"), Some(NIHAO_FREQ));
+        assert_eq!(v2.exact_word_freq("ni", "你好"), None);
+        assert_eq!(
+            v1.exact_word_freq("wei", "你"),
+            v2.exact_word_freq("wei", "你")
+        );
+
+        // for_each_full_entry 逐条一致（含遍历序）
+        let mut sa: Vec<(String, String, u32)> = Vec::new();
+        let mut sb: Vec<(String, String, u32)> = Vec::new();
+        v1.for_each_full_entry(&mut |py, w, f| {
+            sa.push((py.to_string(), w.to_string(), f));
+            true
+        });
+        v2.for_each_full_entry(&mut |py, w, f| {
+            sb.push((py.to_string(), w.to_string(), f));
+            true
+        });
+        assert_eq!(sa, sb);
+        assert_eq!(
+            sb,
+            vec![
+                (String::from("ni"), String::from("你"), NI_FREQ),
+                (String::from("nihao"), String::from("你好"), NIHAO_FREQ),
+            ]
+        );
+    }
+
+    /// v2 拒绝坏魔数 / 截断 / 坏布局版本。
+    #[test]
+    fn v2_rejects_bad_magic_and_truncated() {
+        use protocol::DECODE_LAYOUT_V2_HEADER_LEN;
+
+        let bytes = encode_v2(&mini_graph());
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        let p = Box::leak(bad_magic.into_boxed_slice());
+        assert_eq!(
+            StaticGraphLexicon::from_bytes_v2(p),
+            Err(LoadError::BadMagic)
+        );
+
+        let trunc = bytes[..DECODE_LAYOUT_V2_HEADER_LEN - 1].to_vec();
+        let p = Box::leak(trunc.into_boxed_slice());
+        assert_eq!(
+            StaticGraphLexicon::from_bytes_v2(p),
+            Err(LoadError::Truncated)
+        );
+
+        let mut bad_layout = bytes.clone();
+        bad_layout[4..8].copy_from_slice(&99u32.to_le_bytes());
+        let p = Box::leak(bad_layout.into_boxed_slice());
+        assert_eq!(
+            StaticGraphLexicon::from_bytes_v2(p),
+            Err(LoadError::BadVersion)
+        );
+    }
+
+    /// `load_v2` 文件往返 + v1 文件拒绝 + 缺失文件。
+    #[cfg(feature = "std")]
+    #[test]
+    fn load_v2_reads_file_roundtrip_and_rejects_v1() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("taishen_e1_test_decode_v2.bin");
+        std::fs::write(&path, encode_v2(&mini_graph())).expect("写临时 v2 decode.bin");
+        let lex = StaticGraphLexicon::load_v2(&path).expect("load_v2 临时文件");
+        assert_eq!(lex.entry_count(), 2);
+        assert_eq!(lex.content_hash128(), LEX_HASH);
+        let mut out = Vec::new();
+        lex.lookup_full("ni", &mut out);
+        assert_eq!(out[0].word, "你");
+        std::fs::remove_file(&path).ok();
+
+        // v1 文件 → load_v2 拒绝（BadMagic）→ runtime 回退链 v2→v1 的前提
+        let v1_path = dir.join("taishen_e1_test_v1_as_v2.bin");
+        std::fs::write(&v1_path, encode(&mini_graph())).expect("写 v1 文件");
+        assert_eq!(
+            StaticGraphLexicon::load_v2(&v1_path),
+            Err(LoadError::BadMagic)
+        );
+        std::fs::remove_file(&v1_path).ok();
+
+        // 缺失文件 → Postcard 变体承载 io 失败
+        let missing = dir.join("taishen_e1_test_decode_v2_missing.bin");
+        assert!(matches!(
+            StaticGraphLexicon::load_v2(&missing),
+            Err(LoadError::Postcard(_))
+        ));
+    }
+}
+
+// ============================================================================
+// E1 等价性验证：v2 图路径 vs SQLite 路径（真实词库，沿用 D3 测试模式）。
+// 需要 resources/system_dict.db 与 tmp/decode-v2.bin；sqlite feature 提供
+// rusqlite 只读连接与 SystemLexicon::from_sqlite_readonly。
+// ============================================================================
+#[cfg(all(test, feature = "std", feature = "sqlite"))]
+mod v2_equivalence_tests {
+    use super::*;
+    use alloc::string::ToString;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use crate::bigram::BigramLexicon;
+    use crate::common::CommonLexicon;
+    use crate::domain::DomainLexicon;
+    use crate::lexicon::ReadOnlyLexicon;
+    use crate::polyphone::PolyphoneMisreadTable;
+    use crate::system::SystemLexicon;
+    use crate::trad::to_simplified;
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn graph_path() -> PathBuf {
+        repo_root().join("tmp/decode-v2.bin")
+    }
+
+    fn db_path() -> PathBuf {
+        repo_root().join("resources/system_dict.db")
+    }
+
+    /// 加载 `tmp/decode-v2.bin` v2 静态图；缺失即 panic 并提示生成命令。
+    fn require_v2_graph() -> StaticGraphLexicon {
+        let path = graph_path();
+        assert!(
+            path.is_file(),
+            "缺少 {}，请先运行: cargo run --release -p compiler -- decode --layout v2 --out tmp/decode-v2.bin",
+            path.display()
+        );
+        StaticGraphLexicon::load_v2(&path).expect("加载 decode-v2.bin 失败")
+    }
+
+    /// 从 `resources/system_dict.db` 构建 SQLite 侧 [`ReadOnlyLexicon`]（与 D3 同款闭包）。
+    fn require_sqlite_lexicon() -> ReadOnlyLexicon {
+        let db = db_path();
+        assert!(db.is_file(), "缺少 {}（系统词库）", db.display());
+        let (system, _trad_count) = SystemLexicon::from_sqlite_readonly(
+            &db,
+            to_simplified,
+            |_, _| (String::new(), String::new()),
+            |_, _| Vec::new(),
+            |s| s.to_string(),
+        )
+        .expect("从 system_dict.db 构建 SystemLexicon 失败");
+        ReadOnlyLexicon::new(
+            Arc::new(system),
+            Arc::new(CommonLexicon::empty()),
+            Arc::new(DomainLexicon::empty()),
+            Arc::new(BigramLexicon::empty()),
+            Arc::new(PolyphoneMisreadTable::empty()),
+        )
+    }
+
+    /// 按 rowid 降序取前 `limit` 个唯一拼音（原始形态），返回归一化（去 `'`）后的序列（与 D3 同款）。
+    fn sample_pinyins_desc_rowid(db: &Path, limit: usize) -> Vec<String> {
+        let conn = rusqlite::Connection::open_with_flags(
+            db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("只读打开 system_dict.db");
+        let mut stmt = conn
+            .prepare("SELECT pinyin FROM system_dict ORDER BY rowid DESC")
+            .expect("prepare");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query_map");
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for r in rows {
+            let py = r.expect("row");
+            let norm = py.replace('\'', "");
+            if seen.insert(norm.clone()) {
+                out.push(norm);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// E1 验证 3：500 条确定性抽样拼音，v2 图路径 vs SQLite 路径 lookup_full 逐条比较（沿用 D3 模式）。
+    #[test]
+    fn v2_lookup_full_query_equivalence_500() {
+        let graph = require_v2_graph();
+        let sqlite = require_sqlite_lexicon();
+        let db = db_path();
+
+        let samples = sample_pinyins_desc_rowid(&db, 500);
+        assert_eq!(samples.len(), 500, "抽样拼音不足 500 条");
+
+        let mut tie_order_divergence = 0usize;
+        let mut content_divergence = 0usize;
+        for py in &samples {
+            let mut g_out = Vec::new();
+            let mut s_out = Vec::new();
+            graph.lookup_full(py, &mut g_out);
+            let sqlite_snap: &dyn LexiconSnapshot = &sqlite;
+            sqlite_snap.lookup_full(py, &mut s_out);
+
+            // 1) 包含性：v2 图的每个 (word, freq) 都在 SQLite 结果中
+            for g in &g_out {
+                assert!(
+                    s_out.iter().any(|s| s.word == g.word && s.freq == g.freq),
+                    "拼音 {py}: v2 图词 ({}, {}) 不在 SQLite 结果中",
+                    g.word,
+                    g.freq
+                );
+            }
+
+            // 2) 内容等价：词 + 频次集合一致
+            let g_words: BTreeSet<(&str, u32)> =
+                g_out.iter().map(|e| (e.word.as_str(), e.freq)).collect();
+            let s_words: BTreeSet<(&str, u32)> =
+                s_out.iter().map(|e| (e.word.as_str(), e.freq)).collect();
+            if g_words != s_words {
+                content_divergence += 1;
+                println!(
+                    "[eq500-v2] 内容分歧 {py}: v2={:?} sqlite={:?}",
+                    g_words, s_words
+                );
+            }
+
+            // 3) 顺序等价：词频降序序列逐位一致；同频并列内词序允许分歧（D3 已知设计内差异），计数设上限防回归。
+            if g_out.len() != s_out.len() {
+                continue;
+            }
+            let freq_seq_g: Vec<u32> = g_out.iter().map(|e| e.freq).collect();
+            let freq_seq_s: Vec<u32> = s_out.iter().map(|e| e.freq).collect();
+            assert_eq!(
+                freq_seq_g, freq_seq_s,
+                "拼音 {py}: 词频序列不一致（契约序破坏）"
+            );
+            for (g, s) in g_out.iter().zip(s_out.iter()) {
+                if g.word != s.word {
+                    tie_order_divergence += 1;
+                    break;
+                }
+            }
+        }
+
+        println!(
+            "[eq500-v2] 样本={} 内容分歧={} 并列序分歧={}",
+            samples.len(),
+            content_divergence,
+            tie_order_divergence
+        );
+        assert_eq!(content_divergence, 0, "存在内容分歧的拼音");
+        // 同频并列序分歧为 D1 确定性排序的设计内差异（D3 实测 3/500），上限防回归。
+        assert!(
+            tie_order_divergence <= 10,
+            "同频并列序分歧 {tie_order_divergence} 条 > 10"
+        );
     }
 }
