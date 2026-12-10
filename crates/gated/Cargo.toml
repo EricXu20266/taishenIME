@@ -1,0 +1,7 @@
+[package]
+name = "gated"
+version = "0.1.0"
+edition = "2024"
+description = "N8 升级门禁类型：GatedUpgrade 只能由门禁构造函数 approve 产出（类型层不可绕过）"
+
+[dependencies]

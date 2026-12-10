@@ -10,6 +10,7 @@ members = [
     "crates/runtime",
     "crates/trace",
     "crates/objective",
+    "crates/gated",
     "xtask",
     "tools/corpus_invert",
 ]
