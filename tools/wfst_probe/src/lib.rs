@@ -3,6 +3,7 @@
 //! 仅离线探针资产，不进解码路径、不引用生产代码。
 //! 依赖仅 `rusqlite`（bundled）+ `serde_json`，禁止引入 FST / 图库。
 
+pub mod bench;
 pub mod sl;
 
 use std::collections::{HashMap, HashSet};

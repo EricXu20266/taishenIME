@@ -290,10 +290,12 @@ fn bigram_stats(conn: &Connection) -> BigramStats {
 // ────────────────────────── 主流程 ──────────────────────────
 
 fn main() {
-    // 子命令分发：无参（或任意非 `sl` 参数）→ S3-2-1 普查（行为不变）；`sl` → S3-2-2 S∘L 实验
+    // 子命令分发：无参（或任意非 `sl`/`bench` 参数）→ S3-2-1 普查（行为不变）；
+    // `sl` → S3-2-2 S∘L 实验；`bench` → S3-2-3 公平基线对比
     let subcommand = std::env::args().nth(1);
     match subcommand.as_deref() {
         Some("sl") => wfst_probe::sl::run(),
+        Some("bench") => wfst_probe::bench::run(),
         _ => census(),
     }
 }

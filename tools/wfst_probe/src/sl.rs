@@ -45,21 +45,27 @@ const V1_P99_LIMIT_US: f64 = 8330.0;
 
 // ────────────────────────── trie ──────────────────────────
 
-struct Trie {
+pub struct Trie {
     children: Vec<HashMap<u8, u32>>,
     /// outputs[node] = (frequency, word_idx)，建完后按 freq 降序、word 升序排好
     outputs: Vec<Vec<(u32, u32)>>,
 }
 
+impl Default for Trie {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Trie {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             children: vec![HashMap::new()],
             outputs: vec![Vec::new()],
         }
     }
 
-    fn insert(&mut self, path: &[u8], freq: u32, word_idx: u32) {
+    pub fn insert(&mut self, path: &[u8], freq: u32, word_idx: u32) {
         let mut cur = 0usize;
         for &b in path {
             let found = self.children[cur].get(&b).copied();
@@ -78,7 +84,7 @@ impl Trie {
         self.outputs[cur].push((freq, word_idx));
     }
 
-    fn sort_outputs(&mut self, words: &[String]) {
+    pub fn sort_outputs(&mut self, words: &[String]) {
         for node in &mut self.outputs {
             node.sort_by(|a, b| {
                 b.0.cmp(&a.0)
@@ -88,7 +94,7 @@ impl Trie {
     }
 
     /// 从根沿 code 贪心走，返回（最深可达节点，走到的深度）。
-    fn deepest_prefix(&self, code: &[u8]) -> (usize, usize) {
+    pub fn deepest_prefix(&self, code: &[u8]) -> (usize, usize) {
         let mut cur = 0usize;
         let mut depth = 0usize;
         for &b in code {
@@ -105,7 +111,7 @@ impl Trie {
 
     /// 子树可达词计数 + 前 k 个（freq 降序、word 升序）。
     /// 显式栈遍历；容量 k 的最大堆保证 O(n log k)。
-    fn top_k_subtree(&self, root: usize, words: &[String], k: usize) -> (usize, Vec<Cand>) {
+    pub fn top_k_subtree(&self, root: usize, words: &[String], k: usize) -> (usize, Vec<Cand>) {
         let mut count = 0usize;
         let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k + 1);
         let mut stack = vec![root as u32];
@@ -128,14 +134,39 @@ impl Trie {
         out.sort_by(|a, b| b.freq.cmp(&a.freq).then_with(|| a.word.cmp(&b.word)));
         (count, out)
     }
+
+    /// 精确匹配查询：沿 code 走到末节点，返回该节点自身 outputs 的前 k 个。
+    /// outputs 建图时已按 freq 降序、word 升序排好，直接 take(k) 即 top-k。
+    /// 路径未走满（code 不是图中完整拼音路径）时返回 None。
+    pub fn exact_top_k(&self, code: &[u8], words: &[String], k: usize) -> Option<Vec<Cand>> {
+        let (node, depth) = self.deepest_prefix(code);
+        if depth != code.len() {
+            return None;
+        }
+        Some(
+            self.outputs[node]
+                .iter()
+                .take(k)
+                .map(|&(freq, widx)| Cand {
+                    freq,
+                    word: words[widx as usize].clone(),
+                })
+                .collect(),
+        )
+    }
+
+    /// 状态数（含根），供外部统计。
+    pub fn children_len(&self) -> usize {
+        self.children.len()
+    }
 }
 
 /// 候选词。BinaryHeap 弹「最大」，此处定义最差者（freq 低 / 同 freq 词大）为最大，
 /// 堆顶恒为当前 top-k 中最差者，便于替换。
 #[derive(Clone)]
-struct Cand {
-    freq: u32,
-    word: String,
+pub struct Cand {
+    pub freq: u32,
+    pub word: String,
 }
 
 impl PartialEq for Cand {
