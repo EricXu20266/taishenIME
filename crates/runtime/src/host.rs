@@ -58,6 +58,9 @@ pub struct RuntimeConfig {
     pub auto_tick: bool,
     pub event_log_enabled: bool,
     pub event_log_retention_days: u16,
+    // Why: DecodeOptions 不 derive serde（core 零依赖约束），注入点仅进程内生效，故 skip 不参与序列化。
+    #[serde(skip)]
+    pub decode_options_override: Option<DecodeOptions>,
 }
 
 /// 全 9 组模糊音位掩码（与 `core_engine::fuzzy::FUZZY_ALL` 一致）。
@@ -82,12 +85,16 @@ impl Default for RuntimeConfig {
             auto_tick: false,
             event_log_enabled: true,
             event_log_retention_days: DEFAULT_EVENT_LOG_RETENTION_DAYS,
+            decode_options_override: None,
         }
     }
 }
 
 impl RuntimeConfig {
     pub fn to_decode_options(&self) -> DecodeOptions {
+        if let Some(opts) = self.decode_options_override {
+            return opts;
+        }
         let effective_fuzzy = if self.fuzzy_enabled {
             if self.fuzzy_flags != 0 {
                 self.fuzzy_flags & FUZZY_ALL_FLAGS
@@ -113,6 +120,13 @@ impl RuntimeConfig {
             ..DecodeOptions::default()
         };
         tuning::tuning().apply_to_decode_options(base)
+    }
+
+    /// 设置 DecodeOptions 注入点（S3-4-2 A2a）：置位后 [`Self::to_decode_options`] 直接返回该值，
+    /// 不再经过进程级 `tuning()` 单例——供 weight_opt 对任意权重做进程内评测。
+    pub fn with_decode_options(mut self, opts: DecodeOptions) -> Self {
+        self.decode_options_override = Some(opts);
+        self
     }
 }
 

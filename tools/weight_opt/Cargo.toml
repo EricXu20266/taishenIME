@@ -2,8 +2,11 @@
 name = "weight_opt"
 version = "0.1.0"
 edition = "2024"
-description = "泰深输入法语权重坐标下降优化器框架（S3-4-2：整数 step 扰动 + exam 硬约束 + N8 门禁对接，不含真实评测）"
+description = "泰深输入法语权重坐标下降优化器（S3-4-2：整数 step 扰动 + exam 硬约束 + N8 门禁对接；A2a 接真实语料评测 CorpusEvaluator）"
 
 [dependencies]
 protocol = { path = "../../crates/protocol" }
 gated = { path = "../../crates/gated" }
+eval = { path = "../../crates/eval" }
+runtime = { path = "../../crates/runtime" }
+core_engine = { path = "../../crates/core" }
