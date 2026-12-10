@@ -18,7 +18,7 @@ use protocol::{BASELINE_RANKING_WEIGHTS, RankingWeights, WEIGHT_BOUNDS};
 use weight_opt::{CorpusEvaluator, EvalMode, UNMAPPED_TUNABLE_FIELDS, get_field, set_field};
 
 fn usage() -> &'static str {
-    "用法: sensitivity [--mode typo|full] [--cases N] [--out PATH] [--fields a,b,c]"
+    "用法: sensitivity [--mode typo|full] [--cases N] [--out PATH] [--fields a,b,c] [--offsets 1,-1,-2,-3]"
 }
 
 struct Args {
@@ -26,6 +26,8 @@ struct Args {
     cases: usize,
     out: Option<PathBuf>,
     fields: Vec<String>,
+    /// 以 `WeightBound::step` 为单位的扰动倍数；空 = 默认 `[+1, -1]`。
+    offsets: Vec<i64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -34,6 +36,7 @@ fn parse_args() -> Result<Args, String> {
     let mut cases = 100usize;
     let mut out: Option<PathBuf> = None;
     let mut fields: Vec<String> = Vec::new();
+    let mut offsets: Vec<i64> = Vec::new();
 
     let mut i = 0;
     while i < argv.len() {
@@ -76,6 +79,24 @@ fn parse_args() -> Result<Args, String> {
                     .collect();
                 i += 2;
             }
+            "--offsets" => {
+                let v = argv
+                    .get(i + 1)
+                    .ok_or_else(|| format!("--offsets 需要值\n{}", usage()))?;
+                offsets = v
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        s.parse::<i64>()
+                            .map_err(|e| format!("--offsets 元素 {s} 非法: {e}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if offsets.contains(&0) {
+                    return Err("--offsets 不能含 0".to_string());
+                }
+                i += 2;
+            }
             "-h" | "--help" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -91,6 +112,7 @@ fn parse_args() -> Result<Args, String> {
         cases,
         out,
         fields,
+        offsets,
     })
 }
 
@@ -149,13 +171,21 @@ fn run() -> Result<(), String> {
         };
         scanned_fields.push(bound.name);
 
-        for delta in [bound.step, -bound.step] {
-            let val = cur.saturating_add(delta).clamp(bound.min, bound.max);
+        let offsets: &[i64] = if args.offsets.is_empty() {
+            &[1, -1]
+        } else {
+            &args.offsets
+        };
+        for off in offsets {
+            let val = cur
+                .saturating_add(bound.step.saturating_mul(*off))
+                .clamp(bound.min, bound.max);
             if val == cur {
                 rows.push(serde_json::json!({
                     "field": bound.name,
                     "from": cur,
                     "to": val,
+                    "offset": off,
                     "delta": 0,
                     "clamped": true,
                 }));
@@ -186,6 +216,7 @@ fn run() -> Result<(), String> {
                 "field": bound.name,
                 "from": cur,
                 "to": val,
+                "offset": off,
                 "delta": val - cur,
                 "clamped": false,
                 "top1_char_acc_pct": m.top1_char_acc_pct,
@@ -215,8 +246,13 @@ fn run() -> Result<(), String> {
 
     println!();
     println!(
-        "[sensitivity] 扫描完成：{} 字段 × 2 方向，评测 {} 次，耗时 {:.1?}",
+        "[sensitivity] 扫描完成：{} 字段 × {} 方向，评测 {} 次，耗时 {:.1?}",
         scanned_fields.len(),
+        if args.offsets.is_empty() {
+            2
+        } else {
+            args.offsets.len()
+        },
         evaluated,
         t0.elapsed()
     );
@@ -258,9 +294,14 @@ fn run() -> Result<(), String> {
 
     let out = args.out.unwrap_or_else(|| {
         PathBuf::from(format!(
-            "tmp/sens-{}-{}.json",
+            "tmp/sens-{}-{}{}.json",
             args.mode.as_str(),
-            args.cases
+            args.cases,
+            if args.offsets.is_empty() {
+                String::new()
+            } else {
+                "-mult".to_string()
+            }
         ))
     });
     if let Some(parent) = out.parent()
