@@ -1,4 +1,4 @@
-//! 排序参数外置（`tuning.json`，审计报告 §4.9）。
+//! 排序参数外置（单一真源 `crates/schema/ranking_weights.toml`，审计报告 §4.9）。
 //!
 //! 1. **范围钳制**：每个字段有合法区间，越界取边界并记录日志；
 //! 2. **缺省回退**：文件缺失 / 解析失败 / 字段缺失 → 内置默认值，不 panic；
@@ -84,7 +84,6 @@ enum FieldKind {
 struct FieldSpec {
     key: &'static str,
     kind: FieldKind,
-    min_schema: u64,
     min: i64,
     max: i64,
     default: i64,
@@ -94,7 +93,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "context_weight_cap",
         kind: FieldKind::Int,
-        min_schema: 1,
         min: 1,
         max: 100,
         default: 20,
@@ -102,7 +100,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "context_builtin_weight",
         kind: FieldKind::Int,
-        min_schema: 1,
         min: 0,
         max: 1000,
         default: 32,
@@ -110,7 +107,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "context_file_weight",
         kind: FieldKind::Int,
-        min_schema: 1,
         min: 0,
         max: 1000,
         default: 12,
@@ -118,7 +114,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "context_prior_max_weight",
         kind: FieldKind::Int,
-        min_schema: 1,
         min: 0,
         max: 1000,
         default: 6,
@@ -126,7 +121,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "learned_context_cap",
         kind: FieldKind::Int,
-        min_schema: 1,
         min: 1,
         max: 1000,
         default: 8,
@@ -134,7 +128,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "demote_position",
         kind: FieldKind::Int,
-        min_schema: 1,
         min: 1,
         max: 100,
         default: 10,
@@ -142,7 +135,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "cluster_slot_limit",
         kind: FieldKind::Int,
-        min_schema: 1,
         min: 1,
         max: 5,
         default: 2,
@@ -150,7 +142,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "sentence_delta_limit_q20",
         kind: FieldKind::Signed,
-        min_schema: 2,
         min: 0,
         max: 20_971_520,
         default: BASELINE_RANKING_WEIGHTS.sentence_delta_limit_q20,
@@ -158,7 +149,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "sentence_abbrev_delta_limit_q20",
         kind: FieldKind::Signed,
-        min_schema: 2,
         min: 0,
         max: 20_971_520,
         default: BASELINE_RANKING_WEIGHTS.sentence_abbrev_delta_limit_q20,
@@ -166,7 +156,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "abbrev_penalty_q20",
         kind: FieldKind::Signed,
-        min_schema: 2,
         min: 0,
         max: 31_457_280,
         default: BASELINE_RANKING_WEIGHTS.abbrev_penalty_q20,
@@ -174,7 +163,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "edit_cost_q20",
         kind: FieldKind::Signed,
-        min_schema: 2,
         min: 0,
         max: 31_457_280,
         default: BASELINE_RANKING_WEIGHTS.edit_cost_q20,
@@ -182,7 +170,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "low_freq_penalty_q20",
         kind: FieldKind::Signed,
-        min_schema: 2,
         min: 0,
         max: 20_971_520,
         default: BASELINE_RANKING_WEIGHTS.low_freq_penalty_q20,
@@ -190,7 +177,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "two_char_strong_score_q20",
         kind: FieldKind::Signed,
-        min_schema: 2,
         min: -41_943_040,
         max: 0,
         default: BASELINE_RANKING_WEIGHTS.two_char_strong_score_q20,
@@ -198,7 +184,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "two_char_margin_score_q20",
         kind: FieldKind::Signed,
-        min_schema: 2,
         min: -41_943_040,
         max: 0,
         default: BASELINE_RANKING_WEIGHTS.two_char_margin_score_q20,
@@ -206,7 +191,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "credible_exact_freq",
         kind: FieldKind::Int,
-        min_schema: 2,
         min: 0,
         max: 10000,
         default: DEFAULT_CREDIBLE_EXACT_FREQ as i64,
@@ -214,7 +198,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "low_freq_cutoff",
         kind: FieldKind::Int,
-        min_schema: 2,
         min: 0,
         max: 5000,
         default: DEFAULT_LOW_FREQ_CUTOFF as i64,
@@ -222,7 +205,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "bigram_min_count",
         kind: FieldKind::Int,
-        min_schema: 2,
         min: 1,
         max: 100,
         default: DEFAULT_BIGRAM_MIN_COUNT as i64,
@@ -230,7 +212,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "english_prefix_demote_oov",
         kind: FieldKind::Int,
-        min_schema: 2,
         min: 0,
         max: 2,
         default: 0,
@@ -238,7 +219,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "sentence_lm_floor_q20",
         kind: FieldKind::Signed,
-        min_schema: 2,
         min: -62_914_560,
         max: 0,
         default: BASELINE_RANKING_WEIGHTS.sentence_lm_floor_q20,
@@ -246,7 +226,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "neural_lm_weight_milli",
         kind: FieldKind::Signed,
-        min_schema: 3,
         min: 0,
         max: 10_000,
         default: BASELINE_RANKING_WEIGHTS.neural_lm_weight_milli,
@@ -254,7 +233,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "neural_rerank_top_n",
         kind: FieldKind::Int,
-        min_schema: 3,
         min: 1,
         max: 64,
         default: 16,
@@ -262,7 +240,6 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "neural_beam_width",
         kind: FieldKind::Int,
-        min_schema: 3,
         min: 4,
         max: 64,
         default: 12,
@@ -270,12 +247,107 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "neural_sentence_lm_floor_q20",
         kind: FieldKind::Signed,
-        min_schema: 3,
         min: -62_914_560,
         max: 0,
         default: BASELINE_RANKING_WEIGHTS.neural_sentence_lm_floor_q20,
     },
 ];
+
+/// `ranking_weights.toml` 按节反序列化；字段一律 `Option` 容忍缺键，
+/// 未知节（[user_memory]/[linear_tiebreak]/[bounds.*] 等）由 serde 默认行为忽略。
+#[derive(serde::Deserialize)]
+struct WeightsToml {
+    #[serde(default)]
+    meta: Option<MetaSection>,
+    #[serde(default)]
+    invariants: Option<InvariantsSection>,
+    #[serde(default)]
+    context: Option<ContextSection>,
+    #[serde(default)]
+    credibility: Option<CredibilitySection>,
+    #[serde(default)]
+    sentence: Option<SentenceSection>,
+    #[serde(default)]
+    neural_lm: Option<NeuralLmSection>,
+    #[serde(default)]
+    filter: Option<FilterSection>,
+}
+
+#[derive(serde::Deserialize)]
+struct MetaSection {
+    #[serde(default)]
+    schema_version: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct InvariantsSection {
+    #[serde(default)]
+    respect_user_pin_demote: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct ContextSection {
+    #[serde(default)]
+    context_weight_cap: Option<i64>,
+    #[serde(default)]
+    context_builtin_weight: Option<i64>,
+    #[serde(default)]
+    bigram_min_count: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct CredibilitySection {
+    #[serde(default)]
+    credible_exact_freq: Option<i64>,
+    #[serde(default)]
+    english_prefix_demote_oov: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct SentenceSection {
+    #[serde(default)]
+    sentence_delta_limit_q20: Option<i64>,
+    #[serde(default)]
+    sentence_abbrev_delta_limit_q20: Option<i64>,
+    #[serde(default)]
+    abbrev_penalty_q20: Option<i64>,
+    #[serde(default)]
+    edit_cost_q20: Option<i64>,
+    #[serde(default)]
+    low_freq_penalty_q20: Option<i64>,
+    #[serde(default)]
+    two_char_strong_score_q20: Option<i64>,
+    #[serde(default)]
+    two_char_margin_score_q20: Option<i64>,
+    #[serde(default)]
+    sentence_lm_floor_q20: Option<i64>,
+    #[serde(default)]
+    low_freq_cutoff: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct NeuralLmSection {
+    #[serde(default)]
+    neural_lm_weight_milli: Option<i64>,
+    #[serde(default)]
+    neural_rerank_top_n: Option<i64>,
+    #[serde(default)]
+    neural_beam_width: Option<i64>,
+    #[serde(default)]
+    neural_sentence_lm_floor_q20: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct FilterSection {
+    #[serde(default)]
+    cluster_slot_limit: Option<i64>,
+}
+
+fn push_opt(flat: &mut Vec<(&'static str, i64)>, key: &'static str, v: Option<i64>) {
+    if let Some(v) = v {
+        flat.push((key, v));
+    }
+}
 
 impl Tuning {
     /// 将本调参表以纯定点整数注入 `DecodeOptions`（支持 `TS_BEAM_WIDTH` 环境变量覆盖）。
@@ -307,62 +379,132 @@ impl Tuning {
         opts
     }
 
-    /// 解析 JSON：缺失字段用默认值，越界钳制，非法值回退并记录告警。
-    pub fn parse(json: &str) -> (Self, Vec<String>) {
-        let mut tuning = Self::default();
+    /// 解析 TOML：缺失字段用默认值，越界钳制，非法值回退并记录告警。
+    ///
+    /// 只消费 [context]/[credibility]/[sentence]/[neural_lm]/[filter] 的 19 个同名键；
+    /// 其余节（[user_memory]/[linear_tiebreak]/[bounds.*] 等）忽略；
+    /// 4 个 Tuning 独有字段（context_file_weight/context_prior_max_weight/learned_context_cap/demote_position）
+    /// 在 TOML 中无对应键，恒保持默认值。
+    pub fn parse_toml(text: &str) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
-
-        let value: serde_json::Value = match serde_json::from_str(json) {
+        let doc: WeightsToml = match toml::from_str(text) {
             Ok(v) => v,
             Err(e) => {
                 warnings.push(format!("解析失败，全部回退默认值: {e}"));
-                return (tuning, warnings);
+                return (Self::default(), warnings);
             }
         };
-        let Some(map) = value.as_object() else {
-            warnings.push("顶层不是 JSON 对象，全部回退默认值".to_string());
-            return (tuning, warnings);
-        };
-        let effective_schema = match map.get("schema_version") {
-            None => 3,
-            Some(v) if v.as_u64() == Some(3) => 3,
-            Some(v) if v.as_u64() == Some(2) => 2,
-            Some(v) if v.as_u64() == Some(1) => {
-                warnings.push(
-                    "schema_version=1 为旧版格式，仅按 7 个 v1 字段解析，建议升级到 schema_version=2/3"
-                        .to_string(),
-                );
-                1
-            }
-            Some(v) => {
-                warnings.push(format!("schema_version={v} 非当前支持的 3，仍按 3 解析"));
-                3
-            }
-        };
+        if let Some(sv) = doc.meta.as_ref().and_then(|m| m.schema_version)
+            && sv != 1
+        {
+            warnings.push(format!(
+                "schema_version={sv} 非当前支持的 1，全部回退默认值"
+            ));
+            return (Self::default(), warnings);
+        }
+        if let Some(flag) = doc
+            .invariants
+            .as_ref()
+            .and_then(|i| i.respect_user_pin_demote)
+            && !flag
+        {
+            warnings.push(
+                "invariants.respect_user_pin_demote=false 违反 N10 硬锁，全部回退默认值"
+                    .to_string(),
+            );
+            return (Self::default(), warnings);
+        }
 
+        let mut flat: Vec<(&'static str, i64)> = Vec::new();
+        if let Some(sec) = doc.context.as_ref() {
+            push_opt(&mut flat, "context_weight_cap", sec.context_weight_cap);
+            push_opt(
+                &mut flat,
+                "context_builtin_weight",
+                sec.context_builtin_weight,
+            );
+            push_opt(&mut flat, "bigram_min_count", sec.bigram_min_count);
+        }
+        if let Some(sec) = doc.credibility.as_ref() {
+            push_opt(&mut flat, "credible_exact_freq", sec.credible_exact_freq);
+            push_opt(
+                &mut flat,
+                "english_prefix_demote_oov",
+                sec.english_prefix_demote_oov,
+            );
+        }
+        if let Some(sec) = doc.sentence.as_ref() {
+            push_opt(
+                &mut flat,
+                "sentence_delta_limit_q20",
+                sec.sentence_delta_limit_q20,
+            );
+            push_opt(
+                &mut flat,
+                "sentence_abbrev_delta_limit_q20",
+                sec.sentence_abbrev_delta_limit_q20,
+            );
+            push_opt(&mut flat, "abbrev_penalty_q20", sec.abbrev_penalty_q20);
+            push_opt(&mut flat, "edit_cost_q20", sec.edit_cost_q20);
+            push_opt(&mut flat, "low_freq_penalty_q20", sec.low_freq_penalty_q20);
+            push_opt(
+                &mut flat,
+                "two_char_strong_score_q20",
+                sec.two_char_strong_score_q20,
+            );
+            push_opt(
+                &mut flat,
+                "two_char_margin_score_q20",
+                sec.two_char_margin_score_q20,
+            );
+            push_opt(
+                &mut flat,
+                "sentence_lm_floor_q20",
+                sec.sentence_lm_floor_q20,
+            );
+            push_opt(&mut flat, "low_freq_cutoff", sec.low_freq_cutoff);
+        }
+        if let Some(sec) = doc.neural_lm.as_ref() {
+            push_opt(
+                &mut flat,
+                "neural_lm_weight_milli",
+                sec.neural_lm_weight_milli,
+            );
+            push_opt(&mut flat, "neural_rerank_top_n", sec.neural_rerank_top_n);
+            push_opt(&mut flat, "neural_beam_width", sec.neural_beam_width);
+            push_opt(
+                &mut flat,
+                "neural_sentence_lm_floor_q20",
+                sec.neural_sentence_lm_floor_q20,
+            );
+        }
+        if let Some(sec) = doc.filter.as_ref() {
+            push_opt(&mut flat, "cluster_slot_limit", sec.cluster_slot_limit);
+        }
+
+        let mut tuning = Self::default();
         for spec in FIELDS {
-            if spec.min_schema > effective_schema {
-                continue;
-            }
-            let Some(raw) = map.get(spec.key) else {
+            let Some(v) = flat
+                .iter()
+                .find(|entry| entry.0 == spec.key)
+                .map(|entry| entry.1)
+            else {
                 continue;
             };
             match spec.kind {
                 FieldKind::Int => {
-                    let Some(n) = raw.as_u64() else {
+                    if v < 0 {
                         warnings.push(format!(
                             "{}={} 不是非负整数，回退默认值 {}",
-                            spec.key, raw, spec.default as u64
+                            spec.key, v, spec.default
                         ));
                         continue;
-                    };
-                    let min = spec.min as u64;
-                    let max = spec.max as u64;
-                    let clamped = n.clamp(min, max);
-                    if clamped != n {
+                    }
+                    let clamped = v.clamp(spec.min, spec.max);
+                    if clamped != v {
                         warnings.push(format!(
                             "{}={} 越界（允许 {}..={}），已钳制为 {}",
-                            spec.key, n, min, max, clamped
+                            spec.key, v, spec.min, spec.max, clamped
                         ));
                     }
                     let clamped = clamped as usize;
@@ -388,13 +530,6 @@ impl Tuning {
                     }
                 }
                 FieldKind::Signed => {
-                    let Some(v) = raw.as_i64() else {
-                        warnings.push(format!(
-                            "{}={} 不是合法整数，回退默认值 {}",
-                            spec.key, raw, spec.default
-                        ));
-                        continue;
-                    };
                     let clamped = v.clamp(spec.min, spec.max);
                     if clamped != v {
                         warnings.push(format!(
@@ -431,7 +566,7 @@ impl Tuning {
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => {
-                let (tuning, warnings) = Self::parse(&text);
+                let (tuning, warnings) = Self::parse_toml(&text);
                 for w in &warnings {
                     log_sink::error(&format!("[tuning] {}: {w}", path.display()));
                 }
@@ -459,22 +594,32 @@ impl Tuning {
     }
 
     fn candidate_path() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("TAISHEN_RANKING_WEIGHTS")
+            && !p.trim().is_empty()
+        {
+            return Some(PathBuf::from(p));
+        }
         if let Ok(p) = std::env::var("TAISHEN_TUNING")
             && !p.trim().is_empty()
         {
+            log_sink::warn(
+                "[tuning] TAISHEN_TUNING 为旧变量名（兼容路径），按 TOML 解析；建议改用 TAISHEN_RANKING_WEIGHTS",
+            );
             return Some(PathBuf::from(p));
         }
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
-            let p = dir.join("tuning.json");
+            let p = dir.join("ranking_weights.toml");
             if p.exists() {
                 return Some(p);
             }
         }
-        std::env::var("APPDATA")
-            .ok()
-            .map(|dir| PathBuf::from(dir).join("taishen-ime").join("tuning.json"))
+        std::env::var("APPDATA").ok().map(|dir| {
+            PathBuf::from(dir)
+                .join("taishen-ime")
+                .join("ranking_weights.toml")
+        })
     }
 }
 
@@ -488,6 +633,8 @@ pub fn tuning() -> &'static Tuning {
 mod tests {
     use super::*;
 
+    const RAW: &str = include_str!("../../schema/ranking_weights.toml");
+
     #[test]
     fn default_matches_decode_options_defaults() {
         let t = Tuning::default();
@@ -496,34 +643,79 @@ mod tests {
     }
 
     #[test]
+    fn baseline_toml_matches_tuning_default() {
+        let (t, w) = Tuning::parse_toml(RAW);
+        assert!(w.is_empty(), "基线 TOML 解析不应有告警: {w:?}");
+        assert_eq!(t, Tuning::default());
+    }
+
+    #[test]
     fn parse_overrides_and_clamps() {
-        let (t, w) = Tuning::parse(
-            r#"{
-                "schema_version": 3,
-                "context_weight_cap": 50,
-                "neural_lm_weight_milli": 0,
-                "neural_rerank_top_n": 20
-            }"#,
+        let (t, w) = Tuning::parse_toml(
+            r#"
+[meta]
+schema_version = 1
+
+[context]
+context_weight_cap = 50
+
+[neural_lm]
+neural_lm_weight_milli = 0
+neural_rerank_top_n = 20
+"#,
         );
         assert!(w.is_empty());
         assert_eq!(t.context_weight_cap, 50);
         assert_eq!(t.neural_lm_weight_milli, 0);
         assert_eq!(t.neural_rerank_top_n, 20);
 
-        let (tc, wc) = Tuning::parse(r#"{"context_weight_cap":9999,"demote_position":0}"#);
+        let (tc, wc) = Tuning::parse_toml(
+            r#"
+[context]
+context_weight_cap = 9999
+"#,
+        );
         assert_eq!(tc.context_weight_cap, 100);
-        assert_eq!(tc.demote_position, 1);
-        assert_eq!(wc.len(), 2);
+        assert_eq!(wc.len(), 1);
     }
 
     #[test]
     fn parse_signed_integer_clamps() {
-        let (t, w) = Tuning::parse(r#"{"sentence_lm_floor_q20":-999999999}"#);
+        let (t, w) = Tuning::parse_toml(
+            r#"
+[sentence]
+sentence_lm_floor_q20 = -999999999
+"#,
+        );
         assert_eq!(t.sentence_lm_floor_q20, -62_914_560);
         assert_eq!(w.len(), 1);
 
-        let (t2, w2) = Tuning::parse(r#"{"two_char_strong_score_q20":123}"#);
+        let (t2, w2) = Tuning::parse_toml(
+            r#"
+[sentence]
+two_char_strong_score_q20 = 123
+"#,
+        );
         assert_eq!(t2.two_char_strong_score_q20, 0);
         assert_eq!(w2.len(), 1);
+    }
+
+    #[test]
+    fn rejects_respect_user_pin_demote_false() {
+        let text = RAW.replace(
+            "respect_user_pin_demote = true",
+            "respect_user_pin_demote = false",
+        );
+        let (t, w) = Tuning::parse_toml(&text);
+        assert_eq!(t, Tuning::default());
+        assert!(!w.is_empty());
+    }
+
+    #[test]
+    fn rejects_schema_version_2() {
+        let text = RAW.replace("schema_version = 1", "schema_version = 2");
+        let (t, w) = Tuning::parse_toml(&text);
+        assert_eq!(t, Tuning::default());
+        assert!(!w.is_empty());
     }
 }

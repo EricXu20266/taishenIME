@@ -502,6 +502,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "toml",
  "zeroize",
 ]
 
