@@ -9,6 +9,7 @@ mod correction;
 mod datetime;
 mod emoji;
 mod fuzzy;
+mod generated_channels;
 #[cfg(kani)]
 mod kani_proofs;
 mod memory;
