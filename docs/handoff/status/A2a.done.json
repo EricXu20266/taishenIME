@@ -1,0 +1,32 @@
+{
+  "batch": "A2a",
+  "status": "done",
+  "commit": "687d5b5",
+  "judgment": "keep — runtime 注入点零默认行为变化 + weight_opt 真实评测接通且等价性成立。decode_options_override=None 路径逐字保留原逻辑（base + tuning().apply_to_decode_options）；Some 路径直接返回注入值绕过进程级 tuning() 单例。等价性实测：BASELINE 权重经 decode_options_for 注入的 host 与不注入走默认 tuning() 的 host，对 sentence-blind-500 前 100 条的 top1_char_acc_pct 完全相等（98.17% == 98.17%，kspc 3.215 == 3.215）——本机无 %APPDATA%\\taishen-ime\\ranking_weights.toml 且无 exe 目录 TOML，tuning() == Tuning::default() == BASELINE，无需 TAISHEN_RANKING_WEIGHTS 干预。workspace 272 passed 0 failed（267 基线 + 5 新测试）；clippy/fmt/check_structure 全绿。",
+  "files": [
+    "crates/runtime/src/host.rs（+14 行：RuntimeConfig 新增 decode_options_override: Option<DecodeOptions> 字段（#[serde(skip)]，DecodeOptions 不 derive serde 故仅进程内生效）+ Default 置 None + to_decode_options() 头部 Some 早返回 + pub fn with_decode_options；None 路径语义零变化）",
+    "tools/weight_opt/Cargo.toml（加 eval/runtime/core_engine 三个 path 依赖；description 更新为含真实评测）",
+    "tools/weight_opt/src/lib.rs（+319 行：UNMAPPED_TUNABLE_FIELDS 常量（11 项）+ decode_options_for（19 个同名字段映射）+ load_cases + init_eval_dict（私有）+ CorpusEvaluator{new/build_host/Evaluator::evaluate} + 5 条新测试；现有 mock 框架测试逐字保留）",
+    "Cargo.lock（weight_opt 依赖边 +core_engine/+eval/+runtime）",
+    "docs/handoff/status/A2a.done.json（本回执）",
+    "docs/handoff/status/ledger.tsv（追加 batch=A2a 一行）"
+  ],
+  "blocked": "无硬阻塞。两处需记录：(1) 任务要求『不得遗漏 WEIGHT_BOUNDS 中 tunable=true 的任何一个字段』，但 26 个 tunable 字段中 11 个在 DecodeOptions 无同名承载字段（context_tier1_min_lift / credible_single_char_freq / low_freq_exact_word_threshold / phrase_group_consensus_lift_q20 / sentence_alt_split_delta_limit_q20 / single_initial_common_top100_bonus / single_initial_user_log_scale / w_ctx_lift_milli / w_lex_freq_milli / w_neural_milli / w_user_decay_milli），且硬边界禁改 crates/core 与 crates/protocol，故这 11 个字段无法经 DecodeOptions 注入。落地为显式 UNMAPPED_TUNABLE_FIELDS 登记表 + 双向防漂移单测（every_tunable_field_is_mapped_or_explicitly_unmapped：tunable 总数 26 断言 + 每个 tunable 要么有同名映射要么在登记表 + 登记表每项必须确无同名映射且确为 tunable），WEIGHT_BOUNDS 新增 tunable 字段时测试会拦截遗漏。其余 15 个 tunable 字段全部映射且各有扰动单测（mapped_tunable_perturbation_changes_decode_options：±1 step 扰动必须改变同名映射值）。(2) clippy -D warnings 首跑报 1 错 field_reassign_with_default（decode_options_for 先 default 后逐字段赋值），改为结构体字面量 + ..DecodeOptions::default()（与 host.rs to_decode_options 同模式），语义不变，复跑 12/12 通过。check_structure.py 无需白名单适配：weight_opt 不在 ALLOWED_INTERNAL_DEPS 字典中，§2.3 检查对其跳过。",
+  "ledger": "docs/handoff/status/ledger.tsv 已追加一行（batch=A2a，commit=687d5b5，judgment=keep）",
+  "interface": {
+    "runtime_injection_point": "crates/runtime/src/host.rs — RuntimeConfig 新增 pub decode_options_override: Option<DecodeOptions>（#[serde(skip)]，默认 None）；to_decode_options() 若 Some(opts) 直接返回 opts.clone()（DecodeOptions 为 Copy），不再调 tuning()，否则走原逻辑；新增 pub fn with_decode_options(mut self, opts: DecodeOptions) -> Self。RuntimeHost 构造途径：既有 pub fn with_store_and_config(Arc<LexiconStore>, RuntimeConfig) 即『等价最小接口』，未新增构造函数，默认构造行为（new / new_without_event_log / empty / global）逐字不变。",
+    "decode_options_for": "pub fn decode_options_for(weights: &RankingWeights) -> DecodeOptions — 映射 RankingWeights ∩ DecodeOptions 字段名交集共 19 项：cluster_slot_limit(clamp 1..=5) / credible_exact_freq / context_weight_cap / context_builtin_weight / english_prefix_demote_oov / sentence_delta_limit_q20 / sentence_abbrev_delta_limit_q20 / sentence_lm_floor_q20 / neural_sentence_lm_floor_q20 / abbrev_penalty_q20 / edit_cost_q20 / low_freq_cutoff / low_freq_penalty_q20 / bigram_min_count / two_char_strong_score_q20 / two_char_margin_score_q20 / neural_lm_weight_milli / neural_rerank_top_n(clamp 1..=64) / neural_beam_width(clamp 4..=64)；钳制口径与 tuning::Tuning::apply_to_decode_options 一致。无同名字段保持 DecodeOptions::default() 值。不变量：decode_options_for(BASELINE_RANKING_WEIGHTS) == DecodeOptions::default()（单测 baseline_weights_reproduce_default_decode_options 锁定）。",
+    "CorpusEvaluator": "pub struct CorpusEvaluator { root: PathBuf, cases: Vec<(String, String)>, exam_passed: bool }（字段私有）。pub fn new(root: &Path, limit: usize, exam_passed: bool) -> Result<Self, String>（内部调 load_cases）。impl Evaluator：fn evaluate(&mut self, weights: &RankingWeights) -> EvalResult — 每次调用新建独立 host（with_store_and_config + event_log_enabled=false + decode_options_override=Some(decode_options_for(weights))，零 %LOCALAPPDATA% 写入）→ init_eval_dict（system_dict.db init_blocking + bigram.db 可选，与 eval::run_full_corpus 同口径）→ eval::eval_pairs(&host, sid, &self.cases) → destroy_session。返回：exam_passed=构造标志（本批未接 exam，作门禁开关）；corpus_top1_char_acc=(top1_char_acc_pct*100.0) as i64（万分之一）；objective_score_q20=Q20(acc_pct/100) − Q20(kspc/10)，Q20(x)=round(x*1_048_576)，字准确率越高、每字符键击越少分越高（公式已写入函数文档注释）。耗时（100 条，release，本机）：词库初始化 410.2ms/次（每 evaluate 新建 host 均含）；评测 15.3s/100 条 = 每条样本均值 153.1ms。",
+    "load_cases": "pub fn load_cases(root: &Path, limit: usize) -> Result<Vec<(String, String)>, String> — 读 <root>/tools/eval/sentence-blind-500.tsv 前 limit 条有效行，列解析与 eval::run_full_corpus 相同（跳过 # 注释与空行，≥4 个 tab 列，第 3 列拼音、第 4 列期望），返回 (pinyin, expected)；读文件失败返回 Err(String)。",
+    "unmapped_tunable_fields": "pub const UNMAPPED_TUNABLE_FIELDS: &[&str]（11 项，见 blocked (1)）——WEIGHT_BOUNDS 新增 tunable 字段时须同步审计，单测 every_tunable_field_is_mapped_or_explicitly_unmapped 双向拦截。",
+    "eval_crate_untouched": "crates/eval/** 零改动（硬边界遵守）；corpus_invert / protocol / dict / core 零改动。"
+  },
+  "acceptance": {
+    "equivalence": "baseline_injection_equals_default_tuning_path（新增测试）：注入路径 acc=98.17% kspc=3.215 vs 默认 tuning() 路径 acc=98.17% kspc=3.215，top1_char_acc_pct 完全相等，断言通过。本机 %APPDATA%\\taishen-ime\\ranking_weights.toml 与 target\\release\\ranking_weights.toml 均不存在（Test-Path 双 False），tuning() == Tuning::default() == BASELINE（tuning.rs 既有单测 default_matches_decode_options_defaults 佐证），未使用 TAISHEN_RANKING_WEIGHTS 干预。",
+    "cargo_test": "cargo test --workspace --release -- --test-threads=1 → 272 passed / 0 failed（267 基线 + weight_opt 新增 5 测试）；decode_options_for 重构（field_reassign 修复）后全量复跑 exit=0 无 FAILED/panicked。",
+    "clippy": "cargo clippy --workspace --all-targets --release -- -D warnings → exit=0，零 warning（首跑 1 错 field_reassign_with_default 已修）。",
+    "fmt": "cargo fmt --all -- --check → exit=0，无输出。",
+    "check_structure": "python tools/check_structure.py → [PASS] 全平台架构不变量检查通过；weight_opt 不在 ALLOWED_INTERNAL_DEPS 白名单字典中，§2.3 检查跳过，无需适配。",
+    "weight_opt_tests": "cargo test -p weight_opt --release → 12 passed / 0 failed（7 条既有 mock 框架测试逐字保留全过 + 5 条新增：覆盖审计 / 15 字段扰动映射 / 基线复现默认 / 冒烟 / 等价性）。"
+  }
+}
