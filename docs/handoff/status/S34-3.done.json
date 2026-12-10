@@ -1,0 +1,14 @@
+{
+  "batch": "S34-3",
+  "status": "done",
+  "commit": "a63107d3f3ca7758f8d7b1716c3c5b3e6e3e45fb",
+  "judgment": "N10 属性测试落地：新建 crates/core/src/pipeline/n10_tests.rs（cfg(test) 模块，声明在 pipeline.rs，未进 tests/ 目录）。fixture 用 MockLexicon 三词同拼音（你好 3700 普通 / 拟好 300 置顶 / 你号 3800 降权）+ MockMemory pins/demotes，刻意构造反向张力（pinned 词频最低、demoted 词频最高），自动策略若覆写用户标记必然失败。零依赖 LCG（seed=0x1234_5678）生成 100 组 DecodeConfig，随机化全部 23 个字段（page_size∈[5,9]、credible_exact_freq∈[200,10000]、4 个 sentence _q20 字段及 SentenceTuning 10 个字段均在类型合理区间）。100/100 组通过三条不变式：①pinned 词恒在位置 0；②demoted 词恒在所有非 demoted 词之后；③pinned 词 RankKey 恒小于任何非 pinned 词。失败路径输出组号+种子+权重快照+候选序列。验证：cargo test -p core_engine n10 3 passed 0 failed；workspace release 237 passed 0 failed（基线 236，+1 为本批新增）；clippy --all-targets --release -D warnings 0；cargo fmt --all -- --check 无输出；python tools/check_structure.py PASS（C4 core 仍零 pub mod，新模块为私有 mod）",
+  "files": [
+    "crates/core/src/pipeline/n10_tests.rs",
+    "crates/core/src/pipeline.rs"
+  ],
+  "blocked": null,
+  "ledger": "appended",
+  "interface": "无生产接口变更。crates/core/src/pipeline.rs 仅新增 `#[cfg(test)] mod n10_tests;`（字母序位于 filter 与 recall_post 之间），非 test 构建不编译该模块，core 公开面仍只有 classify_ref 与 step（C4 不变）。测试内部调用既有内部入口 pipeline::decode_pinyin_candidates(&dyn LexiconSnapshot, &dyn MemoryView, &EditState, &[char], &DecodeConfig) -> Vec<PipelineCandidate>，断言基于 ScoreTrace::to_rank_key() 槽 0 explicit_rank / 槽 1 demoted",
+  "acceptance": "无 UI 改动；无真实词库/LM 文件依赖，纯 Mock 可离线复现"
+}

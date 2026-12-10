@@ -9,3 +9,4 @@ LME	done	-	50 万页语料（796MB/16.5 万有效页）→ 261.2 万边（371181
 2026-12-10	S34-1	9142454	单测 4/4 + compile_fail 3/3；workspace 229 passed 0 failed；clippy/fmt/check_structure 全绿	keep	新建 crates/gated，类型层锁死 N8 升级门禁（私有字段 + approve 唯一构造 + 三条 compile_fail 证明）
 2026-12-10	S3-2-3	b6f9897	精确 0.40/0.80µs vs 0.40/0.80µs 持平（噪声地板 0.6µs）；前缀 4.20/1665.6 vs 2.80/852.2 慢 1.5-2x；500/500 逐条一致	keep	公平对比证明词典层无性能差异，decode.bin 价值在平台无关性而非性能
 2026-12-10	S34-2	105a36b	weight_opt 单测 7/7；workspace release 236 passed 0 failed；clippy/fmt/check_structure 全绿	keep	新建 tools/weight_opt 坐标下降优化器框架（整数 step 扰动 + exam 硬约束 + N8 门禁对接，mock 验证，真实评测后续批次接入）
+2026-12-10	S34-3	a63107d	N10 属性测试 100/100 组通过（seed=0x1234_5678，全 23 字段随机化）：pinned 词恒位置 0、demoted 词恒在非 demoted 之后、pinned RankKey 恒最小；cargo test -p core_engine n10 3 passed；workspace release 237 passed 0 failed；clippy/fmt/check_structure 全绿	keep	新建 crates/core/src/pipeline/n10_tests.rs（MockLexicon 三词反向张力 fixture：置顶词最低频 300、降权词最高频 3800），pipeline.rs 仅加 #[cfg(test)] mod 声明
