@@ -386,6 +386,68 @@ int wmain()
         wprintf(L"Q2.2 竖排/恢复默认/迁移预设配置测试 OK\n");
     }
 
+    // 测试 6.5（P1-4）：SaveConfig 保留未知键与用户注释
+    {
+        const std::wstring path = dllDir + L"config.ini";
+        FILE* seed = _wfopen(path.c_str(), L"wb");
+        if (seed == nullptr) {
+            wprintf(L"FAIL: 无法写入未知键测试样本\n");
+            return 1;
+        }
+        const char* content =
+            "# 用户自定义注释\n"
+            "foo_bar=123\n"
+            "settings_ui=nsh\n"
+            "candidate_count=3\n";
+        fwrite(content, 1, strlen(content), seed);
+        fclose(seed);
+
+        taishen::ImeConfig cfg;
+        cfg.candidate_count = 9;
+        if (!taishen::SaveConfig(dllDir, cfg)) {
+            wprintf(L"FAIL: SaveConfig 未知键保留用例写入失败\n");
+            return 1;
+        }
+
+        FILE* read = _wfopen(path.c_str(), L"rb");
+        if (read == nullptr) {
+            wprintf(L"FAIL: 无法读取 SaveConfig 输出\n");
+            return 1;
+        }
+        std::string saved;
+        char chunk[512];
+        size_t n = 0;
+        while ((n = fread(chunk, 1, sizeof(chunk), read)) > 0) {
+            saved.append(chunk, n);
+        }
+        fclose(read);
+
+        if (saved.find("foo_bar=123") == std::string::npos) {
+            wprintf(L"FAIL: SaveConfig 丢弃了未知键 foo_bar\n");
+            return 1;
+        }
+        if (saved.find("settings_ui=nsh") == std::string::npos) {
+            wprintf(L"FAIL: SaveConfig 丢弃了 settings_ui\n");
+            return 1;
+        }
+        if (saved.find("# 用户自定义注释") == std::string::npos) {
+            wprintf(L"FAIL: SaveConfig 丢弃了用户注释\n");
+            return 1;
+        }
+        if (saved.find("candidate_count=9") == std::string::npos) {
+            wprintf(L"FAIL: SaveConfig 未写入新值 candidate_count=9\n");
+            return 1;
+        }
+        const size_t first = saved.find("candidate_count=");
+        if (first != std::string::npos &&
+            saved.find("candidate_count=", first + 1) != std::string::npos) {
+            wprintf(L"FAIL: SaveConfig 重复写出 candidate_count\n");
+            return 1;
+        }
+        DeleteFileW(path.c_str());
+        wprintf(L"P1-4 SaveConfig 未知键保留测试 OK\n");
+    }
+
     // 测试 7：Q3.2 %ProgramFiles% 只读安装目录配置重定向与热重载切换
     {
         auto createDirTree = [](const std::wstring& dir) {
