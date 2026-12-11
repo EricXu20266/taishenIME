@@ -193,7 +193,7 @@ add_library(taishen_ime SHARED ${SOURCES})
 # COM 导出函数通过 .def 文件导出（微软 TSF 示例标准做法）
 target_sources(taishen_ime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/taishen_ime.def)
 
-target_include_directories(taishen_ime PRIVATE ${ENGINE_INCLUDE_DIR})
+target_include_directories(taishen_ime PRIVATE ${ENGINE_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(taishen_ime PRIVATE TAISHEN_THIN_DLL=1)
 target_link_directories(taishen_ime PRIVATE ${INTERP_LIB_DIR})
 
@@ -447,7 +447,7 @@ target_link_libraries(test_ui_controls PRIVATE
     # V4 D2/D3 + S0.5-5/6 进程外渲染、冻结解释器与回退路径综合冒烟测试
     add_executable(test_render_ipc test/test_render_ipc.cpp
         src/ipc_render_client.cpp src/debug_log.cpp)
-    target_include_directories(test_render_ipc PRIVATE ${ENGINE_INCLUDE_DIR})
+    target_include_directories(test_render_ipc PRIVATE ${ENGINE_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_directories(test_render_ipc PRIVATE ${INTERP_LIB_DIR})
     target_link_libraries(test_render_ipc PRIVATE interp advapi32 shell32 user32)
     set_target_properties(test_render_ipc PROPERTIES
@@ -543,7 +543,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     # 32 位客户端连 64 位 taishen_server.exe 跨位数 IPC + 冻结解释器 + 回退路径冒烟测试
     add_executable(test_render_ipc_x86 test/test_render_ipc.cpp
         src/ipc_render_client.cpp src/debug_log.cpp)
-    target_include_directories(test_render_ipc_x86 PRIVATE ${ENGINE_INCLUDE_DIR})
+    target_include_directories(test_render_ipc_x86 PRIVATE ${ENGINE_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_directories(test_render_ipc_x86 PRIVATE ${INTERP_LIB_DIR})
     target_link_libraries(test_render_ipc_x86 PRIVATE interp advapi32 shell32 user32)
     set_target_properties(test_render_ipc_x86 PROPERTIES

@@ -20,6 +20,7 @@
 
 #include "interp_host.h"
 #include "render_ipc.h"
+#include "spec_frames_cache.h"
 
 namespace taishen {
 
@@ -100,6 +101,72 @@ public:
                           uint8_t& outVerdict,
                           std::vector<uint8_t>* outIntent = nullptr,
                           DWORD budgetMs = 50);
+
+    // ── S4-2c-2b（WP-Q8b）：DLL 侧投机帧消费与 HostConsumed 回报 ─────────────
+    // Why: 三个方法内联在本头而非 ipc_render_client.cpp——该文件受 1200 行硬门禁
+    // （tools/check-structure.ps1），当前 1179 行仅剩 21 行余量，容纳不下
+    // SendHostConsumed 的请求-响应实现；cpp 侧只保留 KeyInput 回包点的 1 行调用。
+
+    /// 用最近一次回包的投机三元组更新缓存（空串 / Base64 解码失败 → 清空缓存，不留旧帧）。
+    void UpdateSpecFrames(const ipc::CandidateListResponse& resp)
+    {
+        m_lastStateHash = resp.stateHash;
+        std::vector<uint8_t> frames;
+        if (!resp.specFramesB64.empty() && Base64Decode(resp.specFramesB64, frames) &&
+            !frames.empty()) {
+            m_specCache.Update(std::move(frames), resp.stateHash, resp.specEpoch,
+                               resp.sessionId);
+        } else {
+            m_specCache.Reset();
+        }
+    }
+
+    /// 投机帧匹配：命中返回 >=0 帧下标；不可命中一律 -1（永不抛异常）。
+    int32_t TrySpecMatch(const uint8_t* intentPtr, size_t intentLen) const
+    {
+        return m_specCache.Match(intentPtr, intentLen);
+    }
+
+    /// 发送 HostConsumed 并等待回包（server 回 CandidateListResponse，含新帧三元组）；
+    /// 失败返回 false，调用方必须无损回退 SendKeyInput。
+    /// Why: 未连接时直接失败而不触发重连——重连是 KeyInput 回退路径的职责，
+    /// 投机路径只做机会性优化，避免引发重连风暴。
+    bool SendHostConsumed(uint64_t baseHash,
+                          const std::vector<uint8_t>& intentBytes,
+                          uint64_t sessionId,
+                          ipc::CandidateListResponse& outResp)
+    {
+        if (intentBytes.empty() || baseHash == 0 || m_pipe == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        ipc::HostConsumedRequest req;
+        req.seq = ++m_hostConsumedSeq;
+        req.sessionId = sessionId;
+        req.hostPid = GetCurrentProcessId();
+        req.baseHash = baseHash;
+        req.intentB64 = Base64Encode(intentBytes.data(), intentBytes.size());
+        const ULONGLONG deadline = GetTickCount64() + 50;
+        const DWORD remMs = ipc::RemainingBudgetMs(deadline);
+        // 单帧写上限 20ms，与 SendKeyInput 的 kWriteTimeoutMs 口径一致
+        const DWORD writeBudget = (remMs > 20) ? 20 : remMs;
+        std::string reply;
+        const bool sent = writeBudget != 0 &&
+            ipc::WritePipeFrameTimed(m_pipe, ipc::EncodeHostConsumed(req), writeBudget);
+        const DWORD readBudget = sent ? ipc::RemainingBudgetMs(deadline) : 0;
+        if (!sent || readBudget == 0 ||
+            !ipc::ReadPipeFrameTimed(m_pipe, reply, readBudget) ||
+            !ipc::DecodeCandidateList(reply, outResp) || outResp.seq != req.seq ||
+            outResp.sessionId != req.sessionId) {
+            Disconnect();
+            return false;
+        }
+        ApplyServerStateB64(outResp.stateB64);
+        UpdateSpecFrames(outResp);
+        return true;
+    }
+
+    /// 最近一次回包的权威 EditState 哈希（HostConsumed 的 baseHash；0 = 无权威态）。
+    uint64_t LastStateHash() const { return m_lastStateHash; }
 
     /// 本地冻结解释器是否已持有有效 `classify.bin` 图句柄
     bool HasClassifyGraph() const { return m_classifyGraph != nullptr; }
@@ -183,6 +250,12 @@ private:
     std::string m_classifyGraphHash;
     bool m_needsSyncClassifyFallback = false;
     std::vector<uint8_t> m_lastServerStatePostcard;
+    /// S4-2c-2b：宿主侧投机帧缓存（单会话；sessionId 变化即作废）
+    SpecFramesCache m_specCache;
+    /// S4-2c-2b：最近一次回包的权威 EditState 哈希（HostConsumed baseHash 来源）
+    uint64_t m_lastStateHash = 0;
+    /// S4-2c-2b：HostConsumed 请求序号（与 server 回包 seq 配对校验）
+    uint64_t m_hostConsumedSeq = 0;
 };
 
 } // namespace taishen

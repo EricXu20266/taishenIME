@@ -917,6 +917,7 @@ bool CRenderIpcClient::SendKeyInput(const ipc::KeyInputRequest& req,
             return false;
         }
         ApplyServerStateB64(outResp.stateB64);
+        UpdateSpecFrames(outResp); // S4-2c-2b：缓存本回包投机三元组（空串 → 清缓存）
         if (!outResp.graphB64.empty() || outResp.graphIsa > kSupportedInterpIsa) {
             ApplyGraphPayload(m_lastPong.serverIsa, outResp.graphIsa, outResp.graphGen,
                               outResp.graphHash, outResp.graphB64, false);

@@ -426,29 +426,44 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             ClearRemoteState();
         } else if (!m_viewCache.candidates.empty()) {
             // 经服务端实时选词，避免候选窗右键置顶/降权/删词后本地缓存过期导致标点带出旧首词
-            taishen::ipc::KeyInputRequest req;
-            req.seq = ++m_ipcKeySeq;
-            req.sessionId = m_renderSessionId;
-            req.hostPid = GetCurrentProcessId();
-            req.vk = VK_SPACE;
-            req.rawVk = VK_SPACE;
-            req.asciiMode = m_editState.IsAscii();
-            req.fresh = false;
-            req.flags = 0;
-            if (!isContainer || m_remoteTradOverride) {
-                req.flags |= taishen::ipc::kFlagHasTraditional;
-                if (m_editState.IsTraditional()) {
-                    req.flags |= taishen::ipc::kFlagTraditional;
-                }
-            }
-            if (!isContainer || m_remoteShuangpinOverride) {
-                req.flags |= taishen::ipc::kFlagHasShuangpin;
-                if (m_appCfg.shuangpin_mode) {
-                    req.flags |= taishen::ipc::kFlagShuangpin;
-                }
-            }
             taishen::ipc::CandidateListResponse resp;
-            if (m_renderClient.SendKeyInput(req, resp, 200) && resp.eaten) {
+            bool haveResp = false;
+            // S4-2c-2b：投机消费——VK_SPACE(Confirm) 命中缓存投机帧时跳过 server 重算；
+            // 任何异常无损落回下方原 KeyInput 路径。
+            std::vector<uint8_t> specIntent;
+            const uint8_t specVerdict = m_renderClient.ClassifyKey(
+                m_editState, static_cast<uint32_t>(VK_SPACE), 0,
+                taishen::kInterpCapsLower, m_renderSessionId, &specIntent);
+            if (specVerdict == taishen::kKeyVerdictEatAndStep && !specIntent.empty() &&
+                m_renderClient.TrySpecMatch(specIntent.data(), specIntent.size()) >= 0) {
+                haveResp = m_renderClient.SendHostConsumed(
+                    m_renderClient.LastStateHash(), specIntent, m_renderSessionId, resp);
+            }
+            if (!haveResp) {
+                taishen::ipc::KeyInputRequest req;
+                req.seq = ++m_ipcKeySeq;
+                req.sessionId = m_renderSessionId;
+                req.hostPid = GetCurrentProcessId();
+                req.vk = VK_SPACE;
+                req.rawVk = VK_SPACE;
+                req.asciiMode = m_editState.IsAscii();
+                req.fresh = false;
+                req.flags = 0;
+                if (!isContainer || m_remoteTradOverride) {
+                    req.flags |= taishen::ipc::kFlagHasTraditional;
+                    if (m_editState.IsTraditional()) {
+                        req.flags |= taishen::ipc::kFlagTraditional;
+                    }
+                }
+                if (!isContainer || m_remoteShuangpinOverride) {
+                    req.flags |= taishen::ipc::kFlagHasShuangpin;
+                    if (m_appCfg.shuangpin_mode) {
+                        req.flags |= taishen::ipc::kFlagShuangpin;
+                    }
+                }
+                haveResp = m_renderClient.SendKeyInput(req, resp, 200);
+            }
+            if (haveResp && resp.eaten) {
                 if (!resp.committed.empty() && !resp.inCompose) {
                     outPrefixUtf8 = resp.committed;
                 } else if (resp.inCompose && !resp.composePrefix.empty()) {
@@ -777,12 +792,31 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         }
     }
 
+    // S4-2c-2b：投机消费——本地 classify 命中缓存投机帧时跳过 server 重算；
+    // 回包照常驱动渲染，任何异常无损落回下方原 KeyInput 路径。
+    taishen::ipc::CandidateListResponse resp;
+    bool ipcOk = false;
+    std::vector<uint8_t> specIntent;
+    uint32_t specMods = 0;
+    uint32_t specCaps = taishen::kInterpCapsLower;
+    taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown, superDown,
+                                    keypad, capsLock, specMods, specCaps);
+    const uint8_t specVerdict = m_renderClient.ClassifyKey(
+        m_editState, static_cast<uint32_t>(rawVk), specMods, specCaps,
+        m_renderSessionId, &specIntent);
+    if (specVerdict == taishen::kKeyVerdictEatAndStep && !specIntent.empty() &&
+        m_renderClient.TrySpecMatch(specIntent.data(), specIntent.size()) >= 0) {
+        ipcOk = m_renderClient.SendHostConsumed(m_renderClient.LastStateHash(),
+                                                specIntent, m_renderSessionId, resp);
+    }
+
     LARGE_INTEGER qpcFreq{}, qpcStart{}, qpcEnd{};
     QueryPerformanceFrequency(&qpcFreq);
-    QueryPerformanceCounter(&qpcStart);
-    taishen::ipc::CandidateListResponse resp;
-    const bool ipcOk = m_renderClient.SendKeyInput(req, resp, 200);
-    QueryPerformanceCounter(&qpcEnd);
+    if (!ipcOk) {
+        QueryPerformanceCounter(&qpcStart);
+        ipcOk = m_renderClient.SendKeyInput(req, resp, 200);
+        QueryPerformanceCounter(&qpcEnd);
+    }
     const double elapsedMs =
         (qpcFreq.QuadPart > 0)
             ? (static_cast<double>(qpcEnd.QuadPart - qpcStart.QuadPart) * 1000.0 /

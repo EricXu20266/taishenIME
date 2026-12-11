@@ -73,6 +73,50 @@ static HANDLE OpenRawPipeWithWait(const wchar_t* pipeName)
     return INVALID_HANDLE_VALUE;
 }
 
+// ── S4-2c-2b：postcard 线格式 helper（手工构造 Vec<SpecFrame> 字节喂 spec_match）──
+
+static void AppendVarint(std::vector<uint8_t>& v, uint64_t x)
+{
+    do {
+        uint8_t b = static_cast<uint8_t>(x & 0x7F);
+        x >>= 7;
+        if (x != 0) {
+            b |= 0x80;
+        }
+        v.push_back(b);
+    } while (x != 0);
+}
+
+/// 追加单帧 SpecFrame（host_tx=None、next_state=EditState::default() 全零 16 字节）。
+/// 字段序严格对齐 protocol::SpecFrame：base_hash → epoch → intent → verdict →
+/// host_tx → next_state → next_hash；verdict 固定 EatAndStep(2)。
+static void AppendSpecFrame(std::vector<uint8_t>& f,
+                            uint64_t baseHash,
+                            uint32_t epoch,
+                            const std::vector<uint8_t>& intent)
+{
+    AppendVarint(f, baseHash);
+    AppendVarint(f, epoch);
+    f.insert(f.end(), intent.begin(), intent.end());
+    f.push_back(2); // verdict = EatAndStep
+    f.push_back(0); // host_tx = None
+    for (int i = 0; i < 16; ++i) {
+        f.push_back(0); // EditState::default()：全字段零值
+    }
+    AppendVarint(f, baseHash * 31 + 7); // next_hash
+}
+
+/// 构造单帧 postcard Vec<SpecFrame>（含 varint 帧数前缀）。
+static std::vector<uint8_t> MakeSpecFrames(uint64_t baseHash,
+                                           uint32_t epoch,
+                                           const std::vector<uint8_t>& intent)
+{
+    std::vector<uint8_t> f;
+    AppendVarint(f, 1);
+    AppendSpecFrame(f, baseHash, epoch, intent);
+    return f;
+}
+
 int main()
 {
     std::printf("[INFO] test_render_ipc ptr_bits=%zu\n", sizeof(void*) * 8);
@@ -1477,6 +1521,126 @@ int main()
                 killTestServer(proc);
             }
         }
+    }
+
+    // ── S4-2c-2b（WP-Q8b）：DLL 侧投机帧消费与 HostConsumed 回报 ──────────────
+
+    // 1) SpecFramesCache 单元：空缓存恒未命中；真实 postcard 帧命中/不命中；
+    //    stateHash=0 恒 -1；会话变化旧帧作废；多帧批返回首个命中下标。
+    {
+        taishen::SpecFramesCache cache;
+        Check(cache.Empty(), "S4-2c-2b: fresh cache Empty");
+        Check(cache.Match(nullptr, 0) == -1, "S4-2c-2b: empty cache Match -> -1");
+        const std::vector<uint8_t> intentCharA = {0x00, 0x01, 0x61}; // Char('a')
+        Check(cache.Match(intentCharA.data(), intentCharA.size()) == -1,
+              "S4-2c-2b: empty cache Match(nonempty intent) -> -1");
+
+        const std::vector<uint8_t> frames = MakeSpecFrames(0xAAAA, 5, intentCharA);
+        cache.Update(frames, 0xAAAA, 5, 0x1111);
+        Check(!cache.Empty(), "S4-2c-2b: cache non-empty after Update");
+        Check(cache.Match(intentCharA.data(), intentCharA.size()) == 0,
+              "S4-2c-2b: matching intent -> frame index 0");
+        const std::vector<uint8_t> intentConfirm = {0x0F}; // Confirm
+        Check(cache.Match(intentConfirm.data(), intentConfirm.size()) == -1,
+              "S4-2c-2b: mismatched intent -> -1");
+        Check(cache.Match(nullptr, 0) == -1, "S4-2c-2b: null intent -> -1");
+
+        // stateHash=0 → 恒不命中（硬约束 1：异常一律无损回退）
+        taishen::SpecFramesCache zeroHash;
+        zeroHash.Update(frames, 0, 5, 1);
+        Check(zeroHash.Match(intentCharA.data(), intentCharA.size()) == -1,
+              "S4-2c-2b: stateHash=0 -> -1");
+
+        // 会话变化旧帧作废（硬约束 4：防跨会话用旧帧命中）
+        taishen::SpecFramesCache sess;
+        sess.Update(frames, 0xAAAA, 5, 1);
+        Check(sess.Match(intentCharA.data(), intentCharA.size()) == 0,
+              "S4-2c-2b: session 1 hit");
+        sess.Update(std::vector<uint8_t>(), 0, 0, 2);
+        Check(sess.Match(intentCharA.data(), intentCharA.size()) == -1,
+              "S4-2c-2b: session change -> old frames invalid");
+
+        // 多帧批：同一 base state 的两个 intent，返回各自首个命中下标
+        std::vector<uint8_t> two;
+        AppendVarint(two, 2);
+        AppendSpecFrame(two, 0xAAAA, 5, intentConfirm); // 帧 0
+        AppendSpecFrame(two, 0xAAAA, 5, intentCharA);   // 帧 1
+        taishen::SpecFramesCache batch;
+        batch.Update(two, 0xAAAA, 5, 1);
+        Check(batch.Match(intentConfirm.data(), intentConfirm.size()) == 0,
+              "S4-2c-2b: batch first frame hit -> 0");
+        Check(batch.Match(intentCharA.data(), intentCharA.size()) == 1,
+              "S4-2c-2b: batch second frame hit -> 1");
+        Check(batch.Match(nullptr, 0) == -1, "S4-2c-2b: batch null intent -> -1");
+    }
+
+    // 2) UpdateSpecFrames：有效三元组入缓存；空串 / 畸形 Base64 清空缓存（不留旧帧）。
+    {
+        taishen::CRenderIpcClient client; // 不连管道：UpdateSpecFrames/TrySpecMatch 不触管道
+        const std::vector<uint8_t> intentCharB = {0x00, 0x01, 0x62}; // Char('b')
+        const std::vector<uint8_t> frames = MakeSpecFrames(0xBBBB, 7, intentCharB);
+        taishen::ipc::CandidateListResponse resp;
+        resp.seq = 1;
+        resp.sessionId = 99;
+        resp.specFramesB64 = taishen::Base64Encode(frames.data(), frames.size());
+        resp.specEpoch = 7;
+        resp.stateHash = 0xBBBB;
+        client.UpdateSpecFrames(resp);
+        Check(client.TrySpecMatch(intentCharB.data(), intentCharB.size()) == 0,
+              "S4-2c-2b: UpdateSpecFrames -> TrySpecMatch hit");
+        Check(client.LastStateHash() == 0xBBBB, "S4-2c-2b: LastStateHash tracked");
+
+        // 空 specFramesB64（默认态 / 无投机）→ 清空缓存
+        taishen::ipc::CandidateListResponse emptyResp;
+        emptyResp.seq = 2;
+        emptyResp.sessionId = 99;
+        client.UpdateSpecFrames(emptyResp);
+        Check(client.TrySpecMatch(intentCharB.data(), intentCharB.size()) == -1,
+              "S4-2c-2b: empty specFramesB64 -> cache cleared");
+        Check(client.LastStateHash() == 0, "S4-2c-2b: empty resp -> LastStateHash reset");
+
+        // 畸形 Base64 → 清空缓存（硬约束 1）
+        taishen::ipc::CandidateListResponse badResp;
+        badResp.sessionId = 99;
+        badResp.specFramesB64 = "!!!!not-base64!!!!";
+        badResp.specEpoch = 1;
+        badResp.stateHash = 0xCCCC;
+        client.UpdateSpecFrames(badResp);
+        Check(client.TrySpecMatch(intentCharB.data(), intentCharB.size()) == -1,
+              "S4-2c-2b: corrupt base64 -> cache cleared");
+    }
+
+    // 3) 不含三字段的旧 JSON → 解码为默认值（不报错）且缓存被清空。
+    {
+        taishen::CRenderIpcClient client;
+        const std::vector<uint8_t> intentConfirm = {0x0F};
+        const std::vector<uint8_t> frames = MakeSpecFrames(0xAAAA, 5, intentConfirm);
+        taishen::ipc::CandidateListResponse resp;
+        resp.sessionId = 7;
+        resp.specFramesB64 = taishen::Base64Encode(frames.data(), frames.size());
+        resp.specEpoch = 5;
+        resp.stateHash = 0xAAAA;
+        client.UpdateSpecFrames(resp);
+        Check(client.TrySpecMatch(intentConfirm.data(), intentConfirm.size()) == 0,
+              "S4-2c-2b: precondition cache hit");
+
+        // 无投机时 v5 编码省略三字段（等价旧 server 回包形态）
+        taishen::ipc::CandidateListResponse legacy;
+        legacy.seq = 3;
+        legacy.sessionId = 7;
+        legacy.pinyin = "ni";
+        const std::string legacyJson = taishen::ipc::EncodeCandidateList(legacy, 5);
+        Check(legacyJson.find("specFramesB64") == std::string::npos &&
+                  legacyJson.find("stateHash") == std::string::npos,
+              "S4-2c-2b: legacy json omits spec triple");
+        taishen::ipc::CandidateListResponse decoded;
+        Check(taishen::ipc::DecodeCandidateList(legacyJson, decoded) &&
+                  decoded.specFramesB64.empty() && decoded.specEpoch == 0 &&
+                  decoded.stateHash == 0,
+              "S4-2c-2b: legacy json decodes to defaults (no error)");
+        client.UpdateSpecFrames(decoded);
+        Check(client.TrySpecMatch(intentConfirm.data(), intentConfirm.size()) == -1,
+              "S4-2c-2b: legacy resp -> cache cleared");
     }
 
     std::printf("\nResult: %s (fails=%d)\n", g_fails == 0 ? "ALL PASS" : "FAILED", g_fails);
