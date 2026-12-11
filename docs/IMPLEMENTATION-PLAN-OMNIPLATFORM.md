@@ -214,16 +214,16 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | **S3-1** 三段管线 `[✅ 已完成 2026-12-10 → 设计 reviews/S3-1-PIPELINE-DESIGN.md，收口 reviews/S3-1-CLOSEOUT.md]` | XL | 27 个阶段改写为“信道 FST + 召回 → 打分（`ScoreTrace`）→ 过滤”；5 个 side-table 合并为 `CandidateRecord`；双拼作为信道 `S` 的一种，删除 `query_all_shuangpin`；删除 `ranking_v2` 和 `shadow_snapshot` | 每个候选的分数都能归因；exam 和语料反演不退化 |
 | **S3-2** V1 实验与决策 `[✅ 已完成 2026-12-10 → reviews/VERIFY-V1-2026-12-10.md；B 方案实施验证 → reviews/VERIFY-V1-B-2026-12-10.md]` | L | 见 §5 | 结论：判「降级」后用户定走 B（词典层静态化）。D0–E1 六批实施完成：`decode.bin` 27.49 MiB、开启组峰值 56.05 MB、exam/corpus/确定性哈希零漂移；默认开关关闭，转正待产品决策 |
 | **S3-3** EventLog `[✅ 已完成 2026-12-09；审计 docs/audit/2026-12-09-omniplatform-s3-5-s3-3-review.md]` | M | 按 N11 实现 `secure` 拦截；静态加密（Windows DPAPI、macOS Keychain）；30 天滚动保留；一键清除 | N11 属性测试；加密后的日志文件中搜不到明文 |
-| **S3-4** 反事实门禁与慢脑 v0 `[✅ 完成 2026-12-11 → 编排 docs/handoff/handoff-2026-12-10-S3-2-S3-4-编排.md；报告 reviews/LM-WEIGHT-CURVE-A4a-2026-12-11.md]` | L | `GatedUpgrade` 类型；在本地日志加语料上，用坐标下降优化 `ranking_weights`；门禁通过后在会话间隙原子切换 | N8 类型层 + N10 属性测试已过；A4a 定 **1200→800** 已落 `crates/schema/ranking_weights.toml` 并 codegen；**WP-Q1** 已补齐 `sensitivity` 的 `article_words`/`--mode all` 与 `optimize` 三组联合门禁（含 100 组随机+3 组边界属性测试，26/26 单测通过）；**仅余 V5 回放成本实测运行中** |
+| **S3-4** 反事实门禁与慢脑 v0 `[✅ 完成 2026-12-11 → 编排 docs/handoff/handoff-2026-12-10-S3-2-S3-4-编排.md；报告 reviews/LM-WEIGHT-CURVE-A4a-2026-12-11.md]` | L | `GatedUpgrade` 类型；在本地日志加语料上，用坐标下降优化 `ranking_weights`；门禁通过后在会话间隙原子切换 | N8 类型层 + N10 属性测试已过；A4a 定 **1200→800** 已落 `crates/schema/ranking_weights.toml` 并 codegen；**WP-Q1** 已补齐 `sensitivity` 的 `article_words`/`--mode all` 与 `optimize` 三组联合门禁（含 100 组随机+3 组边界属性测试，26/26 单测通过）；**V5 已实测收口（acfa11e → reviews/VERIFY-V5-2026-12-11.md）：20 万步回放 29.5 分钟（8.84 ms/步，解包仅 0.86 s），判据 1 FAIL 超 29.5 倍，结论「降级」**；前台并发 P50/P99 1.22–1.23×（<1.5×）证明低优先级后台路径有效。**遗留**：§10「桌面 ≤ 60 s」判据与 D5 门禁执行方式需按降级结论修正（建议后台维护任务 + 判据改为「前台无显著退化 + 后台窗口内完成」） |
 | **S3-5** `objective.toml` `[✅ 已完成 2026-12-09]` | S | 落地优化目标函数配置，默认初始权重：`kspc = 0.50`、`regret = 0.30`、`stability = 0.20`（`exam-cases.tsv` 作为硬约束不可退化）；支持产品负责人随时微调重跑门禁 | schema 校验通过；用默认权重在语料反演与本地日志上跑通一轮优化与门禁 |
 
 ### S4 · 网格、渲染与投机
 
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
-| **S4-1** 一维网格 | M | 落地 `GridSpec`；删除 `candidate_layout.rs:338-342` 的按行编号；Windows D2D 渲染改为消费 `digit_slots` | 跨平台槽位序列 100% 一致 |
-| **S4-2** 投机帧 | L | runtime 生成 `SpecFrame`、处理 `Consumed`、做 rebase；DLL 调用 `spec_match`；默认值按 V2a 的结论设定 | 竞态测试：同时注入 Tick 和 Consumed，状态始终收敛 |
-| **S4-3** 渲染一致性断言 | S | 渲染端上报实际绘制的槽位 | 断言接入 CI |
+| **S4-1** 一维网格 `[✅ 完成 2026-12-11：WP-Q3 49bf8b9（core 槽外编号+越页守卫 / macOS 去按行编号）+ WP-Q4 1c99644（Windows 候选窗消费 digit_slots）]` | M | 落地 `GridSpec`；删除 `candidate_layout.rs:338-342` 的按行编号；Windows D2D 渲染改为消费 `digit_slots` | 跨平台槽位序列 100% 一致（core 20×7 翻页矩阵 + Windows 107/107 槽位矩阵，三端语义统一：槽内 1..9 + 0，槽外无编号） |
+| **S4-2** 投机帧 | L | runtime 生成 `SpecFrame`、处理 `Consumed`、做 rebase；DLL 调用 `spec_match`；默认值按 V2a 的结论设定 | 竞态测试：同时注入 Tick 和 Consumed，状态始终收敛（S4-2a `interp::spec_match` 已落地 6cfa460；S4-2b runtime 投机引擎进行中） |
+| **S4-3** 渲染一致性断言 `[✅ 完成 2026-12-11：WP-Q4 1c99644]` | S | 渲染端上报实际绘制的槽位 | 断言接入 CI（`DrawnDigitSlotsForTest` 上报 + `test_candidate_window` 已注册 ctest，通过即绿） |
 
 ### S5 · 平台补齐
 
