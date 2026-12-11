@@ -109,12 +109,13 @@ fn open_store() -> taishen_settings::config::ConfigStore {
     }
 }
 
-/// 无头可验证的启动自检（隔离桌面下 AI 看不到窗口，靠这行确认模型装配成功）。
+/// 无头可验证的启动自检（隔离桌面下 AI 看不到窗口，靠这两行确认模型装配成功）。
 ///
-/// 字段：导航页数 / 当前页语义标识 / 模糊音分项开关数 / 当前主题。
+/// 第一行沿用 P1-3 口径（页数 / 当前页标识 / 模糊音分项数 / 主题）；
+/// 第二行是 P2-1 起的页内明细（当前页控件行数 + 是否已保存）。
 fn log_startup(settings: &taishen_settings::config::Settings) {
     use taishen_settings::model::pages;
-    let current = pages::FUZZY_PAGE;
+    let current = pages::BASIC_PAGE;
     let model = pages::build_model(settings, current);
     eprintln!(
         "[settings] pages={} current={} switches={} theme={}",
@@ -122,6 +123,11 @@ fn log_startup(settings: &taishen_settings::config::Settings) {
         pages::current_section_id(current),
         pages::fuzzy_group_count(),
         taishen_settings::theme::current(),
+    );
+    eprintln!(
+        "[settings] page={} rows={} saved=0",
+        pages::PAGE_IDS[current],
+        pages::row_count(&model),
     );
 }
 

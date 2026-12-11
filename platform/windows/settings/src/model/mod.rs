@@ -25,6 +25,8 @@ thread_local! {
 struct State {
     store: ConfigStore,
     page: usize,
+    /// 自上次成功保存后是否有改动（启动时为 false）。
+    saved: bool,
     model: Signal<Model>,
 }
 
@@ -38,8 +40,8 @@ pub fn init(store: ConfigStore) {
 
 /// 取（必要时创建）模型 Signal。
 ///
-/// 首次调用会消费注入的 [`ConfigStore`] 并装配「输入页（模糊音）」模型；
-/// 之后每次返回同一 Signal，切页/改开关/保存都由 [`dispatch`] 推送新值。
+/// 首次调用会消费注入的 [`ConfigStore`] 并装配「基础页」模型；
+/// 之后每次返回同一 Signal，切页/改控件/保存都由 [`dispatch`] 推送新值。
 pub fn surface_model() -> Signal<Model> {
     STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -47,10 +49,11 @@ pub fn surface_model() -> Signal<Model> {
             let store = STORE
                 .with(|cell| cell.borrow_mut().take())
                 .unwrap_or_else(|| ConfigStore::in_memory(Settings::defaults()));
-            let model = pages::build_model(&store.settings, pages::FUZZY_PAGE);
+            let model = pages::build_model(&store.settings, pages::BASIC_PAGE);
             *slot = Some(State {
                 store,
-                page: pages::FUZZY_PAGE,
+                page: pages::BASIC_PAGE,
+                saved: false,
                 model: signal(model),
             });
         }
@@ -60,18 +63,14 @@ pub fn surface_model() -> Signal<Model> {
 
 /// 视图交互入口（替代 macOS 的 `dispatch`）。
 ///
-/// - `PAGE`：切页，重建模型并推送，打印 `[settings] page=<id>`。
-/// - `PREFERENCE`：模糊音开关，改内存 `settings`，标记「尚未保存」。
-/// - `COMMAND(SAVE)`：写 `config.ini`；失败把错误写进 `status`（UI 可见）。
+/// - `PAGE`：切页，重建模型并推送，打印 `[settings] page=<id> rows=<n>`。
+/// - `PREFERENCE`：改控件对应配置项（内存），标记未保存。
+/// - `COMMAND`：保存 / 编辑字体 / 编辑标签 / 打开日志。
 pub fn dispatch(_generation: u64, kind: i32, value: i32) {
     match kind {
         crate::view::PAGE => set_page(value as usize),
         crate::view::PREFERENCE => set_preference(value),
-        crate::view::COMMAND => {
-            if value == pages::SAVE_COMMAND {
-                save();
-            }
-        }
+        crate::view::COMMAND => handle_command(value),
         _ => {}
     }
 }
@@ -86,34 +85,117 @@ fn set_page(page: usize) {
         state.page = page;
         let mut model = pages::build_model(&state.store.settings, page);
         model.generation += 1;
-        Some((state.model.clone(), model))
+        let rows = pages::row_count(&model);
+        Some((state.model.clone(), model, rows))
     });
     // 先释放 RefCell 借用再 `set`，避免订阅回调重入 borrowing 时 panic。
-    if let Some((model_signal, model)) = update {
+    if let Some((model_signal, model, rows)) = update {
         model_signal.set(model);
-        eprintln!("[settings] page={}", pages::PAGE_IDS[page]);
+        eprintln!("[settings] page={} rows={rows}", pages::PAGE_IDS[page]);
     }
 }
 
 fn set_preference(action: i32) {
-    let Some((index, on)) = pages::decode_preference(action) else {
-        return;
-    };
-    let Some(key) = pages::fuzzy_row_key(index) else {
+    let Some((index, raw)) = pages::decode_preference(action) else {
         return;
     };
     let update = STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let state = slot.as_mut()?;
-        let _ = state.store.settings.set_bool(key, on);
+        let key = match state.page {
+            pages::BASIC_PAGE => apply_basic(&mut state.store.settings, index, raw),
+            pages::FUZZY_PAGE => apply_fuzzy(&mut state.store.settings, index, raw),
+            _ => None,
+        }?;
+        state.saved = false;
         let mut model = pages::build_model(&state.store.settings, state.page);
         model.generation += 1;
         model.status = Some(format!("已修改 {key}（点「保存」写入 config.ini）"));
+        Some((state.model.clone(), model, key, raw))
+    });
+    if let Some((model_signal, model, key, raw)) = update {
+        model_signal.set(model);
+        eprintln!("[settings] preference={key} value={raw}");
+    }
+}
+
+/// 基础页控件 → `Settings`。返回被修改的键名（用于日志）。
+fn apply_basic(settings: &mut Settings, index: usize, raw: i32) -> Option<&'static str> {
+    match index {
+        0 => {
+            settings.set_int("candidate_count", i64::from(raw)).ok()?;
+            Some("candidate_count")
+        }
+        1 => {
+            settings.set_bool("vertical_candidates", raw != 0).ok()?;
+            Some("vertical_candidates")
+        }
+        2 => {
+            settings.set_int("font_size", i64::from(raw)).ok()?;
+            Some("font_size")
+        }
+        4 => {
+            settings
+                .set_str("label_format", pages::label_preset_value(raw as usize))
+                .ok()?;
+            Some("label_format")
+        }
+        6 => {
+            settings.set_bool("inline_preedit", raw != 0).ok()?;
+            Some("inline_preedit")
+        }
+        7 => {
+            settings.set_bool("toolbar", raw != 0).ok()?;
+            Some("toolbar")
+        }
+        8 => {
+            settings.set_bool("debug_log", raw != 0).ok()?;
+            Some("debug_log")
+        }
+        // 3 / 5 / 9 是 action 行（字体编辑 / 标签编辑 / 打开日志），走 COMMAND。
+        _ => None,
+    }
+}
+
+/// 模糊音页控件 → `Settings`。
+fn apply_fuzzy(settings: &mut Settings, index: usize, raw: i32) -> Option<&'static str> {
+    let key = pages::fuzzy_row_key(index)?;
+    settings.set_bool(key, raw != 0).ok()?;
+    Some(key)
+}
+
+fn handle_command(command: i32) {
+    match command {
+        pages::SAVE_COMMAND => save(),
+        pages::EDIT_FONT_COMMAND => note_action(
+            "edit_font",
+            "字体选择弹窗将在 P2-2 提供；当前字体见「候选窗字体」行",
+        ),
+        pages::EDIT_LABEL_COMMAND => note_action(
+            "edit_label",
+            "标签编辑弹窗将在 P2-2 提供；可用上方预设快速切换",
+        ),
+        pages::OPEN_LOGS_COMMAND => note_action(
+            "open_logs",
+            "日志文件：%LOCALAPPDATA%\\TaishenIME\\ime_debug.log（P2-8 接入真实打开）",
+        ),
+        _ => {}
+    }
+}
+
+/// action 行的统一处置：更新 footer 状态并打一行日志（不改配置）。
+fn note_action(name: &'static str, message: &str) {
+    let update = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.as_mut()?;
+        let mut model = pages::build_model(&state.store.settings, state.page);
+        model.generation += 1;
+        model.status = Some(message.to_string());
         Some((state.model.clone(), model))
     });
     if let Some((model_signal, model)) = update {
         model_signal.set(model);
-        eprintln!("[settings] preference={key} on={on}");
+        eprintln!("[settings] action={name}");
     }
 }
 
@@ -140,28 +222,30 @@ fn save() {
         let mut slot = cell.borrow_mut();
         let state = slot.as_mut()?;
         let outcome = state.store.save();
+        state.saved = outcome.is_ok();
         let status = save_status_text(&outcome, state.store.write_path.as_deref());
         let mut model = pages::build_model(&state.store.settings, state.page);
         model.generation += 1;
         model.status = Some(status);
-        Some((state.model.clone(), model, outcome))
+        let page_id = pages::PAGE_IDS.get(state.page).copied().unwrap_or("basic");
+        Some((state.model.clone(), model, outcome, page_id))
     });
-    if let Some((model_signal, model, outcome)) = update {
+    if let Some((model_signal, model, outcome, page_id)) = update {
         model_signal.set(model);
         match outcome {
-            Ok(()) => eprintln!("[settings] save=ok"),
+            Ok(()) => eprintln!("[settings] page={page_id} saved=1"),
             Err(err) => eprintln!("[settings] save=failed {err}"),
         }
     }
 }
 
-/// 当前页索引（未初始化时为模糊音所在页）。
+/// 当前页索引（未初始化时为基础页）。
 pub fn current_page() -> usize {
     STATE.with(|cell| {
         cell.borrow()
             .as_ref()
             .map(|state| state.page)
-            .unwrap_or(pages::FUZZY_PAGE)
+            .unwrap_or(pages::BASIC_PAGE)
     })
 }
 
@@ -204,9 +288,9 @@ mod tests {
         let mut store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
 
         // 模糊音第 1 组 fuzzy_z_zh：index = 1 → value = STRIDE + 1。
-        let (index, on) = pages::decode_preference(pages::STRIDE + 1).unwrap();
+        let (index, value) = pages::decode_preference(pages::STRIDE + 1).unwrap();
         let key = pages::fuzzy_row_key(index).unwrap();
-        store.settings.set_bool(key, on).unwrap();
+        store.settings.set_bool(key, value != 0).unwrap();
         store.save().unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
