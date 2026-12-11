@@ -151,6 +151,32 @@ if (-not $SkipBuild) {
     Write-Host "[SKIP] -SkipBuild (interp standalone)"
 }
 
+# ---- 2c. 设置窗 Release 编译（S6-2/S6-3：九页 UI）----
+# settings 是独立 crate（根 Cargo.toml 已 exclude，独立 platform\windows\settings\target），
+# 不在 workspace members 内，必须用 --manifest-path 单独构建。
+# install.nsi 的 SRC_* 全部指向 platform\windows\out\，故产物必须复制到该目录。
+Write-Host ""
+Write-Host "── 2c. 设置窗 Release 编译 ──" -ForegroundColor Yellow
+$settingsManifest = Join-Path $repoRoot "platform\windows\settings\Cargo.toml"
+$settingsExeBuilt = Join-Path $repoRoot "platform\windows\settings\target\release\taishen_settings.exe"
+$winOutDir = Join-Path $repoRoot "platform\windows\out"
+New-Item -ItemType Directory -Path $winOutDir -Force | Out-Null
+if (-not $SkipBuild) {
+    Push-Location $repoRoot
+    try {
+        & cargo build --release --manifest-path $settingsManifest 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release --manifest-path platform\windows\settings\Cargo.toml failed" }
+    } finally { Pop-Location }
+} else {
+    Write-Host "[SKIP] -SkipBuild (settings)"
+}
+if (-not (Test-Path $settingsExeBuilt)) {
+    Write-Host "[ERROR] taishen_settings.exe 缺失: $settingsExeBuilt" -ForegroundColor Red
+    exit 1
+}
+Copy-Item $settingsExeBuilt (Join-Path $winOutDir "taishen_settings.exe") -Force
+Write-Host "[OK] taishen_settings.exe -> out\" -ForegroundColor Green
+
 # ---- 3. CMake Release 编译 DLL ----
 Write-Host ""
 Write-Host "── 3/5 CMake Release 编译 ──" -ForegroundColor Yellow
@@ -342,7 +368,8 @@ if (-not $SkipSign -and $SignThumbprint) {
         "taishen_ime_x86.dll",
         "taishen_server.exe",
         "taishen_ime_imm32.ime",
-        "taishen_ime_imm32_x86.ime"
+        "taishen_ime_imm32_x86.ime",
+        "taishen_settings.exe"
     )
     foreach ($name in $signTargets) {
         Sign-TaishenFile $signCert (Join-Path $buildDir "out\$name")
@@ -510,6 +537,16 @@ if (Test-Path $serverSrc) {
     Write-Host "[OK] taishen_server.exe ($([math]::Round((Get-Item $serverSrc).Length/1KB,0)) KB)"
 } else {
     Write-Host "[ERROR] taishen_server.exe 未找到：V4 D2 服务未构建，拒绝打包" -ForegroundColor Red
+    exit 1
+}
+
+# 设置窗（S6-2/S6-3）：独立 Rust 进程，与 server 同目录
+$settingsSrc = Join-Path $buildDir "out\taishen_settings.exe"
+if (Test-Path $settingsSrc) {
+    Copy-Item $settingsSrc (Join-Path $outDir "taishen_settings.exe") -Force
+    Write-Host "[OK] taishen_settings.exe ($([math]::Round((Get-Item $settingsSrc).Length/1KB,0)) KB)"
+} else {
+    Write-Host "[ERROR] taishen_settings.exe 未找到：设置窗未构建，拒绝打包" -ForegroundColor Red
     exit 1
 }
 

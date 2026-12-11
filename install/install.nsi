@@ -70,6 +70,7 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !define SRC_IMM32    "..\platform\windows\out\taishen_ime_imm32.ime"
 !define SRC_IMM32_X86 "..\platform\windows\out\taishen_ime_imm32_x86.ime"
 !define SRC_SERVER   "..\platform\windows\out\taishen_server.exe"
+!define SRC_SETTINGS "..\platform\windows\out\taishen_settings.exe"
 !define SRC_DICT     "..\resources\system_dict.db"
 !define SRC_DICT_BIN "..\resources\system_dict.db.bin"
 !define SRC_DOMAINS  "..\resources\domains\domains.db"
@@ -274,6 +275,8 @@ Section "Install"
 
     ; 先停掉旧版进程外渲染服务，确保覆盖写入不被占用
     ExecWait 'taskkill /F /IM taishen_server.exe'
+    ; 设置窗（S6-2/S6-3）同为独立进程，升级时一并停掉避免文件占用
+    ExecWait 'taskkill /F /IM taishen_settings.exe'
     Sleep 200
 
     ; === 1. 复制核心文件 ===
@@ -287,6 +290,10 @@ Section "Install"
     ; V4 D2 进程外渲染服务（供 AppContainer / 任务栏搜索 / 跨宿主候选窗渲染）
     DetailPrint "安装进程外渲染服务..."
     File "${SRC_SERVER}"
+
+    ; NSH 设置窗（S6-2/S6-3）：taishen_settings.exe 独立 Rust 进程，与 server 同目录
+    DetailPrint "安装设置窗..."
+    File "${SRC_SETTINGS}"
 
     ; IMM32 兼容层（老游戏/老应用）：缺此文件时只有 TSF 层可用
     DetailPrint "安装 IMM32 兼容层..."
@@ -736,6 +743,7 @@ Section "Uninstall"
     SetRegView 64
     ; === 0. 停止进程外渲染服务并移除自启项 ===
     ExecWait 'taskkill /F /IM taishen_server.exe'
+    ExecWait 'taskkill /F /IM taishen_settings.exe'
     Sleep 200
     ; 卸载不再静默修改本机受信任根证书库（写/删 Root 都是安全软件的高危特征）。
     ; 需要撤销证书时，由用户在设置页或运行 tools\enable-uiaccess.ps1 -Remove 主动完成。
@@ -782,6 +790,7 @@ Section "Uninstall"
     Delete /REBOOTOK "$INSTDIR\taishen_ime_imm32_x86.ime"
     Delete /REBOOTOK "$INSTDIR\taishen_ime_imm32_x86.ime.old"
     Delete /REBOOTOK "$INSTDIR\taishen_server.exe"
+    Delete /REBOOTOK "$INSTDIR\taishen_settings.exe"
     Delete "$INSTDIR\TaishenIME-Dev-Root.cer"
     Delete "$INSTDIR\system_dict.db"
     ${If} ${FileExists} "$INSTDIR\system_dict.db.bin"
