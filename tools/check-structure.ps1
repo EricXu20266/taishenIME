@@ -15,11 +15,18 @@ Write-Host "=== 泰深架构边界自检 ===" -ForegroundColor Cyan
 $crateTomls = @((Join-Path $repoRoot "Cargo.toml")) + @(
     Get-ChildItem (Join-Path $repoRoot "crates") -Filter "Cargo.toml" -Recurse | ForEach-Object { $_.FullName }
 )
-# 检查项 1 正则修正（WP-S6-2a）：原正则 `[^#]*\bwindows\b` 会误报任何含 windows 词的行，
-# 包括根 Cargo.toml exclude 里的路径字符串 "platform/windows/settings"（任务单要求的路径，
-# 必然含 windows 词）。改为仅匹配行首 key 后跟 = 的依赖声明，仍抓真实 Windows 依赖
-# （windows = / winapi = / windows-sys =），不误报路径字符串与 [target.'cfg(windows)'] 段头。
-$winDeps = Select-String -Path $crateTomls -Pattern '^\s*(windows|winapi|windows-sys)\s*='
+# 检查项 1 正则修正（WP-S6-2a + 审计补强）：原正则 `[^#]*\bwindows\b` 会误报任何含 windows
+# 词的行，包括根 Cargo.toml exclude 里的路径字符串 "platform/windows/settings"（任务单要求的
+# 路径，必然含 windows 词）。改为精确匹配三种合法 TOML 依赖写法，同时不误报路径字符串与
+# [target.'cfg(windows)'] 段头：
+#   1) 行首 key：windows = / winapi = / windows-sys =
+#   2) 点号 key：dependencies.windows = （合法 TOML dotted key）
+#   3) 段头：[dependencies.windows]
+# 缺 2)、3) 会漏检，故一并纳入。
+$winDepPattern = '^\s*(windows|winapi|windows-sys)\s*=' +
+                 '|^\s*dependencies\.(windows|winapi|windows-sys)\s*=' +
+                 '|^\s*\[dependencies\.(windows|winapi|windows-sys)\]'
+$winDeps = Select-String -Path $crateTomls -Pattern $winDepPattern
 if ($winDeps) {
     Write-Host "[FAIL] 核心 crate Cargo.toml 含 Windows 依赖：$winDeps" -ForegroundColor Red
     $failed++

@@ -62,6 +62,10 @@ platform/windows/*.log
 docs/*.log
 docs/*.log.err
 
+# NSH 设置窗独立 crate（platform/windows/settings，exclude 出 workspace，独立 target 与日志）
+platform/windows/settings/target/
+platform/windows/settings/build.log
+
 # 打包产物（install.nsi 的编译输入，由 package.ps1 生成）
 install/out/
 # 安装包压缩分发版（package.ps1 产物）
