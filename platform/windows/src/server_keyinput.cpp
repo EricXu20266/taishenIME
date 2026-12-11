@@ -643,22 +643,52 @@ void HandleServerCommit(ServerState& st, const taishen::ipc::CommitRequest& req)
     taishen::rt::CommitWord(req.pinyin, req.word);
 }
 
-void HandleServerHostConsumed(ServerState& st, const taishen::ipc::HostConsumedRequest& req)
+void HandleServerHostConsumed(ServerState& st,
+                              const taishen::ipc::HostConsumedRequest& req,
+                              taishen::ipc::CandidateListResponse& resp)
 {
+    resp = taishen::ipc::CandidateListResponse{};
+    resp.seq = req.seq;
+    resp.sessionId = req.sessionId;
+
     std::vector<uint8_t> intentBytes;
     if (!taishen::Base64Decode(req.intentB64, intentBytes) || intentBytes.empty()) {
         taishen::ForceLog("taishen_server: host_consumed with empty/invalid intentB64 sid=" +
                           std::to_string(req.sessionId));
+        PopulateCandidateResponse(taishen::rt::GetSnapshot(), resp);
         return;
     }
     std::lock_guard<std::mutex> lock(st.engineMutex);
     if (st.activeInputSessionId != req.sessionId) {
-        // 会话已切换，帧必然过期（runtime 侧另有 base_hash 守卫，此处免一次无效 FFI）
+        // 会话已切换：帧必然过期。回当前快照让宿主按正常路径刷新，不置 eaten。
+        PopulateCandidateResponse(taishen::rt::GetSnapshot(), resp);
         return;
     }
     // S4-2c-2a 零重算：原样转 RuntimeRequest::ReportConsumed（变体 49），
     // 命中/未命中由 runtime 裁决，C++ 侧不重跑 step、不猜测结果。
-    taishen::rt::ReportConsumed(req.baseHash, intentBytes);
+    // Why: 必须回包——宿主只有拿到 StepReply 才知道命中后上屏了什么，
+    // 静默吞掉等于丢键（cf. commit 的 fire-and-forget，后者宿主自带词面）。
+    const taishen::rt::StepReply reply = taishen::rt::ReportConsumed(req.baseHash, intentBytes);
+    resp.eaten = reply.consumed;
+    if (reply.hasCommitted) {
+        resp.committed = reply.committedText;
+    }
+    if (!reply.speculative.empty()) {
+        resp.specFramesB64 = taishen::Base64Encode(reply.speculative.data(), reply.speculative.size());
+    }
+    resp.specEpoch = reply.specEpoch;
+    resp.stateHash = reply.stateHash;
+    PopulateCandidateResponse(reply.snapshot, resp);
+    resp.stateB64 = BuildServerEditStateB64Locked(
+        st,
+        reply.snapshot.IsAscii(),
+        resp.pinyin,
+        resp.cursor,
+        resp.inputMode,
+        resp.semicolonActive,
+        resp.inCompose,
+        resp.candidates.size(),
+        resp.page);
 }
 
 } // namespace server

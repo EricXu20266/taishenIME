@@ -404,7 +404,26 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 break;
             }
             connLastSid = hcReq.sessionId;
-            HandleServerHostConsumed(*st, hcReq);
+            // Why: 必须回包——宿主只有拿到 CandidateListResponse 才知道命中后上屏了什么；
+            // 静默 continue 会让投机命中退化成丢键（commit 的 fire-and-forget 不适用：
+            // 那条路径宿主自带词面，本路径最终态只在 runtime 侧）。
+            taishen::ipc::CandidateListResponse consumedResp;
+            const auto cds = taishen::rt::QueryDictStatus();
+            if (!cds.ready) {
+                consumedResp.seq = hcReq.seq;
+                consumedResp.sessionId = hcReq.sessionId;
+                consumedResp.eaten = false;
+                if (connVersion >= 4) {
+                    consumedResp.stateB64 = BuildInitialEditStateB64(*st);
+                }
+            } else {
+                HandleServerHostConsumed(*st, hcReq, consumedResp);
+            }
+            if (!taishen::ipc::WritePipeFrameTimed(
+                    hPipe, taishen::ipc::EncodeCandidateList(consumedResp, connVersion),
+                    kServerWriteTimeoutMs)) {
+                break;
+            }
             continue;
         }
 

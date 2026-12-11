@@ -244,6 +244,8 @@ struct ClassifyResponse {
 /// server 端零重算：一律转 `RuntimeRequest::ReportConsumed` 交给 runtime 裁决命中。
 struct HostConsumedRequest {
     uint32_t version = kRenderIpcVersion;
+    /// IPC v5：请求序号（与 CandidateListResponse.seq 配对，宿主按 seq 匹配回包）
+    uint64_t seq = 0;
     uint64_t sessionId = 0;
     uint32_t hostPid = 0;
     /// 帧所属权威 EditState 哈希（来自 CandidateListResponse.stateHash）
@@ -777,7 +779,9 @@ inline std::string EncodeHostConsumed(const HostConsumedRequest& req)
     j.reserve(160 + req.intentB64.size());
     j += "{\"v\":";
     j += std::to_string(kRenderIpcVersion);
-    j += ",\"op\":\"host_consumed\",\"sid\":";
+    j += ",\"op\":\"host_consumed\",\"seq\":";
+    j += std::to_string(req.seq);
+    j += ",\"sid\":";
     j += std::to_string(req.sessionId);
     j += ",\"pid\":";
     j += std::to_string(req.hostPid);
@@ -1481,6 +1485,7 @@ inline bool DecodeHostConsumed(const std::string& json, HostConsumedRequest& out
     const bool parsed = detail::ParseJsonObject(json, pos, [&](const std::string& key, size_t& p) {
         if (key == "v") return detail::ParseUint32(json, p, out.version);
         if (key == "op") return detail::ParseString(json, p, op);
+        if (key == "seq") return detail::ParseUint64(json, p, out.seq);
         if (key == "sid") return detail::ParseUint64(json, p, out.sessionId);
         if (key == "pid") return detail::ParseUint32(json, p, out.hostPid);
         if (key == "baseHash") return detail::ParseUint64(json, p, out.baseHash);

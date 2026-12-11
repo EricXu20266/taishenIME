@@ -415,7 +415,7 @@ StepReply TakeChar(bool first, uint64_t sid)
     return CallExpectStep(enc);
 }
 
-bool ReportConsumed(uint64_t baseHash, const std::vector<uint8_t>& intentBytes, uint64_t sid)
+StepReply ReportConsumed(uint64_t baseHash, const std::vector<uint8_t>& intentBytes, uint64_t sid)
 {
     postcard::Encoder enc(32);
     enc.WriteVariant(taishen::wire::kReqReportConsumed);
@@ -424,14 +424,7 @@ bool ReportConsumed(uint64_t baseHash, const std::vector<uint8_t>& intentBytes, 
     // Why: `intent: KeyIntent` 是内联枚举（非长度前缀 Vec<u8>），
     // 必须原样追加 postcard 字节流，不能用 WriteBytes（会多写 varint 长度）。
     enc.AppendRaw(intentBytes.data(), intentBytes.size());
-    const uint8_t* ptr = nullptr;
-    size_t len = 0;
-    if (!CallRaw(enc, ptr, len)) {
-        return false;
-    }
-    postcard::Decoder dec(ptr, len);
-    uint32_t tag = 0;
-    return dec.ReadVariant(tag) && tag == taishen::wire::kRespStep;
+    return CallExpectStep(enc);
 }
 
 SessionSnapshot CommitWord(const std::string& pinyin, const std::string& word, uint64_t sid)

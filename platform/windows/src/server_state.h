@@ -207,8 +207,11 @@ void ProcessServerKeyInputLocked(ServerState& st,
                                  const taishen::ipc::KeyInputRequest& req,
                                  taishen::ipc::CandidateListResponse& resp);
 void HandleServerCommit(ServerState& st, const taishen::ipc::CommitRequest& req);
-/// 处理 IPC v5 宿主投机帧消费回报（须在持有 `st.engineMutex` 下调用；零重算直转 runtime）
-void HandleServerHostConsumed(ServerState& st, const taishen::ipc::HostConsumedRequest& req);
+/// 处理 IPC v5 宿主投机帧消费回报（内部自行持 `st.engineMutex`；零重算直转 runtime）。
+/// **必须回包**：`resp` 携带命中后的快照 / 上屏文本 / 新一批投机三元组，供宿主渲染。
+void HandleServerHostConsumed(ServerState& st,
+                              const taishen::ipc::HostConsumedRequest& req,
+                              taishen::ipc::CandidateListResponse& resp);
 
 // ---- server_pipe.cpp：命名管道与连接生命周期 ----
 void PostHideForSession(ServerState* st, uint64_t sid, uint32_t ownerPid);

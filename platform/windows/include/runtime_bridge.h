@@ -233,9 +233,11 @@ StepReply ComposeUndo(uint64_t sid = 0);
 StepReply Reset(uint64_t sid = 0);
 StepReply TakeChar(bool first, uint64_t sid = 0);
 /// S4-2c-2a：宿主回报已消费投机帧（`RuntimeRequest::ReportConsumed` 变体 49）。
-/// `intentBytes` 为 postcard 编码的 `KeyIntent` 字节流，server 原样透传、零重算；
-/// 命中与否由 runtime 裁决（返回 `RuntimeResponse::Step`，`consumed=false` 即未命中）。
-bool ReportConsumed(uint64_t baseHash, const std::vector<uint8_t>& intentBytes, uint64_t sid = 0);
+/// `intentBytes` 为 postcard 编码的 `KeyIntent` 字节流，server 原样透传、零重算。
+/// 返回 runtime 裁决后的完整 `StepReply`（`consumed == false` 即未命中）；
+/// 调用方**必须**用其 `snapshot` / `committedText` / 投机三元组组装回包——
+/// 宿主只有拿到回包才知道命中后上屏了什么，缺回包等于丢键。
+StepReply ReportConsumed(uint64_t baseHash, const std::vector<uint8_t>& intentBytes, uint64_t sid = 0);
 SessionSnapshot CommitWord(const std::string& pinyin, const std::string& word, uint64_t sid = 0);
 SessionSnapshot SetOption(uint8_t key, uint32_t value, uint64_t sid = 0);
 bool SetShuangpinScheme(const char* schemeId, uint64_t sid = 0);
