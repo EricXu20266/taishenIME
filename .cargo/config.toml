@@ -21,3 +21,9 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.i686-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# WP-S6-2a P1-0：cargo 默认用 libgit2 拉 git 依赖，不读 git config 的 http.proxy，
+# 本机代理下 `cargo fetch` 会静默卡死（Phase 0 实测 600s 无输出）。走 git CLI 继承代理。
+# 同时服务 engine 与 platform/windows/settings 两个 crate（cargo 从 cwd 向上查找）。
+[net]
+git-fetch-with-cli = true
