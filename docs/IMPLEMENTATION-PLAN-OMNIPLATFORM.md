@@ -346,7 +346,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | WP | 任务 | 规模 | 不做 | 门禁 |
 |---|---|---|---|---|
 | **S6-1** `xtask` 生成 wire/IPC 契约 `[已完成 2026-12-09]` | 从 `crates/runtime/src/wire.rs` 变体序生成 C++ `kReq*`/`kResp*` 常量头；`render_ipc.h` 帧结构双端对齐 | S | 不改任何协议语义 | 生成物与现有手写常量逐项一致后才替换；`check_structure.py` 的 wire 门禁改为比对生成物 |
-| **S6-2** 设置进程骨架与回退开关 | `taishen_settings.exe` 骨架 + `settings_ui = legacy\|nsh` 开关 + `config.ini` 单写者约束 | M | 不迁任何页面 | 双模式可切换、回退即时生效、零输入热路径介入 |
+| **S6-2** 设置进程骨架与回退开关 `[🟡 进行中：P1-0 ✅ 4bb17b0 / P1-1 ✅ 396a733（窗口骨架 640×520@DPI96、单实例、关闭退出）；待 P1-2 配置读写 → P1-3 视图 → P1-4 模糊音页 + settings_ui 分流]` | `taishen_settings.exe` 骨架 + `settings_ui = legacy\|nsh` 开关 + `config.ini` 单写者约束 | M | 不迁任何页面 | 双模式可切换、回退即时生效、零输入热路径介入（依据 `docs/modules/nsh-settings-pilot/PLAN.md`；P1-1 已实测窗口尺寸与单实例/退出，置前与 ESC 因隔离桌面未验） |
 | **S6-3** 9 页设置迁移 | 设置页 + 自研 D2D 控件库迁 Rust/NSH，复用 macOS `settings_view.rs`（460 行） | L | 不动候选窗/工具栏/UIA | 9 页功能对等、DPI 150%/200%、配置即时生效、回退可用 |
 | **S6-4** 打包与安装器适配 | NSIS 与 `package.ps1` 双进程产物；安装/卸载/升级路径 | M | 不改薄 DLL 与 TSF 注册 | 打包含双 exe、升级与卸载干净、CTest 与 CI 全绿 |
 
