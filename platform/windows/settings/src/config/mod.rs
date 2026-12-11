@@ -121,6 +121,17 @@ impl ConfigStore {
         })
     }
 
+    /// 无持久化后端的内存配置（加载失败兜底）。保存必然返回权限错误，
+    /// 由调用方把错误显示到 UI，不静默丢弃。
+    pub fn in_memory(settings: Settings) -> Self {
+        Self {
+            read_path: PathBuf::from("config.ini"),
+            write_path: None,
+            source: None,
+            settings,
+        }
+    }
+
     /// 写回。`write_path` 为 `None`（AppContainer 只读环境）返回权限错误。
     pub fn save(&self) -> std::io::Result<()> {
         let Some(path) = self.write_path.as_deref() else {

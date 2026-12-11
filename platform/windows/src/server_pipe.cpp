@@ -11,6 +11,7 @@
 
 #include <sddl.h>
 
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -18,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "config_reader.h"
 #include "debug_log.h"
 #include "render_ipc.h"
 #include "runtime_bridge.h"
@@ -451,6 +453,87 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 const int tab = openCmd.tabIndex;
                 std::thread([cfgDir, tab]() {
                     try {
+                        // P1-4：按 config.ini 的 settings_ui 分流。
+                        // 读不到 / 非法值 / 拉起失败一律回落 legacy，不让用户点了没反应。
+                        auto trim = [](const std::string& s) {
+                            size_t begin = 0;
+                            size_t end = s.size();
+                            while (begin < end && (s[begin] == ' ' || s[begin] == '\t' ||
+                                                   s[begin] == '\r')) {
+                                ++begin;
+                            }
+                            while (end > begin && (s[end - 1] == ' ' || s[end - 1] == '\t' ||
+                                                   s[end - 1] == '\r')) {
+                                --end;
+                            }
+                            return s.substr(begin, end - begin);
+                        };
+                        auto readSettingsUi = [&trim](const std::wstring& dir) -> std::string {
+                            const std::wstring path = taishen::ResolveConfigPath(dir);
+                            std::ifstream file(path, std::ios::binary);
+                            if (!file.is_open()) {
+                                return "legacy";
+                            }
+                            std::string value = "legacy";
+                            std::string line;
+                            while (std::getline(file, line)) {
+                                const std::string row = trim(line);
+                                if (row.empty() || row[0] == '#') {
+                                    continue;
+                                }
+                                const size_t eq = row.find('=');
+                                if (eq == std::string::npos) {
+                                    continue;
+                                }
+                                if (trim(row.substr(0, eq)) == "settings_ui") {
+                                    value = trim(row.substr(eq + 1));
+                                }
+                            }
+                            return value == "nsh" ? "nsh" : "legacy";
+                        };
+                        auto launchNshSettings = []() -> bool {
+                            // server 与 taishen_settings.exe 同目录：按自身模块路径推导，
+                            // 不写死安装路径。
+                            wchar_t exePath[MAX_PATH] = {0};
+                            if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) {
+                                return false;
+                            }
+                            std::wstring dir(exePath);
+                            const size_t slash = dir.find_last_of(L"\\/");
+                            if (slash == std::wstring::npos) {
+                                return false;
+                            }
+                            dir.resize(slash + 1);
+                            const std::wstring nshExe = dir + L"taishen_settings.exe";
+                            if (GetFileAttributesW(nshExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                                return false;
+                            }
+                            std::wstring command = L"\"" + nshExe + L"\"";
+                            std::vector<wchar_t> buffer(command.begin(), command.end());
+                            buffer.push_back(L'\0');
+                            STARTUPINFOW si{};
+                            si.cb = sizeof(si);
+                            PROCESS_INFORMATION pi{};
+                            if (!CreateProcessW(nshExe.c_str(), buffer.data(), nullptr, nullptr,
+                                                FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                                return false;
+                            }
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                            return true;
+                        };
+
+                        if (readSettingsUi(cfgDir) == "nsh") {
+                            if (launchNshSettings()) {
+                                taishen::ForceLog(
+                                    "taishen_server: open_settings -> nsh settings_ui=nsh");
+                                return;
+                            }
+                            taishen::ForceLog(
+                                "taishen_server: open_settings nsh launch failed "
+                                "(taishen_settings.exe missing or CreateProcess failed), "
+                                "fallback to legacy");
+                        }
                         taishen::ShowSettingsDialog(nullptr, cfgDir, tab);
                     } catch (const std::exception& e) {
                         taishen::ForceLog(std::string("taishen_server settings dialog crashed: ") +

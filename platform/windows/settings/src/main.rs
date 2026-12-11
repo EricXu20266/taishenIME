@@ -77,11 +77,11 @@ fn SettingsWindow() -> impl IntoElement {
         })
 }
 
-/// 读取配置（只读；本包不写 `config.ini`）。
+/// 打开配置存储（读路径与写路径分离；保存走 `ConfigStore::save`）。
 ///
 /// 用 exe 所在目录复刻 C++ 的 `dllDir` 语义；`%ProgramFiles%` 安装时
 /// `ConfigStore` 会自动解析到 `%APPDATA%\taishen-ime\config.ini`。
-fn load_settings() -> taishen_settings::config::Settings {
+fn open_store() -> taishen_settings::config::ConfigStore {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|dir| dir.to_string_lossy().into_owned()))
@@ -89,12 +89,22 @@ fn load_settings() -> taishen_settings::config::Settings {
         .unwrap_or_default();
     match taishen_settings::config::ConfigStore::open(&exe_dir) {
         Ok(store) => {
-            eprintln!("[settings] config={}", store.read_path.display());
-            store.settings
+            eprintln!(
+                "[settings] config={} write={}",
+                store.read_path.display(),
+                store
+                    .write_path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "<read-only>".to_string())
+            );
+            store
         }
         Err(err) => {
             eprintln!("[settings] config load failed ({err}); using defaults");
-            taishen_settings::config::Settings::defaults()
+            taishen_settings::config::ConfigStore::in_memory(
+                taishen_settings::config::Settings::defaults(),
+            )
         }
     }
 }
@@ -122,9 +132,9 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     // 启动自检必须在窗口/单实例之前：窗口起不来时日志仍可被抓取。
-    let settings = load_settings();
-    taishen_settings::model::init(settings.clone());
-    log_startup(&settings);
+    let store = open_store();
+    log_startup(&store.settings);
+    taishen_settings::model::init(store);
     taishen_settings::theme::spawn_watcher();
 
     if !acquire_single_instance() {
