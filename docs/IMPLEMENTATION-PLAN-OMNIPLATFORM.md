@@ -83,7 +83,7 @@ flowchart LR
 | S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 | ✅ 完成 2026-12-11（S3-1…S3-5 全闭环；A4a 定 `neural_lm_weight_milli` 1200→800 已落盘；V5 已实测判**降级** → `reviews/VERIFY-V5-2026-12-11.md`，§10 判据待产品确认） |
 | S4 | 0.8.0 | 一维网格；Windows 投机帧 | 跨平台渲染一致；关键路径零 IPC | ✅ 代码完成 2026-12-11（S4-1 ✅ 49bf8b9+1c99644 / S4-3 ✅；S4-2 全链落地 6cfa460→0d854d9 但**默认关闭**——V2a 实测投机仅省一次 server step，预测覆盖不到字母键，收益不足） |
 | S5 | 1.0.0 | Linux / Android / iOS | 五平台 | ⏳ 待启（S4 已具备跨平台内核基础） |
-| S6 | — | Windows 渲染层收敛（§11 方案 3） | 设置窗与 macOS 共用视图模型 | 🟡 S6-1 ✅ / S6-2 ✅（P1-0…P1-4 全闭环，`taishen_settings.exe` + `settings_ui` 分流）/ S6-3 进行中（九页 7/9）/ S6-4 待启 |
+| S6 | — | Windows 渲染层收敛（§11 方案 3） | 设置窗与 macOS 共用视图模型 | ✅ 完成 2026-12-11（S6-1 ✅ / S6-2 ✅ / S6-3 ✅ 九页 UI / S6-4 ✅ 打包；外部动作按 P3 交付标准占位，清单见 `docs/modules/settings-ui/P3-GAPS.md`） |
 
 **并行关系**：S2 与 S3 都只依赖 S1，可并行（S2 已完成）；S6 与 S2–S5 正交，可随时插入。
 
@@ -348,7 +348,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | **S6-1** `xtask` 生成 wire/IPC 契约 `[已完成 2026-12-09]` | 从 `crates/runtime/src/wire.rs` 变体序生成 C++ `kReq*`/`kResp*` 常量头；`render_ipc.h` 帧结构双端对齐 | S | 不改任何协议语义 | 生成物与现有手写常量逐项一致后才替换；`check_structure.py` 的 wire 门禁改为比对生成物 |
 | **S6-2** 设置进程骨架与回退开关 `[✅ 完成 2026-12-11：P1-0 4bb17b0 / P1-1 396a733 / P1-2 7e3f87a / P1-3 928862b / P1-4 99aa609（含 98268ad SaveConfig 保留未知键）；五项验收达成——双模式可切换（settings_ui=legacy\|nsh，非法值与拉起失败均回落 legacy）、回退即时生效（config.ini 热读）、零输入热路径介入（只碰 open_settings 分支与 SaveConfig）]` | `taishen_settings.exe` 骨架 + `settings_ui = legacy\|nsh` 开关 + `config.ini` 单写者约束 | M | 不迁任何页面 | 双模式可切换、回退即时生效、零输入热路径介入（依据 `docs/modules/nsh-settings-pilot/PLAN.md`；P1-3 结构保真脚本核验 PARITY_FAILS=0；P1-4 端到端仅验到 config.ini 重载，候选窗出候选需实机） |
 | **S6-3** 9 页设置迁移 `[✅ UI 层完成 2026-12-11：九页全部装配 basic13/input24/appearance16/advanced7/symbols37/voice10/keys12/security9/dictionary15（127 lib + 10 integration）；Control 四变体（Number/Select/Toggle/Editable）解决自由输入；外部动作按 P3 交付标准占位，清单见 docs/modules/settings-ui/P3-GAPS.md]` | 设置页 + 自研 D2D 控件库迁 Rust/NSH，复用 macOS `settings_view.rs`（460 行） | L | 不动候选窗/工具栏/UIA | 9 页功能对等（UI 层）、DPI 150%/200%、配置即时生效、回退可用 |
-| **S6-4** 打包与安装器适配 | NSIS 与 `package.ps1` 双进程产物；安装/卸载/升级路径 | M | 不改薄 DLL 与 TSF 注册 | 打包含双 exe、升级与卸载干净、CTest 与 CI 全绿 |
+| **S6-4** 打包与安装器适配 `[✅ 完成 2026-12-11：86e24b8]` | NSIS 与 `package.ps1` 双进程产物；安装/卸载/升级路径 | M | 不改薄 DLL 与 TSF 注册 | 打包含双 exe（六份二进制已由 7z 实解确认）、升级与卸载干净（Install/Uninstall 两侧均 taskkill 防占用 + `Delete /REBOOTOK`）、CTest 4/4 与 check-structure PASS；产物 `TaishenIME-Setup-0.2.4.exe` 111.6 MB，打包 75.4s |
 
 **明确不随本 WP 变动的边界**（「不同渲染」的落点）：`platform/windows/src/tsf_*`（11,132 行薄 DLL）、`candidate_window`/`banner_window`/`candidate_uia`（ZBID + UIA Provider）、`audio_capture`/`voice_manager`（WASAPI）、`runtime_bridge` 与唯一 C FFI `taishen_step`。
 
