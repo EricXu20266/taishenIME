@@ -119,6 +119,7 @@ fn set_preference(action: i32) {
         let key = match state.page {
             pages::BASIC_PAGE => apply_basic(&mut state.store.settings, index, raw),
             pages::FUZZY_PAGE => apply_fuzzy(&mut state.store.settings, index, raw),
+            pages::KEYS_PAGE => apply_keys(&mut state.store.settings, index, raw),
             _ => None,
         }?;
         state.saved = false;
@@ -182,10 +183,36 @@ fn apply_fuzzy(settings: &mut Settings, index: usize, raw: i32) -> Option<&'stat
     Some(key)
 }
 
+/// 按键页控件 → `Settings`（9 个按键键）。
+///
+/// 三个 Select 存 int：全/半角与标点钳到 0/1，简繁存 ASCII 65..=90
+/// （非法值回落 0 = 无，与 C++ `CollectFromUI` 同口径）。
+fn apply_keys(settings: &mut Settings, index: usize, raw: i32) -> Option<&'static str> {
+    let key = pages::key_row_key(index)?;
+    match index {
+        pages::KEYS_FULLWIDTH_ROW | pages::KEYS_PUNCT_ROW => {
+            settings.set_int(key, i64::from(raw.clamp(0, 1))).ok()?;
+        }
+        pages::KEYS_TRADITIONAL_ROW => {
+            let code = if (65..=90).contains(&raw) {
+                i64::from(raw)
+            } else {
+                0
+            };
+            settings.set_int(key, code).ok()?;
+        }
+        _ => {
+            settings.set_bool(key, raw != 0).ok()?;
+        }
+    }
+    Some(key)
+}
+
 fn handle_command(command: i32) {
     match command {
         pages::SAVE_COMMAND => save(),
         pages::APPLY_PRESET_COMMAND => apply_preset(),
+        pages::RESET_KEYS_COMMAND => reset_keys(),
         pages::EDIT_FONT_COMMAND => note_action(
             "edit_font",
             "字体选择弹窗将在 P2-2 提供；当前字体见「候选窗字体」行",
@@ -221,6 +248,27 @@ fn apply_preset() {
     if let Some((model_signal, model, preset, changed)) = update {
         model_signal.set(model);
         eprintln!("[settings] preset={preset} changed={changed}");
+    }
+}
+
+/// 恢复 9 个按键键为 schema 默认值（只改内存，落盘由「保存」负责）。
+fn reset_keys() {
+    let update = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.as_mut()?;
+        let changed = pages::reset_key_defaults(&mut state.store.settings);
+        state.saved = false;
+        let mut model =
+            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+        model.generation += 1;
+        model.status = Some(format!(
+            "已恢复按键默认设置（改动 {changed} 项），点「保存」写入 config.ini"
+        ));
+        Some((state.model.clone(), model, changed))
+    });
+    if let Some((model_signal, model, changed)) = update {
+        model_signal.set(model);
+        eprintln!("[settings] action=reset_keys changed={changed}");
     }
 }
 
@@ -297,9 +345,19 @@ pub fn current_section_id() -> &'static str {
     pages::current_section_id(current_page())
 }
 
+/// 当前内存配置快照（测试与诊断用；`None` 表示模型尚未初始化）。
+pub fn current_settings() -> Option<Settings> {
+    STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|state| state.store.settings.clone())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::element::Runtime;
 
     #[test]
     fn page_ids_are_unique_and_nine() {
@@ -357,5 +415,139 @@ mod tests {
         let ok = Ok(());
         let success = save_status_text(&ok, Some(std::path::Path::new("C:\\x\\config.ini")));
         assert!(success.contains("已保存"), "status={success}");
+    }
+
+    // ── 按键页 / 符号页（S6-3c）──
+
+    /// 建一个可读可写的临时配置，内容为 `text`。
+    fn temp_ini(tag: &str, text: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "taishen-settings-{tag}-{}-{}.ini",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn keys_page_brackets_saves_key_page_extra() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini("keys-brackets", "candidate_count=7\n");
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+
+        dispatch(1, crate::view::PAGE, pages::KEYS_PAGE as i32);
+        assert_eq!(current_page(), pages::KEYS_PAGE);
+
+        // 第 9 行 page_brackets 勾选「开」：value = 行号 * STRIDE + 1
+        let action = pages::KEYS_PAGE_BRACKETS_ROW as i32 * pages::STRIDE + 1;
+        dispatch(1, crate::view::PREFERENCE, action);
+
+        let settings = current_settings().unwrap();
+        assert_eq!(settings.get_bool("page_brackets"), Some(true));
+        assert_eq!(
+            settings.get_bool("page_minus_equal"),
+            Some(true),
+            "默认值不受影响"
+        );
+
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("key_page_extra=minus_equal,brackets"),
+            "写盘内容：\n{text}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keys_page_traditional_select_writes_ascii_code() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini("keys-trad", "candidate_count=7\n");
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+
+        dispatch(1, crate::view::PAGE, pages::KEYS_PAGE as i32);
+        // 第 4 行简/繁切换选 Z（ASCII 90）
+        let action = pages::KEYS_TRADITIONAL_ROW as i32 * pages::STRIDE + 90;
+        dispatch(1, crate::view::PREFERENCE, action);
+        assert_eq!(
+            current_settings()
+                .unwrap()
+                .get_int("key_toggle_traditional"),
+            Some(90)
+        );
+
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("key_toggle_traditional=ctrl_shift_Z"),
+            "{text}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reset_keys_command_only_touches_nine_keys_and_skips_disk() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let source =
+            "candidate_count=15\nfont_face=SimSun\nkey_toggle_traditional=none\npage_brackets=1\n";
+        let path = temp_ini("keys-reset", source);
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+
+        dispatch(1, crate::view::PAGE, pages::KEYS_PAGE as i32);
+        dispatch(1, crate::view::COMMAND, pages::RESET_KEYS_COMMAND);
+
+        let settings = current_settings().unwrap();
+        assert_eq!(
+            settings.get_int("key_toggle_traditional"),
+            Some(70),
+            "简繁回到默认 F"
+        );
+        assert_eq!(settings.get_bool("page_brackets"), Some(false));
+        assert_eq!(
+            settings.get_int("candidate_count"),
+            Some(15),
+            "非按键键保留"
+        );
+        assert_eq!(settings.get_str("font_face"), Some("SimSun"));
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            source,
+            "恢复默认不得写盘"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn page_switch_reports_expected_row_counts() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let store = ConfigStore::in_memory(Settings::defaults());
+        init(store);
+        let _ = surface_model();
+
+        dispatch(1, crate::view::PAGE, pages::SYMBOLS_PAGE as i32);
+        assert_eq!(current_page(), pages::SYMBOLS_PAGE);
+        dispatch(1, crate::view::PAGE, pages::KEYS_PAGE as i32);
+        assert_eq!(current_page(), pages::KEYS_PAGE);
+
+        let keys = pages::build_model(&Settings::defaults(), pages::KEYS_PAGE);
+        assert_eq!(pages::row_count(&keys), 12);
+        let symbols = pages::build_model(&Settings::defaults(), pages::SYMBOLS_PAGE);
+        assert_eq!(pages::row_count(&symbols), 37);
     }
 }

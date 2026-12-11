@@ -109,6 +109,22 @@ fn open_store() -> taishen_settings::config::ConfigStore {
     }
 }
 
+/// 无头导出九页的行数日志（与 `model::set_page` 的 `[settings] page=<id> rows=<n>` 同格式）。
+///
+/// 隔离桌面下 AI 看不到窗口，靠这段确认每页装配成功、行数正确。
+fn dump_pages() {
+    use taishen_settings::model::pages;
+    let settings = taishen_settings::config::Settings::defaults();
+    for page in 0..pages::PAGES.len() {
+        let model = pages::build_model(&settings, page);
+        eprintln!(
+            "[settings] page={} rows={}",
+            pages::PAGE_IDS[page],
+            pages::row_count(&model)
+        );
+    }
+}
+
 /// 无头可验证的启动自检（隔离桌面下 AI 看不到窗口，靠这两行确认模型装配成功）。
 ///
 /// 第一行沿用 P1-3 口径（页数 / 当前页标识 / 模糊音分项数 / 主题）；
@@ -135,6 +151,11 @@ fn main() -> std::process::ExitCode {
     // P1-2 门禁：导出全键默认值，供 tools/verify_config_defaults.py 对拍。
     if std::env::args().skip(1).any(|arg| arg == "--dump-defaults") {
         print!("{}", taishen_settings::config::dump_defaults());
+        return std::process::ExitCode::SUCCESS;
+    }
+    // 无头切页日志（隔离桌面下验证每页行数）：与 `set_page` 同一格式。
+    if std::env::args().skip(1).any(|arg| arg == "--dump-pages") {
+        dump_pages();
         return std::process::ExitCode::SUCCESS;
     }
     // 启动自检必须在窗口/单实例之前：窗口起不来时日志仍可被抓取。

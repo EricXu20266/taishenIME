@@ -40,6 +40,12 @@ pub const BASIC_PAGE: usize = 0;
 /// 模糊音所在页（「输入」）。
 pub const FUZZY_PAGE: usize = 1;
 
+/// 符号速查页（第 5 项导航，纯静态表）。
+pub const SYMBOLS_PAGE: usize = 4;
+
+/// 按键页（第 7 项导航）。
+pub const KEYS_PAGE: usize = 6;
+
 /// 控件动作编码步长（与 macOS `settings_model.rs` 的 `STRIDE` 一致）。
 pub const STRIDE: i32 = 256;
 
@@ -53,6 +59,8 @@ pub const EDIT_LABEL_COMMAND: i32 = 3;
 pub const OPEN_LOGS_COMMAND: i32 = 4;
 /// 「应用预设」按钮。
 pub const APPLY_PRESET_COMMAND: i32 = 5;
+/// 按键页「恢复按键默认设置」按钮（只改内存）。
+pub const RESET_KEYS_COMMAND: i32 = 6;
 
 /// 迁移预设下拉项（顺序即枚举值，与 C++ `MigrationPreset` 一致）。
 pub const PRESET_LABELS: [&str; 4] = [
@@ -79,6 +87,94 @@ pub const BASIC_OPEN_LOGS_ROW: usize = 12;
 
 /// 基础页总行数（13 = 预设卡片 3 + 候选设置 6 + 输入行为 4）。
 pub const BASIC_ROW_COUNT: usize = 13;
+
+/// 按键页行索引（模式切换 5 + 候选词导航 5 + 默认值 2 = 12）。
+pub const KEYS_CTRL_SPACE_ROW: usize = 0;
+pub const KEYS_SHIFT_ROW: usize = 1;
+pub const KEYS_FULLWIDTH_ROW: usize = 2;
+pub const KEYS_PUNCT_ROW: usize = 3;
+pub const KEYS_TRADITIONAL_ROW: usize = 4;
+/// 候选词导航首行是提示文本（不可点击）。
+pub const KEYS_HINT_ROW: usize = 5;
+pub const KEYS_PAGE_MINUS_ROW: usize = 6;
+pub const KEYS_PAGE_NUMPAD_ROW: usize = 7;
+pub const KEYS_PAGE_COMMA_ROW: usize = 8;
+pub const KEYS_PAGE_BRACKETS_ROW: usize = 9;
+/// 「默认值」首行提示 + 恢复按钮行。
+pub const KEYS_RESET_HINT_ROW: usize = 10;
+pub const KEYS_RESET_ROW: usize = 11;
+
+/// 按键页总行数（12）。
+pub const KEYS_ROW_COUNT: usize = 12;
+
+/// 按键页 9 个按键键（顺序与页面行序一致；恢复默认只动这 9 个）。
+pub const KEY_BINDING_KEYS: [&str; 9] = [
+    "key_toggle_ascii_ctrl_space",
+    "key_toggle_ascii_shift",
+    "key_toggle_fullwidth",
+    "key_toggle_punct",
+    "key_toggle_traditional",
+    "page_minus_equal",
+    "page_numpad",
+    "page_comma_period",
+    "page_brackets",
+];
+
+/// 符号页总行数（3 + 9 + 16 + 9 = 37，与 `BuildSymbolPage` 四张卡片一致）。
+pub const SYMBOLS_ROW_COUNT: usize = 37;
+
+/// 「符号输入」3 行（标签, 说明）。
+pub const SYMBOLS_INPUT: [(&str, &str); 3] = [
+    ("入口", "按 v 立即显示常用符号；v+数字/码 直达更多"),
+    ("选词", "数字 1-9 选词，空格选首个，+/- 翻页"),
+    ("双拼", "v 为 zh 声母，符号模式自动排除"),
+];
+
+/// 「数字模式 v1-v9（QQ 拼音同款）」9 行。
+pub const SYMBOLS_DIGITS: [(&str, &str); 9] = [
+    ("v1", "序号 ① ⑪ ㉑ · ⑴ ⒈ · ⅰ Ⅰ"),
+    ("v2", "数学 ± √ ∞ ∑ · ≈ ≠ ≤ ≥"),
+    ("v3", "标点 、 。 「 」 《 》 〖 〗"),
+    ("v4", "箭头 → ← ↑ ↓ · ↔ ⇒ ➜"),
+    ("v5", "单位货币 ℃ ㎞ ㎡ · ¥ € £"),
+    ("v6", "希腊 α β γ · Ω（大小写）"),
+    ("v7", "特殊符号 © ® ™ · ☯ ⚡ ⚠"),
+    ("v8", "拼音注音 ā á ǎ · ㄅ ㄆ ˉ"),
+    ("v9", "部首笔画 一 丨 ㇀ · ⿰"),
+];
+
+/// 「分类码模式（rime/雾凇同款，183 分类全量）」16 行。
+pub const SYMBOLS_CODES: [(&str, &str); 16] = [
+    ("vbd", "标点 、 。 「 」 《 》"),
+    ("vjt", "箭头 → ← ↑ ↓（160+）"),
+    ("vsx", "数学 ≈ ≠ ≤ · ± × ÷"),
+    ("vdw", "单位 ℃ ㎞ ㎡ Å"),
+    ("vhb", "货币 ¥ € £ $ ￥"),
+    ("vxl/xld", "希腊 α … Ω 大小写"),
+    ("vszq", "圆序号 ① ⑪ ⓪"),
+    ("vszh/szd", "括号·点 ⑴ ⒈"),
+    ("vzmq", "圈字母 ⓐ ⓑ ⓒ"),
+    ("vyf", "月份 一月 · ㋀ ㋁"),
+    ("vtg/dz/gz", "干支 甲 子 · 甲子"),
+    ("vjq", "节气 立春 … 冬至"),
+    ("vkx/bh", "部首笔画 一 丨 ㇀"),
+    ("vjm/vpjm", "假名 の ノ"),
+    ("vbg/lssg", "八卦/六十四卦 ☰ ䷀"),
+    ("vxz/xzm", "星座 ♈ 白羊座"),
+];
+
+/// 「快捷短码（高频直达）」9 行。
+pub const SYMBOLS_SHORTCUTS: [(&str, &str); 9] = [
+    ("vdui", "✓ ✔ ✅"),
+    ("vcuo", "✗ ✘ ❎ ❌"),
+    ("vpi", "π"),
+    ("vgenhao", "√"),
+    ("vno", "の（之的日文版）"),
+    ("vshang/vxia", "↑ ↓"),
+    ("vzuo/vyou", "← →"),
+    ("vdu", "° °C °F"),
+    ("vyinwei/suoyi", "∵ ∴"),
+];
 
 /// 候选标签格式预设：(显示名, 写入 `label_format` 的值)。
 pub const LABEL_PRESETS: [(&str, &str); 3] = [
@@ -109,6 +205,30 @@ pub fn basic_row_key(index: usize) -> Option<&'static str> {
         BASIC_TOOLBAR_ROW => Some("toolbar"),
         BASIC_DEBUG_ROW => Some("debug_log"),
         _ => None,
+    }
+}
+
+/// 按键页第 `index` 行对应的 schema 键（提示行/按钮行返回 `None`）。
+pub fn key_row_key(index: usize) -> Option<&'static str> {
+    match index {
+        KEYS_CTRL_SPACE_ROW => Some("key_toggle_ascii_ctrl_space"),
+        KEYS_SHIFT_ROW => Some("key_toggle_ascii_shift"),
+        KEYS_FULLWIDTH_ROW => Some("key_toggle_fullwidth"),
+        KEYS_PUNCT_ROW => Some("key_toggle_punct"),
+        KEYS_TRADITIONAL_ROW => Some("key_toggle_traditional"),
+        KEYS_PAGE_MINUS_ROW => Some("page_minus_equal"),
+        KEYS_PAGE_NUMPAD_ROW => Some("page_numpad"),
+        KEYS_PAGE_COMMA_ROW => Some("page_comma_period"),
+        KEYS_PAGE_BRACKETS_ROW => Some("page_brackets"),
+        _ => None,
+    }
+}
+
+/// 简/繁切换键的当前值：`0` = 无，`65..=90` = `'A'..'Z'`（复刻 C++ `ApplyToUI`）。
+pub fn traditional_key(settings: &Settings) -> i32 {
+    match settings.get_int("key_toggle_traditional").unwrap_or(70) {
+        n if (65..=90).contains(&n) => n as i32,
+        _ => 0,
     }
 }
 
@@ -203,6 +323,8 @@ pub fn sections_for_with_preset(page: usize, settings: &Settings, preset: usize)
     match page {
         BASIC_PAGE => basic_sections(settings, preset),
         FUZZY_PAGE => vec![fuzzy_section(settings)],
+        SYMBOLS_PAGE => symbols_sections(),
+        KEYS_PAGE => keys_sections(settings),
         _ => vec![Section {
             title: PAGES.get(page).copied().unwrap_or_default().to_string(),
             note: Some("本页在 P2 实现".to_string()),
@@ -253,15 +375,7 @@ pub fn apply_migration_preset(settings: &mut Settings, preset: usize) -> usize {
     set_bool(settings, "pair_punct", true);
     set_bool(settings, "phrase", true);
     // keys 全部重置为 schema 默认值（9 个 key_* / page_* 键）。
-    let defaults = Settings::defaults();
-    for def in KEY_DEFS
-        .iter()
-        .filter(|def| def.key.starts_with("key_") || def.key.starts_with("page_"))
-    {
-        if let Some(value) = defaults.get(def.key) {
-            let _ = settings.set_value(def.key, value.clone());
-        }
-    }
+    reset_key_defaults(settings);
 
     // 第二步：按预设覆盖（未列出的键保持基线或用户值）。
     match preset {
@@ -320,6 +434,27 @@ fn set_bool(settings: &mut Settings, key: &'static str, value: bool) {
 
 fn set_int(settings: &mut Settings, key: &'static str, value: i64) {
     let _ = settings.set_int(key, value);
+}
+
+/// 把 9 个按键键恢复为 schema 默认值（只改内存，返回实际变化的键数）。
+///
+/// 迁移预设第一步与按键页「恢复按键默认设置」共用此函数，
+/// 保证两处重置口径完全一致。
+pub fn reset_key_defaults(settings: &mut Settings) -> usize {
+    let defaults = Settings::defaults();
+    let mut changed = 0;
+    for key in KEY_BINDING_KEYS {
+        let Some(value) = defaults.get(key) else {
+            continue;
+        };
+        if settings.get(key) == Some(value) {
+            continue;
+        }
+        if settings.set_value(key, value.clone()).is_ok() {
+            changed += 1;
+        }
+    }
+    changed
 }
 
 fn set_str(settings: &mut Settings, key: &'static str, value: &str) {
@@ -613,6 +748,237 @@ fn fuzzy_section(settings: &Settings) -> Section {
         title: "模糊音".to_string(),
         note: Some("勾选后点「保存」，server 在 2 秒内热加载生效".to_string()),
         rows,
+        buttons: Vec::new(),
+    }
+}
+
+// ===========================================================================
+// 按键页
+// ===========================================================================
+
+/// 按键页：模式切换 5 行 + 候选词导航 5 行 + 默认值 2 行（照 `BuildKeyPage`）。
+fn keys_sections(settings: &Settings) -> Vec<Section> {
+    vec![
+        Section {
+            title: "模式切换".to_string(),
+            note: None,
+            rows: mode_rows(settings),
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "候选词导航".to_string(),
+            note: None,
+            rows: navigation_rows(settings),
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "默认值".to_string(),
+            note: None,
+            rows: reset_rows(),
+            buttons: Vec::new(),
+        },
+    ]
+}
+
+/// 模式切换 5 行：两个开关 + 三个下拉（全/半角、标点、简繁）。
+fn mode_rows(settings: &Settings) -> Vec<Row> {
+    vec![
+        toggle_row(
+            "Ctrl + 空格：中英文模式切换",
+            KEYS_CTRL_SPACE_ROW,
+            settings
+                .get_bool("key_toggle_ascii_ctrl_space")
+                .unwrap_or(true),
+        ),
+        toggle_row(
+            "Shift：中英文模式切换（快速点按）",
+            KEYS_SHIFT_ROW,
+            settings.get_bool("key_toggle_ascii_shift").unwrap_or(true),
+        ),
+        Row {
+            title: "全/半角切换".to_string(),
+            detail: None,
+            control: Some(Control::Select),
+            options: select_options(KEYS_FULLWIDTH_ROW, &[("无", 0), ("Shift + 空格", 1)]),
+            selected: Some(index_value(
+                KEYS_FULLWIDTH_ROW,
+                if settings.get_int("key_toggle_fullwidth").unwrap_or(1) == 1 {
+                    1
+                } else {
+                    0
+                },
+            )),
+            action: None,
+            minimum: None,
+        },
+        Row {
+            title: "中/英文标点切换".to_string(),
+            detail: None,
+            control: Some(Control::Select),
+            options: select_options(KEYS_PUNCT_ROW, &[("无", 0), ("Ctrl + 句点", 1)]),
+            selected: Some(index_value(
+                KEYS_PUNCT_ROW,
+                if settings.get_int("key_toggle_punct").unwrap_or(1) == 1 {
+                    1
+                } else {
+                    0
+                },
+            )),
+            action: None,
+            minimum: None,
+        },
+        Row {
+            title: "简/繁切换".to_string(),
+            detail: None,
+            control: Some(Control::Select),
+            options: traditional_options(KEYS_TRADITIONAL_ROW),
+            selected: Some(index_value(KEYS_TRADITIONAL_ROW, traditional_key(settings))),
+            action: None,
+            minimum: None,
+        },
+    ]
+}
+
+/// 候选词导航 5 行：提示文本 + 4 个可勾选的额外翻页键。
+fn navigation_rows(settings: &Settings) -> Vec<Row> {
+    vec![
+        Row {
+            title: "翻页：PgUp / PgDn 固定生效。以下按键可同时勾选作为额外翻页键：".to_string(),
+            detail: None,
+            control: None,
+            options: Vec::new(),
+            selected: None,
+            action: None,
+            minimum: None,
+        },
+        toggle_row(
+            "主键盘 + / −",
+            KEYS_PAGE_MINUS_ROW,
+            settings.get_bool("page_minus_equal").unwrap_or(true),
+        ),
+        toggle_row(
+            "小键盘 + / −",
+            KEYS_PAGE_NUMPAD_ROW,
+            settings.get_bool("page_numpad").unwrap_or(false),
+        ),
+        toggle_row(
+            "逗号 / 句号",
+            KEYS_PAGE_COMMA_ROW,
+            settings.get_bool("page_comma_period").unwrap_or(false),
+        ),
+        toggle_row(
+            "左 / 右方括号：取候选首 / 末字（非翻页）",
+            KEYS_PAGE_BRACKETS_ROW,
+            settings.get_bool("page_brackets").unwrap_or(false),
+        ),
+    ]
+}
+
+/// 默认值 2 行：写盘提示 + 恢复按钮。
+fn reset_rows() -> Vec<Row> {
+    vec![
+        Row {
+            title: "恢复后需点右下角「确定」才会写入 config.ini".to_string(),
+            detail: None,
+            control: None,
+            options: Vec::new(),
+            selected: None,
+            action: None,
+            minimum: None,
+        },
+        Row {
+            title: "按键绑定".to_string(),
+            detail: Some("仅重置 9 个按键键，其余设置不变".to_string()),
+            control: None,
+            options: Vec::new(),
+            selected: None,
+            action: Some(Action {
+                title: "恢复按键默认设置".to_string(),
+                command: RESET_KEYS_COMMAND,
+                enabled: true,
+                primary: false,
+                destructive: false,
+            }),
+            minimum: None,
+        },
+    ]
+}
+
+/// 开关行（标题 + Toggle，选中态由 `row_index` 编码）。
+fn toggle_row(title: &str, row_index: usize, on: bool) -> Row {
+    Row {
+        title: title.to_string(),
+        detail: None,
+        control: Some(Control::Toggle),
+        options: toggle_options(row_index),
+        selected: Some(toggle_selected(row_index, on)),
+        action: None,
+        minimum: None,
+    }
+}
+
+/// 下拉行的选项：`(显示名, 原始值)` 逐项编码为 `index * STRIDE + 值`。
+fn select_options(index: usize, items: &[(&str, i32)]) -> Vec<OptionValue> {
+    items
+        .iter()
+        .map(|(title, value)| OptionValue {
+            title: (*title).to_string(),
+            value: index_value(index, *value),
+        })
+        .collect()
+}
+
+/// 简/繁切换下拉：`无` + 26 项 `Ctrl + Shift + <A..Z>`，值取 ASCII 65..=90。
+fn traditional_options(index: usize) -> Vec<OptionValue> {
+    let mut items: Vec<(&str, i32)> = Vec::with_capacity(27);
+    items.push(("无", 0));
+    for code in 65..=90u8 {
+        items.push(("", i32::from(code)));
+    }
+    items
+        .into_iter()
+        .map(|(title, value)| OptionValue {
+            title: if title.is_empty() {
+                format!("Ctrl + Shift + {}", (value as u8) as char)
+            } else {
+                title.to_string()
+            },
+            value: index_value(index, value),
+        })
+        .collect()
+}
+
+// ===========================================================================
+// 符号页（纯静态表，零配置绑定）
+// ===========================================================================
+
+/// 符号页：4 张卡片 37 行，全部只读文本（照 `BuildSymbolPage`）。
+fn symbols_sections() -> Vec<Section> {
+    vec![
+        static_section("符号输入", &SYMBOLS_INPUT),
+        static_section("数字模式 v1-v9（QQ 拼音同款）", &SYMBOLS_DIGITS),
+        static_section("分类码模式（rime/雾凇同款，183 分类全量）", &SYMBOLS_CODES),
+        static_section("快捷短码（高频直达）", &SYMBOLS_SHORTCUTS),
+    ]
+}
+
+/// 静态表卡片：每行「标签 → 说明」，不绑定配置键、无控件、无按钮。
+fn static_section(title: &str, rows: &[(&str, &str)]) -> Section {
+    Section {
+        title: title.to_string(),
+        note: None,
+        rows: rows
+            .iter()
+            .map(|(label, text)| Row {
+                title: (*label).to_string(),
+                detail: Some((*text).to_string()),
+                control: None,
+                options: Vec::new(),
+                selected: None,
+                action: None,
+                minimum: None,
+            })
+            .collect(),
         buttons: Vec::new(),
     }
 }
@@ -1235,7 +1601,8 @@ mod tests {
     #[test]
     fn untouched_pages_are_placeholders_with_note() {
         for page in 0..PAGES.len() {
-            if page == BASIC_PAGE || page == FUZZY_PAGE {
+            if page == BASIC_PAGE || page == FUZZY_PAGE || page == SYMBOLS_PAGE || page == KEYS_PAGE
+            {
                 continue;
             }
             let model = build_model(&Settings::defaults(), page);
@@ -1258,5 +1625,334 @@ mod tests {
         assert_eq!(current_section_id(FUZZY_PAGE), "fuzzy");
         assert_eq!(current_section_id(0), "basic");
         assert_eq!(current_section_id(PAGES.len() - 1), "dictionary");
+    }
+
+    // ── 按键页（12 行，照 BuildKeyPage）──
+
+    #[test]
+    fn keys_page_has_twelve_rows_in_three_sections() {
+        let model = build_model(&Settings::defaults(), KEYS_PAGE);
+        assert_eq!(model.current, KEYS_PAGE);
+        assert_eq!(model.sections.len(), 3);
+        assert_eq!(model.sections[0].title, "模式切换");
+        assert_eq!(model.sections[1].title, "候选词导航");
+        assert_eq!(model.sections[2].title, "默认值");
+        let counts: Vec<usize> = model.sections.iter().map(|s| s.rows.len()).collect();
+        assert_eq!(counts, vec![5, 5, 2]);
+        assert_eq!(row_count(&model), KEYS_ROW_COUNT);
+        assert_eq!(KEYS_ROW_COUNT, 12);
+
+        let rows: Vec<&Row> = model
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .collect();
+        let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Ctrl + 空格：中英文模式切换",
+                "Shift：中英文模式切换（快速点按）",
+                "全/半角切换",
+                "中/英文标点切换",
+                "简/繁切换",
+                "翻页：PgUp / PgDn 固定生效。以下按键可同时勾选作为额外翻页键：",
+                "主键盘 + / −",
+                "小键盘 + / −",
+                "逗号 / 句号",
+                "左 / 右方括号：取候选首 / 末字（非翻页）",
+                "恢复后需点右下角「确定」才会写入 config.ini",
+                "按键绑定",
+            ]
+        );
+    }
+
+    #[test]
+    fn keys_page_rows_have_expected_controls_and_keys() {
+        let model = build_model(&Settings::defaults(), KEYS_PAGE);
+        let rows: Vec<&Row> = model
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .collect();
+
+        let controls: Vec<Option<Control>> = rows.iter().map(|row| row.control.clone()).collect();
+        assert_eq!(
+            controls,
+            vec![
+                Some(Control::Toggle),
+                Some(Control::Toggle),
+                Some(Control::Select),
+                Some(Control::Select),
+                Some(Control::Select),
+                None,
+                Some(Control::Toggle),
+                Some(Control::Toggle),
+                Some(Control::Toggle),
+                Some(Control::Toggle),
+                None,
+                None,
+            ]
+        );
+
+        assert_eq!(key_row_key(KEYS_HINT_ROW), None, "提示行不绑定键");
+        assert_eq!(
+            key_row_key(KEYS_RESET_HINT_ROW),
+            None,
+            "默认值提示行不绑定键"
+        );
+        assert_eq!(key_row_key(KEYS_RESET_ROW), None, "恢复按钮行不绑定键");
+        assert_eq!(key_row_key(KEYS_ROW_COUNT), None, "越界行");
+
+        let expected = [
+            Some("key_toggle_ascii_ctrl_space"),
+            Some("key_toggle_ascii_shift"),
+            Some("key_toggle_fullwidth"),
+            Some("key_toggle_punct"),
+            Some("key_toggle_traditional"),
+            None,
+            Some("page_minus_equal"),
+            Some("page_numpad"),
+            Some("page_comma_period"),
+            Some("page_brackets"),
+            None,
+            None,
+        ];
+        for (index, key) in expected.iter().enumerate() {
+            assert_eq!(key_row_key(index), *key, "第 {index} 行");
+        }
+
+        assert_eq!(
+            rows[KEYS_RESET_ROW]
+                .action
+                .as_ref()
+                .map(|action| (action.command, action.title.as_str())),
+            Some((RESET_KEYS_COMMAND, "恢复按键默认设置"))
+        );
+    }
+
+    #[test]
+    fn keys_page_select_options_encode_expected_values() {
+        let model = build_model(&Settings::defaults(), KEYS_PAGE);
+        let rows = &model.sections[0].rows;
+
+        let fullwidth = &rows[KEYS_FULLWIDTH_ROW];
+        assert_eq!(
+            fullwidth
+                .options
+                .iter()
+                .map(|option| (option.title.as_str(), option.value))
+                .collect::<Vec<_>>(),
+            vec![
+                ("无", index_value(KEYS_FULLWIDTH_ROW, 0)),
+                ("Shift + 空格", index_value(KEYS_FULLWIDTH_ROW, 1))
+            ]
+        );
+        assert_eq!(
+            fullwidth.selected,
+            Some(index_value(KEYS_FULLWIDTH_ROW, 1)),
+            "默认开启 Shift + 空格"
+        );
+
+        let punct = &rows[KEYS_PUNCT_ROW];
+        assert_eq!(
+            punct
+                .options
+                .iter()
+                .map(|option| (option.title.as_str(), option.value))
+                .collect::<Vec<_>>(),
+            vec![
+                ("无", index_value(KEYS_PUNCT_ROW, 0)),
+                ("Ctrl + 句点", index_value(KEYS_PUNCT_ROW, 1))
+            ]
+        );
+
+        let traditional = &rows[KEYS_TRADITIONAL_ROW];
+        assert_eq!(traditional.options.len(), 27, "无 + A..Z 共 27 项");
+        assert_eq!(traditional.options[0].title, "无");
+        assert_eq!(
+            traditional.options[0].value,
+            index_value(KEYS_TRADITIONAL_ROW, 0)
+        );
+        for (offset, code) in (65u8..=90).enumerate() {
+            let option = &traditional.options[offset + 1];
+            assert_eq!(
+                option.title,
+                format!("Ctrl + Shift + {}", code as char),
+                "第 {offset} 项标题"
+            );
+            assert_eq!(
+                option.value,
+                index_value(KEYS_TRADITIONAL_ROW, i32::from(code)),
+                "value 必须是 ASCII 码 65..90，不是 1..26"
+            );
+            assert_eq!(option.value % STRIDE, i32::from(code));
+        }
+        assert_eq!(
+            traditional.selected,
+            Some(index_value(KEYS_TRADITIONAL_ROW, 70)),
+            "默认 Ctrl+Shift+F"
+        );
+    }
+
+    #[test]
+    fn keys_page_traditional_selection_follows_settings() {
+        for (stored, shown) in [(0, 0), (65, 65), (70, 70), (90, 90), (55, 0), (64, 0)] {
+            let mut settings = Settings::defaults();
+            settings.set_int("key_toggle_traditional", stored).unwrap();
+            let model = build_model(&settings, KEYS_PAGE);
+            assert_eq!(
+                model.sections[0].rows[KEYS_TRADITIONAL_ROW].selected,
+                Some(index_value(KEYS_TRADITIONAL_ROW, shown)),
+                "存储值 {stored} 应显示为 {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_key_defaults_touches_only_nine_keys() {
+        let mut settings = Settings::defaults();
+        settings
+            .set_bool("key_toggle_ascii_ctrl_space", false)
+            .unwrap();
+        settings.set_bool("key_toggle_ascii_shift", false).unwrap();
+        settings.set_int("key_toggle_fullwidth", 0).unwrap();
+        settings.set_int("key_toggle_punct", 0).unwrap();
+        settings.set_int("key_toggle_traditional", 0).unwrap();
+        settings.set_bool("page_minus_equal", false).unwrap();
+        settings.set_bool("page_numpad", true).unwrap();
+        settings.set_bool("page_comma_period", true).unwrap();
+        settings.set_bool("page_brackets", true).unwrap();
+        // 非按键键的用户值，必须原样保留
+        settings.set_int("candidate_count", 15).unwrap();
+        settings.set_str("font_face", "SimSun").unwrap();
+        settings.set_bool("fuzzy", true).unwrap();
+        settings.set_str("shuangpin_scheme", "zrm").unwrap();
+        let before = settings.clone();
+
+        assert_eq!(reset_key_defaults(&mut settings), 9, "9 个按键键全部变化");
+
+        let defaults = Settings::defaults();
+        for key in KEY_BINDING_KEYS {
+            assert_eq!(settings.get(key), defaults.get(key), "{key} 应回到默认值");
+        }
+
+        let diff: Vec<&str> = KEY_DEFS
+            .iter()
+            .filter(|def| settings.get(def.key) != before.get(def.key))
+            .map(|def| def.key)
+            .collect();
+        assert_eq!(diff.len(), 9, "只允许 9 个键变化，实际：{diff:?}");
+        for key in KEY_BINDING_KEYS {
+            assert!(diff.contains(&key), "{key} 应在变化集合里");
+        }
+    }
+
+    // ── 符号页（37 行，照 BuildSymbolPage）──
+
+    #[test]
+    fn symbols_page_has_thirty_seven_static_rows() {
+        let model = build_model(&Settings::defaults(), SYMBOLS_PAGE);
+        assert_eq!(model.current, SYMBOLS_PAGE);
+        assert_eq!(model.sections.len(), 4);
+        assert_eq!(model.sections[0].title, "符号输入");
+        assert_eq!(model.sections[1].title, "数字模式 v1-v9（QQ 拼音同款）");
+        assert_eq!(
+            model.sections[2].title,
+            "分类码模式（rime/雾凇同款，183 分类全量）"
+        );
+        assert_eq!(model.sections[3].title, "快捷短码（高频直达）");
+        assert_eq!(
+            model
+                .sections
+                .iter()
+                .map(|section| section.rows.len())
+                .collect::<Vec<_>>(),
+            vec![3, 9, 16, 9]
+        );
+        assert_eq!(row_count(&model), SYMBOLS_ROW_COUNT);
+        assert_eq!(SYMBOLS_ROW_COUNT, 37);
+    }
+
+    #[test]
+    fn symbols_page_rows_bind_no_configuration() {
+        let model = build_model(&Settings::defaults(), SYMBOLS_PAGE);
+        for section in &model.sections {
+            assert!(section.buttons.is_empty(), "{} 不应有按钮", section.title);
+            for row in &section.rows {
+                assert_eq!(
+                    row.control, None,
+                    "{} / {} 不应有控件",
+                    section.title, row.title
+                );
+                assert!(
+                    row.options.is_empty(),
+                    "{} / {} 不应有选项",
+                    section.title,
+                    row.title
+                );
+                assert_eq!(
+                    row.selected, None,
+                    "{} / {} 不应有选中态",
+                    section.title, row.title
+                );
+                assert!(
+                    row.action.is_none(),
+                    "{} / {} 不应有动作",
+                    section.title,
+                    row.title
+                );
+                assert!(
+                    row.detail.as_deref().is_some_and(|text| !text.is_empty()),
+                    "{} / {} 必须有说明文本",
+                    section.title,
+                    row.title
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbols_page_text_matches_cpp_tables() {
+        let model = build_model(&Settings::defaults(), SYMBOLS_PAGE);
+
+        // 关键行用字面量独立断言（防常量与模型一起写错）
+        assert_eq!(model.sections[0].rows[0].title, "入口");
+        assert_eq!(
+            model.sections[0].rows[0].detail.as_deref(),
+            Some("按 v 立即显示常用符号；v+数字/码 直达更多")
+        );
+        assert_eq!(model.sections[1].rows[0].title, "v1");
+        assert_eq!(
+            model.sections[1].rows[0].detail.as_deref(),
+            Some("序号 ① ⑪ ㉑ · ⑴ ⒈ · ⅰ Ⅰ")
+        );
+        assert_eq!(
+            model.sections[1].rows[8].detail.as_deref(),
+            Some("部首笔画 一 丨 ㇀ · ⿰")
+        );
+        assert_eq!(
+            model.sections[2].rows[15].detail.as_deref(),
+            Some("星座 ♈ 白羊座")
+        );
+        assert_eq!(model.sections[3].rows[8].title, "vyinwei/suoyi");
+        assert_eq!(model.sections[3].rows[8].detail.as_deref(), Some("∵ ∴"));
+
+        // 全量逐行：模型装配不得漏行/改序
+        let expected: Vec<(&str, &str)> = SYMBOLS_INPUT
+            .iter()
+            .chain(SYMBOLS_DIGITS.iter())
+            .chain(SYMBOLS_CODES.iter())
+            .chain(SYMBOLS_SHORTCUTS.iter())
+            .copied()
+            .collect();
+        assert_eq!(expected.len(), 37);
+        let actual: Vec<(&str, &str)> = model
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .map(|row| (row.title.as_str(), row.detail.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(actual, expected);
     }
 }
