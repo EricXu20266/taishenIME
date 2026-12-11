@@ -26,8 +26,8 @@ use nsh_platform_windows::windows::{
         UI::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
-                FindWindowW, GetClientRect, GetWindowRect, SetForegroundWindow, SetWindowPos,
-                ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SWP_NOMOVE, SW_RESTORE,
+                FindWindowW, GetClientRect, GetWindowRect, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
             },
         },
     },
@@ -75,6 +75,11 @@ fn Settings() -> impl IntoElement {
 }
 
 fn main() -> std::process::ExitCode {
+    // P1-2 门禁：导出全键默认值，供 tools/verify_config_defaults.py 对拍。
+    if std::env::args().skip(1).any(|arg| arg == "--dump-defaults") {
+        print!("{}", taishen_settings::config::dump_defaults());
+        return std::process::ExitCode::SUCCESS;
+    }
     if !acquire_single_instance() {
         focus_existing_window();
         return std::process::ExitCode::SUCCESS;
