@@ -16,6 +16,7 @@ use nsh_core::prelude::{Signal, signal};
 
 use crate::config::{ConfigStore, Settings};
 use crate::view::Model;
+use pages::AppRow;
 
 thread_local! {
     /// 启动时由 `main` 注入的配置存储（尚未创建 Signal）。
@@ -30,6 +31,11 @@ struct State {
     preset: usize,
     /// 自上次成功保存后是否有改动（启动时为 false）。
     saved: bool,
+    /// 高级页行模型：进入高级页时从 7 个列表合并，之后由页面编辑驱动。
+    /// `None` 表示还没进过高级页（不接管配置里的 7 个列表）。
+    app_rows: Option<Vec<AppRow>>,
+    /// 高级页是否发生过编辑（决定保存时是否把行模型拆回 7 个列表）。
+    app_dirty: bool,
     model: Signal<Model>,
 }
 
@@ -58,6 +64,8 @@ pub fn surface_model() -> Signal<Model> {
                 page: pages::BASIC_PAGE,
                 preset: 0,
                 saved: false,
+                app_rows: None,
+                app_dirty: false,
                 model: signal(model),
             });
         }
@@ -87,7 +95,16 @@ fn set_page(page: usize) {
         let mut slot = cell.borrow_mut();
         let state = slot.as_mut()?;
         state.page = page;
-        let mut model = pages::build_model_with_preset(&state.store.settings, page, state.preset);
+        // 首次进入高级页：从 7 个列表合并行模型（之后由页面编辑驱动，不再回读）。
+        if page == pages::ADVANCED_PAGE && state.app_rows.is_none() {
+            state.app_rows = Some(pages::merge_app_rows(&state.store.settings));
+        }
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
         model.generation += 1;
         let rows = pages::row_count(&model);
         Some((state.model.clone(), model, rows))
@@ -110,8 +127,12 @@ fn set_preference(action: i32) {
         // 预设下拉：只更新 UI 选择，不改配置、不标记未保存。
         if state.page == pages::BASIC_PAGE && index == pages::BASIC_PRESET_ROW {
             state.preset = raw.clamp(0, pages::PRESET_LABELS.len() as i32 - 1) as usize;
-            let mut model =
-                pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+            let mut model = pages::build_model_with_rows(
+                &state.store.settings,
+                state.page,
+                state.preset,
+                state.app_rows.as_deref(),
+            );
             model.generation += 1;
             let log = format!("[settings] preset_selected={}", state.preset);
             return Some((state.model.clone(), model, log));
@@ -131,6 +152,7 @@ fn set_preference(action: i32) {
             pages::VOICE_PAGE => {
                 apply_voice(&mut state.store.settings, index, raw).map(ApplyOutcome::Applied)
             }
+            pages::ADVANCED_PAGE => apply_advanced(state, index, raw),
             _ => None,
         }?;
         if matches!(outcome, ApplyOutcome::Applied(_)) {
@@ -158,8 +180,12 @@ fn set_preference(action: i32) {
                 format!("[settings] color={key} invalid"),
             ),
         };
-        let mut model =
-            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            state.page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
         model.generation += 1;
         model.status = Some(status);
         Some((state.model.clone(), model, log))
@@ -284,6 +310,17 @@ fn apply_voice(settings: &mut Settings, index: usize, raw: i32) -> Option<&'stat
     }
 }
 
+/// 高级页控件 → 行模型（行模型只在保存时拆回 7 个列表）。
+///
+/// 行号/列号由 [`pages::decode_app_row`] 从 `index` 反解；越界或不存在的行返回 `None`。
+fn apply_advanced(state: &mut State, index: usize, raw: i32) -> Option<ApplyOutcome> {
+    let (row, col) = pages::decode_app_row(index)?;
+    let rows = state.app_rows.as_mut()?;
+    let key = pages::apply_app_row_edit(rows, row, col, raw)?;
+    state.app_dirty = true;
+    Some(ApplyOutcome::Applied(key))
+}
+
 /// 外观页控件 → `Settings`。
 ///
 /// 主题模式切到 1/2 时按 `OnThemeModeChanged` 同步 10 个色板；切到 0（跟随系统）不动色板。
@@ -371,7 +408,77 @@ fn handle_command(command: i32) {
             "open_logs",
             "日志文件：%LOCALAPPDATA%\\TaishenIME\\ime_debug.log（P2-8 接入真实打开）",
         ),
+        pages::PICK_PROCESS_COMMAND => note_action(
+            "pick_process (deferred to P3)",
+            "进程拾取将在 P3 接入 EnumWindows；当前请用「+ 添加规则」从候选列表选择进程名",
+        ),
+        pages::ADD_APP_ROW_COMMAND => add_app_row(),
+        command if command >= pages::REMOVE_APP_ROW_BASE => {
+            remove_app_row((command - pages::REMOVE_APP_ROW_BASE) as usize);
+        }
         _ => {}
+    }
+}
+
+/// 高级页「+ 添加规则」：追加一个空进程名行（保存时跳过）。
+fn add_app_row() {
+    let update = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.as_mut()?;
+        // 未进过高级页就点按钮：先按配置合并出当前行模型，再追加。
+        if state.app_rows.is_none() {
+            state.app_rows = Some(pages::merge_app_rows(&state.store.settings));
+        }
+        let rows = state.app_rows.as_mut().expect("上一行刚完成初始化");
+        rows.push(AppRow::default());
+        state.app_dirty = true;
+        let count = rows.len();
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            state.page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
+        model.generation += 1;
+        model.status = Some(format!(
+            "已添加第 {count} 条规则，请从「进程名」下拉选择进程（点「保存」写入 config.ini）"
+        ));
+        Some((state.model.clone(), model, count))
+    });
+    if let Some((model_signal, model, count)) = update {
+        model_signal.set(model);
+        eprintln!("[settings] action=add_app_row rows={count}");
+    }
+}
+
+/// 高级页「删除该规则」：按行号移除（命令值携带行号）。
+fn remove_app_row(row: usize) {
+    let update = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.as_mut()?;
+        let rows = state.app_rows.as_mut()?;
+        if row >= rows.len() {
+            return None;
+        }
+        rows.remove(row);
+        state.app_dirty = true;
+        let count = rows.len();
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            state.page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
+        model.generation += 1;
+        model.status = Some(format!(
+            "已删除第 {} 条规则（剩余 {count} 条，点「保存」写入 config.ini）",
+            row + 1
+        ));
+        Some((state.model.clone(), model, count))
+    });
+    if let Some((model_signal, model, count)) = update {
+        model_signal.set(model);
+        eprintln!("[settings] action=remove_app_row rows={count}");
     }
 }
 
@@ -382,8 +489,12 @@ fn apply_preset() {
         let state = slot.as_mut()?;
         let changed = pages::apply_migration_preset(&mut state.store.settings, state.preset);
         state.saved = false;
-        let mut model =
-            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            state.page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
         model.generation += 1;
         let label = pages::PRESET_LABELS[state.preset];
         model.status = Some(format!(
@@ -404,8 +515,12 @@ fn reset_keys() {
         let state = slot.as_mut()?;
         let changed = pages::reset_key_defaults(&mut state.store.settings);
         state.saved = false;
-        let mut model =
-            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            state.page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
         model.generation += 1;
         model.status = Some(format!(
             "已恢复按键默认设置（改动 {changed} 项），点「保存」写入 config.ini"
@@ -433,8 +548,12 @@ fn reset_theme() {
         if changed > 0 {
             state.saved = false;
         }
-        let mut model =
-            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            state.page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
         model.generation += 1;
         model.status = Some(match pages::theme_palette(mode) {
             Some(_) => {
@@ -456,8 +575,12 @@ fn note_action(name: &'static str, message: &str) {
     let update = STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let state = slot.as_mut()?;
-        let mut model =
-            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            state.page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
         model.generation += 1;
         model.status = Some(message.to_string());
         Some((state.model.clone(), model))
@@ -490,20 +613,40 @@ fn save() {
     let update = STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let state = slot.as_mut()?;
+        // 高级页有编辑时才把行模型拆回 7 个列表；未编辑不重写，避免把配置里的
+        // 冲突组合（同名同列多处出现）规范化掉。
+        let advanced_rows = if state.app_dirty {
+            let rows = state.app_rows.clone().unwrap_or_default();
+            Some(pages::write_app_rows(&mut state.store.settings, &rows))
+        } else {
+            None
+        };
         let outcome = state.store.save();
         state.saved = outcome.is_ok();
+        if outcome.is_ok() {
+            state.app_dirty = false;
+        }
         let status = save_status_text(&outcome, state.store.write_path.as_deref());
-        let mut model =
-            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            state.page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
         model.generation += 1;
         model.status = Some(status);
         let page_id = pages::PAGE_IDS.get(state.page).copied().unwrap_or("basic");
-        Some((state.model.clone(), model, outcome, page_id))
+        Some((state.model.clone(), model, outcome, page_id, advanced_rows))
     });
-    if let Some((model_signal, model, outcome, page_id)) = update {
+    if let Some((model_signal, model, outcome, page_id, advanced_rows)) = update {
         model_signal.set(model);
         match outcome {
-            Ok(()) => eprintln!("[settings] page={page_id} saved=1"),
+            Ok(()) => {
+                eprintln!("[settings] page={page_id} saved=1");
+                if let Some(rows) = advanced_rows {
+                    eprintln!("[settings] advanced saved rows={rows}");
+                }
+            }
             Err(err) => eprintln!("[settings] save=failed {err}"),
         }
     }
@@ -962,5 +1105,125 @@ mod tests {
             "voice_engine_flavor 不得重复写出"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ── 高级页（S6-3g）──
+
+    #[test]
+    fn advanced_page_add_edit_and_save_single_entry() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini("advanced-save", "candidate_count=7\n");
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+
+        dispatch(1, crate::view::PAGE, pages::ADVANCED_PAGE as i32);
+        assert_eq!(current_page(), pages::ADVANCED_PAGE);
+        dispatch(1, crate::view::COMMAND, pages::ADD_APP_ROW_COMMAND);
+
+        // 规则 0 选进程名 cmd.exe（候选 1）+ 中英模式「默认英文」（1）
+        let name_index = pages::app_row_index(0, pages::APP_COL_NAME) as i32;
+        dispatch(1, crate::view::PREFERENCE, name_index * pages::STRIDE + 1);
+        let mode_index = pages::app_row_index(0, pages::APP_COL_MODE) as i32;
+        dispatch(1, crate::view::PREFERENCE, mode_index * pages::STRIDE + 1);
+
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let ascii = text
+            .lines()
+            .find(|line| line.starts_with("app_ascii="))
+            .unwrap_or_default();
+        assert_eq!(ascii, "app_ascii=cmd.exe", "写盘内容：\n{text}");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("app_ascii="))
+                .count(),
+            1,
+            "app_ascii 不得重复写出"
+        );
+        assert!(
+            !text.contains("app_cn=cmd.exe"),
+            "mode=1 不得写 app_cn：\n{text}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn advanced_empty_rows_are_skipped_on_save() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini("advanced-empty", "candidate_count=7\n");
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+
+        dispatch(1, crate::view::PAGE, pages::ADVANCED_PAGE as i32);
+        // 加两行但都不选进程名；删掉第一行，只留第二行（仍为空名）
+        dispatch(1, crate::view::COMMAND, pages::ADD_APP_ROW_COMMAND);
+        dispatch(1, crate::view::COMMAND, pages::ADD_APP_ROW_COMMAND);
+        dispatch(1, crate::view::COMMAND, pages::REMOVE_APP_ROW_BASE);
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+
+        let settings = current_settings().unwrap();
+        assert!(
+            settings.get_list("app_ascii").unwrap_or(&[]).is_empty(),
+            "空名行不得写入列表"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("cmd.exe") && !text.contains(".exe,"),
+            "空名不得落盘：\n{text}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn advanced_pick_process_is_placeholder_only() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini("advanced-pick", "app_ascii=code.exe\n");
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+
+        dispatch(1, crate::view::PAGE, pages::ADVANCED_PAGE as i32);
+        dispatch(1, crate::view::COMMAND, pages::PICK_PROCESS_COMMAND);
+
+        let settings = current_settings().unwrap();
+        assert_eq!(
+            settings.get_list("app_ascii"),
+            Some(["code.exe".to_string()].as_slice()),
+            "拾取进程为占位，不改配置"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "app_ascii=code.exe\n",
+            "占位动作不得写盘"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn advanced_remove_row_drops_rule() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let store = ConfigStore::in_memory(Settings::defaults());
+        init(store);
+        let _ = surface_model();
+
+        dispatch(1, crate::view::PAGE, pages::ADVANCED_PAGE as i32);
+        dispatch(1, crate::view::COMMAND, pages::ADD_APP_ROW_COMMAND);
+        let name_index = pages::app_row_index(0, pages::APP_COL_NAME) as i32;
+        dispatch(1, crate::view::PREFERENCE, name_index * pages::STRIDE + 1);
+
+        // 删除带 cmd.exe 的行，再保存：列表里不得残留
+        dispatch(1, crate::view::COMMAND, pages::REMOVE_APP_ROW_BASE);
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+        let settings = current_settings().unwrap();
+        assert!(
+            settings.get_list("app_ascii").unwrap_or(&[]).is_empty(),
+            "删除后的规则不得残留"
+        );
     }
 }

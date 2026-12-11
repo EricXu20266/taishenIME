@@ -43,6 +43,9 @@ pub const FUZZY_PAGE: usize = 1;
 /// 外观页（第 3 项导航）。
 pub const APPEARANCE_PAGE: usize = 2;
 
+/// 高级页（第 4 项导航）：应用级规则列表。
+pub const ADVANCED_PAGE: usize = 3;
+
 /// 符号速查页（第 5 项导航，纯静态表）。
 pub const SYMBOLS_PAGE: usize = 4;
 
@@ -69,6 +72,14 @@ pub const APPLY_PRESET_COMMAND: i32 = 5;
 pub const RESET_KEYS_COMMAND: i32 = 6;
 /// 外观页「恢复默认配色」按钮（只改内存）。
 pub const RESET_THEME_COMMAND: i32 = 7;
+/// 高级页「拾取进程…」按钮（占位：`EnumWindows` 拾取留 P3）。
+pub const PICK_PROCESS_COMMAND: i32 = 8;
+/// 高级页「+ 添加规则」按钮。
+pub const ADD_APP_ROW_COMMAND: i32 = 9;
+/// 高级页「删除规则」命令基址：`command = REMOVE_APP_ROW_BASE + 行号`。
+///
+/// `Action` 只携带一个 command 号，删除按钮只能把行号编码进命令值。
+pub const REMOVE_APP_ROW_BASE: i32 = 1000;
 
 /// 迁移预设下拉项（顺序即枚举值，与 C++ `MigrationPreset` 一致）。
 pub const PRESET_LABELS: [&str; 4] = [
@@ -538,13 +549,26 @@ pub fn build_model(settings: &Settings, current: usize) -> Model {
 
 /// 装配完整模型，并指定预设下拉的当前选择。
 pub fn build_model_with_preset(settings: &Settings, current: usize, preset: usize) -> Model {
+    build_model_with_rows(settings, current, preset, None)
+}
+
+/// 装配完整模型，并注入高级页的 UI 行模型。
+///
+/// `app_rows = None` 时高级页从 `Settings` 的 7 个列表实时合并；运行时要保留
+/// 「刚添加、进程名还没选」的空行，所以由 `model::State` 持有 `Some(rows)`。
+pub fn build_model_with_rows(
+    settings: &Settings,
+    current: usize,
+    preset: usize,
+    app_rows: Option<&[AppRow]>,
+) -> Model {
     let current = current.min(PAGES.len() - 1);
     Model {
         generation: 1,
         pages: PAGES.iter().map(|page| (*page).to_string()).collect(),
         navigation_title: "设置".to_string(),
         current,
-        sections: sections_for_with_preset(current, settings, preset),
+        sections: sections_for_with_rows(current, settings, preset, app_rows),
         footer: vec![Action {
             title: "保存".to_string(),
             command: SAVE_COMMAND,
@@ -563,6 +587,16 @@ pub fn sections_for(page: usize, settings: &Settings) -> Vec<Section> {
 
 /// 某一页的 section 列表。
 pub fn sections_for_with_preset(page: usize, settings: &Settings, preset: usize) -> Vec<Section> {
+    sections_for_with_rows(page, settings, preset, None)
+}
+
+/// 某一页的 section 列表，可注入高级页行模型。
+pub fn sections_for_with_rows(
+    page: usize,
+    settings: &Settings,
+    preset: usize,
+    app_rows: Option<&[AppRow]>,
+) -> Vec<Section> {
     match page {
         BASIC_PAGE => basic_sections(settings, preset),
         FUZZY_PAGE => input_sections(settings),
@@ -570,6 +604,10 @@ pub fn sections_for_with_preset(page: usize, settings: &Settings, preset: usize)
         SYMBOLS_PAGE => symbols_sections(),
         KEYS_PAGE => keys_sections(settings),
         APPEARANCE_PAGE => appearance_sections(settings),
+        ADVANCED_PAGE => match app_rows {
+            Some(rows) => advanced_sections(rows),
+            None => advanced_sections(&merge_app_rows(settings)),
+        },
         _ => vec![Section {
             title: PAGES.get(page).copied().unwrap_or_default().to_string(),
             note: Some("本页在 P2 实现".to_string()),
@@ -1523,6 +1561,415 @@ fn color_options(row_index: usize, current: &str) -> (Vec<OptionValue>, i32) {
 }
 
 // ===========================================================================
+// 高级页（应用级规则）
+// ===========================================================================
+
+/// 高级页表头占 3 行：提示 1 + 两个操作按钮各 1（照 `BuildAdvancedPage` 卡片 1）。
+pub const APP_HEADER_ROWS: usize = 3;
+/// 每条规则在 UI 上占 6 个元素（进程名 / 中英模式 / 行内 / 自绘 / vim / 删除）。
+pub const APP_COLS: usize = 6;
+pub const APP_COL_NAME: usize = 0;
+pub const APP_COL_MODE: usize = 1;
+pub const APP_COL_INLINE: usize = 2;
+pub const APP_COL_SELF_DRAW: usize = 3;
+pub const APP_COL_VIM: usize = 4;
+pub const APP_COL_DELETE: usize = 5;
+/// 「出厂默认与字段说明」静态条目数（照 `BuildAdvancedPage` 卡片 2 的 4 条 HintText）。
+pub const APP_HINT_ROWS: usize = 4;
+
+/// 中英模式三项（顺序与 `kModes` 一致）。
+pub const APP_MODES: [(&str, i32); 3] = [("跟随全局", 0), ("默认英文", 1), ("默认中文", 2)];
+/// 行内预编辑三项（顺序与 `kInlineModes` 一致）。
+pub const APP_INLINE_MODES: [(&str, i32); 3] =
+    [("行内:默认", 0), ("行内:开启", 1), ("行内:禁用", 2)];
+/// 自绘策略三项（顺序与 `kSelfDrawModes` 一致）。
+pub const APP_SELF_DRAW_MODES: [(&str, i32); 3] =
+    [("自绘:默认", 0), ("强制自绘", 1), ("禁止自绘", 2)];
+
+/// 进程名候选（固定顺序，值 1..=20）：前 8 个是 C++ 提示里列出的内置默认英文宿主，
+/// 其后是常见编辑器 / 终端 / 浏览器 / 办公 IM。
+///
+/// 视图契约里没有文本输入控件（`Control` 只有 Number/Select/Toggle，`view/mod.rs`
+/// 形状不动，且 NSH on Windows 无文本输入弹窗），所以进程名走页内下拉；
+/// 候选表覆盖常见宿主，其余进程名可直接改 `config.ini` 的 7 个列表补齐。
+pub const APP_PROCESS_CANDIDATES: [&str; 20] = [
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "wt.exe",
+    "windowsterminal.exe",
+    "conhost.exe",
+    "mintty.exe",
+    "nvim-qt.exe",
+    "code.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "notepad++.exe",
+    "sublime_text.exe",
+    "idea64.exe",
+    "devenv.exe",
+    "wechat.exe",
+    "qq.exe",
+    "dingtalk.exe",
+    "feishu.exe",
+];
+
+/// 「— 请选择 —」占位项（选中即清空该行进程名，保存时跳过）。
+pub const APP_PROCESS_UNSET: i32 = 0;
+/// 进程名不在候选表内时追加的「当前 xxx」项序号（只读，不改值）。
+pub const APP_PROCESS_CUSTOM: i32 = APP_PROCESS_CANDIDATES.len() as i32 + 1;
+
+/// 高级页行模型（对应 C++ `AppRowData`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppRow {
+    pub name: String,
+    pub mode: i32,
+    pub inline_mode: i32,
+    pub self_draw: i32,
+    pub vim_on: bool,
+}
+
+/// 行模型拆出的 7 个 `config.ini` 列表（顺序即写出顺序）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppLists {
+    pub ascii: Vec<String>,
+    pub cn: Vec<String>,
+    pub inline: Vec<String>,
+    pub no_inline: Vec<String>,
+    pub self_draw: Vec<String>,
+    pub no_self_draw: Vec<String>,
+    pub vim: Vec<String>,
+    /// 实际写入列表的非空规则数。
+    pub written: usize,
+}
+
+/// 高级页整页行数：提示 1 + 按钮 2 + 每条规则 6 元素 × N + 说明 4。
+pub fn app_page_row_count(rule_count: usize) -> usize {
+    APP_HEADER_ROWS + rule_count * APP_COLS + APP_HINT_ROWS
+}
+
+/// 规则行某列的页面行号（`index * STRIDE + value` 里的 index）。
+pub fn app_row_index(row: usize, col: usize) -> usize {
+    APP_HEADER_ROWS + row * APP_COLS + col
+}
+
+/// 页面行号 → (规则行号, 列号)。非规则行返回 `None`。
+pub fn decode_app_row(index: usize) -> Option<(usize, usize)> {
+    let offset = index.checked_sub(APP_HEADER_ROWS)?;
+    let row = offset / APP_COLS;
+    let col = offset % APP_COLS;
+    (col < APP_COLS).then_some((row, col))
+}
+
+fn app_list(settings: &Settings, key: &str) -> Vec<String> {
+    settings
+        .get_list(key)
+        .map(<[String]>::to_vec)
+        .unwrap_or_default()
+}
+
+fn upsert_app_row<'a>(rows: &'a mut Vec<AppRow>, name: &str) -> &'a mut AppRow {
+    if let Some(position) = rows.iter().position(|row| row.name == name) {
+        return &mut rows[position];
+    }
+    rows.push(AppRow {
+        name: name.to_string(),
+        ..AppRow::default()
+    });
+    rows.last_mut().expect("刚 push 的行必然存在")
+}
+
+/// 7 个列表 → 行模型（逐行复刻 `settings_config_io.cpp:115-157`）。
+///
+/// 顺序决定冲突优先级：`app_ascii` 先于 `app_cn`，`app_inline` 先于
+/// `app_no_inline`，`app_self_draw` 先于 `app_no_self_draw`。
+pub fn merge_app_rows(settings: &Settings) -> Vec<AppRow> {
+    let mut rows: Vec<AppRow> = Vec::new();
+    for name in app_list(settings, "app_ascii") {
+        rows.push(AppRow {
+            name,
+            mode: 1,
+            ..AppRow::default()
+        });
+    }
+    for name in app_list(settings, "app_cn") {
+        if !rows.iter().any(|row| row.name == name) {
+            rows.push(AppRow {
+                name,
+                mode: 2,
+                ..AppRow::default()
+            });
+        }
+    }
+    for name in app_list(settings, "app_inline") {
+        upsert_app_row(&mut rows, &name).inline_mode = 1;
+    }
+    for name in app_list(settings, "app_no_inline") {
+        let row = upsert_app_row(&mut rows, &name);
+        if row.inline_mode == 0 {
+            row.inline_mode = 2;
+        }
+    }
+    for name in app_list(settings, "app_self_draw") {
+        upsert_app_row(&mut rows, &name).self_draw = 1;
+    }
+    for name in app_list(settings, "app_no_self_draw") {
+        let row = upsert_app_row(&mut rows, &name);
+        if row.self_draw == 0 {
+            row.self_draw = 2;
+        }
+    }
+    for name in app_list(settings, "app_vim") {
+        upsert_app_row(&mut rows, &name).vim_on = true;
+    }
+    rows
+}
+
+/// 行模型 → 7 个列表（逐行复刻 `settings_config_io.cpp:285-311`）。
+///
+/// 进程名转小写、空名跳过；`0` 态一律不写任何列表。
+pub fn split_app_rows(rows: &[AppRow]) -> AppLists {
+    let mut lists = AppLists::default();
+    for row in rows {
+        let name = row.name.to_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        lists.written += 1;
+        match row.mode {
+            1 => lists.ascii.push(name.clone()),
+            2 => lists.cn.push(name.clone()),
+            _ => {}
+        }
+        match row.inline_mode {
+            1 => lists.inline.push(name.clone()),
+            2 => lists.no_inline.push(name.clone()),
+            _ => {}
+        }
+        match row.self_draw {
+            1 => lists.self_draw.push(name.clone()),
+            2 => lists.no_self_draw.push(name.clone()),
+            _ => {}
+        }
+        if row.vim_on {
+            lists.vim.push(name);
+        }
+    }
+    lists
+}
+
+/// 行模型写回 `Settings` 的 7 个列表（只改内存），返回写入的规则数。
+pub fn write_app_rows(settings: &mut Settings, rows: &[AppRow]) -> usize {
+    let lists = split_app_rows(rows);
+    let written = lists.written;
+    let _ = settings.set_list("app_ascii", lists.ascii);
+    let _ = settings.set_list("app_cn", lists.cn);
+    let _ = settings.set_list("app_inline", lists.inline);
+    let _ = settings.set_list("app_no_inline", lists.no_inline);
+    let _ = settings.set_list("app_self_draw", lists.self_draw);
+    let _ = settings.set_list("app_no_self_draw", lists.no_self_draw);
+    let _ = settings.set_list("app_vim", lists.vim);
+    written
+}
+
+/// 进程名列的下拉：占位项 + 20 个候选；不在表内时追加只读的「当前 xxx」。
+fn app_process_options(row_index: usize, name: &str) -> (Vec<OptionValue>, i32) {
+    let mut options = Vec::with_capacity(APP_PROCESS_CANDIDATES.len() + 2);
+    options.push(OptionValue {
+        title: "— 请选择 —".to_string(),
+        value: index_value(row_index, APP_PROCESS_UNSET),
+    });
+    for (slot, candidate) in APP_PROCESS_CANDIDATES.iter().enumerate() {
+        options.push(OptionValue {
+            title: (*candidate).to_string(),
+            value: index_value(row_index, slot as i32 + 1),
+        });
+    }
+    let selected = if name.is_empty() {
+        APP_PROCESS_UNSET
+    } else if let Some(slot) = APP_PROCESS_CANDIDATES
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(name))
+    {
+        slot as i32 + 1
+    } else {
+        options.push(OptionValue {
+            title: format!("当前 {name}"),
+            value: index_value(row_index, APP_PROCESS_CUSTOM),
+        });
+        APP_PROCESS_CUSTOM
+    };
+    (options, index_value(row_index, selected))
+}
+
+/// 规则行的控件编辑：按 (行, 列) 改行模型，返回被改的字段名（日志/状态文案用）。
+///
+/// 选中「当前 xxx」（自定义项）或越界值时不改值，返回 `None`。
+pub fn apply_app_row_edit(
+    rows: &mut [AppRow],
+    row: usize,
+    col: usize,
+    raw: i32,
+) -> Option<&'static str> {
+    let target = rows.get_mut(row)?;
+    match col {
+        APP_COL_NAME => {
+            if raw == APP_PROCESS_UNSET {
+                target.name.clear();
+            } else {
+                let slot = usize::try_from(raw - 1)
+                    .ok()
+                    .and_then(|index| APP_PROCESS_CANDIDATES.get(index))?;
+                target.name = (*slot).to_string();
+            }
+            Some("app_name")
+        }
+        APP_COL_MODE => {
+            target.mode = raw.clamp(0, 2);
+            Some("app_mode")
+        }
+        APP_COL_INLINE => {
+            target.inline_mode = raw.clamp(0, 2);
+            Some("app_inline")
+        }
+        APP_COL_SELF_DRAW => {
+            target.self_draw = raw.clamp(0, 2);
+            Some("app_self_draw")
+        }
+        APP_COL_VIM => {
+            target.vim_on = raw != 0;
+            Some("app_vim")
+        }
+        _ => None,
+    }
+}
+
+/// 高级页两个 section（照 `BuildAdvancedPage` + `RebuildAppList`）。
+pub fn advanced_sections(rows: &[AppRow]) -> Vec<Section> {
+    let header_hint = if rows.is_empty() {
+        "尚未添加自定义规则。点「+ 添加规则」并从候选列表选择进程名；你手动切换的中英状态也会按进程独立记忆。"
+    } else {
+        "按进程名（如 cmd.exe、code.exe）覆盖首次进入时的中英状态、行内预编辑、自绘策略与 vim 模式。"
+    };
+    let mut rule_area: Vec<Row> = vec![
+        text_row(&format!("{header_hint}（当前 {} 条规则）", rows.len())),
+        Row {
+            title: "从当前打开的程序拾取进程".to_string(),
+            detail: Some("P3 接入 EnumWindows 拾取；当前为占位按钮".to_string()),
+            action: Some(Action {
+                title: "拾取进程…".to_string(),
+                command: PICK_PROCESS_COMMAND,
+                enabled: true,
+                primary: false,
+                destructive: false,
+            }),
+            ..Row::default()
+        },
+        Row {
+            title: "手动添加一条规则".to_string(),
+            detail: Some("新增行默认为空进程名，保存时自动跳过".to_string()),
+            action: Some(Action {
+                title: "+ 添加规则".to_string(),
+                command: ADD_APP_ROW_COMMAND,
+                enabled: true,
+                primary: false,
+                destructive: false,
+            }),
+            ..Row::default()
+        },
+    ];
+
+    for (row_index, row) in rows.iter().enumerate() {
+        let label = row_index + 1;
+        let name_index = app_row_index(row_index, APP_COL_NAME);
+        let (name_options, name_selected) = app_process_options(name_index, &row.name);
+        rule_area.push(Row {
+            title: format!("规则 {label}：进程名"),
+            control: Some(Control::Select),
+            options: name_options,
+            selected: Some(name_selected),
+            ..Row::default()
+        });
+
+        let mode_index = app_row_index(row_index, APP_COL_MODE);
+        rule_area.push(Row {
+            title: format!("规则 {label}：中英模式"),
+            control: Some(Control::Select),
+            options: select_options(mode_index, &APP_MODES),
+            selected: Some(index_value(mode_index, row.mode)),
+            ..Row::default()
+        });
+
+        let inline_index = app_row_index(row_index, APP_COL_INLINE);
+        rule_area.push(Row {
+            title: format!("规则 {label}：行内预编辑"),
+            control: Some(Control::Select),
+            options: select_options(inline_index, &APP_INLINE_MODES),
+            selected: Some(index_value(inline_index, row.inline_mode)),
+            ..Row::default()
+        });
+
+        let self_draw_index = app_row_index(row_index, APP_COL_SELF_DRAW);
+        rule_area.push(Row {
+            title: format!("规则 {label}：自绘策略"),
+            control: Some(Control::Select),
+            options: select_options(self_draw_index, &APP_SELF_DRAW_MODES),
+            selected: Some(index_value(self_draw_index, row.self_draw)),
+            ..Row::default()
+        });
+
+        let vim_index = app_row_index(row_index, APP_COL_VIM);
+        rule_area.push(Row {
+            title: format!("规则 {label}：vim 模式"),
+            detail: Some("Esc / Ctrl+C / Ctrl+[ 自动切回英文并透传".to_string()),
+            control: Some(Control::Toggle),
+            options: toggle_options(vim_index),
+            selected: Some(toggle_selected(vim_index, row.vim_on)),
+            ..Row::default()
+        });
+
+        rule_area.push(Row {
+            title: format!("规则 {label}：删除该规则"),
+            action: Some(Action {
+                title: "×".to_string(),
+                command: REMOVE_APP_ROW_BASE + row_index as i32,
+                enabled: true,
+                primary: false,
+                destructive: true,
+            }),
+            ..Row::default()
+        });
+    }
+
+    vec![
+        Section {
+            title: "应用级配置".to_string(),
+            note: None,
+            rows: rule_area,
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "出厂默认与字段说明".to_string(),
+            note: None,
+            rows: vec![
+                text_row(
+                    "内置默认英文：cmd.exe、powershell.exe、pwsh.exe、wt.exe、windowsterminal.exe、conhost.exe、mintty.exe、nvim-qt.exe（在上方显式设为「默认中文」可覆盖）。",
+                ),
+                text_row(
+                    "中英模式：仅决定首次进入该进程时的默认状态，手动切换后会按进程独立记忆。",
+                ),
+                text_row(
+                    "行内 / 自绘：兼容特殊宿主用（游戏吞组合串选「行内:禁用」；双候选窗选「禁止自绘」；无候选窗选「强制自绘」）。",
+                ),
+                text_row("vim：按 Esc / Ctrl+C / Ctrl+[ 自动切回英文并透传。"),
+            ],
+            buttons: Vec::new(),
+        },
+    ]
+}
+
+// ===========================================================================
 // 按键页
 // ===========================================================================
 
@@ -2381,6 +2828,7 @@ mod tests {
                 || page == KEYS_PAGE
                 || page == APPEARANCE_PAGE
                 || page == VOICE_PAGE
+                || page == ADVANCED_PAGE
             {
                 continue;
             }
@@ -3247,5 +3695,366 @@ mod tests {
         assert_eq!(vad_deciseconds_stored(0.3), 3);
         assert_eq!(vad_deciseconds_stored(0.8), 8);
         assert_eq!(vad_deciseconds_stored(2.0), 20);
+    }
+
+    // ── 高级页（S6-3g）──
+
+    fn app_settings(lists: &[(&'static str, Vec<&str>)]) -> Settings {
+        let mut settings = Settings::defaults();
+        for (key, items) in lists {
+            settings
+                .set_list(key, items.iter().map(|item| (*item).to_string()).collect())
+                .unwrap();
+        }
+        settings
+    }
+
+    #[test]
+    fn advanced_page_row_count_follows_rule_count() {
+        for rules in [0usize, 1, 2, 5] {
+            let rows: Vec<AppRow> = (0..rules)
+                .map(|index| AppRow {
+                    name: format!("app{index}.exe"),
+                    mode: 1,
+                    ..AppRow::default()
+                })
+                .collect();
+            let model = build_model_with_rows(&Settings::defaults(), ADVANCED_PAGE, 0, Some(&rows));
+            assert_eq!(
+                row_count(&model),
+                app_page_row_count(rules),
+                "{rules} 条规则的行数"
+            );
+            assert_eq!(
+                app_page_row_count(rules),
+                7 + rules * 6,
+                "1 提示 + 2 按钮 + 6N + 4 说明"
+            );
+            assert_eq!(model.sections.len(), 2);
+            assert_eq!(
+                model.sections[0].rows.len(),
+                APP_HEADER_ROWS + rules * APP_COLS
+            );
+            assert_eq!(model.sections[1].rows.len(), APP_HINT_ROWS);
+        }
+        let model = build_model(&Settings::defaults(), ADVANCED_PAGE);
+        assert_eq!(row_count(&model), 7, "默认无规则 = 7 行");
+    }
+
+    #[test]
+    fn advanced_rule_rows_match_cpp_columns() {
+        let rows = vec![AppRow {
+            name: "cmd.exe".to_string(),
+            mode: 1,
+            inline_mode: 2,
+            self_draw: 1,
+            vim_on: true,
+        }];
+        let model = build_model_with_rows(&Settings::defaults(), ADVANCED_PAGE, 0, Some(&rows));
+        let section = &model.sections[0];
+        assert_eq!(section.rows[0].control, None, "首行是提示");
+        assert_eq!(
+            section.rows[1].action.as_ref().unwrap().command,
+            PICK_PROCESS_COMMAND
+        );
+        assert_eq!(
+            section.rows[2].action.as_ref().unwrap().command,
+            ADD_APP_ROW_COMMAND
+        );
+
+        let base = APP_HEADER_ROWS;
+        let name_row = &section.rows[base + APP_COL_NAME];
+        assert_eq!(name_row.control, Some(Control::Select));
+        assert_eq!(
+            name_row.selected,
+            Some(index_value(app_row_index(0, APP_COL_NAME), 1)),
+            "cmd.exe 是候选表第 1 项"
+        );
+        assert_eq!(
+            section.rows[base + APP_COL_MODE].selected,
+            Some(index_value(app_row_index(0, APP_COL_MODE), 1))
+        );
+        assert_eq!(
+            section.rows[base + APP_COL_INLINE].selected,
+            Some(index_value(app_row_index(0, APP_COL_INLINE), 2))
+        );
+        assert_eq!(
+            section.rows[base + APP_COL_SELF_DRAW].selected,
+            Some(index_value(app_row_index(0, APP_COL_SELF_DRAW), 1))
+        );
+        let vim_row = &section.rows[base + APP_COL_VIM];
+        assert_eq!(vim_row.control, Some(Control::Toggle), "vim 是 Toggle");
+        assert_eq!(
+            vim_row.selected,
+            Some(index_value(app_row_index(0, APP_COL_VIM), 1))
+        );
+        assert_eq!(
+            section.rows[base + APP_COL_DELETE]
+                .action
+                .as_ref()
+                .unwrap()
+                .command,
+            REMOVE_APP_ROW_BASE
+        );
+    }
+
+    #[test]
+    fn merge_app_rows_reproduces_cpp_priority() {
+        let settings = app_settings(&[
+            ("app_ascii", vec!["cmd.exe", "code.exe"]),
+            ("app_cn", vec!["cmd.exe", "wechat.exe"]),
+            ("app_inline", vec!["cmd.exe", "code.exe"]),
+            ("app_no_inline", vec!["code.exe", "qq.exe"]),
+            ("app_self_draw", vec!["cmd.exe"]),
+            ("app_no_self_draw", vec!["cmd.exe", "wechat.exe"]),
+            ("app_vim", vec!["code.exe"]),
+        ]);
+        let rows = merge_app_rows(&settings);
+        let find = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("缺少 {name}"))
+        };
+        assert_eq!(find("cmd.exe").mode, 1, "ascii 优先于 cn");
+        assert_eq!(find("wechat.exe").mode, 2, "cn 独有条目");
+        assert_eq!(find("code.exe").mode, 1);
+        assert_eq!(find("cmd.exe").inline_mode, 1, "inline 优先于 no_inline");
+        assert_eq!(find("code.exe").inline_mode, 1);
+        assert_eq!(find("qq.exe").inline_mode, 2, "只在 no_inline → 2");
+        assert_eq!(
+            find("cmd.exe").self_draw,
+            1,
+            "self_draw 优先于 no_self_draw"
+        );
+        assert_eq!(find("wechat.exe").self_draw, 2);
+        assert!(find("code.exe").vim_on);
+        assert!(!find("cmd.exe").vim_on);
+        assert_eq!(rows.len(), 4, "cmd.exe / code.exe / wechat.exe / qq.exe");
+    }
+
+    #[test]
+    fn split_app_rows_writes_seven_lists_and_skips_empty() {
+        let rows = vec![
+            AppRow {
+                name: "CMD.EXE".to_string(),
+                mode: 1,
+                inline_mode: 1,
+                self_draw: 2,
+                vim_on: true,
+            },
+            AppRow {
+                name: "code.exe".to_string(),
+                mode: 2,
+                inline_mode: 2,
+                self_draw: 1,
+                vim_on: false,
+            },
+            AppRow {
+                name: String::new(),
+                mode: 1,
+                inline_mode: 1,
+                self_draw: 1,
+                vim_on: true,
+            },
+        ];
+        let lists = split_app_rows(&rows);
+        assert_eq!(lists.ascii, vec!["cmd.exe".to_string()], "大写转小写");
+        assert_eq!(lists.cn, vec!["code.exe".to_string()]);
+        assert_eq!(lists.inline, vec!["cmd.exe".to_string()]);
+        assert_eq!(lists.no_inline, vec!["code.exe".to_string()]);
+        assert_eq!(lists.self_draw, vec!["code.exe".to_string()]);
+        assert_eq!(lists.no_self_draw, vec!["cmd.exe".to_string()]);
+        assert_eq!(lists.vim, vec!["cmd.exe".to_string()]);
+        assert_eq!(lists.written, 2, "空名行被跳过");
+    }
+
+    #[test]
+    fn app_rows_roundtrip_twenty_processes() {
+        // 20 个进程名，互不冲突（同一进程不会同时出现在互斥的两列里）。
+        let names = [
+            "app01.exe",
+            "app02.exe",
+            "app03.exe",
+            "app04.exe",
+            "app05.exe",
+            "app06.exe",
+            "app07.exe",
+            "app08.exe",
+            "app09.exe",
+            "app10.exe",
+            "app11.exe",
+            "app12.exe",
+            "app13.exe",
+            "app14.exe",
+            "app15.exe",
+            "app16.exe",
+            "app17.exe",
+            "app18.exe",
+            "app19.exe",
+            "app20.exe",
+        ];
+        let mut settings = Settings::defaults();
+        let mut ascii = Vec::new();
+        let mut cn = Vec::new();
+        let mut inline = Vec::new();
+        let mut no_inline = Vec::new();
+        let mut self_draw = Vec::new();
+        let mut no_self_draw = Vec::new();
+        let mut vim = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let pick = index % 4;
+            match pick {
+                0 => ascii.push((*name).to_string()),
+                1 => cn.push((*name).to_string()),
+                2 => ascii.push((*name).to_string()),
+                _ => {}
+            }
+            match index % 3 {
+                0 => inline.push((*name).to_string()),
+                1 => no_inline.push((*name).to_string()),
+                _ => {}
+            }
+            match index % 2 {
+                0 => self_draw.push((*name).to_string()),
+                1 => no_self_draw.push((*name).to_string()),
+                _ => {}
+            }
+            if index % 5 == 0 {
+                vim.push((*name).to_string());
+            }
+        }
+        settings.set_list("app_ascii", ascii).unwrap();
+        settings.set_list("app_cn", cn).unwrap();
+        settings.set_list("app_inline", inline).unwrap();
+        settings.set_list("app_no_inline", no_inline).unwrap();
+        settings.set_list("app_self_draw", self_draw).unwrap();
+        settings.set_list("app_no_self_draw", no_self_draw).unwrap();
+        settings.set_list("app_vim", vim).unwrap();
+
+        let rows = merge_app_rows(&settings);
+        assert_eq!(rows.len(), names.len(), "20 个进程各一行");
+
+        // 第一轮：7 列表 → 行模型 → 7 列表（顺序按行模型，因此与原列表顺序可能不同）。
+        let first = split_app_rows(&rows);
+        // 第二轮：把第一轮结果写回，再走一遍，两次必须逐项相同（幂等）。
+        let mut second_settings = settings.clone();
+        second_settings
+            .set_list("app_ascii", first.ascii.clone())
+            .unwrap();
+        second_settings
+            .set_list("app_cn", first.cn.clone())
+            .unwrap();
+        second_settings
+            .set_list("app_inline", first.inline.clone())
+            .unwrap();
+        second_settings
+            .set_list("app_no_inline", first.no_inline.clone())
+            .unwrap();
+        second_settings
+            .set_list("app_self_draw", first.self_draw.clone())
+            .unwrap();
+        second_settings
+            .set_list("app_no_self_draw", first.no_self_draw.clone())
+            .unwrap();
+        second_settings
+            .set_list("app_vim", first.vim.clone())
+            .unwrap();
+        let second = split_app_rows(&merge_app_rows(&second_settings));
+        assert_eq!(second, first, "20 个进程名的 7 列表往返逐项相同");
+        assert_eq!(first.written, names.len(), "20 条规则全部写入");
+    }
+
+    #[test]
+    fn advanced_row_edits_map_to_columns() {
+        let mut rows = vec![AppRow::default()];
+        let name_slot = app_row_index(0, APP_COL_NAME);
+        assert_eq!(
+            apply_app_row_edit(&mut rows, 0, APP_COL_NAME, 1),
+            Some("app_name")
+        );
+        assert_eq!(rows[0].name, "cmd.exe", "候选 1 = cmd.exe");
+        assert_eq!(
+            apply_app_row_edit(&mut rows, 0, APP_COL_NAME, APP_PROCESS_UNSET),
+            Some("app_name")
+        );
+        assert_eq!(rows[0].name, "", "占位项清空进程名");
+
+        assert_eq!(
+            apply_app_row_edit(&mut rows, 0, APP_COL_MODE, 2),
+            Some("app_mode")
+        );
+        assert_eq!(rows[0].mode, 2);
+        assert_eq!(
+            apply_app_row_edit(&mut rows, 0, APP_COL_INLINE, 2),
+            Some("app_inline")
+        );
+        assert_eq!(rows[0].inline_mode, 2);
+        assert_eq!(
+            apply_app_row_edit(&mut rows, 0, APP_COL_SELF_DRAW, 1),
+            Some("app_self_draw")
+        );
+        assert_eq!(rows[0].self_draw, 1);
+        assert_eq!(
+            apply_app_row_edit(&mut rows, 0, APP_COL_VIM, 1),
+            Some("app_vim")
+        );
+        assert!(rows[0].vim_on);
+
+        assert_eq!(apply_app_row_edit(&mut rows, 0, APP_COL_DELETE, 1), None);
+        assert_eq!(apply_app_row_edit(&mut rows, 9, APP_COL_MODE, 1), None);
+        assert_eq!(
+            apply_app_row_edit(&mut rows, 0, APP_COL_NAME, APP_PROCESS_CUSTOM),
+            None,
+            "自定义项只读"
+        );
+        assert_eq!(decode_app_row(name_slot), Some((0, APP_COL_NAME)));
+        assert_eq!(decode_app_row(1), None, "按钮行不是规则行");
+    }
+
+    #[test]
+    fn app_name_options_append_custom_value() {
+        let (options, selected) = app_process_options(0, "unknown.exe");
+        assert_eq!(options.len(), APP_PROCESS_CANDIDATES.len() + 2);
+        assert_eq!(options[0].title, "— 请选择 —");
+        assert_eq!(
+            options[APP_PROCESS_CANDIDATES.len() + 1].title,
+            "当前 unknown.exe"
+        );
+        assert_eq!(selected, APP_PROCESS_CUSTOM);
+
+        let (options, selected) = app_process_options(0, "");
+        assert_eq!(options.len(), APP_PROCESS_CANDIDATES.len() + 1);
+        assert_eq!(selected, APP_PROCESS_UNSET);
+    }
+
+    #[test]
+    fn write_app_rows_updates_settings_lists() {
+        let mut settings = Settings::defaults();
+        let rows = vec![AppRow {
+            name: "code.exe".to_string(),
+            mode: 2,
+            inline_mode: 1,
+            self_draw: 0,
+            vim_on: true,
+        }];
+        assert_eq!(write_app_rows(&mut settings, &rows), 1);
+        assert_eq!(
+            settings.get_list("app_cn"),
+            Some(["code.exe".to_string()].as_slice())
+        );
+        assert_eq!(
+            settings.get_list("app_inline"),
+            Some(["code.exe".to_string()].as_slice())
+        );
+        assert_eq!(
+            settings.get_list("app_vim"),
+            Some(["code.exe".to_string()].as_slice())
+        );
+        assert_eq!(
+            settings.get_list("app_ascii"),
+            Some([].as_slice()),
+            "mode=2 不写 ascii"
+        );
+        assert_eq!(settings.get_list("app_self_draw"), Some([].as_slice()));
     }
 }
