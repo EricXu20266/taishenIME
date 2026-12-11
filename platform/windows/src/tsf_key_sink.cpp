@@ -436,8 +436,14 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
                 taishen::kInterpCapsLower, m_renderSessionId, &specIntent);
             if (specVerdict == taishen::kKeyVerdictEatAndStep && !specIntent.empty() &&
                 m_renderClient.TrySpecMatch(specIntent.data(), specIntent.size()) >= 0) {
-                haveResp = m_renderClient.SendHostConsumed(
-                    m_renderClient.LastStateHash(), specIntent, m_renderSessionId, resp);
+                // Why: 同主路径——IPC 通不等于命中，consumed=false 时须回落 KeyInput。
+                taishen::ipc::CandidateListResponse consumedResp;
+                if (m_renderClient.SendHostConsumed(m_renderClient.LastStateHash(), specIntent,
+                                                    m_renderSessionId, consumedResp) &&
+                    consumedResp.eaten) {
+                    resp = std::move(consumedResp);
+                    haveResp = true;
+                }
             }
             if (!haveResp) {
                 taishen::ipc::KeyInputRequest req;
@@ -806,8 +812,15 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         m_renderSessionId, &specIntent);
     if (specVerdict == taishen::kKeyVerdictEatAndStep && !specIntent.empty() &&
         m_renderClient.TrySpecMatch(specIntent.data(), specIntent.size()) >= 0) {
-        ipcOk = m_renderClient.SendHostConsumed(m_renderClient.LastStateHash(),
-                                                specIntent, m_renderSessionId, resp);
+        // Why: SendHostConsumed 成功只代表 IPC 通，命中与否由 runtime 裁决（路径 C 会回
+        // consumed=false 且零触碰权威态）。未命中必须落回 KeyInput 重发，否则该键被吞掉丢失。
+        taishen::ipc::CandidateListResponse consumedResp;
+        if (m_renderClient.SendHostConsumed(m_renderClient.LastStateHash(), specIntent,
+                                            m_renderSessionId, consumedResp) &&
+            consumedResp.eaten) {
+            resp = std::move(consumedResp);
+            ipcOk = true;
+        }
     }
 
     LARGE_INTEGER qpcFreq{}, qpcStart{}, qpcEnd{};
