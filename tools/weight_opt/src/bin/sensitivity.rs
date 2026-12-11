@@ -1,38 +1,53 @@
-//! 权重敏感度扫描（A4b）。
+//! 权重敏感度扫描（A4b + WP-Q1）。
 //!
 //! 目的：A2b 发现 15 个可注入 tunable 字段里，只有 `neural_lm_weight_milli`
 //! 在 100 条全拼子集上有梯度，其余 14 个 ±1 step 完全零影响。但全拼组零梯度
 //! 不代表错拼组零梯度——本工具对同一批字段在指定语料组上逐一扰动，报出
 //! `acc / kspc / objective` 三项的实测 delta，用来决定下一轮坐标下降的字段范围。
 //!
+//! WP-Q1：新增 `--mode article`（`article-real-2026-11-19.json`）与
+//! `--mode all`（按 full → typo → article 顺序输出三组敏感度结果），
+//! 堵住「只扫 full/typo、漏掉 article 组」的判据盲区（A4a 工具缺陷 1）。
+//!
 //! 用法：
 //!   `cargo run --release -p weight_opt --bin sensitivity -- --mode typo --cases 100 --out tmp/sens-typo-100.json`
-//!   `cargo run --release -p weight_opt --bin sensitivity -- --mode full --cases 100 --fields neural_lm_weight_milli,edit_cost_q20`
+//!   `cargo run --release -p weight_opt --bin sensitivity -- --mode article --fields neural_lm_weight_milli`
+//!   `cargo run --release -p weight_opt --bin sensitivity -- --mode all --cases 500`
 //!
 //! 硬边界：只写 `--out` 指定的文件，不触碰任何权重配置。
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use protocol::{BASELINE_RANKING_WEIGHTS, RankingWeights, WEIGHT_BOUNDS};
-use weight_opt::{CorpusEvaluator, EvalMode, UNMAPPED_TUNABLE_FIELDS, get_field, set_field};
+use weight_opt::{
+    CorpusEvaluator, EvalMetrics, EvalMode, UNMAPPED_TUNABLE_FIELDS, get_field, set_field,
+};
 
 fn usage() -> &'static str {
-    "用法: sensitivity [--mode typo|full] [--cases N] [--out PATH] [--fields a,b,c] [--offsets 1,-1,-2,-3]"
+    "用法: sensitivity [--mode typo|full|article|all] [--cases N] [--out PATH] [--fields a,b,c] [--offsets 1,-1,-2,-3]"
+}
+
+/// `--mode` 参数形态：单组或三组全扫。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModeArg {
+    Single(EvalMode),
+    All,
 }
 
 struct Args {
-    mode: EvalMode,
+    mode: ModeArg,
     cases: usize,
     out: Option<PathBuf>,
     fields: Vec<String>,
     /// 以 `WeightBound::step` 为单位的扰动倍数；空 = 默认 `[+1, -1]`。
+    /// 允许 0：offset 0 只跑基线、不做扰动（冒烟路径）。
     offsets: Vec<i64>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut mode = EvalMode::TypoInjected;
+    let mut mode = ModeArg::Single(EvalMode::TypoInjected);
     let mut cases = 100usize;
     let mut out: Option<PathBuf> = None;
     let mut fields: Vec<String> = Vec::new();
@@ -46,8 +61,10 @@ fn parse_args() -> Result<Args, String> {
                     .get(i + 1)
                     .ok_or_else(|| format!("--mode 需要值\n{}", usage()))?;
                 mode = match v.as_str() {
-                    "typo" | "typo_injected" => EvalMode::TypoInjected,
-                    "full" | "full_pinyin" => EvalMode::FullPinyin,
+                    "typo" | "typo_injected" => ModeArg::Single(EvalMode::TypoInjected),
+                    "full" | "full_pinyin" => ModeArg::Single(EvalMode::FullPinyin),
+                    "article" | "article_words" => ModeArg::Single(EvalMode::ArticleWords),
+                    "all" => ModeArg::All,
                     other => return Err(format!("未知 --mode {other}\n{}", usage())),
                 };
                 i += 2;
@@ -92,9 +109,6 @@ fn parse_args() -> Result<Args, String> {
                             .map_err(|e| format!("--offsets 元素 {s} 非法: {e}"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                if offsets.contains(&0) {
-                    return Err("--offsets 不能含 0".to_string());
-                }
                 i += 2;
             }
             "-h" | "--help" => {
@@ -123,17 +137,28 @@ fn main() {
     }
 }
 
-fn run() -> Result<(), String> {
-    let args = parse_args()?;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = root.canonicalize().unwrap_or(root);
+/// 单组扫描的完整产出（报告 JSON 的数据源）。
+struct ScanOutput {
+    mode: EvalMode,
+    requested_cases: usize,
+    samples: usize,
+    baseline: EvalMetrics,
+    evaluated: usize,
+    elapsed: Duration,
+    scanned_fields: Vec<&'static str>,
+    gradient: Vec<&'static str>,
+    flat: Vec<&'static str>,
+    rows: Vec<serde_json::Value>,
+}
 
-    let ev = CorpusEvaluator::with_mode(&root, args.cases, true, args.mode)
+/// 在单一语料组上逐字段扰动扫描，边扫边打印，返回报告数据。
+fn scan_mode(root: &Path, mode: EvalMode, args: &Args) -> Result<ScanOutput, String> {
+    let ev = CorpusEvaluator::with_mode(root, args.cases, true, mode)
         .map_err(|e| format!("构造评测器: {e}"))?;
     println!(
         "[sensitivity] root={} mode={} cases={} samples={}",
         root.display(),
-        args.mode.as_str(),
+        mode.as_str(),
         args.cases,
         ev.samples()
     );
@@ -275,27 +300,69 @@ fn run() -> Result<(), String> {
         }
     );
 
-    let report = serde_json::json!({
-        "mode": args.mode.as_str(),
-        "requested_cases": args.cases,
-        "samples": ev.samples(),
-        "baseline": {
-            "top1_char_acc_pct": base.top1_char_acc_pct,
-            "kspc": base.kspc,
-            "objective_score_q20": base.objective_score_q20,
-        },
-        "evaluations": evaluated,
-        "elapsed_seconds": t0.elapsed().as_secs_f64(),
-        "scanned_fields": scanned_fields,
-        "gradient_fields": gradient,
-        "flat_fields": flat,
-        "rows": rows,
-    });
+    Ok(ScanOutput {
+        mode,
+        requested_cases: args.cases,
+        samples: ev.samples(),
+        baseline: base,
+        evaluated,
+        elapsed: t0.elapsed(),
+        scanned_fields,
+        gradient,
+        flat,
+        rows,
+    })
+}
 
+/// 单组报告 JSON（结构与 WP-Q1 之前逐字兼容）。
+fn report_json(scan: &ScanOutput) -> serde_json::Value {
+    serde_json::json!({
+        "mode": scan.mode.as_str(),
+        "requested_cases": scan.requested_cases,
+        "samples": scan.samples,
+        "baseline": {
+            "top1_char_acc_pct": scan.baseline.top1_char_acc_pct,
+            "kspc": scan.baseline.kspc,
+            "objective_score_q20": scan.baseline.objective_score_q20,
+        },
+        "evaluations": scan.evaluated,
+        "elapsed_seconds": scan.elapsed.as_secs_f64(),
+        "scanned_fields": scan.scanned_fields,
+        "gradient_fields": scan.gradient,
+        "flat_fields": scan.flat,
+        "rows": scan.rows,
+    })
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().unwrap_or(root);
+
+    let report = match args.mode {
+        ModeArg::Single(mode) => report_json(&scan_mode(&root, mode, &args)?),
+        ModeArg::All => {
+            let mut groups = Vec::new();
+            for mode in EvalMode::ALL {
+                let scan = scan_mode(&root, mode, &args)?;
+                groups.push(report_json(&scan));
+            }
+            serde_json::json!({
+                "mode": "all",
+                "requested_cases": args.cases,
+                "groups": groups,
+            })
+        }
+    };
+
+    let mode_tag = match args.mode {
+        ModeArg::Single(m) => m.as_str(),
+        ModeArg::All => "all",
+    };
     let out = args.out.unwrap_or_else(|| {
         PathBuf::from(format!(
             "tmp/sens-{}-{}{}.json",
-            args.mode.as_str(),
+            mode_tag,
             args.cases,
             if args.offsets.is_empty() {
                 String::new()

@@ -9,6 +9,12 @@
 //! `runtime::RuntimeConfig::decode_options_override` 注入点把任意 [`RankingWeights`]
 //! 映射为 `DecodeOptions` 并进程内跑 `eval::eval_pairs`；框架测试仍用 mock 评测器。
 //! exam 硬约束与 objective 打分的完整接线由后续批次完成。
+//!
+//! WP-Q1（S3-4 工具缺陷修复）：新增 [`EvalMode::ArticleWords`] 三组语料口径与
+//! [`JointEvaluator`] / [`coordinate_descent_joint`] 三组联合路径——full / typo /
+//! article 三组同时评测，任一组 `top1_char_acc` 跌破基线容忍下界（基线 CI95 下界，
+//! 与 `eval::check_against_baseline` 判据一致）即拒收，杜绝「单组通过、他组退化」
+//! 的假阳性。门禁拒绝时 [`commit_joint`] 不触碰任何文件。
 
 #![forbid(unsafe_code)]
 
@@ -414,19 +420,31 @@ pub fn load_cases(root: &Path, limit: usize) -> Result<Vec<(String, String)>, St
 }
 
 /// 评测模式（A4b）：决定 `sentence-blind-500.tsv` 的拼音列是否注入错拼。
+/// WP-Q1：新增 `ArticleWords`（读 `article-real-2026-11-19.json`，与
+/// `eval::run_full_corpus` 的 `article_words` 组同口径）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalMode {
     /// 原始全拼，对应 `CorpusReport::full_pinyin`。
     FullPinyin,
     /// 逐行注入邻键错拼，对应 `CorpusReport::typo_injected`。
     TypoInjected,
+    /// 真实文章词，对应 `CorpusReport::article_words`。
+    ArticleWords,
 }
 
 impl EvalMode {
+    /// 三组联合评测的固定顺序：full → typo → article（与 `CorpusReport` 字段序一致）。
+    pub const ALL: [EvalMode; 3] = [
+        EvalMode::FullPinyin,
+        EvalMode::TypoInjected,
+        EvalMode::ArticleWords,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             EvalMode::FullPinyin => "full_pinyin",
             EvalMode::TypoInjected => "typo_injected",
+            EvalMode::ArticleWords => "article_words",
         }
     }
 }
@@ -436,11 +454,18 @@ impl EvalMode {
 /// `TypoInjected` 的种子取 `raw.lines().enumerate()` 的原始行号（含注释与空行），
 /// 与 `eval::run_full_corpus` 的 `inject_typo(&py, idx)` 完全同口径——种子差一行就会
 /// 得到不同的错拼串，两边指标不可比。
+///
+/// `ArticleWords` 读 `tools/eval/article-real-2026-11-19.json`，反序列化复用
+/// `eval::ArticleFile`（与 `eval::run_full_corpus` 同一套结构），过滤口径逐字一致：
+/// 按 segments → words 顺序，跳过 `pinyin` 或 `text` 为空的词。
 pub fn load_cases_with_mode(
     root: &Path,
     limit: usize,
     mode: EvalMode,
 ) -> Result<Vec<(String, String)>, String> {
+    if mode == EvalMode::ArticleWords {
+        return load_article_cases(root, limit);
+    }
     let path = root.join("tools/eval/sentence-blind-500.tsv");
     let raw =
         std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -458,8 +483,30 @@ pub fn load_cases_with_mode(
             let pinyin = match mode {
                 EvalMode::FullPinyin => cols[2].to_string(),
                 EvalMode::TypoInjected => eval::inject_typo(cols[2], idx),
+                EvalMode::ArticleWords => unreachable!(),
             };
             cases.push((pinyin, cols[3].to_string()));
+        }
+    }
+    Ok(cases)
+}
+
+/// 读 `article-real-2026-11-19.json` 前 `limit` 个有效词（`usize::MAX` = 全量）。
+fn load_article_cases(root: &Path, limit: usize) -> Result<Vec<(String, String)>, String> {
+    let path = root.join("tools/eval/article-real-2026-11-19.json");
+    let raw =
+        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let article: eval::ArticleFile =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let mut cases = Vec::new();
+    'outer: for seg in &article.segments {
+        for w in &seg.words {
+            if cases.len() >= limit {
+                break 'outer;
+            }
+            if !w.pinyin.is_empty() && !w.text.is_empty() {
+                cases.push((w.pinyin.clone(), w.text.clone()));
+            }
         }
     }
     Ok(cases)
@@ -570,6 +617,291 @@ impl Evaluator for CorpusEvaluator {
             exam_passed: self.exam_passed,
             corpus_top1_char_acc: (m.top1_char_acc_pct * 100.0) as i64,
             objective_score_q20: m.objective_score_q20,
+        }
+    }
+}
+
+/// 三组联合评测的单次结果（WP-Q1）：一次调用同时评 full / typo / article 三组。
+///
+/// 数组顺序一律为 [`EvalMode::ALL`]：`[full_pinyin, typo_injected, article_words]`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointEvalResult {
+    /// exam 硬约束是否通过。
+    pub exam_passed: bool,
+    /// 每组 Top-1 字准确率（万分之一，9614 = 96.14%）。
+    pub group_acc: [i64; 3],
+    /// 每组 Top-1 字准确率 CI95 下界（万分之一）。
+    ///
+    /// 基线评测返回的下界即该组的「基线容忍下界」——联合门禁要求候选各组
+    /// `group_acc >= 基线下界`，判据与 `eval::check_against_baseline` 一致。
+    pub group_ci95_lo: [i64; 3],
+    /// 联合综合分（Q20 定点）：三组各自 `Q20(acc/100) − Q20(kspc/10)` 之和。
+    pub objective_score_q20: i64,
+}
+
+/// 三组联合评测器抽象：真实实现（[`JointCorpusEvaluator`]）与 mock（测试）都实现它。
+pub trait JointEvaluator {
+    /// 对一组权重同时评测三组语料，返回联合结果。
+    fn evaluate_joint(&mut self, weights: &RankingWeights) -> JointEvalResult;
+}
+
+/// 三组联合坐标下降产出（WP-Q1）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointOptResult {
+    /// 最优权重；门禁拒绝时也不变，仅由 `gate` 标记。
+    pub best: RankingWeights,
+    /// 基线权重的联合综合分（Q20）。
+    pub base_score_q20: i64,
+    /// 最优权重的联合综合分（Q20）。
+    pub best_score_q20: i64,
+    /// 基线权重的三组 Top-1 字准确率（万分之一），顺序 = [`EvalMode::ALL`]。
+    pub base_group_acc: [i64; 3],
+    /// 最优权重的三组 Top-1 字准确率（万分之一）。
+    pub best_group_acc: [i64; 3],
+    /// 每组基线容忍下界（基线 CI95 下界，万分之一），顺序 = [`EvalMode::ALL`]。
+    pub group_floors: [i64; 3],
+    /// 每次被接受的扰动步（按接受顺序）。
+    pub improvements: Vec<StepRecord>,
+    /// 实际执行的轮数（含触发收敛的最后一无改进轮）。
+    pub rounds: usize,
+    /// 实际调用评测器的次数（每次 = 三组全量评测）。
+    pub evaluations: usize,
+    /// N8 门禁结果：`Ok(())` 放行升级；`Err` 拒绝（best 不变，仅标记）。
+    pub gate: Result<(), GateError>,
+}
+
+/// 三组联合门禁记录构造（纯函数）。
+///
+/// `corpus_top1_not_decreasing` 承载三组联合语义：三组 `acc` 全部 >= 基线容忍下界
+/// 才为 `true`——任一组跌破下界即 false，[`GatedUpgrade::approve`] 随之拒绝。
+pub fn joint_gate_record(
+    exam_passed: bool,
+    group_acc: [i64; 3],
+    floors: [i64; 3],
+    objective_score_q20: i64,
+) -> GateRecord {
+    GateRecord {
+        exam_passed,
+        corpus_top1_not_decreasing: group_acc.into_iter().zip(floors).all(|(a, f)| a >= f),
+        objective_score_q20,
+    }
+}
+
+/// 三组是否全部不低于容忍下界。
+fn groups_within_floors(acc: &[i64; 3], floors: &[i64; 3]) -> bool {
+    acc.iter().zip(floors).all(|(a, f)| a >= f)
+}
+
+/// 三组联合坐标下降（WP-Q1）。
+///
+/// 与 [`coordinate_descent_filtered`] 同构，差异在三处：
+/// 1. 每次评测返回三组指标（[`JointEvaluator`]）；
+/// 2. 候选接受额外要求三组 `acc` 均不低于基线容忍下界（基线 CI95 下界）——
+///    单组退化在**接受层**即被拒收，不会进入 best；
+/// 3. 门禁记录由 [`joint_gate_record`] 构造，`corpus_top1_not_decreasing`
+///    承载三组联合判据。
+pub fn coordinate_descent_joint<E: JointEvaluator>(
+    eval: &mut E,
+    base: RankingWeights,
+    max_rounds: usize,
+    skip: &[&str],
+) -> JointOptResult {
+    let base_result = eval.evaluate_joint(&base);
+    let base_score = base_result.objective_score_q20;
+    let floors = base_result.group_ci95_lo;
+    let mut evaluations = 1usize;
+
+    let mut best = base;
+    let mut best_score = base_score;
+    let mut best_acc = base_result.group_acc;
+    let mut best_exam = base_result.exam_passed;
+    let mut improvements: Vec<StepRecord> = Vec::new();
+    let mut rounds = 0usize;
+
+    for _ in 0..max_rounds {
+        let mut improved = false;
+        for bound in WEIGHT_BOUNDS {
+            if !bound.tunable || bound.step <= 0 || skip.contains(&bound.name) {
+                continue;
+            }
+            let cur = match get_field(&best, bound.name) {
+                Some(v) => v,
+                None => continue,
+            };
+            let mut candidate: Option<(i64, JointEvalResult)> = None;
+            for delta in [bound.step, -bound.step] {
+                let cand_val = cur.saturating_add(delta).clamp(bound.min, bound.max);
+                if cand_val == cur {
+                    continue;
+                }
+                let mut cand = best;
+                if !set_field(&mut cand, bound.name, cand_val) {
+                    continue;
+                }
+                let result = eval.evaluate_joint(&cand);
+                evaluations += 1;
+                if !result.exam_passed {
+                    continue;
+                }
+                // Why: 单组退化必须在接受层拒收——若只靠最终门禁，优化器会带着
+                // 退化组走完整个搜索，最终整体拒收，白烧全部评测预算。
+                if !groups_within_floors(&result.group_acc, &floors) {
+                    continue;
+                }
+                let keep = match candidate {
+                    Some((_, prev)) => result.objective_score_q20 > prev.objective_score_q20,
+                    None => true,
+                };
+                if keep {
+                    candidate = Some((cand_val, result));
+                }
+            }
+            if let Some((cand_val, result)) = candidate
+                && result.objective_score_q20 > best_score
+                && set_field(&mut best, bound.name, cand_val)
+            {
+                best_score = result.objective_score_q20;
+                best_acc = result.group_acc;
+                best_exam = result.exam_passed;
+                improvements.push(StepRecord {
+                    field: bound.name,
+                    from: cur,
+                    to: cand_val,
+                    score: best_score,
+                });
+                improved = true;
+            }
+        }
+        rounds += 1;
+        if !improved {
+            break;
+        }
+    }
+
+    let record = joint_gate_record(best_exam, best_acc, floors, best_score);
+    let gate = GatedUpgrade::approve(best, record, base_score).map(|_| ());
+
+    JointOptResult {
+        best,
+        base_score_q20: base_score,
+        best_score_q20: best_score,
+        base_group_acc: base_result.group_acc,
+        best_group_acc: best_acc,
+        group_floors: floors,
+        improvements,
+        rounds,
+        evaluations,
+        gate,
+    }
+}
+
+/// 落盘失败原因。
+#[derive(Debug)]
+pub enum CommitError {
+    /// 门禁拒绝：未写任何文件。
+    Gate(GateError),
+    /// 原子写入的 IO 失败。
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommitError::Gate(e) => write!(f, "门禁拒绝: {e:?}"),
+            CommitError::Io(e) => write!(f, "原子写入失败: {e}"),
+        }
+    }
+}
+
+/// 三组联合门禁的唯一落盘入口。
+///
+/// 门禁拒绝 → 返回 [`CommitError::Gate`]，**不触碰任何文件**（含 `.tmp` 中间件）；
+/// `dry_run` → 不写，返回 `Ok(())`；门禁通过 → 经 [`write_optimized_toml`] 原子写 `out`。
+pub fn commit_joint(
+    gate: &Result<(), GateError>,
+    best: &RankingWeights,
+    out: &Path,
+    dry_run: bool,
+) -> Result<(), CommitError> {
+    match gate {
+        Err(e) => Err(CommitError::Gate(*e)),
+        Ok(()) if dry_run => Ok(()),
+        Ok(()) => write_optimized_toml(out, best).map_err(CommitError::Io),
+    }
+}
+
+/// 三组联合评测器（WP-Q1）：一次 `evaluate_joint` 同时评 full / typo / article。
+///
+/// `full` / `typo` 按 `cases_limit` 裁剪（`usize::MAX` = 全量 500 条）；
+/// `article` 恒为全量——语料仅 69 条，再裁剪会削弱门禁的 article 判据。
+/// 三组共用一个 host 与一个 session（与 `eval::run_full_corpus` 同构），
+/// 权重经 [`decode_options_for`] 注入 `DecodeOptions`。
+pub struct JointCorpusEvaluator {
+    root: PathBuf,
+    cases_full: Vec<(String, String)>,
+    cases_typo: Vec<(String, String)>,
+    cases_article: Vec<(String, String)>,
+    exam_passed: bool,
+}
+
+impl JointCorpusEvaluator {
+    pub fn new(root: &Path, cases_limit: usize, exam_passed: bool) -> Result<Self, String> {
+        let cases_full = load_cases_with_mode(root, cases_limit, EvalMode::FullPinyin)?;
+        let cases_typo = load_cases_with_mode(root, cases_limit, EvalMode::TypoInjected)?;
+        let cases_article = load_cases_with_mode(root, usize::MAX, EvalMode::ArticleWords)?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            cases_full,
+            cases_typo,
+            cases_article,
+            exam_passed,
+        })
+    }
+
+    /// 三组样本数，顺序 = [`EvalMode::ALL`]。
+    pub fn samples(&self) -> [usize; 3] {
+        [
+            self.cases_full.len(),
+            self.cases_typo.len(),
+            self.cases_article.len(),
+        ]
+    }
+
+    fn build_host(&self, opts: DecodeOptions) -> RuntimeHost {
+        let cfg = RuntimeConfig {
+            event_log_enabled: false,
+            decode_options_override: Some(opts),
+            ..RuntimeConfig::default()
+        };
+        RuntimeHost::with_store_and_config(Arc::new(LexiconStore::new()), cfg)
+    }
+}
+
+impl JointEvaluator for JointCorpusEvaluator {
+    fn evaluate_joint(&mut self, weights: &RankingWeights) -> JointEvalResult {
+        let host = self.build_host(decode_options_for(weights));
+        init_eval_dict(&host, &self.root);
+        let sid = host.create_session();
+        let m_full = eval_pairs(&host, sid, &self.cases_full);
+        let m_typo = eval_pairs(&host, sid, &self.cases_typo);
+        let m_article = eval_pairs(&host, sid, &self.cases_article);
+        host.destroy_session(sid);
+
+        let mut group_acc = [0i64; 3];
+        let mut group_ci95_lo = [0i64; 3];
+        let mut score = 0i64;
+        for (i, m) in [m_full, m_typo, m_article].into_iter().enumerate() {
+            let acc_q20 = (m.top1_char_acc_pct / 100.0 * 1_048_576.0).round() as i64;
+            let kspc_q20 = (m.kspc / 10.0 * 1_048_576.0).round() as i64;
+            score += acc_q20 - kspc_q20;
+            group_acc[i] = (m.top1_char_acc_pct * 100.0) as i64;
+            group_ci95_lo[i] = (m.top1_char_acc_ci95[0] * 100.0) as i64;
+        }
+        JointEvalResult {
+            exam_passed: self.exam_passed,
+            group_acc,
+            group_ci95_lo,
+            objective_score_q20: score,
         }
     }
 }
@@ -1098,5 +1430,296 @@ mod tests {
         tmp.push(".tmp");
         assert!(!PathBuf::from(tmp).exists(), "rename 后不应残留 .tmp");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 联合 mock：首次调用返回基线指标，后续调用一律返回候选指标。
+    struct ScriptedJoint {
+        base: JointEvalResult,
+        candidate: JointEvalResult,
+        calls: usize,
+    }
+
+    impl JointEvaluator for ScriptedJoint {
+        fn evaluate_joint(&mut self, _weights: &RankingWeights) -> JointEvalResult {
+            self.calls += 1;
+            if self.calls == 1 {
+                self.base
+            } else {
+                self.candidate
+            }
+        }
+    }
+
+    /// 测试内确定性 xorshift64（`eval::XorShift64` 字段私有，无法带种子构造）。
+    fn next_rand(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// 三组联合门禁不变量（WP-Q1 属性测试）：
+    /// `GatedUpgrade` 放行 **当且仅当** exam 通过 ∧ 三组 acc 均不低于基线容忍下界 ∧
+    /// 联合综合分严格改进；任一约束失败必拒绝，且 [`commit_joint`] 不落盘。
+    ///
+    /// 覆盖：100 组随机扰动 + 3 组定向边界（full 涨 typo 跌破下界 /
+    /// full+typo 涨 article 跌破下界 / 三组全涨但 exam 失败）。
+    #[test]
+    fn joint_gate_rejects_exactly_on_any_constraint_violation() {
+        let out_dir =
+            std::env::temp_dir().join(format!("weight_opt_wpq1_prop_{}", std::process::id()));
+        let mut seed = 0x5EED_C0DE_2026_1211;
+
+        // ---- 100 组随机扰动 ----
+        for i in 0..100u64 {
+            let mut floors = [0i64; 3];
+            let mut base_acc = [0i64; 3];
+            for g in 0..3 {
+                floors[g] = 5000 + (next_rand(&mut seed) % 3000) as i64;
+                // 基线自洽：acc >= 下界（下界是基线 CI95 下界，acc 是点估计）。
+                base_acc[g] = floors[g] + (next_rand(&mut seed) % 2000) as i64;
+            }
+            let base = JointEvalResult {
+                exam_passed: true,
+                group_acc: base_acc,
+                group_ci95_lo: floors,
+                objective_score_q20: (next_rand(&mut seed) % 50000) as i64,
+            };
+            let mut cand_acc = [0i64; 3];
+            for g in 0..3 {
+                let delta = (next_rand(&mut seed) % 6001) as i64 - 3000;
+                cand_acc[g] = base_acc[g] + delta;
+            }
+            let candidate = JointEvalResult {
+                exam_passed: !next_rand(&mut seed).is_multiple_of(4),
+                group_acc: cand_acc,
+                group_ci95_lo: floors,
+                objective_score_q20: base.objective_score_q20
+                    + (next_rand(&mut seed) % 15001) as i64
+                    - 5000,
+            };
+
+            let expected_pass = candidate.exam_passed
+                && cand_acc.iter().copied().zip(floors).all(|(a, f)| a >= f)
+                && candidate.objective_score_q20 > base.objective_score_q20;
+
+            let mut mock = ScriptedJoint {
+                base,
+                candidate,
+                calls: 0,
+            };
+            let res = coordinate_descent_joint(&mut mock, BASELINE_RANKING_WEIGHTS, 1, &[]);
+            assert_eq!(
+                res.gate.is_ok(),
+                expected_pass,
+                "随机第 {i} 组：门禁放行状态与约束合成不符 acc={:?} floors={:?} exam={} score={}",
+                cand_acc,
+                floors,
+                candidate.exam_passed,
+                candidate.objective_score_q20
+            );
+
+            let out = out_dir.join(format!("random_{i}.toml"));
+            if expected_pass {
+                commit_joint(&res.gate, &res.best, &out, false).expect("门禁通过应落盘");
+                assert!(out.exists(), "门禁通过必须落盘");
+                std::fs::remove_file(&out).ok();
+            } else {
+                assert_eq!(
+                    res.best, BASELINE_RANKING_WEIGHTS,
+                    "约束失败时候选不得进入 best（随机第 {i} 组）"
+                );
+                let commit = commit_joint(&res.gate, &res.best, &out, false);
+                assert!(
+                    matches!(commit, Err(CommitError::Gate(_))),
+                    "门禁拒绝必须经 CommitError::Gate 透出（随机第 {i} 组）"
+                );
+                assert!(!out.exists(), "门禁拒绝时严禁落盘（随机第 {i} 组）");
+            }
+        }
+
+        // ---- 3 组定向边界 ----
+        let base = JointEvalResult {
+            exam_passed: true,
+            group_acc: [9600, 7400, 7200],
+            group_ci95_lo: [9000, 7000, 6000],
+            objective_score_q20: 10000,
+        };
+        let boundaries: [(&str, JointEvalResult); 3] = [
+            (
+                "full 涨但 typo 跌破下界",
+                JointEvalResult {
+                    exam_passed: true,
+                    group_acc: [9700, 6500, 7300],
+                    group_ci95_lo: [9000, 7000, 6000],
+                    objective_score_q20: 20000,
+                },
+            ),
+            (
+                "full/typo 涨但 article 跌破下界",
+                JointEvalResult {
+                    exam_passed: true,
+                    group_acc: [9700, 7500, 5500],
+                    group_ci95_lo: [9000, 7000, 6000],
+                    objective_score_q20: 20000,
+                },
+            ),
+            (
+                "三组全涨但 exam 失败",
+                JointEvalResult {
+                    exam_passed: false,
+                    group_acc: [9700, 7500, 7300],
+                    group_ci95_lo: [9000, 7000, 6000],
+                    objective_score_q20: 20000,
+                },
+            ),
+        ];
+        for (name, candidate) in boundaries {
+            let mut mock = ScriptedJoint {
+                base,
+                candidate,
+                calls: 0,
+            };
+            let res = coordinate_descent_joint(&mut mock, BASELINE_RANKING_WEIGHTS, 1, &[]);
+            assert!(
+                res.gate.is_err(),
+                "定向边界「{name}」必须被门禁拒绝，实际放行"
+            );
+            assert_eq!(
+                res.best, BASELINE_RANKING_WEIGHTS,
+                "定向边界「{name}」候选不得进入 best"
+            );
+            let out = out_dir.join(format!("boundary_{}.toml", name.len()));
+            assert!(matches!(
+                commit_joint(&res.gate, &res.best, &out, false),
+                Err(CommitError::Gate(_))
+            ));
+            assert!(!out.exists(), "定向边界「{name}」拒绝时严禁落盘");
+        }
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    /// 正对照：三组全不低于下界、exam 通过、综合分严格改进 → 门禁放行且落盘。
+    #[test]
+    fn joint_descent_accepts_valid_improvement() {
+        let base = JointEvalResult {
+            exam_passed: true,
+            group_acc: [9600, 7400, 7200],
+            group_ci95_lo: [9000, 7000, 6000],
+            objective_score_q20: 10000,
+        };
+        let candidate = JointEvalResult {
+            exam_passed: true,
+            group_acc: [9700, 7500, 7300],
+            group_ci95_lo: [9000, 7000, 6000],
+            objective_score_q20: 20000,
+        };
+        let mut mock = ScriptedJoint {
+            base,
+            candidate,
+            calls: 0,
+        };
+        let res = coordinate_descent_joint(&mut mock, BASELINE_RANKING_WEIGHTS, 1, &[]);
+        assert!(res.gate.is_ok(), "三组全过约束应放行");
+        assert_ne!(res.best, BASELINE_RANKING_WEIGHTS, "应至少接受一步改进");
+        assert!(!res.improvements.is_empty());
+        assert_eq!(res.best_score_q20, 20000);
+
+        let dir = std::env::temp_dir().join(format!("weight_opt_wpq1_pos_{}", std::process::id()));
+        let out = dir.join("optimized.toml");
+        commit_joint(&res.gate, &res.best, &out, false).expect("应落盘");
+        assert!(out.exists());
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("读"),
+            to_toml(&res.best)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WP-Q1 加载器 sanity：article 语料 69 个有效样本，顺序与 JSON 一致。
+    #[test]
+    fn article_words_loader_returns_69_samples() {
+        let root = repo_root();
+        let cases =
+            load_cases_with_mode(&root, usize::MAX, EvalMode::ArticleWords).expect("load article");
+        assert_eq!(cases.len(), 69, "article 语料应有 69 个有效样本");
+        assert!(
+            cases
+                .iter()
+                .all(|(py, tx)| !py.is_empty() && !tx.is_empty())
+        );
+        // limit 裁剪生效
+        let trimmed =
+            load_cases_with_mode(&root, 10, EvalMode::ArticleWords).expect("load trimmed");
+        assert_eq!(trimmed.len(), 10);
+        assert_eq!(trimmed[0], cases[0]);
+    }
+
+    /// WP-Q1 单元测试：`EvalMode::ArticleWords` 加载 `article-real-2026-11-19.json`，
+    /// 默认权重下与 `eval::run_full_corpus` 的 `article_words` 指标逐项一致
+    /// （同一套 `eval::ArticleFile` 解析结构、同一个 `eval::eval_pairs`、同一过滤口径）。
+    #[test]
+    fn article_words_matches_run_full_corpus() {
+        let root = repo_root();
+        let cases =
+            load_cases_with_mode(&root, usize::MAX, EvalMode::ArticleWords).expect("load article");
+        assert_eq!(cases.len(), 69);
+
+        // 路径 A：ArticleWords 加载器 + 基线权重注入 + eval_pairs。
+        let host_a = RuntimeHost::with_store_and_config(
+            Arc::new(LexiconStore::new()),
+            RuntimeConfig {
+                event_log_enabled: false,
+                decode_options_override: Some(decode_options_for(&BASELINE_RANKING_WEIGHTS)),
+                ..RuntimeConfig::default()
+            },
+        );
+        init_eval_dict(&host_a, &root);
+        let sid_a = host_a.create_session();
+        let ma = eval_pairs(&host_a, sid_a, &cases);
+        host_a.destroy_session(sid_a);
+
+        // 路径 B：eval::run_full_corpus 默认路径（full→typo→article 同 session 三组）。
+        let host_b = RuntimeHost::new_without_event_log();
+        let report = eval::run_full_corpus(&host_b, &root).expect("run_full_corpus");
+        let wa = &report.article_words;
+
+        assert_eq!(ma.samples, wa.samples, "样本数");
+        assert_eq!(ma.top1_exact_pct, wa.top1_exact_pct, "top1 整词准确率");
+        assert_eq!(ma.top1_char_acc_pct, wa.top1_char_acc_pct, "top1 字准确率");
+        assert_eq!(ma.top1_char_acc_ci95, wa.top1_char_acc_ci95, "CI95 区间");
+        assert_eq!(ma.kspc, wa.kspc, "KSPC");
+        assert_eq!(ma.rank_distribution, wa.rank_distribution, "rank 分布");
+    }
+
+    /// WP-Q1：JointCorpusEvaluator 接线冒烟——三组样本数正确、基线三组 acc 非零。
+    #[test]
+    fn joint_evaluator_smoke() {
+        let root = repo_root();
+        let mut ev = JointCorpusEvaluator::new(&root, 10, true).expect("ctor");
+        assert_eq!(
+            ev.samples(),
+            [10, 10, 69],
+            "full/typo 裁剪到 10，article 恒全量 69"
+        );
+        let r = ev.evaluate_joint(&BASELINE_RANKING_WEIGHTS);
+        assert!(r.exam_passed);
+        for (i, acc) in r.group_acc.iter().enumerate() {
+            assert!(
+                *acc > 0,
+                "第 {i} 组基线 acc 应非零（疑似词库未加载或注入失效）"
+            );
+        }
+        // 基线自洽：点估计不低于自身 CI95 下界
+        for g in 0..3 {
+            assert!(
+                r.group_acc[g] >= r.group_ci95_lo[g],
+                "第 {g} 组基线 acc={} 低于自身 CI95 下界={}",
+                r.group_acc[g],
+                r.group_ci95_lo[g]
+            );
+        }
     }
 }

@@ -1,40 +1,42 @@
-//! 权重坐标下降真跑入口（A2b）。
+//! 权重坐标下降真跑入口（A2b + WP-Q1 三组联合）。
 //!
-//! 流程：真实语料评测 → 一轮坐标下降（只动 15 个 `DecodeOptions` 可注入字段）→
-//! exam 前后对比（硬约束）→ N8 门禁 → 通过则原子切换写 TOML。
+//! 流程：三组联合语料评测（full / typo / article）→ 坐标下降（只动 15 个
+//! `DecodeOptions` 可注入字段；单组 `top1_char_acc` 跌破基线容忍下界即在接受层
+//! 拒收）→ exam 前后对比（硬约束）→ N8 三组联合门禁 → 通过则原子切换写 TOML。
 //!
 //! 用法：
 //!   `cargo run --release -p weight_opt --bin optimize -- --cases 100 --max-rounds 1 --out tmp/optimized.toml`
 //!   `cargo run --release -p weight_opt --bin optimize -- --max-rounds 0 --skip-exam`（门禁拒绝分支）
+//!   `cargo run --release -p weight_opt --bin optimize`（默认全量：full/typo 各 500 + article 69）
 //!
 //! 硬边界：本程序只写 `--out` 指定的路径（及其 `.tmp` / `.candidate.toml` 中间件），
-//! 永不触碰 `crates/schema/ranking_weights.toml`。
+//! 永不触碰 `crates/schema/ranking_weights.toml`；门禁拒绝时不触碰 `--out`。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use gated::{GateRecord, GatedUpgrade};
+use gated::{GateError, GatedUpgrade};
 use protocol::{BASELINE_RANKING_WEIGHTS, RankingWeights, WEIGHT_BOUNDS};
 use weight_opt::{
-    CorpusEvaluator, EvalResult, Evaluator, UNMAPPED_TUNABLE_FIELDS, coordinate_descent_filtered,
-    get_field, to_toml, write_optimized_toml,
+    JointCorpusEvaluator, JointEvalResult, JointEvaluator, UNMAPPED_TUNABLE_FIELDS, commit_joint,
+    coordinate_descent_joint, get_field, joint_gate_record, to_toml, write_optimized_toml,
 };
 
-/// 逐次评测打点：把「第几次 / 与基线不同的字段 / 分数 / 耗时」写到 stderr。
+/// 逐次评测打点：把「第几次 / 与基线不同的字段 / 三组指标 / 耗时」写到 stderr。
 ///
-/// 坐标下降一次跑 12 分钟且长时间无输出，外部看门狗会把它当挂死；
-/// 每 ~23s 一行进度既是可观测性，也是保活。
+/// 坐标下降一次跑很久且长时间无输出，外部看门狗会把它当挂死；
+/// 每次评测一行进度既是可观测性，也是保活。
 /// 字段列列出**全部**与基线不同的字段（逗号分隔）——改进被接受后 best 会累积多个差异，
 /// 只报第一个会把后续字段的扰动全部误标成同一个字段。
-struct ProgressEval<E: Evaluator> {
+struct ProgressJointEval<E: JointEvaluator> {
     inner: E,
     base: RankingWeights,
     count: usize,
     started: Instant,
 }
 
-impl<E: Evaluator> ProgressEval<E> {
+impl<E: JointEvaluator> ProgressJointEval<E> {
     fn new(inner: E) -> Self {
         Self {
             inner,
@@ -58,17 +60,19 @@ impl<E: Evaluator> ProgressEval<E> {
     }
 }
 
-impl<E: Evaluator> Evaluator for ProgressEval<E> {
-    fn evaluate(&mut self, weights: &RankingWeights) -> EvalResult {
+impl<E: JointEvaluator> JointEvaluator for ProgressJointEval<E> {
+    fn evaluate_joint(&mut self, weights: &RankingWeights) -> JointEvalResult {
         self.count += 1;
         let t = Instant::now();
-        let result = self.inner.evaluate(weights);
+        let result = self.inner.evaluate_joint(weights);
         eprintln!(
-            "[optimize] eval #{:<3} diff={:<44} score_q20={:<10} acc={} exam={} ({:.1?}，累计 {:.1?})",
+            "[optimize] eval #{:<3} diff={:<44} score_q20={:<10} acc(full/typo/article)={}/{}/{} exam={} ({:.1?}，累计 {:.1?})",
             self.count,
             self.changed_fields(weights),
             result.objective_score_q20,
-            result.corpus_top1_char_acc,
+            result.group_acc[0],
+            result.group_acc[1],
+            result.group_acc[2],
             result.exam_passed,
             t.elapsed(),
             self.started.elapsed()
@@ -177,7 +181,8 @@ fn exam_not_regressed(before: &ExamSummary, after: &ExamSummary) -> bool {
 }
 
 struct Args {
-    cases: usize,
+    /// full/typo 的裁剪条数；`None` = 全量语料（各 500 条）。article 恒全量。
+    cases: Option<usize>,
     max_rounds: usize,
     out: PathBuf,
     dry_run: bool,
@@ -188,12 +193,12 @@ struct Args {
 }
 
 fn usage() -> &'static str {
-    "用法: optimize [--cases N] [--max-rounds N] [--out PATH] [--dry-run] [--skip-exam] [--exam-bin PATH] [--verify PATH]"
+    "用法: optimize [--cases N] [--max-rounds N] [--out PATH] [--dry-run] [--skip-exam] [--exam-bin PATH] [--verify PATH]（--cases 缺省为全量）"
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
-        cases: 100,
+        cases: None,
         max_rounds: 1,
         out: PathBuf::from("tmp/optimized_ranking_weights.toml"),
         dry_run: false,
@@ -206,10 +211,14 @@ fn parse_args() -> Result<Args, String> {
     while i < raw.len() {
         match raw[i].as_str() {
             "--cases" => {
-                args.cases = raw
+                let n = raw
                     .get(i + 1)
                     .and_then(|v| v.parse().ok())
                     .ok_or_else(|| format!("--cases 需要正整数\n{}", usage()))?;
+                if n == 0 {
+                    return Err("--cases 必须 ≥ 1".to_string());
+                }
+                args.cases = Some(n);
                 i += 2;
             }
             "--max-rounds" => {
@@ -252,9 +261,6 @@ fn parse_args() -> Result<Args, String> {
             }
             other => return Err(format!("未知参数: {other}\n{}", usage())),
         }
-    }
-    if args.cases == 0 {
-        return Err("--cases 必须 ≥ 1".to_string());
     }
     Ok(args)
 }
@@ -344,7 +350,10 @@ fn run(args: Args) -> Result<(), String> {
     println!("[optimize] root = {}", root.display());
     println!(
         "[optimize] cases={} max_rounds={} out={} dry_run={} skip_exam={}",
-        args.cases,
+        match args.cases {
+            Some(n) => n.to_string(),
+            None => "full".to_string(),
+        },
         args.max_rounds,
         args.out.display(),
         args.dry_run,
@@ -356,12 +365,17 @@ fn run(args: Args) -> Result<(), String> {
         UNMAPPED_TUNABLE_FIELDS.join(", ")
     );
 
-    // ---- 1. 坐标下降 ----
-    let inner =
-        CorpusEvaluator::new(&root, args.cases, true).map_err(|e| format!("构造评测器: {e}"))?;
-    let mut ev = ProgressEval::new(inner);
+    // ---- 1. 三组联合坐标下降 ----
+    let inner = JointCorpusEvaluator::new(&root, args.cases.unwrap_or(usize::MAX), true)
+        .map_err(|e| format!("构造评测器: {e}"))?;
+    let samples = inner.samples();
+    println!(
+        "[optimize] 三组样本数: full={} typo={} article={}（article 恒全量）",
+        samples[0], samples[1], samples[2]
+    );
+    let mut ev = ProgressJointEval::new(inner);
     let eval_start = Instant::now();
-    let opt = coordinate_descent_filtered(
+    let opt = coordinate_descent_joint(
         &mut ev,
         BASELINE_RANKING_WEIGHTS,
         args.max_rounds,
@@ -376,15 +390,17 @@ fn run(args: Args) -> Result<(), String> {
         eval_elapsed / (opt.evaluations.max(1) as u32)
     );
     println!(
-        "[optimize] 综合分 Q20: base={} best={}（Δ={}）| Top-1 字准确率: base={} best={}",
+        "[optimize] 联合综合分 Q20: base={} best={}（Δ={}）",
         opt.base_score_q20,
         opt.best_score_q20,
-        opt.best_score_q20 - opt.base_score_q20,
-        opt.base_corpus_top1_char_acc,
-        opt.best_corpus_top1_char_acc
+        opt.best_score_q20 - opt.base_score_q20
+    );
+    println!(
+        "[optimize] 三组 Top-1 字准确率（万分之一，full/typo/article）: base={:?} best={:?} 基线容忍下界={:?}",
+        opt.base_group_acc, opt.best_group_acc, opt.group_floors
     );
     if opt.improvements.is_empty() {
-        println!("[optimize] 改进记录：（空——本次没有任何字段的 ±1 step 严格改进综合分）");
+        println!("[optimize] 改进记录：（空——本次没有任何字段的 ±1 step 严格改进联合综合分）");
     } else {
         println!("[optimize] 改进记录（按接受顺序）：");
         println!(
@@ -442,56 +458,61 @@ fn run(args: Args) -> Result<(), String> {
         (passed, Some(before), Some(after))
     };
 
-    // ---- 3. N8 门禁 ----
-    let record = GateRecord {
+    // ---- 3. N8 三组联合门禁 ----
+    let record = joint_gate_record(
         exam_passed,
-        corpus_top1_not_decreasing: opt.best_corpus_top1_char_acc >= opt.base_corpus_top1_char_acc,
-        objective_score_q20: opt.best_score_q20,
-    };
+        opt.best_group_acc,
+        opt.group_floors,
+        opt.best_score_q20,
+    );
     let gate = GatedUpgrade::approve(opt.best, record, opt.base_score_q20);
+    let gate_outcome: Result<(), GateError> = gate.as_ref().map(|_| ()).map_err(|e| *e);
 
-    let status = match gate {
+    match &gate {
         Ok(upgraded) => {
-            let best = upgraded.value();
             let rec = upgraded.record();
             println!(
-                "[optimize] 门禁通过：exam_passed={} corpus_top1_not_decreasing={} objective_q20 {} > {}",
+                "[optimize] 门禁通过：exam_passed={} 三组均不低于下界={} objective_q20 {} > {}",
                 rec.exam_passed,
                 rec.corpus_top1_not_decreasing,
                 rec.objective_score_q20,
                 opt.base_score_q20
             );
-            if args.dry_run {
-                println!("[optimize] --dry-run：不落盘。以下为将写入的 TOML：");
-                print!("{}", to_toml(best));
-            } else {
-                write_optimized_toml(&args.out, best)
-                    .map_err(|e| format!("原子写入 {}: {e}", args.out.display()))?;
-                println!(
-                    "[optimize] 已原子切换落盘: {}（{} bytes）",
-                    args.out.display(),
-                    std::fs::metadata(&args.out).map(|m| m.len()).unwrap_or(0)
-                );
-            }
-            "PASS"
         }
         Err(e) => {
             println!("[optimize] 门禁拒绝: {e:?} → 不落盘（best 未升级）");
             if let (Some(b), Some(a)) = (&exam_before, &exam_after) {
                 println!(
-                    "[optimize] 拒绝时读数：exam {} → {}；Top-1 acc {} → {}；objective {} → {}",
+                    "[optimize] 拒绝时读数：exam {} → {}；三组 acc {:?} → {:?}；下界 {:?}；objective {} → {}",
                     b.passed,
                     a.passed,
-                    opt.base_corpus_top1_char_acc,
-                    opt.best_corpus_top1_char_acc,
+                    opt.base_group_acc,
+                    opt.best_group_acc,
+                    opt.group_floors,
                     opt.base_score_q20,
                     opt.best_score_q20
                 );
             }
-            "REJECT"
         }
-    };
+    }
 
+    // 唯一落盘入口：门禁拒绝时 commit_joint 不触碰任何文件。
+    if gate.is_ok() {
+        commit_joint(&gate_outcome, &opt.best, &args.out, args.dry_run)
+            .map_err(|e| format!("落盘失败: {e}"))?;
+        if args.dry_run {
+            println!("[optimize] --dry-run：不落盘。以下为将写入的 TOML：");
+            print!("{}", to_toml(&opt.best));
+        } else {
+            println!(
+                "[optimize] 已原子切换落盘: {}（{} bytes）",
+                args.out.display(),
+                std::fs::metadata(&args.out).map(|m| m.len()).unwrap_or(0)
+            );
+        }
+    }
+
+    let status = if gate.is_ok() { "PASS" } else { "REJECT" };
     println!("[optimize] 结论: {status} | 总耗时 {:.1?}", t_all.elapsed());
     if status == "REJECT" {
         std::process::exit(1);
