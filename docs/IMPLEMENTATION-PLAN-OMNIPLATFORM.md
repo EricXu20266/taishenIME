@@ -222,7 +222,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | WP | 规模 | 任务 | 门禁 |
 |---|---|---|---|
 | **S4-1** 一维网格 `[✅ 完成 2026-12-11：WP-Q3 49bf8b9（core 槽外编号+越页守卫 / macOS 去按行编号）+ WP-Q4 1c99644（Windows 候选窗消费 digit_slots）]` | M | 落地 `GridSpec`；删除 `candidate_layout.rs:338-342` 的按行编号；Windows D2D 渲染改为消费 `digit_slots` | 跨平台槽位序列 100% 一致（core 20×7 翻页矩阵 + Windows 107/107 槽位矩阵，三端语义统一：槽内 1..9 + 0，槽外无编号） |
-| **S4-2** 投机帧 | L | runtime 生成 `SpecFrame`、处理 `Consumed`、做 rebase；DLL 调用 `spec_match`；默认值按 V2a 的结论设定 | 竞态测试：同时注入 Tick 和 Consumed，状态始终收敛（S4-2a `interp::spec_match` 已落地 6cfa460；S4-2b runtime 投机引擎进行中） |
+| **S4-2** 投机帧 `[🟡 S4-2a ✅ 6cfa460（interp 零分配 spec_match）；S4-2b ✅ 2501963+a3f0ce6（runtime SpeculativeController，69/69 含 200 组随机交错）；剩 S4-2c server/DLL 接线]` | L | runtime 生成 `SpecFrame`、处理 `Consumed`、做 rebase；DLL 调用 `spec_match`；默认值按 V2a 的结论设定 | 竞态测试：同时注入 Tick 和 Consumed，状态始终收敛（已通过：路径 A 零重算 / 路径 B rebase 逐位收敛 / 路径 C 不破坏权威态 / N11 SECURE 恒空 / 200 组随机交错与参考执行逐位一致） |
 | **S4-3** 渲染一致性断言 `[✅ 完成 2026-12-11：WP-Q4 1c99644]` | S | 渲染端上报实际绘制的槽位 | 断言接入 CI（`DrawnDigitSlotsForTest` 上报 + `test_candidate_window` 已注册 ctest，通过即绿） |
 
 ### S5 · 平台补齐
