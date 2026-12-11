@@ -4,7 +4,7 @@
 
 namespace taishen::wire {
 
-constexpr uint32_t kProtocolVersion = 2;
+constexpr uint32_t kProtocolVersion = 3;
 
 // RuntimeRequest（顺序即判别值，真源：crates/runtime/src/wire.rs）
 constexpr uint32_t kReqInitDict = 0;
@@ -56,6 +56,7 @@ constexpr uint32_t kReqVoiceInjectResult = 45;
 constexpr uint32_t kReqGetCandidateAt = 46;
 constexpr uint32_t kReqComposeInfo = 47;
 constexpr uint32_t kReqProtocolVersion = 48;
+constexpr uint32_t kReqReportConsumed = 49;
 
 // RuntimeResponse
 constexpr uint32_t kRespOk = 0;

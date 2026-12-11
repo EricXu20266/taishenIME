@@ -2,7 +2,7 @@
 # 由 `cargo run -p xtask -- codegen` 同步生成 crates/protocol/src/generated_protocol.rs，
 # 并由 tools/check_structure.py 与 platform/windows/include/render_ipc.h 对账。
 [protocol]
-version = 2
+version = 3
 isa_version = 1
 min_ipc_version = 2
 current_ipc_version = 4

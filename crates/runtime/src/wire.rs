@@ -8,8 +8,8 @@ use std::path::Path;
 
 use core_engine::ClassifyConfig;
 use protocol::{
-    CapsMode, EditState, InputEvent, KeyVerdict, ModeBits, Mods, PROTOCOL_VERSION, PunctState,
-    SpecialMode,
+    CapsMode, EditState, InputEvent, KeyIntent, KeyVerdict, ModeBits, Mods, PROTOCOL_VERSION,
+    PunctState, SpecialMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -152,7 +152,7 @@ impl ExplicitEditStateWire {
     }
 }
 
-/// 统一 `taishen_step` 请求信封（变体编号 0..=48 固定，与 C++ 侧严格对应）。
+/// 统一 `taishen_step` 请求信封（变体编号 0..=49 固定，与 C++ 侧严格对应）。
 ///
 /// ⚠️ 判别值 = 变体出现顺序。新变体只能追加到末尾，改动后运行
 /// `cargo run -p xtask -- codegen` 同步 `platform/windows/include/generated_wire_tags.h`
@@ -367,6 +367,12 @@ pub enum RuntimeRequest {
     },
     // 48: 查询运行时线协议版本号（对齐 `protocol::PROTOCOL_VERSION`，严禁插到中间）
     ProtocolVersion,
+    // 49: 宿主回报已消费投机帧（base_hash + intent）
+    ReportConsumed {
+        session_id: u64,
+        base_hash: u64,
+        intent: KeyIntent,
+    },
 }
 
 /// 统一 `taishen_step` 响应信封（变体编号 0..=15 固定，与 C++ 侧严格对应）。
@@ -904,6 +910,10 @@ pub fn handle_request(host: &RuntimeHost, req: RuntimeRequest) -> RuntimeRespons
         RuntimeRequest::ProtocolVersion => RuntimeResponse::ProtocolVersion {
             version: PROTOCOL_VERSION,
         },
+        RuntimeRequest::ReportConsumed { .. } => RuntimeResponse::Error {
+            code: -2,
+            message: "ReportConsumed 尚未接线（S4-2c-2 host 接线提交）".to_string(),
+        },
     }
 }
 
@@ -964,6 +974,7 @@ mod tests {
             RuntimeRequest::GetCandidateAt { .. } => 46,
             RuntimeRequest::ComposeInfo { .. } => 47,
             RuntimeRequest::ProtocolVersion => 48,
+            RuntimeRequest::ReportConsumed { .. } => 49,
         }
     }
 
@@ -989,7 +1000,7 @@ mod tests {
         }
     }
 
-    const EXPECTED_REQUEST_VARIANT_COUNT: usize = 49;
+    const EXPECTED_REQUEST_VARIANT_COUNT: usize = 50;
     const EXPECTED_RESPONSE_VARIANT_COUNT: usize = 16;
 
     fn parse_generated_cpp_u32_consts(header: &str, prefix: &str) -> Vec<(String, u32)> {
@@ -1071,7 +1082,7 @@ mod tests {
         }
         assert_eq!(
             req_consts.last().map(|(n, v)| (n.as_str(), *v)),
-            Some(("kReqProtocolVersion", 48))
+            Some(("kReqReportConsumed", 49))
         );
 
         let resp_consts = parse_generated_cpp_u32_consts(&wire_hdr, "kResp");

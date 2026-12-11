@@ -176,6 +176,13 @@ pub struct StepReply {
     pub committed_text: Option<String>,
     pub consumed: bool,
     pub snapshot: SessionSnapshot,
+    /// `postcard` 编码的 `Vec<protocol::SpecFrame>`；空 = 本次回复无投机帧。
+    /// 用字节而非结构体承载：`SpecFrame` 含 `EditState`，直接内嵌会牵连 protocol 的 `Eq` 派生链。
+    pub speculative: Vec<u8>,
+    /// 投机帧所属会话纪元（DLL 调 `taishen_interp_spec_match` 需要）。
+    pub spec_epoch: u32,
+    /// 权威 `EditState` 哈希（DLL 调 `taishen_interp_spec_match` 需要）。
+    pub state_hash: u64,
 }
 
 /// 会话全量配置快照（便于宿主双向同步设置面板）。
@@ -1185,6 +1192,9 @@ impl RuntimeHost {
                 committed_text,
                 consumed,
                 snapshot,
+                speculative: Vec::new(),
+                spec_epoch: 0,
+                state_hash: 0,
             }
         })
     }
@@ -1539,6 +1549,9 @@ impl RuntimeHost {
                 committed_text: None,
                 consumed: false,
                 snapshot: self.session_snapshot(session_id),
+                speculative: Vec::new(),
+                spec_epoch: 0,
+                state_hash: 0,
             };
         }
         self.step_event(
@@ -1556,6 +1569,9 @@ impl RuntimeHost {
                 committed_text: None,
                 consumed: true,
                 snapshot: self.session_snapshot(session_id),
+                speculative: Vec::new(),
+                spec_epoch: 0,
+                state_hash: 0,
             };
         }
         self.step_event(
@@ -1663,6 +1679,9 @@ impl RuntimeHost {
                 committed_text: None,
                 consumed: false,
                 snapshot: self.session_snapshot(session_id),
+                speculative: Vec::new(),
+                spec_epoch: 0,
+                state_hash: 0,
             },
         }
     }
@@ -1705,6 +1724,9 @@ impl RuntimeHost {
                     committed_text: None,
                     consumed: true,
                     snapshot: self.build_snapshot(s),
+                    speculative: Vec::new(),
+                    spec_epoch: 0,
+                    state_hash: 0,
                 })
             });
             if let Some(reply) = entered_compose {
@@ -1733,6 +1755,9 @@ impl RuntimeHost {
                 committed_text: Some(text),
                 consumed: true,
                 snapshot: snap,
+                speculative: Vec::new(),
+                spec_epoch: 0,
+                state_hash: 0,
             };
         }
         let rev = self.with_session_mut(session_id, |s| s.state.view_rev);
@@ -1755,6 +1780,9 @@ impl RuntimeHost {
                     committed_text: Some(text),
                     consumed: true,
                     snapshot: snap,
+                    speculative: Vec::new(),
+                    spec_epoch: 0,
+                    state_hash: 0,
                 };
             }
         }
@@ -1784,6 +1812,9 @@ impl RuntimeHost {
                 committed_text: Some(text),
                 consumed: true,
                 snapshot: snap,
+                speculative: Vec::new(),
+                spec_epoch: 0,
+                state_hash: 0,
             };
         }
         self.step_event(
@@ -1835,6 +1866,9 @@ impl RuntimeHost {
                 committed_text: None,
                 consumed: false,
                 snapshot: self.session_snapshot(session_id),
+                speculative: Vec::new(),
+                spec_epoch: 0,
+                state_hash: 0,
             };
         }
         self.backspace(session_id)

@@ -911,7 +911,7 @@ mod tests {
             let n_spont = 1 + (splitmix64(&mut seed) % 5) as usize;
             let mut spontaneous = Vec::with_capacity(n_spont);
             for k in 0..n_spont {
-                if splitmix64(&mut seed) % 2 == 0 {
+                if splitmix64(&mut seed).is_multiple_of(2) {
                     spontaneous.push(InputEvent::Tick {
                         at_ms: 100 + k as u64,
                     });
