@@ -113,29 +113,65 @@ fn set_preference(action: i32) {
             let mut model =
                 pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
             model.generation += 1;
-            return Some((state.model.clone(), model, None, state.preset as i32));
+            let log = format!("[settings] preset_selected={}", state.preset);
+            return Some((state.model.clone(), model, log));
         }
 
-        let key = match state.page {
-            pages::BASIC_PAGE => apply_basic(&mut state.store.settings, index, raw),
-            pages::FUZZY_PAGE => apply_fuzzy(&mut state.store.settings, index, raw),
-            pages::KEYS_PAGE => apply_keys(&mut state.store.settings, index, raw),
+        let outcome = match state.page {
+            pages::BASIC_PAGE => {
+                apply_basic(&mut state.store.settings, index, raw).map(ApplyOutcome::Applied)
+            }
+            pages::FUZZY_PAGE => {
+                apply_fuzzy(&mut state.store.settings, index, raw).map(ApplyOutcome::Applied)
+            }
+            pages::KEYS_PAGE => {
+                apply_keys(&mut state.store.settings, index, raw).map(ApplyOutcome::Applied)
+            }
+            pages::APPEARANCE_PAGE => apply_appearance(&mut state.store.settings, index, raw),
             _ => None,
         }?;
-        state.saved = false;
+        if matches!(outcome, ApplyOutcome::Applied(_)) {
+            state.saved = false;
+        }
+        let (status, log) = match outcome {
+            ApplyOutcome::Applied(key) if key.starts_with("theme_") => {
+                let value = state
+                    .store
+                    .settings
+                    .get_str(key)
+                    .unwrap_or_default()
+                    .to_string();
+                (
+                    format!("已修改 {key} = {value}（点「保存」写入 config.ini）"),
+                    format!("[settings] color={key}={value}"),
+                )
+            }
+            ApplyOutcome::Applied(key) => (
+                format!("已修改 {key}（点「保存」写入 config.ini）"),
+                format!("[settings] preference={key} value={raw}"),
+            ),
+            ApplyOutcome::Rejected(key) => (
+                format!("{key}：颜色值无效，未修改"),
+                format!("[settings] color={key} invalid"),
+            ),
+        };
         let mut model =
             pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
         model.generation += 1;
-        model.status = Some(format!("已修改 {key}（点「保存」写入 config.ini）"));
-        Some((state.model.clone(), model, Some(key), raw))
+        model.status = Some(status);
+        Some((state.model.clone(), model, log))
     });
-    if let Some((model_signal, model, key, value)) = update {
+    if let Some((model_signal, model, log)) = update {
         model_signal.set(model);
-        match key {
-            Some(key) => eprintln!("[settings] preference={key} value={value}"),
-            None => eprintln!("[settings] preset_selected={value}"),
-        }
+        eprintln!("{log}");
     }
+}
+
+/// 控件回写结果：`Applied` 改了值，`Rejected` 输入非法、值未变（仍要记日志）。
+#[derive(Clone, Copy)]
+enum ApplyOutcome {
+    Applied(&'static str),
+    Rejected(&'static str),
 }
 
 /// 基础页控件 → `Settings`。返回被修改的键名（用于日志）。
@@ -183,8 +219,52 @@ fn apply_fuzzy(settings: &mut Settings, index: usize, raw: i32) -> Option<&'stat
     Some(key)
 }
 
-/// 按键页控件 → `Settings`（9 个按键键）。
+/// 外观页控件 → `Settings`。
 ///
+/// 主题模式切到 1/2 时按 `OnThemeModeChanged` 同步 10 个色板；切到 0（跟随系统）不动色板。
+/// 颜色行存的是候选色序号，越界则视为非法（值不变，只记日志）。
+fn apply_appearance(settings: &mut Settings, index: usize, raw: i32) -> Option<ApplyOutcome> {
+    let color_end = pages::APPEARANCE_COLOR_FIRST_ROW + pages::THEME_COLORS.len();
+    match index {
+        pages::APPEARANCE_THEME_MODE_ROW => {
+            let mode = raw.clamp(0, 2);
+            settings.set_int("theme_mode", i64::from(mode)).ok()?;
+            if let Some(palette) = pages::theme_palette(mode) {
+                pages::apply_theme_palette(settings, palette);
+            }
+            Some(ApplyOutcome::Applied("theme_mode"))
+        }
+        pages::APPEARANCE_CORNER_ROW => {
+            settings.set_int("corner_radius", i64::from(raw)).ok()?;
+            Some(ApplyOutcome::Applied("corner_radius"))
+        }
+        pages::APPEARANCE_HILITE_ROW => {
+            settings
+                .set_int("hilite_corner_radius", i64::from(raw))
+                .ok()?;
+            Some(ApplyOutcome::Applied("hilite_corner_radius"))
+        }
+        pages::APPEARANCE_PADDING_ROW => {
+            settings.set_int("padding", i64::from(raw)).ok()?;
+            Some(ApplyOutcome::Applied("padding"))
+        }
+        pages::APPEARANCE_SPACING_ROW => {
+            settings.set_int("candidate_spacing", i64::from(raw)).ok()?;
+            Some(ApplyOutcome::Applied("candidate_spacing"))
+        }
+        _ if (pages::APPEARANCE_COLOR_FIRST_ROW..color_end).contains(&index) => {
+            let color = &pages::THEME_COLORS[index - pages::APPEARANCE_COLOR_FIRST_ROW];
+            let Some(value) = pages::theme_color_value(raw) else {
+                return Some(ApplyOutcome::Rejected(color.key));
+            };
+            settings.set_str(color.key, value).ok()?;
+            Some(ApplyOutcome::Applied(color.key))
+        }
+        _ => None,
+    }
+}
+
+/// 按键页控件 → `Settings`（9 个按键键）。
 /// 三个 Select 存 int：全/半角与标点钳到 0/1，简繁存 ASCII 65..=90
 /// （非法值回落 0 = 无，与 C++ `CollectFromUI` 同口径）。
 fn apply_keys(settings: &mut Settings, index: usize, raw: i32) -> Option<&'static str> {
@@ -213,6 +293,7 @@ fn handle_command(command: i32) {
         pages::SAVE_COMMAND => save(),
         pages::APPLY_PRESET_COMMAND => apply_preset(),
         pages::RESET_KEYS_COMMAND => reset_keys(),
+        pages::RESET_THEME_COMMAND => reset_theme(),
         pages::EDIT_FONT_COMMAND => note_action(
             "edit_font",
             "字体选择弹窗将在 P2-2 提供；当前字体见「候选窗字体」行",
@@ -269,6 +350,39 @@ fn reset_keys() {
     if let Some((model_signal, model, changed)) = update {
         model_signal.set(model);
         eprintln!("[settings] action=reset_keys changed={changed}");
+    }
+}
+
+/// 外观页「恢复默认配色」：按当前 `theme_mode` 填预设色板（只改内存）。
+///
+/// 跟随系统（0）不覆盖色板——与 C++ `OnThemeModeChanged` 的 else 分支一致。
+fn reset_theme() {
+    let update = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.as_mut()?;
+        let mode = state.store.settings.get_int("theme_mode").unwrap_or(0) as i32;
+        let changed = match pages::theme_palette(mode) {
+            Some(palette) => pages::apply_theme_palette(&mut state.store.settings, palette),
+            None => 0,
+        };
+        if changed > 0 {
+            state.saved = false;
+        }
+        let mut model =
+            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+        model.generation += 1;
+        model.status = Some(match pages::theme_palette(mode) {
+            Some(_) => {
+                let name = if mode == 1 { "深色" } else { "浅色" };
+                format!("已恢复{name}预设配色（改动 {changed} 项），点「保存」写入 config.ini")
+            }
+            None => "跟随系统模式下不覆盖色板：切到深色或浅色后再恢复".to_string(),
+        });
+        Some((state.model.clone(), model, mode, changed))
+    });
+    if let Some((model_signal, model, mode, changed)) = update {
+        model_signal.set(model);
+        eprintln!("[settings] action=reset_theme mode={mode} changed={changed}");
     }
 }
 
@@ -549,5 +663,136 @@ mod tests {
         assert_eq!(pages::row_count(&keys), 12);
         let symbols = pages::build_model(&Settings::defaults(), pages::SYMBOLS_PAGE);
         assert_eq!(pages::row_count(&symbols), 37);
+    }
+
+    // ── 外观页（S6-3d）──
+
+    #[test]
+    fn appearance_theme_mode_switch_fills_palette() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let store = ConfigStore::in_memory(Settings::defaults());
+        init(store);
+        let _ = surface_model();
+        dispatch(1, crate::view::PAGE, pages::APPEARANCE_PAGE as i32);
+
+        let mode_action = pages::APPEARANCE_THEME_MODE_ROW as i32 * pages::STRIDE;
+        let color_action = pages::APPEARANCE_COLOR_FIRST_ROW as i32 * pages::STRIDE;
+
+        // 浅色：10 个颜色全部换成 LIGHT_THEME
+        dispatch(1, crate::view::PREFERENCE, mode_action + 2);
+        let settings = current_settings().unwrap();
+        assert_eq!(settings.get_int("theme_mode"), Some(2));
+        for (color, value) in pages::THEME_COLORS.iter().zip(pages::LIGHT_THEME.iter()) {
+            assert_eq!(settings.get_str(color.key), Some(*value), "{}", color.key);
+        }
+
+        // 深色：10 个颜色全部换成 DARK_THEME
+        dispatch(1, crate::view::PREFERENCE, mode_action + 1);
+        let settings = current_settings().unwrap();
+        assert_eq!(settings.get_int("theme_mode"), Some(1));
+        for (color, value) in pages::THEME_COLORS.iter().zip(pages::DARK_THEME.iter()) {
+            assert_eq!(settings.get_str(color.key), Some(*value), "{}", color.key);
+        }
+
+        // 回浅色后手改背景，再切跟随系统：色板一动不动
+        dispatch(1, crate::view::PREFERENCE, mode_action + 2);
+        dispatch(1, crate::view::PREFERENCE, color_action);
+        assert_eq!(
+            current_settings().unwrap().get_str("theme_bg"),
+            Some("#1E1E1E")
+        );
+        dispatch(1, crate::view::PREFERENCE, mode_action);
+        let settings = current_settings().unwrap();
+        assert_eq!(settings.get_int("theme_mode"), Some(0));
+        assert_eq!(
+            settings.get_str("theme_bg"),
+            Some("#1E1E1E"),
+            "跟随系统不改动色板"
+        );
+        assert_eq!(
+            settings.get_str("theme_mark"),
+            Some("#E8F0FE"),
+            "浅色板其余色保持"
+        );
+    }
+
+    #[test]
+    fn appearance_color_select_writes_hex_value() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let store = ConfigStore::in_memory(Settings::defaults());
+        init(store);
+        let _ = surface_model();
+        dispatch(1, crate::view::PAGE, pages::APPEARANCE_PAGE as i32);
+
+        // 第 10 个颜色行（选中标记）选候选表第 13 项 #E8F0FE
+        let row = pages::APPEARANCE_COLOR_FIRST_ROW + pages::THEME_COLORS.len() - 1;
+        let action = row as i32 * pages::STRIDE + 13;
+        dispatch(1, crate::view::PREFERENCE, action);
+        assert_eq!(
+            current_settings().unwrap().get_str("theme_mark"),
+            Some("#E8F0FE")
+        );
+
+        // 越界序号：拒绝、值不变
+        let invalid = row as i32 * pages::STRIDE + pages::THEME_COLOR_CUSTOM;
+        dispatch(1, crate::view::PREFERENCE, invalid);
+        assert_eq!(
+            current_settings().unwrap().get_str("theme_mark"),
+            Some("#E8F0FE"),
+            "非法序号不得改值"
+        );
+    }
+
+    #[test]
+    fn appearance_corner_radius_saves_single_entry() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini("appearance-corner", "corner_radius=8\n");
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+        dispatch(1, crate::view::PAGE, pages::APPEARANCE_PAGE as i32);
+
+        let action = pages::APPEARANCE_CORNER_ROW as i32 * pages::STRIDE + 12;
+        dispatch(1, crate::view::PREFERENCE, action);
+        assert_eq!(
+            current_settings().unwrap().get_int("corner_radius"),
+            Some(12)
+        );
+
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("corner_radius=12"), "写盘内容：\n{text}");
+        let entries = text
+            .lines()
+            .filter(|line| line.starts_with("corner_radius="))
+            .count();
+        assert_eq!(entries, 1, "不得重复写出：\n{text}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reset_theme_fills_palette_of_current_mode() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let source = "theme_mode=1\ntheme_bg=#000000\n";
+        let path = temp_ini("appearance-reset", source);
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+        dispatch(1, crate::view::PAGE, pages::APPEARANCE_PAGE as i32);
+
+        dispatch(1, crate::view::COMMAND, pages::RESET_THEME_COMMAND);
+        let settings = current_settings().unwrap();
+        assert_eq!(settings.get_str("theme_bg"), Some("#1E1E1E"), "深色板 bg");
+        assert_eq!(settings.get_str("theme_mark"), Some("#3A3A3A"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            source,
+            "恢复默认配色不得写盘"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

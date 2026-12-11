@@ -40,6 +40,9 @@ pub const BASIC_PAGE: usize = 0;
 /// 模糊音所在页（「输入」）。
 pub const FUZZY_PAGE: usize = 1;
 
+/// 外观页（第 3 项导航）。
+pub const APPEARANCE_PAGE: usize = 2;
+
 /// 符号速查页（第 5 项导航，纯静态表）。
 pub const SYMBOLS_PAGE: usize = 4;
 
@@ -61,6 +64,8 @@ pub const OPEN_LOGS_COMMAND: i32 = 4;
 pub const APPLY_PRESET_COMMAND: i32 = 5;
 /// 按键页「恢复按键默认设置」按钮（只改内存）。
 pub const RESET_KEYS_COMMAND: i32 = 6;
+/// 外观页「恢复默认配色」按钮（只改内存）。
+pub const RESET_THEME_COMMAND: i32 = 7;
 
 /// 迁移预设下拉项（顺序即枚举值，与 C++ `MigrationPreset` 一致）。
 pub const PRESET_LABELS: [&str; 4] = [
@@ -122,6 +127,107 @@ pub const KEY_BINDING_KEYS: [&str; 9] = [
 
 /// 符号页总行数（3 + 9 + 16 + 9 = 37，与 `BuildSymbolPage` 四张卡片一致）。
 pub const SYMBOLS_ROW_COUNT: usize = 37;
+
+/// 外观页行索引（主题 12 + 窗口 4 = 16）。
+pub const APPEARANCE_THEME_MODE_ROW: usize = 0;
+/// 10 个颜色行占 1..=10（顺序与 `THEME_COLORS` 一致）。
+pub const APPEARANCE_COLOR_FIRST_ROW: usize = 1;
+pub const APPEARANCE_RESET_THEME_ROW: usize = 11;
+pub const APPEARANCE_CORNER_ROW: usize = 12;
+pub const APPEARANCE_HILITE_ROW: usize = 13;
+pub const APPEARANCE_PADDING_ROW: usize = 14;
+pub const APPEARANCE_SPACING_ROW: usize = 15;
+
+/// 外观页总行数（12 + 4）。
+pub const APPEARANCE_ROW_COUNT: usize = 16;
+
+/// 一个主题色配置项。
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeColor {
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+/// 10 个主题色，顺序照 `BuildAppearancePage` 的 `kColorNames`（不可调换）。
+pub const THEME_COLORS: [ThemeColor; 10] = [
+    ThemeColor {
+        key: "theme_bg",
+        label: "背景",
+    },
+    ThemeColor {
+        key: "theme_text",
+        label: "正文",
+    },
+    ThemeColor {
+        key: "theme_label",
+        label: "序号",
+    },
+    ThemeColor {
+        key: "theme_comment",
+        label: "注释",
+    },
+    ThemeColor {
+        key: "theme_border",
+        label: "边框",
+    },
+    ThemeColor {
+        key: "theme_highlight",
+        label: "选中背景",
+    },
+    ThemeColor {
+        key: "theme_highlight_text",
+        label: "选中文字",
+    },
+    ThemeColor {
+        key: "theme_highlight_label",
+        label: "选中序号",
+    },
+    ThemeColor {
+        key: "theme_dim",
+        label: "页码/次要",
+    },
+    ThemeColor {
+        key: "theme_mark",
+        label: "选中标记",
+    },
+];
+
+/// 深色预设色板：`config_reader.h:37-47` 的 `CandidateTheme()` 默认构造。
+pub const DARK_THEME: [&str; 10] = [
+    "#1E1E1E", // bg
+    "#E8E8E8", // text
+    "#9A9A9A", // label
+    "#808080", // comment
+    "#333333", // border
+    "#4C8DFF", // highlight_bg
+    "#FFFFFF", // highlight_text
+    "#FFFFFF", // highlight_label
+    "#9A9A9A", // dim
+    "#3A3A3A", // mark
+];
+
+/// 浅色预设色板：`theme.cpp:34-48` 的 `LightTheme()`。
+pub const LIGHT_THEME: [&str; 10] = [
+    "#FFFFFF", // bg
+    "#1A1A1A", // text
+    "#8A8A8A", // label
+    "#999999", // comment
+    "#E5E5E5", // border
+    "#0078D4", // highlight_bg
+    "#FFFFFF", // highlight_text
+    "#FFFFFF", // highlight_label
+    "#9A9A9A", // dim
+    "#E8F0FE", // mark
+];
+
+/// 颜色下拉的候选色：两套官方色板去重（14 色，全部来自 C++，不另编）。
+pub const THEME_COLOR_CHOICES: [&str; 14] = [
+    "#1E1E1E", "#E8E8E8", "#9A9A9A", "#808080", "#333333", "#4C8DFF", "#FFFFFF", "#3A3A3A",
+    "#1A1A1A", "#8A8A8A", "#999999", "#E5E5E5", "#0078D4", "#E8F0FE",
+];
+
+/// 当前值不在候选表时追加的占位序号。
+pub const THEME_COLOR_CUSTOM: i32 = THEME_COLOR_CHOICES.len() as i32;
 
 /// 「符号输入」3 行（标签, 说明）。
 pub const SYMBOLS_INPUT: [(&str, &str); 3] = [
@@ -325,6 +431,7 @@ pub fn sections_for_with_preset(page: usize, settings: &Settings, preset: usize)
         FUZZY_PAGE => vec![fuzzy_section(settings)],
         SYMBOLS_PAGE => symbols_sections(),
         KEYS_PAGE => keys_sections(settings),
+        APPEARANCE_PAGE => appearance_sections(settings),
         _ => vec![Section {
             title: PAGES.get(page).copied().unwrap_or_default().to_string(),
             note: Some("本页在 P2 实现".to_string()),
@@ -750,6 +857,197 @@ fn fuzzy_section(settings: &Settings) -> Section {
         rows,
         buttons: Vec::new(),
     }
+}
+
+// ===========================================================================
+// 外观页
+// ===========================================================================
+
+/// 外观页：主题 12 行（模式 + 10 色 + 恢复）+ 窗口 4 行。
+///
+/// 颜色行的入口是页内 Select（预设色板），不是弹窗：NSH 的 alert_dialog
+/// 在 Windows 平台没有文本框（`nsh-base/src/alert_dialog.rs:34-38`），
+/// 无法承载十六进制输入。校验函数 `normalize_hex_color` 仍保留给后续输入入口。
+fn appearance_sections(settings: &Settings) -> Vec<Section> {
+    vec![
+        Section {
+            title: "主题".to_string(),
+            note: Some("切换深/浅色会同步 10 个色板；跟随系统不改色板".to_string()),
+            rows: theme_rows(settings),
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "窗口".to_string(),
+            note: None,
+            rows: window_rows(settings),
+            buttons: Vec::new(),
+        },
+    ]
+}
+
+/// 主题 12 行：模式 1 + 颜色 10 + 恢复按钮 1。
+fn theme_rows(settings: &Settings) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(12);
+    let mode = settings.get_int("theme_mode").unwrap_or(0).clamp(0, 2) as i32;
+    rows.push(Row {
+        title: "主题模式".to_string(),
+        detail: Some("深色 / 浅色会覆盖 10 个色板".to_string()),
+        control: Some(Control::Select),
+        options: select_options(
+            APPEARANCE_THEME_MODE_ROW,
+            &[("跟随系统", 0), ("深色", 1), ("浅色", 2)],
+        ),
+        selected: Some(index_value(APPEARANCE_THEME_MODE_ROW, mode)),
+        action: None,
+        minimum: None,
+    });
+
+    for (offset, color) in THEME_COLORS.iter().enumerate() {
+        let row_index = APPEARANCE_COLOR_FIRST_ROW + offset;
+        let current = settings.get_str(color.key).unwrap_or_default().to_string();
+        let (options, slot) = color_options(row_index, &current);
+        rows.push(Row {
+            title: color.label.to_string(),
+            detail: Some(format!("当前：{current}")),
+            control: Some(Control::Select),
+            options,
+            selected: Some(index_value(row_index, slot)),
+            action: None,
+            minimum: None,
+        });
+    }
+
+    rows.push(Row {
+        title: "恢复默认配色".to_string(),
+        detail: Some("按当前主题模式填充预设色板（只改内存）".to_string()),
+        control: None,
+        options: Vec::new(),
+        selected: None,
+        action: Some(Action {
+            title: "恢复".to_string(),
+            command: RESET_THEME_COMMAND,
+            enabled: true,
+            primary: false,
+            destructive: false,
+        }),
+        minimum: None,
+    });
+    rows
+}
+
+/// 窗口 4 行（范围照 `BuildAppearancePage` 的 `SetNumeric`）。
+fn window_rows(settings: &Settings) -> Vec<Row> {
+    vec![
+        number_row(
+            "窗口圆角",
+            APPEARANCE_CORNER_ROW,
+            "候选窗圆角（1–16，默认 8）",
+            1,
+            16,
+            settings.get_int("corner_radius").unwrap_or(8) as i32,
+        ),
+        number_row(
+            "高亮圆角",
+            APPEARANCE_HILITE_ROW,
+            "选中高亮圆角（1–16，默认 6）",
+            1,
+            16,
+            settings.get_int("hilite_corner_radius").unwrap_or(6) as i32,
+        ),
+        number_row(
+            "内边距",
+            APPEARANCE_PADDING_ROW,
+            "候选窗内边距（0–20，默认 10）",
+            0,
+            20,
+            settings.get_int("padding").unwrap_or(10) as i32,
+        ),
+        number_row(
+            "候选间距",
+            APPEARANCE_SPACING_ROW,
+            "候选之间的间距（0–40，默认 12）",
+            0,
+            40,
+            settings.get_int("candidate_spacing").unwrap_or(12) as i32,
+        ),
+    ]
+}
+
+/// 数字行：`minimum..=maximum` 之间的整数值。
+fn number_row(
+    title: &str,
+    row_index: usize,
+    detail: &str,
+    minimum: i32,
+    maximum: i32,
+    current: i32,
+) -> Row {
+    Row {
+        title: title.to_string(),
+        detail: Some(detail.to_string()),
+        control: Some(Control::Number),
+        options: number_options(row_index, minimum, maximum - minimum + 1),
+        selected: Some(index_value(row_index, current.clamp(minimum, maximum))),
+        action: None,
+        minimum: Some(minimum),
+    }
+}
+
+/// 主题模式对应的预设色板：`1` 深色、`2` 浅色、`0`/其它 跟随系统（不覆盖）。
+pub fn theme_palette(mode: i32) -> Option<&'static [&'static str; 10]> {
+    match mode {
+        1 => Some(&DARK_THEME),
+        2 => Some(&LIGHT_THEME),
+        _ => None,
+    }
+}
+
+/// 把一套预设色板写进 `Settings`（只改内存），返回实际变化的键数。
+pub fn apply_theme_palette(settings: &mut Settings, palette: &[&str; 10]) -> usize {
+    let mut changed = 0;
+    for (color, value) in THEME_COLORS.iter().zip(palette.iter()) {
+        if settings.get_str(color.key) == Some(*value) {
+            continue;
+        }
+        if settings.set_str(color.key, *value).is_ok() {
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// 颜色序号 → 色值（越界返回 `None`）。
+pub fn theme_color_value(slot: i32) -> Option<&'static str> {
+    usize::try_from(slot)
+        .ok()
+        .and_then(|index| THEME_COLOR_CHOICES.get(index))
+        .copied()
+}
+
+/// 颜色行的下拉：14 个官方候选色；当前值不在表内时追加一项「当前」占位。
+fn color_options(row_index: usize, current: &str) -> (Vec<OptionValue>, i32) {
+    let mut options: Vec<OptionValue> = THEME_COLOR_CHOICES
+        .iter()
+        .enumerate()
+        .map(|(slot, value)| OptionValue {
+            title: (*value).to_string(),
+            value: index_value(row_index, slot as i32),
+        })
+        .collect();
+    let slot = match THEME_COLOR_CHOICES
+        .iter()
+        .position(|choice| choice.eq_ignore_ascii_case(current))
+    {
+        Some(slot) => slot as i32,
+        None => {
+            options.push(OptionValue {
+                title: format!("当前 {current}"),
+                value: index_value(row_index, THEME_COLOR_CUSTOM),
+            });
+            THEME_COLOR_CUSTOM
+        }
+    };
+    (options, slot)
 }
 
 // ===========================================================================
@@ -1601,7 +1899,11 @@ mod tests {
     #[test]
     fn untouched_pages_are_placeholders_with_note() {
         for page in 0..PAGES.len() {
-            if page == BASIC_PAGE || page == FUZZY_PAGE || page == SYMBOLS_PAGE || page == KEYS_PAGE
+            if page == BASIC_PAGE
+                || page == FUZZY_PAGE
+                || page == SYMBOLS_PAGE
+                || page == KEYS_PAGE
+                || page == APPEARANCE_PAGE
             {
                 continue;
             }
@@ -1954,5 +2256,160 @@ mod tests {
             .map(|row| (row.title.as_str(), row.detail.as_deref().unwrap_or("")))
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    // ── 外观页（16 行：主题 12 + 窗口 4）──
+
+    #[test]
+    fn appearance_page_has_sixteen_rows() {
+        let model = build_model(&Settings::defaults(), APPEARANCE_PAGE);
+        assert_eq!(model.current, APPEARANCE_PAGE);
+        assert_eq!(model.sections.len(), 2);
+        assert_eq!(model.sections[0].title, "主题");
+        assert_eq!(model.sections[1].title, "窗口");
+        assert_eq!(
+            model.sections[0].rows.len(),
+            12,
+            "模式 1 + 颜色 10 + 恢复 1"
+        );
+        assert_eq!(model.sections[1].rows.len(), 4);
+        assert_eq!(row_count(&model), APPEARANCE_ROW_COUNT);
+        assert_eq!(APPEARANCE_ROW_COUNT, 16);
+    }
+
+    #[test]
+    fn appearance_color_rows_follow_cpp_order() {
+        let model = build_model(&Settings::defaults(), APPEARANCE_PAGE);
+        let rows = &model.sections[0].rows;
+        assert_eq!(rows[APPEARANCE_THEME_MODE_ROW].title, "主题模式");
+
+        let expected = [
+            ("背景", "theme_bg"),
+            ("正文", "theme_text"),
+            ("序号", "theme_label"),
+            ("注释", "theme_comment"),
+            ("边框", "theme_border"),
+            ("选中背景", "theme_highlight"),
+            ("选中文字", "theme_highlight_text"),
+            ("选中序号", "theme_highlight_label"),
+            ("页码/次要", "theme_dim"),
+            ("选中标记", "theme_mark"),
+        ];
+        assert_eq!(THEME_COLORS.len(), expected.len());
+        for (offset, (label, key)) in expected.iter().enumerate() {
+            let row = &rows[APPEARANCE_COLOR_FIRST_ROW + offset];
+            assert_eq!(row.title, *label, "第 {offset} 个颜色行标签");
+            assert_eq!(THEME_COLORS[offset].label, *label);
+            assert_eq!(THEME_COLORS[offset].key, *key, "第 {offset} 个颜色键");
+        }
+
+        let reset = &rows[APPEARANCE_RESET_THEME_ROW];
+        assert_eq!(reset.title, "恢复默认配色");
+        assert_eq!(
+            reset.action.as_ref().map(|action| action.command),
+            Some(RESET_THEME_COMMAND)
+        );
+    }
+
+    #[test]
+    fn dark_theme_matches_schema_and_cpp_defaults() {
+        let expected = [
+            "#1E1E1E", "#E8E8E8", "#9A9A9A", "#808080", "#333333", "#4C8DFF", "#FFFFFF", "#FFFFFF",
+            "#9A9A9A", "#3A3A3A",
+        ];
+        assert_eq!(DARK_THEME, expected, "深色板 = config_reader.h:37-47");
+
+        let settings = Settings::defaults();
+        for (color, value) in THEME_COLORS.iter().zip(expected.iter()) {
+            assert_eq!(settings.get_str(color.key), Some(*value), "{}", color.key);
+        }
+    }
+
+    #[test]
+    fn light_theme_matches_cpp() {
+        let expected = [
+            "#FFFFFF", "#1A1A1A", "#8A8A8A", "#999999", "#E5E5E5", "#0078D4", "#FFFFFF", "#FFFFFF",
+            "#9A9A9A", "#E8F0FE",
+        ];
+        assert_eq!(LIGHT_THEME, expected, "浅色板 = theme.cpp:34-48");
+    }
+
+    #[test]
+    fn theme_palette_maps_modes() {
+        assert_eq!(theme_palette(0), None, "跟随系统不覆盖色板");
+        assert_eq!(theme_palette(9), None);
+        assert_eq!(theme_palette(1).unwrap(), &DARK_THEME);
+        assert_eq!(theme_palette(2).unwrap(), &LIGHT_THEME);
+    }
+
+    #[test]
+    fn appearance_color_select_lists_official_choices() {
+        let model = build_model(&Settings::defaults(), APPEARANCE_PAGE);
+        let row = &model.sections[0].rows[APPEARANCE_COLOR_FIRST_ROW];
+        assert_eq!(row.control, Some(Control::Select));
+        assert_eq!(
+            row.options.len(),
+            THEME_COLOR_CHOICES.len(),
+            "默认值在候选表内，不追加自定义项"
+        );
+        assert_eq!(row.options[0].title, "#1E1E1E");
+        assert_eq!(
+            row.selected,
+            Some(index_value(APPEARANCE_COLOR_FIRST_ROW, 0))
+        );
+        assert_eq!(row.detail.as_deref(), Some("当前：#1E1E1E"));
+
+        let mut settings = Settings::defaults();
+        settings.set_str("theme_bg", "#123456").unwrap();
+        let model = build_model(&settings, APPEARANCE_PAGE);
+        let row = &model.sections[0].rows[APPEARANCE_COLOR_FIRST_ROW];
+        assert_eq!(
+            row.options.len(),
+            THEME_COLOR_CHOICES.len() + 1,
+            "自定义值追加一项"
+        );
+        assert_eq!(row.options[THEME_COLOR_CHOICES.len()].title, "当前 #123456");
+        assert_eq!(
+            row.selected,
+            Some(index_value(APPEARANCE_COLOR_FIRST_ROW, THEME_COLOR_CUSTOM))
+        );
+    }
+
+    #[test]
+    fn hex_validation_accepts_and_rejects() {
+        use crate::config::keys::normalize_hex_color;
+        assert_eq!(normalize_hex_color("#abcdef").as_deref(), Some("#ABCDEF"));
+        assert_eq!(normalize_hex_color("abcdef").as_deref(), Some("#ABCDEF"));
+        assert_eq!(normalize_hex_color("#xyz"), None);
+        assert_eq!(normalize_hex_color("#12345"), None);
+        assert_eq!(normalize_hex_color("xyz"), None);
+    }
+
+    #[test]
+    fn appearance_window_rows_have_cpp_ranges() {
+        let model = build_model(&Settings::defaults(), APPEARANCE_PAGE);
+        let rows = &model.sections[1].rows;
+        let expected = [
+            ("窗口圆角", 1, 16, 8),
+            ("高亮圆角", 1, 16, 6),
+            ("内边距", 0, 20, 10),
+            ("候选间距", 0, 40, 12),
+        ];
+        for (offset, (title, minimum, maximum, current)) in expected.iter().enumerate() {
+            let row = &rows[offset];
+            assert_eq!(row.title, *title);
+            assert_eq!(row.control, Some(Control::Number));
+            assert_eq!(row.minimum, Some(*minimum));
+            assert_eq!(
+                row.options.len(),
+                (maximum - minimum + 1) as usize,
+                "{title} 选项数"
+            );
+            assert_eq!(
+                row.selected,
+                Some(index_value(APPEARANCE_CORNER_ROW + offset, *current)),
+                "{title} 当前值"
+            );
+        }
     }
 }

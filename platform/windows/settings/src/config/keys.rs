@@ -731,8 +731,10 @@ fn parse_candidate_layout(value: &str) -> bool {
     }
 }
 
-/// 主题色：6 位 HEX（可带 `#`）→ `#RRGGBB`；非法返回 `None`。
-fn normalize_hex_color(value: &str) -> Option<String> {
+/// 主题色：6 位 HEX（可带 `#`）→ `#RRGGBB` 大写；非法返回 `None`。
+///
+/// 设置窗的颜色输入校验与 `config.ini` 加载归一共用本函数。
+pub fn normalize_hex_color(value: &str) -> Option<String> {
     let digits = value.strip_prefix('#').unwrap_or(value);
     if digits.len() != 6 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
