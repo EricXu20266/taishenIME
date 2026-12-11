@@ -41,7 +41,8 @@ std::wstring FormatLabel(const std::wstring& fmt, int index)
 {
     if (fmt.find(L"%d") != std::wstring::npos ||
         fmt.find(L"%s") != std::wstring::npos) {
-        const std::wstring num = std::to_wstring(index + 1);
+        // S4-1b：第 10 槽位输出 "0"（数字键 0），与 core / macOS 统一；0..8 → "1".."9"
+        const std::wstring num = index == 9 ? L"0" : std::to_wstring(index + 1);
         const wchar_t token = fmt.find(L"%d") != std::wstring::npos ? L'd' : L's';
         std::wstring out = fmt;
         const std::wstring pat = std::wstring(L"%") + token;
@@ -177,6 +178,30 @@ public:
             Invalidate();
         }
     }
+    /// S4-1b：显式数字槽位半开区间 [start, end)；触发重算布局
+    void SetDigitSlots(size_t start, size_t end)
+    {
+        if (m_digitSlotsOverride && m_digitSlotStart == start && m_digitSlotEnd == end) return;
+        m_digitSlotsOverride = true;
+        m_digitSlotStart = start;
+        m_digitSlotEnd = end;
+        m_layoutDirty = true;
+        Invalidate();
+    }
+    /// S4-1b：恢复默认一维语义 [0, min(n, 10))
+    void ClearDigitSlots()
+    {
+        if (!m_digitSlotsOverride) return;
+        m_digitSlotsOverride = false;
+        m_layoutDirty = true;
+        Invalidate();
+    }
+    /// S4-3：最近一次布局中实际绘制了非空数字标签的候选下标
+    const std::vector<size_t>& DrawnDigitSlots() const
+    {
+        EnsureLayoutPrepared();
+        return m_drawnDigitSlots;
+    }
     void SetClickCallback(ClickCallback cb) { m_clickCb = std::move(cb); }
     void SetRightClickCallback(RightClickCallback cb) { m_rightClickCb = std::move(cb); }
     void SetPageCallback(PageCallback cb) { m_pageCb = std::move(cb); }
@@ -278,12 +303,27 @@ public:
         m_maxItemW = 0.0f;
         float sumHorizontalW = 0.0f;
         const float maxAllowed = MaxItemWidthDip();
+        // S4-1b：有效数字槽位区间 — override 钳位至 [min(start,n), min(end,n)) 且长度 ≤10；默认 [0, min(n,10))
+        const size_t nCand = m_candidates.size();
+        size_t slotStart = 0;
+        size_t slotEnd = (std::min)(nCand, static_cast<size_t>(10));
+        if (m_digitSlotsOverride) {
+            slotStart = (std::min)(m_digitSlotStart, nCand);
+            slotEnd = (std::min)(m_digitSlotEnd, nCand);
+            slotEnd = (std::min)(slotEnd, slotStart + 10);
+            if (slotEnd < slotStart) slotEnd = slotStart;
+        }
+        m_drawnDigitSlots.clear();
         for (size_t i = 0; i < m_candidates.size(); ++i) {
             PreparedItem item;
             const std::wstring raw = Utf8ToWide(m_candidates[i]);
             SplitCandidateComment(raw, item.word, item.comment);
-            item.label = FormatLabel(m_labelFormat, static_cast<int>(i));
-            item.labelW = MeasureTextWidth(item.label, labelFont) + 4.0f;
+            // S4-1b：仅有效槽位区间内绘制数字标签；区间外无编号（绝不出现 "11." 或重编 "1."）
+            item.label = (i >= slotStart && i < slotEnd)
+                ? FormatLabel(m_labelFormat, static_cast<int>(i - slotStart))
+                : std::wstring();
+            if (!item.label.empty()) m_drawnDigitSlots.push_back(i);
+            item.labelW = item.label.empty() ? 0.0f : (MeasureTextWidth(item.label, labelFont) + 4.0f);
             item.wordW = MeasureTextWidth(item.word, m_fontSize);
             item.commentW = item.comment.empty()
                 ? 0.0f
@@ -579,12 +619,14 @@ public:
                     m_hilite, m_theme.mark);
             }
 
-            r.DrawCachedText(item.label,
-                             D2D1::RectF(x + 2.0f, y, x + 2.0f + item.labelW, y + candH),
-                             labelFont,
-                             selected ? m_theme.highlight_label : m_theme.label,
-                             false, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, m_fontFace);
+            if (!item.label.empty()) {
+                r.DrawCachedText(item.label,
+                                 D2D1::RectF(x + 2.0f, y, x + 2.0f + item.labelW, y + candH),
+                                 labelFont,
+                                 selected ? m_theme.highlight_label : m_theme.label,
+                                 false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, m_fontFace);
+            }
 
             const float wordX = x + 2.0f + item.labelW;
             const float wordRight = item.comment.empty()
@@ -707,6 +749,10 @@ private:
     int m_hoverIndex = -1;
     int m_pageHover = 0;
     std::wstring m_labelFormat = L"%d.";
+    bool m_digitSlotsOverride = false;
+    size_t m_digitSlotStart = 0;
+    size_t m_digitSlotEnd = 0;
+    mutable std::vector<size_t> m_drawnDigitSlots;
     float m_corner = 4.0f;
     float m_hilite = 3.0f;
     int m_padding = 8;
@@ -932,6 +978,23 @@ void CCandidateWindow::SetLabelFormat(const std::wstring& fmt)
         m_panel->SetLabelFormat(fmt);
         RefreshVisibleLayout();
     }
+}
+
+void CCandidateWindow::SetDigitSlots(size_t start, size_t end)
+{
+    m_panel->SetDigitSlots(start, end);
+    RefreshVisibleLayout();
+}
+
+void CCandidateWindow::ClearDigitSlotsOverride()
+{
+    m_panel->ClearDigitSlots();
+    RefreshVisibleLayout();
+}
+
+std::vector<size_t> CCandidateWindow::DrawnDigitSlotsForTest() const
+{
+    return m_panel->DrawnDigitSlots();
 }
 
 void CCandidateWindow::SetLayout(float cornerRadius, float hiliteRadius,

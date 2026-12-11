@@ -82,6 +82,13 @@ public:
     /// 设置竖排候选布局（Q2.2）：true = 每行一个候选，优先级高于多行展开
     void SetVerticalLayout(bool enabled);
 
+    /// S4-1b：显式指定当前页数字编号槽位半开区间 [start, end)（一维 digit_slots 语义）。
+    /// 越界区间钳位至候选数且长度上限 10；区间外候选不标数字编号。
+    void SetDigitSlots(size_t start, size_t end);
+
+    /// S4-1b：恢复默认一维语义 [0, min(candidates.size(), 10))
+    void ClearDigitSlotsOverride();
+
     /// 设置候选窗字体与字号（V0.2.21）
     void SetFont(const std::wstring& face, float size);
 
@@ -116,6 +123,10 @@ public:
 
     /// 无头测试辅助：DIP 坐标页码按钮命中（-1=上一页，+1=下一页，0=未命中）
     int HitTestPageButtonForTest(int xDip, int yDip) const;
+
+    /// S4-3 无头测试辅助：返回最近一次布局中实际绘制了非空数字标签的候选下标列表
+    ///（渲染一致性断言：与 GridSpec.digit_slots 逐项比对）
+    std::vector<size_t> DrawnDigitSlotsForTest() const;
 
     /// 查询当前是否可见（冒烟测试用）
     bool IsVisible() const { return m_visible; }

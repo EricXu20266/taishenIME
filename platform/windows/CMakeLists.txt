@@ -505,13 +505,24 @@ target_link_libraries(test_ui_controls PRIVATE
         advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32
     )
 
-foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
+    # S4-1b/S4-3 候选窗数字槽位渲染一致性矩阵测试（无头断言 + GUI 冒烟）
+    add_executable(test_candidate_window test/test_candidate_window.cpp
+        src/candidate_window.cpp src/candidate_uia.cpp src/config_reader.cpp src/debug_log.cpp
+        src/theme.cpp src/ui_theme.cpp src/ui_render.cpp src/ui_control.cpp
+        src/ui_layout.cpp src/ui_window.cpp)
+    target_include_directories(test_candidate_window PRIVATE ${ENGINE_INCLUDE_DIR})
+    target_link_libraries(test_candidate_window PRIVATE
+        d2d1 dwrite
+        advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32
+    )
+
+foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu test_candidate_window)
     set_target_properties(${t} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     )
 endforeach()
 
-foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu)
+foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu test_candidate_window)
     add_test(NAME ${t}
         COMMAND "${CMAKE_SOURCE_DIR}/out/${t}.exe"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
