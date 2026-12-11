@@ -128,6 +128,9 @@ fn set_preference(action: i32) {
                 apply_keys(&mut state.store.settings, index, raw).map(ApplyOutcome::Applied)
             }
             pages::APPEARANCE_PAGE => apply_appearance(&mut state.store.settings, index, raw),
+            pages::VOICE_PAGE => {
+                apply_voice(&mut state.store.settings, index, raw).map(ApplyOutcome::Applied)
+            }
             _ => None,
         }?;
         if matches!(outcome, ApplyOutcome::Applied(_)) {
@@ -231,6 +234,53 @@ fn apply_fuzzy(settings: &mut Settings, index: usize, raw: i32) -> Option<&'stat
             settings.set_bool(key, raw != 0).ok()?;
             Some(key)
         }
+    }
+}
+
+/// 语音页控件 → `Settings`（6 个可写行 + 2 个只读行）。
+///
+/// 字符串型下拉存表里的存储值（`tiny` / `cuda` / `zh` …）；
+/// VAD 三项直接存 schema 的整数刻度（千分位 / 分秒），不写浮点字符串。
+fn apply_voice(settings: &mut Settings, index: usize, raw: i32) -> Option<&'static str> {
+    match index {
+        pages::VOICE_ENABLED_ROW => {
+            settings.set_bool("voice_enabled", raw != 0).ok()?;
+            Some("voice_enabled")
+        }
+        pages::VOICE_MODEL_ROW => {
+            let value = pages::table_value(&pages::VOICE_MODELS, raw)?;
+            settings.set_str("voice_model_size", value).ok()?;
+            Some("voice_model_size")
+        }
+        pages::VOICE_FLAVOR_ROW => {
+            let value = pages::table_value(&pages::VOICE_FLAVORS, raw)?;
+            settings.set_str("voice_engine_flavor", value).ok()?;
+            Some("voice_engine_flavor")
+        }
+        pages::VOICE_LANGUAGE_ROW => {
+            let value = pages::table_value(&pages::VOICE_LANGUAGES, raw)?;
+            settings.set_str("voice_language", value).ok()?;
+            Some("voice_language")
+        }
+        pages::VOICE_THRESHOLD_ROW => {
+            settings
+                .set_int("voice_vad_threshold", i64::from(raw))
+                .ok()?;
+            Some("voice_vad_threshold")
+        }
+        pages::VOICE_SILENCE_ROW => {
+            settings
+                .set_int("voice_vad_silence_timeout_ds", i64::from(raw))
+                .ok()?;
+            Some("voice_vad_silence_timeout_ds")
+        }
+        pages::VOICE_MIN_SPEECH_ROW => {
+            settings
+                .set_int("voice_vad_min_speech_ds", i64::from(raw))
+                .ok()?;
+            Some("voice_vad_min_speech_ds")
+        }
+        _ => None,
     }
 }
 
@@ -852,6 +902,64 @@ mod tests {
                 .count(),
             1,
             "shuangpin_scheme 不得重复写出：\n{text}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── 语音页（S6-3f）──
+
+    #[test]
+    fn voice_page_selects_save_single_entries() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini(
+            "voice-selects",
+            "voice_model_size=large-v3-turbo\nvoice_engine_flavor=cpu\n",
+        );
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+        dispatch(1, crate::view::PAGE, pages::VOICE_PAGE as i32);
+
+        // 模型选 small（idx 2），风格选 cuda（idx 1）
+        dispatch(
+            1,
+            crate::view::PREFERENCE,
+            pages::VOICE_MODEL_ROW as i32 * pages::STRIDE + 2,
+        );
+        dispatch(
+            1,
+            crate::view::PREFERENCE,
+            pages::VOICE_FLAVOR_ROW as i32 * pages::STRIDE + 1,
+        );
+
+        let settings = current_settings().unwrap();
+        assert_eq!(settings.get_str("voice_model_size"), Some("small"));
+        assert_eq!(settings.get_str("voice_engine_flavor"), Some("cuda"));
+
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("voice_model_size=small"),
+            "写盘内容：\n{text}"
+        );
+        assert!(
+            text.contains("voice_engine_flavor=cuda"),
+            "写盘内容：\n{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("voice_model_size="))
+                .count(),
+            1,
+            "voice_model_size 不得重复写出"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("voice_engine_flavor="))
+                .count(),
+            1,
+            "voice_engine_flavor 不得重复写出"
         );
         let _ = std::fs::remove_file(&path);
     }

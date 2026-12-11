@@ -46,6 +46,9 @@ pub const APPEARANCE_PAGE: usize = 2;
 /// 符号速查页（第 5 项导航，纯静态表）。
 pub const SYMBOLS_PAGE: usize = 4;
 
+/// 语音页（第 6 项导航）。
+pub const VOICE_PAGE: usize = 5;
+
 /// 按键页（第 7 项导航）。
 pub const KEYS_PAGE: usize = 6;
 
@@ -368,6 +371,70 @@ pub fn scheme_value(slot: i32) -> Option<&'static str> {
         .map(|(_, value)| *value)
 }
 
+// ── 语音页（8 行 + 2 提示 = 10）──
+
+pub const VOICE_ENABLED_ROW: usize = 0;
+/// 引擎状态（只读文本，真实探测留后续）。
+pub const VOICE_STATUS_ROW: usize = 1;
+pub const VOICE_MODEL_ROW: usize = 2;
+pub const VOICE_FLAVOR_ROW: usize = 3;
+pub const VOICE_LANGUAGE_ROW: usize = 4;
+pub const VOICE_THRESHOLD_ROW: usize = 5;
+pub const VOICE_SILENCE_ROW: usize = 6;
+pub const VOICE_MIN_SPEECH_ROW: usize = 7;
+pub const VOICE_HINT_1_ROW: usize = 8;
+pub const VOICE_HINT_2_ROW: usize = 9;
+
+/// 语音页总行数（8 行 + 2 条说明）。
+pub const VOICE_ROW_COUNT: usize = 10;
+
+/// 模型大小：(显示名, 存储值)。照 C++ `kModels`。
+pub const VOICE_MODELS: [(&str, &str); 5] = [
+    ("tiny（~78MB，最快）", "tiny"),
+    ("base（~148MB）", "base"),
+    ("small（~488MB）", "small"),
+    ("medium（~1.5GB）", "medium"),
+    ("large-v3-turbo（~1.5GB，推荐）", "large-v3-turbo"),
+];
+
+/// 引擎风格：(显示名, 存储值)。照 C++ `kFlavors`。
+pub const VOICE_FLAVORS: [(&str, &str); 3] = [
+    ("CPU", "cpu"),
+    ("CUDA（NVIDIA GPU）", "cuda"),
+    ("BLAS", "blas"),
+];
+
+/// 识别语言：(显示名, 存储值)。
+pub const VOICE_LANGUAGES: [(&str, &str); 2] = [("中文", "zh"), ("自动检测", "auto")];
+
+/// `(显示名, 存储值)` 表的序号 → 存储值（越界返回 `None`）。
+pub fn table_value(items: &[(&'static str, &'static str)], slot: i32) -> Option<&'static str> {
+    usize::try_from(slot)
+        .ok()
+        .and_then(|index| items.get(index))
+        .map(|(_, value)| *value)
+}
+
+/// VAD 阈值：存储千分位 → 显示秒（`5` → `0.005`）。
+pub fn vad_threshold_seconds(stored: i64) -> f64 {
+    stored as f64 / 1000.0
+}
+
+/// VAD 阈值：显示秒 → 存储千分位（四舍五入，`0.020` → `20`）。
+pub fn vad_threshold_stored(seconds: f64) -> i64 {
+    (seconds * 1000.0).round() as i64
+}
+
+/// VAD 分秒键：存储分秒 → 显示秒（`18` → `1.8`）。
+pub fn vad_deciseconds_seconds(stored: i64) -> f64 {
+    stored as f64 / 10.0
+}
+
+/// VAD 分秒键：显示秒 → 存储分秒（四舍五入，`1.8` → `18`）。
+pub fn vad_deciseconds_stored(seconds: f64) -> i64 {
+    (seconds * 10.0).round() as i64
+}
+
 /// 基础页第 `index` 行对应的 schema 键（展示行/按钮行返回 `None`）。
 pub fn basic_row_key(index: usize) -> Option<&'static str> {
     match index {
@@ -499,6 +566,7 @@ pub fn sections_for_with_preset(page: usize, settings: &Settings, preset: usize)
     match page {
         BASIC_PAGE => basic_sections(settings, preset),
         FUZZY_PAGE => input_sections(settings),
+        VOICE_PAGE => voice_sections(settings),
         SYMBOLS_PAGE => symbols_sections(),
         KEYS_PAGE => keys_sections(settings),
         APPEARANCE_PAGE => appearance_sections(settings),
@@ -1079,6 +1147,185 @@ fn sort_mode_row(settings: &Settings) -> Row {
         control: Some(Control::Select),
         options,
         selected: Some(index_value(INPUT_SORT_MODE_ROW, current)),
+        action: None,
+        minimum: None,
+    }
+}
+
+// ===========================================================================
+// 语音页
+// ===========================================================================
+
+/// 语音页：语音输入 2 + 模型管理 2 + 识别参数 4 + 说明 2 = 10 行。
+///
+/// VAD 三项按**整数刻度**呈现（store 值即显示值），行标题标注换算口径：
+/// NSH `NumberInput` 虽支持小数步长，但 `Row` 结构没有 step/precision 字段，
+/// 浮点显示需要改视图结构（P2 阶段不允许）。
+fn voice_sections(settings: &Settings) -> Vec<Section> {
+    let threshold = settings.get_int("voice_vad_threshold").unwrap_or(20) as i32;
+    let silence = settings
+        .get_int("voice_vad_silence_timeout_ds")
+        .unwrap_or(18) as i32;
+    let min_speech = settings.get_int("voice_vad_min_speech_ds").unwrap_or(8) as i32;
+
+    vec![
+        Section {
+            title: "语音输入".to_string(),
+            note: None,
+            rows: vec![
+                Row {
+                    title: "启用语音输入（工具栏麦克风按钮）".to_string(),
+                    detail: None,
+                    control: Some(Control::Toggle),
+                    options: toggle_options(VOICE_ENABLED_ROW),
+                    selected: Some(toggle_selected(
+                        VOICE_ENABLED_ROW,
+                        settings.get_bool("voice_enabled").unwrap_or(false),
+                    )),
+                    action: None,
+                    minimum: None,
+                },
+                Row {
+                    title: "引擎状态".to_string(),
+                    detail: Some("未检测（引擎状态真实探测留后续）".to_string()),
+                    control: None,
+                    options: Vec::new(),
+                    selected: None,
+                    action: None,
+                    minimum: None,
+                },
+            ],
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "模型管理".to_string(),
+            note: None,
+            rows: vec![
+                text_select_row(
+                    "模型大小",
+                    VOICE_MODEL_ROW,
+                    "体积越大越准、越慢",
+                    &VOICE_MODELS,
+                    settings
+                        .get_str("voice_model_size")
+                        .unwrap_or("large-v3-turbo"),
+                ),
+                text_select_row(
+                    "引擎风格",
+                    VOICE_FLAVOR_ROW,
+                    "CPU / CUDA / BLAS 后端",
+                    &VOICE_FLAVORS,
+                    settings.get_str("voice_engine_flavor").unwrap_or("cpu"),
+                ),
+            ],
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "识别参数".to_string(),
+            note: None,
+            rows: vec![
+                text_select_row(
+                    "识别语言",
+                    VOICE_LANGUAGE_ROW,
+                    "中文固定 zh；自动检测交给 whisper",
+                    &VOICE_LANGUAGES,
+                    settings.get_str("voice_language").unwrap_or("zh"),
+                ),
+                number_row(
+                    "VAD 能量阈值（千分位，20 = 0.020）",
+                    VOICE_THRESHOLD_ROW,
+                    &format!(
+                        "范围 5–200，当前 {:.3}",
+                        vad_threshold_seconds(i64::from(threshold))
+                    ),
+                    5,
+                    200,
+                    threshold,
+                ),
+                number_row(
+                    "静音超时（分秒，18 = 1.8 秒）",
+                    VOICE_SILENCE_ROW,
+                    &format!(
+                        "范围 5–50，当前 {:.1} 秒",
+                        vad_deciseconds_seconds(i64::from(silence))
+                    ),
+                    5,
+                    50,
+                    silence,
+                ),
+                number_row(
+                    "最短语音（分秒，8 = 0.8 秒）",
+                    VOICE_MIN_SPEECH_ROW,
+                    &format!(
+                        "范围 3–20，当前 {:.1} 秒",
+                        vad_deciseconds_seconds(i64::from(min_speech))
+                    ),
+                    3,
+                    20,
+                    min_speech,
+                ),
+            ],
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "说明".to_string(),
+            note: None,
+            rows: vec![
+                text_row("双路径：检测到泰深 whisper-server 时直连复用；否则需自行下载引擎与模型"),
+                text_row(
+                    "模型：下载管理（v0.5.5）与 server 自启（v0.5.6）即将上线，当前需手动准备",
+                ),
+            ],
+            buttons: Vec::new(),
+        },
+    ]
+}
+
+/// 字符串型下拉：`(显示名, 存储值)` 表；当前值不在表内时追加「当前 xxx」并选中。
+fn text_select_row(
+    title: &str,
+    row_index: usize,
+    detail: &str,
+    items: &[(&str, &str)],
+    current: &str,
+) -> Row {
+    let mut options: Vec<OptionValue> = items
+        .iter()
+        .enumerate()
+        .map(|(slot, (label, _))| OptionValue {
+            title: (*label).to_string(),
+            value: index_value(row_index, slot as i32),
+        })
+        .collect();
+    let slot = match items.iter().position(|(_, value)| *value == current) {
+        Some(slot) => slot as i32,
+        None => {
+            options.push(OptionValue {
+                title: format!("当前 {current}"),
+                value: index_value(row_index, items.len() as i32),
+            });
+            items.len() as i32
+        }
+    };
+    Row {
+        title: title.to_string(),
+        detail: Some(detail.to_string()),
+        control: Some(Control::Select),
+        options,
+        selected: Some(index_value(row_index, slot)),
+        action: None,
+        minimum: None,
+    }
+}
+
+/// 纯文本行（提示，不可点、不绑定键）。
+fn text_row(title: &str) -> Row {
+    Row {
+        title: title.to_string(),
+        detail: None,
+        control: None,
+        options: Vec::new(),
+        selected: None,
         action: None,
         minimum: None,
     }
@@ -2133,6 +2380,7 @@ mod tests {
                 || page == SYMBOLS_PAGE
                 || page == KEYS_PAGE
                 || page == APPEARANCE_PAGE
+                || page == VOICE_PAGE
             {
                 continue;
             }
@@ -2808,5 +3056,196 @@ mod tests {
                 "{title} 当前值"
             );
         }
+    }
+
+    // ── 语音页（10 行：8 行 + 2 提示）──
+
+    #[test]
+    fn voice_page_has_ten_rows_in_four_sections() {
+        let model = build_model(&Settings::defaults(), VOICE_PAGE);
+        assert_eq!(model.current, VOICE_PAGE);
+        assert_eq!(model.sections.len(), 4);
+        assert_eq!(model.sections[0].title, "语音输入");
+        assert_eq!(model.sections[1].title, "模型管理");
+        assert_eq!(model.sections[2].title, "识别参数");
+        assert_eq!(model.sections[3].title, "说明");
+        assert_eq!(
+            model
+                .sections
+                .iter()
+                .map(|section| section.rows.len())
+                .collect::<Vec<_>>(),
+            vec![2, 2, 4, 2]
+        );
+        assert_eq!(row_count(&model), VOICE_ROW_COUNT);
+        assert_eq!(VOICE_ROW_COUNT, 10);
+    }
+
+    #[test]
+    fn voice_rows_match_cpp() {
+        let model = build_model(&Settings::defaults(), VOICE_PAGE);
+        let rows: Vec<&Row> = model
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .collect();
+        assert_eq!(rows.len(), VOICE_ROW_COUNT);
+
+        let expected: [(&str, Option<Control>); 10] = [
+            ("启用语音输入（工具栏麦克风按钮）", Some(Control::Toggle)),
+            ("引擎状态", None),
+            ("模型大小", Some(Control::Select)),
+            ("引擎风格", Some(Control::Select)),
+            ("识别语言", Some(Control::Select)),
+            ("VAD 能量阈值（千分位，20 = 0.020）", Some(Control::Number)),
+            ("静音超时（分秒，18 = 1.8 秒）", Some(Control::Number)),
+            ("最短语音（分秒，8 = 0.8 秒）", Some(Control::Number)),
+            (
+                "双路径：检测到泰深 whisper-server 时直连复用；否则需自行下载引擎与模型",
+                None,
+            ),
+            (
+                "模型：下载管理（v0.5.5）与 server 自启（v0.5.6）即将上线，当前需手动准备",
+                None,
+            ),
+        ];
+        for (index, (title, control)) in expected.iter().enumerate() {
+            assert_eq!(rows[index].title, *title, "第 {} 行标题", index + 1);
+            assert_eq!(
+                rows[index].control.clone(),
+                control.clone(),
+                "第 {} 行控件",
+                index + 1
+            );
+        }
+
+        assert_eq!(
+            rows[VOICE_STATUS_ROW].detail.as_deref(),
+            Some("未检测（引擎状态真实探测留后续）")
+        );
+        assert_eq!(rows[VOICE_HINT_1_ROW].selected, None);
+        assert_eq!(rows[VOICE_HINT_2_ROW].selected, None);
+    }
+
+    #[test]
+    fn voice_model_and_flavor_options() {
+        let model = build_model(&Settings::defaults(), VOICE_PAGE);
+        let model_row = &model.sections[1].rows[0];
+        assert_eq!(model_row.options.len(), 5);
+        for (slot, (label, _)) in VOICE_MODELS.iter().enumerate() {
+            assert_eq!(
+                model_row.options[slot].title, *label,
+                "模型第 {slot} 项显示名"
+            );
+            assert_eq!(
+                model_row.options[slot].value,
+                index_value(VOICE_MODEL_ROW, slot as i32)
+            );
+        }
+        for (slot, value) in ["tiny", "base", "small", "medium", "large-v3-turbo"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(table_value(&VOICE_MODELS, slot as i32), Some(*value));
+        }
+        assert_eq!(
+            model_row.selected,
+            Some(index_value(VOICE_MODEL_ROW, 4)),
+            "默认 large-v3-turbo"
+        );
+
+        let flavor_row = &model.sections[1].rows[1];
+        assert_eq!(flavor_row.options.len(), 3);
+        for (slot, value) in ["cpu", "cuda", "blas"].iter().enumerate() {
+            assert_eq!(table_value(&VOICE_FLAVORS, slot as i32), Some(*value));
+            assert_eq!(
+                flavor_row.options[slot].value,
+                index_value(VOICE_FLAVOR_ROW, slot as i32)
+            );
+        }
+        assert_eq!(
+            flavor_row.selected,
+            Some(index_value(VOICE_FLAVOR_ROW, 0)),
+            "默认 cpu"
+        );
+
+        // 未知存储值：追加「当前 xxx」并选中
+        let mut settings = Settings::defaults();
+        settings.set_str("voice_model_size", "xxx").unwrap();
+        settings.set_str("voice_engine_flavor", "yyy").unwrap();
+        let model = build_model(&settings, VOICE_PAGE);
+        let model_row = &model.sections[1].rows[0];
+        assert_eq!(model_row.options.len(), 6);
+        assert_eq!(model_row.options[5].title, "当前 xxx");
+        assert_eq!(
+            model_row.selected,
+            Some(index_value(VOICE_MODEL_ROW, VOICE_MODELS.len() as i32))
+        );
+        let flavor_row = &model.sections[1].rows[1];
+        assert_eq!(flavor_row.options.len(), 4);
+        assert_eq!(flavor_row.options[3].title, "当前 yyy");
+        assert_eq!(
+            flavor_row.selected,
+            Some(index_value(VOICE_FLAVOR_ROW, VOICE_FLAVORS.len() as i32))
+        );
+    }
+
+    #[test]
+    fn voice_language_selection_follows_settings() {
+        let model = build_model(&Settings::defaults(), VOICE_PAGE);
+        assert_eq!(
+            model.sections[2].rows[0].selected,
+            Some(index_value(VOICE_LANGUAGE_ROW, 0)),
+            "默认 zh"
+        );
+
+        let mut settings = Settings::defaults();
+        settings.set_str("voice_language", "auto").unwrap();
+        let model = build_model(&settings, VOICE_PAGE);
+        assert_eq!(
+            model.sections[2].rows[0].selected,
+            Some(index_value(VOICE_LANGUAGE_ROW, 1)),
+            "auto 指向 idx 1"
+        );
+    }
+
+    #[test]
+    fn vad_display_roundtrip_covers_boundaries() {
+        for stored in [5, 20, 200] {
+            let seconds = vad_threshold_seconds(stored);
+            assert_eq!(vad_threshold_stored(seconds), stored, "阈值 {stored} 往返");
+        }
+        for stored in [5, 18, 50] {
+            let seconds = vad_deciseconds_seconds(stored);
+            assert_eq!(
+                vad_deciseconds_stored(seconds),
+                stored,
+                "静音 {stored} 往返"
+            );
+        }
+        for stored in [3, 8, 20] {
+            let seconds = vad_deciseconds_seconds(stored);
+            assert_eq!(
+                vad_deciseconds_stored(seconds),
+                stored,
+                "最短 {stored} 往返"
+            );
+        }
+
+        assert!((vad_threshold_seconds(20) - 0.020).abs() < 1e-9);
+        assert!((vad_threshold_seconds(5) - 0.005).abs() < 1e-9);
+        assert!((vad_threshold_seconds(200) - 0.200).abs() < 1e-9);
+        assert!((vad_deciseconds_seconds(18) - 1.8).abs() < 1e-9);
+        assert!((vad_deciseconds_seconds(8) - 0.8).abs() < 1e-9);
+
+        assert_eq!(vad_threshold_stored(0.005), 5);
+        assert_eq!(vad_threshold_stored(0.020), 20);
+        assert_eq!(vad_threshold_stored(0.200), 200);
+        assert_eq!(vad_deciseconds_stored(0.5), 5);
+        assert_eq!(vad_deciseconds_stored(1.8), 18);
+        assert_eq!(vad_deciseconds_stored(5.0), 50);
+        assert_eq!(vad_deciseconds_stored(0.3), 3);
+        assert_eq!(vad_deciseconds_stored(0.8), 8);
+        assert_eq!(vad_deciseconds_stored(2.0), 20);
     }
 }
