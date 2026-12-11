@@ -55,6 +55,12 @@ pub const VOICE_PAGE: usize = 5;
 /// 按键页（第 7 项导航）。
 pub const KEYS_PAGE: usize = 6;
 
+/// 证书页（第 8 项导航）。
+pub const SECURITY_PAGE: usize = 7;
+
+/// 词库页（第 9 项导航）。
+pub const DICTIONARY_PAGE: usize = 8;
+
 /// 控件动作编码步长（与 macOS `settings_model.rs` 的 `STRIDE` 一致）。
 pub const STRIDE: i32 = 256;
 
@@ -80,6 +86,20 @@ pub const ADD_APP_ROW_COMMAND: i32 = 9;
 ///
 /// `Action` 只携带一个 command 号，删除按钮只能把行号编码进命令值。
 pub const REMOVE_APP_ROW_BASE: i32 = 1000;
+
+/// 词库页占位命令（P3 接 ShellExecute / 文件对话框 / runtime FFI）。
+pub const OPEN_USER_DIR_COMMAND: i32 = 10;
+pub const OPEN_DICT_DIR_COMMAND: i32 = 11;
+pub const REFRESH_DICT_COMMAND: i32 = 12;
+pub const EXPORT_DICT_COMMAND: i32 = 13;
+pub const IMPORT_DICT_COMMAND: i32 = 14;
+pub const CLEAR_DICT_COMMAND: i32 = 15;
+pub const OPEN_PHRASE_COMMAND: i32 = 16;
+
+/// 证书页占位命令（P3 接证书查询 / 提权脚本 / 打开目录）。
+pub const IMPORT_CERT_COMMAND: i32 = 17;
+pub const OPEN_TOOLS_COMMAND: i32 = 18;
+pub const REFRESH_CERT_COMMAND: i32 = 19;
 
 /// 迁移预设下拉项（顺序即枚举值，与 C++ `MigrationPreset` 一致）。
 pub const PRESET_LABELS: [&str; 4] = [
@@ -604,6 +624,8 @@ pub fn sections_for_with_rows(
         SYMBOLS_PAGE => symbols_sections(),
         KEYS_PAGE => keys_sections(settings),
         APPEARANCE_PAGE => appearance_sections(settings),
+        SECURITY_PAGE => cert_sections(),
+        DICTIONARY_PAGE => dict_sections(settings),
         ADVANCED_PAGE => match app_rows {
             Some(rows) => advanced_sections(rows),
             None => advanced_sections(&merge_app_rows(settings)),
@@ -1947,6 +1969,229 @@ pub fn advanced_sections(rows: &[AppRow]) -> Vec<Section> {
 }
 
 // ===========================================================================
+// 词库页（P2-8）与证书页（P2-9）
+// ===========================================================================
+
+/// 词库页行索引（概览 4 + 目录按钮 3 + 管理 4 + 路径 4 = 15）。
+pub const DICT_SYS_ROW: usize = 0;
+pub const DICT_EXTRA_ROW: usize = 1;
+pub const DICT_LOCATION_ROW: usize = 2;
+pub const DICT_STATS_ROW: usize = 3;
+pub const DICT_OPEN_USER_ROW: usize = 4;
+pub const DICT_OPEN_SYS_ROW: usize = 5;
+pub const DICT_REFRESH_ROW: usize = 6;
+pub const DICT_HINT_ROW: usize = 7;
+pub const DICT_EXPORT_ROW: usize = 8;
+pub const DICT_IMPORT_ROW: usize = 9;
+pub const DICT_CLEAR_ROW: usize = 10;
+pub const DICT_USER_PATH_ROW: usize = 11;
+pub const DICT_PHRASE_PATH_ROW: usize = 12;
+pub const DICT_OPEN_PHRASE_ROW: usize = 13;
+pub const DICT_SAVE_HINT_ROW: usize = 14;
+
+/// 词库页总行数（15）。
+pub const DICT_ROW_COUNT: usize = 15;
+
+/// 证书页行索引（状态 1 + 提示 4 + 按钮 3 + 脚注 1 = 9）。
+pub const CERT_STATUS_ROW: usize = 0;
+pub const CERT_IMPORT_ROW: usize = 5;
+pub const CERT_OPEN_TOOLS_ROW: usize = 6;
+pub const CERT_REFRESH_ROW: usize = 7;
+pub const CERT_FOOTNOTE_ROW: usize = 8;
+
+/// 证书页总行数（9）。
+pub const CERT_ROW_COUNT: usize = 9;
+
+fn action_row(title: &str, detail: Option<&str>, action_title: &str, command: i32) -> Row {
+    Row {
+        title: title.to_string(),
+        detail: detail.map(str::to_string),
+        action: Some(Action {
+            title: action_title.to_string(),
+            command,
+            enabled: true,
+            primary: false,
+            destructive: false,
+        }),
+        ..Row::default()
+    }
+}
+
+/// 词库页：3 个 section / 15 行（照 `settings_dict_tab.cpp:114-207`）。
+///
+/// 4 项统计、3 个「打开目录」、导入/导出/清空、打开短语文件全部是占位
+/// （P3 接 SQLite / ShellExecute / 文件对话框 / runtime FFI）；路径两项是真实配置键。
+pub fn dict_sections(settings: &Settings) -> Vec<Section> {
+    vec![
+        Section {
+            title: "词库与数据概览".to_string(),
+            note: None,
+            rows: vec![
+                Row {
+                    title: "系统词库".to_string(),
+                    detail: Some("未检测（P3 接入）".to_string()),
+                    ..Row::default()
+                },
+                Row {
+                    title: "扩展词库".to_string(),
+                    detail: Some("未检测（P3 接入）".to_string()),
+                    ..Row::default()
+                },
+                Row {
+                    title: "用户词库位置".to_string(),
+                    detail: Some("默认 %APPDATA%\\taishen-ime\\user_dict.db".to_string()),
+                    ..Row::default()
+                },
+                Row {
+                    title: "学习数据统计".to_string(),
+                    detail: Some("未统计（P3 接入）".to_string()),
+                    ..Row::default()
+                },
+                action_row(
+                    "用户词库与学习数据所在目录",
+                    None,
+                    "打开用户数据目录",
+                    OPEN_USER_DIR_COMMAND,
+                ),
+                action_row(
+                    "内置词库文件所在目录",
+                    None,
+                    "打开词库目录",
+                    OPEN_DICT_DIR_COMMAND,
+                ),
+                action_row(
+                    "重新统计词库条目与学习数据",
+                    None,
+                    "刷新统计",
+                    REFRESH_DICT_COMMAND,
+                ),
+            ],
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "用户词库管理".to_string(),
+            note: None,
+            rows: vec![
+                text_row(
+                    "支持 UTF-8 文本词表导入导出（每行「词条<Tab>拼音<Tab>词频」或「词条 拼音」），导入或清空立即生效。",
+                ),
+                action_row(
+                    "导出为 UTF-8 文本",
+                    None,
+                    "导出用户词库…",
+                    EXPORT_DICT_COMMAND,
+                ),
+                action_row("从文本词表导入", None, "导入用户词库…", IMPORT_DICT_COMMAND),
+                action_row(
+                    "清空学习记录（不可撤销）",
+                    None,
+                    "清空学习记录",
+                    CLEAR_DICT_COMMAND,
+                ),
+            ],
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "路径配置（高级）".to_string(),
+            note: None,
+            rows: vec![
+                Row {
+                    title: "用户词库路径".to_string(),
+                    detail: None,
+                    control: Some(Control::Editable {
+                        index: DICT_USER_PATH_ROW,
+                        value: settings
+                            .get_str("user_dict_path")
+                            .unwrap_or_default()
+                            .to_string(),
+                        placeholder: Some(
+                            "留空 = 默认 %APPDATA%\\taishen-ime\\user_dict.db".to_string(),
+                        ),
+                    }),
+                    options: Vec::new(),
+                    selected: None,
+                    action: None,
+                    minimum: None,
+                },
+                Row {
+                    title: "自定义短语文件".to_string(),
+                    detail: None,
+                    control: Some(Control::Editable {
+                        index: DICT_PHRASE_PATH_ROW,
+                        value: settings
+                            .get_str("phrase_path")
+                            .unwrap_or_default()
+                            .to_string(),
+                        placeholder: Some("留空 = 仅内置快捷短语（每行 code=text）".to_string()),
+                    }),
+                    options: Vec::new(),
+                    selected: None,
+                    action: None,
+                    minimum: None,
+                },
+                action_row(
+                    "用系统默认程序打开已配置的短语文件",
+                    None,
+                    "打开短语文件",
+                    OPEN_PHRASE_COMMAND,
+                ),
+                text_row(
+                    "修改「用户词库路径」需点击「确定」保存并重启输入法服务生效；导出/导入/清空即时写入。",
+                ),
+            ],
+            buttons: Vec::new(),
+        },
+    ]
+}
+
+/// 证书页：1 个 section / 9 行（照 `settings_cert_page.cpp:189-237` 的卡片 1）。
+///
+/// 状态查询、一键导入、打开 tools、刷新全部占位（P3 接注册表查询 / 提权脚本）。
+pub fn cert_sections() -> Vec<Section> {
+    vec![Section {
+        title: "开发版签名证书（任务栏搜索 / 管理员窗口支持）".to_string(),
+        note: None,
+        rows: vec![
+            Row {
+                title: "状态".to_string(),
+                detail: Some("未检测（P3 接入）".to_string()),
+                ..Row::default()
+            },
+            text_row(
+                "Windows 要求任务栏搜索框、开始菜单及管理员权限窗口内的输入法候选窗具备受信任代码签名（uiAccess）。不导入证书不影响日常桌面软件与游戏中的中文输入；导入后本机会信任该开发者自签证书签名的程序。",
+            ),
+            text_row("证书主题：CN=Taishen IME Dev    有效期：2026-11-23 至 2031-11-23"),
+            text_row(
+                "SHA-256 指纹：F8D7 4FAE F3C4 A510 A89E F950 9A79 84D5 81AA 6D42 8F2B E0E1 8190 3B5B 3FB7 01C0",
+            ),
+            text_row("脚本位置：（P3 接入，届时显示实际路径）"),
+            action_row(
+                "以管理员终端运行导入脚本",
+                None,
+                "一键导入证书",
+                IMPORT_CERT_COMMAND,
+            ),
+            action_row(
+                "在资源管理器中打开证书脚本目录",
+                None,
+                "打开 tools 文件夹",
+                OPEN_TOOLS_COMMAND,
+            ),
+            action_row(
+                "重新检查本机是否已信任该证书",
+                None,
+                "刷新状态",
+                REFRESH_CERT_COMMAND,
+            ),
+            text_row(
+                "点击「一键导入证书」将以可见管理员终端运行 tools\\enable-uiaccess.ps1，全程展示指纹校验与导入结果。",
+            ),
+        ],
+        buttons: Vec::new(),
+    }]
+}
+
+// ===========================================================================
 // 按键页
 // ===========================================================================
 
@@ -2808,6 +3053,8 @@ mod tests {
                 || page == APPEARANCE_PAGE
                 || page == VOICE_PAGE
                 || page == ADVANCED_PAGE
+                || page == SECURITY_PAGE
+                || page == DICTIONARY_PAGE
             {
                 continue;
             }
@@ -4116,5 +4363,163 @@ mod tests {
         for (index, (actual, expected)) in controls.iter().zip(expected.iter()).enumerate() {
             assert_eq!(*actual, expected.as_ref(), "第 {} 行控件", index + 1);
         }
+    }
+
+    // ── 词库页与证书页（S6-3i）──
+
+    #[test]
+    fn dict_page_has_fifteen_rows_in_three_sections() {
+        let model = build_model(&Settings::defaults(), DICTIONARY_PAGE);
+        assert_eq!(model.current, DICTIONARY_PAGE);
+        assert_eq!(model.sections.len(), 3);
+        assert_eq!(model.sections[0].title, "词库与数据概览");
+        assert_eq!(model.sections[1].title, "用户词库管理");
+        assert_eq!(model.sections[2].title, "路径配置（高级）");
+        assert_eq!(
+            model
+                .sections
+                .iter()
+                .map(|section| section.rows.len())
+                .collect::<Vec<_>>(),
+            vec![7, 4, 4]
+        );
+        assert_eq!(row_count(&model), DICT_ROW_COUNT);
+        assert_eq!(DICT_ROW_COUNT, 15);
+
+        let rows: Vec<&Row> = model
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .collect();
+        let expected_titles = [
+            "系统词库",
+            "扩展词库",
+            "用户词库位置",
+            "学习数据统计",
+            "用户词库与学习数据所在目录",
+            "内置词库文件所在目录",
+            "重新统计词库条目与学习数据",
+            "支持 UTF-8 文本词表导入导出（每行「词条<Tab>拼音<Tab>词频」或「词条 拼音」），导入或清空立即生效。",
+            "导出为 UTF-8 文本",
+            "从文本词表导入",
+            "清空学习记录（不可撤销）",
+            "用户词库路径",
+            "自定义短语文件",
+            "用系统默认程序打开已配置的短语文件",
+            "修改「用户词库路径」需点击「确定」保存并重启输入法服务生效；导出/导入/清空即时写入。",
+        ];
+        for (index, title) in expected_titles.iter().enumerate() {
+            assert_eq!(rows[index].title, *title, "第 {} 行标题", index + 1);
+        }
+
+        // 概览 4 行只读
+        for index in DICT_SYS_ROW..=DICT_STATS_ROW {
+            assert_eq!(rows[index].control, None, "第 {} 行只读", index + 1);
+            assert!(rows[index].action.is_none());
+        }
+        assert_eq!(
+            rows[DICT_SYS_ROW].detail.as_deref(),
+            Some("未检测（P3 接入）")
+        );
+        assert_eq!(
+            rows[DICT_LOCATION_ROW].detail.as_deref(),
+            Some("默认 %APPDATA%\\taishen-ime\\user_dict.db")
+        );
+
+        // 3 + 3 + 1 = 7 个占位按钮
+        let commands: Vec<i32> = rows
+            .iter()
+            .filter_map(|row| row.action.as_ref().map(|action| action.command))
+            .collect();
+        assert_eq!(
+            commands,
+            vec![
+                OPEN_USER_DIR_COMMAND,
+                OPEN_DICT_DIR_COMMAND,
+                REFRESH_DICT_COMMAND,
+                EXPORT_DICT_COMMAND,
+                IMPORT_DICT_COMMAND,
+                CLEAR_DICT_COMMAND,
+                OPEN_PHRASE_COMMAND,
+            ]
+        );
+    }
+
+    #[test]
+    fn dict_path_rows_are_editable_and_bound() {
+        let mut settings = Settings::defaults();
+        settings
+            .set_str("user_dict_path", "D:\\ime\\user.db")
+            .unwrap();
+        settings
+            .set_str("phrase_path", "D:\\ime\\phrases.txt")
+            .unwrap();
+        let model = build_model(&settings, DICTIONARY_PAGE);
+        let rows: Vec<&Row> = model
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .collect();
+
+        let (user_index, user_value, user_placeholder) = editable_of(&rows[DICT_USER_PATH_ROW]);
+        assert_eq!(*user_index, DICT_USER_PATH_ROW, "绑定 user_dict_path 行号");
+        assert_eq!(user_value, "D:\\ime\\user.db");
+        assert!(
+            user_placeholder
+                .unwrap_or_default()
+                .contains("user_dict.db"),
+            "占位提示指向默认路径"
+        );
+
+        let (phrase_index, phrase_value, phrase_placeholder) =
+            editable_of(&rows[DICT_PHRASE_PATH_ROW]);
+        assert_eq!(*phrase_index, DICT_PHRASE_PATH_ROW, "绑定 phrase_path 行号");
+        assert_eq!(phrase_value, "D:\\ime\\phrases.txt");
+        assert!(phrase_placeholder.unwrap_or_default().contains("code=text"));
+    }
+
+    #[test]
+    fn cert_page_has_nine_rows_in_one_section() {
+        let model = build_model(&Settings::defaults(), SECURITY_PAGE);
+        assert_eq!(model.current, SECURITY_PAGE);
+        assert_eq!(model.sections.len(), 1);
+        assert_eq!(
+            model.sections[0].title,
+            "开发版签名证书（任务栏搜索 / 管理员窗口支持）"
+        );
+        assert_eq!(row_count(&model), CERT_ROW_COUNT);
+        assert_eq!(CERT_ROW_COUNT, 9);
+
+        let rows = &model.sections[0].rows;
+        assert_eq!(rows[CERT_STATUS_ROW].title, "状态");
+        assert_eq!(
+            rows[CERT_STATUS_ROW].detail.as_deref(),
+            Some("未检测（P3 接入）")
+        );
+        assert!(rows[1].title.contains("uiAccess"));
+        assert!(rows[2].title.contains("CN=Taishen IME Dev"));
+        assert!(rows[3].title.contains("SHA-256"));
+        assert!(rows[4].title.contains("脚本位置"));
+        assert_eq!(
+            rows[CERT_IMPORT_ROW].action.as_ref().unwrap().command,
+            IMPORT_CERT_COMMAND
+        );
+        assert_eq!(
+            rows[CERT_IMPORT_ROW].action.as_ref().unwrap().title,
+            "一键导入证书"
+        );
+        assert_eq!(
+            rows[CERT_OPEN_TOOLS_ROW].action.as_ref().unwrap().command,
+            OPEN_TOOLS_COMMAND
+        );
+        assert_eq!(
+            rows[CERT_REFRESH_ROW].action.as_ref().unwrap().command,
+            REFRESH_CERT_COMMAND
+        );
+        assert!(
+            rows[CERT_FOOTNOTE_ROW]
+                .title
+                .contains("enable-uiaccess.ps1")
+        );
     }
 }

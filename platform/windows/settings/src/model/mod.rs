@@ -116,6 +116,14 @@ pub fn dispatch_text(_generation: u64, index: usize, text: &str) {
                 state.app_dirty = true;
                 "app_name"
             }
+            pages::DICTIONARY_PAGE if index == pages::DICT_USER_PATH_ROW => {
+                state.store.settings.set_str("user_dict_path", text).ok()?;
+                "user_dict_path"
+            }
+            pages::DICTIONARY_PAGE if index == pages::DICT_PHRASE_PATH_ROW => {
+                state.store.settings.set_str("phrase_path", text).ok()?;
+                "phrase_path"
+            }
             _ => return None,
         };
         state.saved = false;
@@ -467,6 +475,48 @@ fn handle_command(command: i32) {
             "进程拾取将在 P3 接入 EnumWindows；当前请用「+ 添加规则」从候选列表选择进程名",
         ),
         pages::ADD_APP_ROW_COMMAND => add_app_row(),
+        // ── 词库页（P3 接 SQLite / ShellExecute / 文件对话框 / runtime FFI）──
+        pages::OPEN_USER_DIR_COMMAND => note_action(
+            "open_user_dir (deferred to P3)",
+            "打开用户数据目录将在 P3 接入 ShellExecute；当前仅占位",
+        ),
+        pages::OPEN_DICT_DIR_COMMAND => note_action(
+            "open_dict_dir (deferred to P3)",
+            "打开词库目录将在 P3 接入 ShellExecute；当前仅占位",
+        ),
+        pages::REFRESH_DICT_COMMAND => note_action(
+            "refresh_dict_stats (deferred to P3)",
+            "词库统计将在 P3 接入 SQLite 读取；当前显示「未检测」",
+        ),
+        pages::EXPORT_DICT_COMMAND => note_action(
+            "export_user_dict (deferred to P3)",
+            "导出用户词库将在 P3 接入文件对话框与 runtime FFI；当前仅占位",
+        ),
+        pages::IMPORT_DICT_COMMAND => note_action(
+            "import_user_dict (deferred to P3)",
+            "导入用户词库将在 P3 接入文件对话框与 runtime FFI；当前仅占位",
+        ),
+        pages::CLEAR_DICT_COMMAND => note_action(
+            "clear_user_dict (deferred to P3)",
+            "清空学习记录将在 P3 接入 runtime FFI；当前仅占位",
+        ),
+        pages::OPEN_PHRASE_COMMAND => note_action(
+            "open_phrase_file (deferred to P3)",
+            "打开短语文件将在 P3 接入 ShellExecute；当前仅占位",
+        ),
+        // ── 证书页（P3 接证书查询 / 提权脚本）──
+        pages::IMPORT_CERT_COMMAND => note_action(
+            "import_cert (deferred to P3)",
+            "证书导入将在 P3 接入 ShellExecute(\"runas\") 与 UAC；当前仅占位",
+        ),
+        pages::OPEN_TOOLS_COMMAND => note_action(
+            "open_tools_folder (deferred to P3)",
+            "打开 tools 文件夹将在 P3 接入 ShellExecute；当前仅占位",
+        ),
+        pages::REFRESH_CERT_COMMAND => note_action(
+            "refresh_cert_status (deferred to P3)",
+            "证书状态查询将在 P3 接入注册表 LocalMachine\\Root；当前显示「未检测」",
+        ),
         command if command >= pages::REMOVE_APP_ROW_BASE => {
             remove_app_row((command - pages::REMOVE_APP_ROW_BASE) as usize);
         }
@@ -1347,6 +1397,105 @@ mod tests {
         assert_eq!(
             ascii, "app_ascii=mytool.exe",
             "自由输入的进程名转小写落盘：\n{text}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── 词库页与证书页（S6-3i）──
+
+    #[test]
+    fn dict_paths_save_and_reload() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini("dict-paths", "candidate_count=7\n");
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+        dispatch(1, crate::view::PAGE, pages::DICTIONARY_PAGE as i32);
+
+        dispatch_text(1, pages::DICT_USER_PATH_ROW, "D:\\ime\\user.db");
+        dispatch_text(1, pages::DICT_PHRASE_PATH_ROW, "D:\\ime\\phrases.txt");
+        let settings = current_settings().unwrap();
+        assert_eq!(settings.get_str("user_dict_path"), Some("D:\\ime\\user.db"));
+        assert_eq!(
+            settings.get_str("phrase_path"),
+            Some("D:\\ime\\phrases.txt")
+        );
+
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("user_dict_path=D:\\ime\\user.db"),
+            "写盘内容：\n{text}"
+        );
+        assert!(
+            text.contains("phrase_path=D:\\ime\\phrases.txt"),
+            "写盘内容：\n{text}"
+        );
+
+        let reloaded = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        assert_eq!(
+            reloaded.settings.get_str("user_dict_path"),
+            Some("D:\\ime\\user.db"),
+            "重新加载后路径保持"
+        );
+        assert_eq!(
+            reloaded.settings.get_str("phrase_path"),
+            Some("D:\\ime\\phrases.txt")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn placeholder_actions_have_zero_side_effects() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let source = "candidate_count=7\nuser_dict_path=D:\\ime\\user.db\n";
+        let path = temp_ini("placeholder-actions", source);
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+
+        // 词库页 7 个占位
+        dispatch(1, crate::view::PAGE, pages::DICTIONARY_PAGE as i32);
+        let before = current_settings().unwrap();
+        for command in [
+            pages::OPEN_USER_DIR_COMMAND,
+            pages::OPEN_DICT_DIR_COMMAND,
+            pages::REFRESH_DICT_COMMAND,
+            pages::EXPORT_DICT_COMMAND,
+            pages::IMPORT_DICT_COMMAND,
+            pages::CLEAR_DICT_COMMAND,
+            pages::OPEN_PHRASE_COMMAND,
+        ] {
+            dispatch(1, crate::view::COMMAND, command);
+        }
+        assert_eq!(
+            current_settings().unwrap(),
+            before,
+            "词库页占位按钮不得改配置"
+        );
+
+        // 证书页 3 个占位
+        dispatch(1, crate::view::PAGE, pages::SECURITY_PAGE as i32);
+        let before = current_settings().unwrap();
+        for command in [
+            pages::IMPORT_CERT_COMMAND,
+            pages::OPEN_TOOLS_COMMAND,
+            pages::REFRESH_CERT_COMMAND,
+        ] {
+            dispatch(1, crate::view::COMMAND, command);
+        }
+        assert_eq!(
+            current_settings().unwrap(),
+            before,
+            "证书页占位按钮不得改配置"
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            source,
+            "占位按钮不得写盘"
         );
         let _ = std::fs::remove_file(&path);
     }
