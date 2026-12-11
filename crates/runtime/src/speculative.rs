@@ -30,16 +30,10 @@ use crate::host::edit_state_hash;
 ///
 /// `max_frames == 0` 表示关闭投机（默认值，待 V2a 实验定论后调整）；
 /// `> 0` 表示每次普通事件后最多预生成这么多帧。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SpeculativeConfig {
     /// 每次普通事件后预生成的最大投机帧数（0 = 关闭）。
     pub max_frames: usize,
-}
-
-impl Default for SpeculativeConfig {
-    fn default() -> Self {
-        Self { max_frames: 0 }
-    }
 }
 
 /// 候选下一键预测策略（确定性顺序、零 `HashMap` 随机迭代）。
@@ -354,7 +348,7 @@ mod tests {
     use core_engine::EmptyMemoryView;
     use dict::{LexiconEntry, PolyphoneEntry, SuffixLexiconEntry};
     use interp::spec_match;
-    use protocol::{ContextSignal, Hash128};
+    use protocol::{ContextSignal, Hash128, ProcessId};
     use std::collections::BTreeMap;
 
     /// 内存轻型词库 mock：仅 `lookup_full` / `lookup_prefix` / `exact_word_freq` / `full_key_count`
@@ -868,6 +862,99 @@ mod tests {
         assert_eq!(out_c.output.next_state, ref_c);
         assert_eq!(out_c.output.state_hash, ref_ch);
         assert_eq!(out_c.output.view, ref_cv);
+    }
+
+    // ── 竞态属性测试：200 组随机交错（确定性 PRNG，不引入 rand 依赖）──
+
+    /// SplitMix64：确定性伪随机序列，保证测试可复现。
+    fn splitmix64(x: &mut u64) -> u64 {
+        *x = (*x).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// 任务单门禁：≥200 组随机交错事件序列，最终状态必须与参考执行逐位一致。
+    ///
+    /// 每组：随机拼音前缀 → 从实际发布帧中取 intent（保证命中）→ Consumed 到达前随机插入
+    /// 1~5 个 Tick/Focus → 迟到 Consumed 走 rebase → 与「base → Key{intent} → spontaneous[..]」对拍。
+    #[test]
+    fn race_two_hundred_random_interleavings_converge() {
+        const ROUNDS: usize = 200;
+        let dict = SpecMockLexicon::new();
+        let mem = EmptyMemoryView;
+        let mut seed: u64 = 0x5EED_2026_1211;
+        let alphabet = ['n', 'i', 'h', 'a', 'o'];
+        let mut verified = 0usize;
+
+        while verified < ROUNDS {
+            let mut ctrl = SpeculativeController::new(
+                EditState::default(),
+                SpeculativeConfig { max_frames: 8 },
+            );
+            let prefix_len = 1 + (splitmix64(&mut seed) % 6) as usize;
+            let prefix: String = (0..prefix_len)
+                .map(|_| alphabet[(splitmix64(&mut seed) % 5) as usize])
+                .collect();
+            type_chars(&mut ctrl, &dict, &mem, &prefix);
+
+            let frame_count = ctrl.spec_frames().len();
+            if frame_count == 0 {
+                continue;
+            }
+            let base_state = ctrl.state().clone();
+            let base_hash = ctrl.state_hash();
+            let pick = (splitmix64(&mut seed) as usize) % frame_count;
+            let intent = ctrl.spec_frames()[pick].intent;
+
+            let n_spont = 1 + (splitmix64(&mut seed) % 5) as usize;
+            let mut spontaneous = Vec::with_capacity(n_spont);
+            for k in 0..n_spont {
+                if splitmix64(&mut seed) % 2 == 0 {
+                    spontaneous.push(InputEvent::Tick {
+                        at_ms: 100 + k as u64,
+                    });
+                } else {
+                    spontaneous.push(InputEvent::Focus {
+                        gained: k % 2 == 0,
+                        process: ProcessId(k as u64 + 1),
+                    });
+                }
+            }
+            for ev in &spontaneous {
+                ctrl.apply_normal_event(&dict, &mem, ev.clone());
+            }
+
+            let outcome = ctrl
+                .apply_consumed(&dict, &mem, base_hash, intent)
+                .unwrap_or_else(|_| panic!("round {verified}: 迟到 Consumed 必须命中历史快照"));
+            assert!(outcome.rebased, "round {verified}: 有自发事件必须 rebase");
+            assert!(
+                !outcome.recomputed_key_step,
+                "round {verified}: rebase 不得重算被消费键"
+            );
+
+            let (ref_state, ref_hash, ref_view) =
+                reference_final(&dict, &mem, &base_state, intent, &spontaneous);
+
+            assert_eq!(
+                outcome.output.next_state, ref_state,
+                "round {verified}: EditState 必须逐位一致"
+            );
+            assert_eq!(
+                outcome.output.state_hash, ref_hash,
+                "round {verified}: state_hash 必须逐位一致"
+            );
+            assert_eq!(
+                outcome.output.view, ref_view,
+                "round {verified}: PresentationModel 必须逐位一致"
+            );
+            assert_eq!(ctrl.state_hash(), ref_hash, "round {verified}: 权威态 hash");
+            assert_eq!(*ctrl.state(), ref_state, "round {verified}: 权威态");
+
+            verified += 1;
+        }
     }
 
     // ── 预测顺序确定性 + 候选驱动 ──
