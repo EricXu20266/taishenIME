@@ -212,11 +212,26 @@ fn apply_basic(settings: &mut Settings, index: usize, raw: i32) -> Option<&'stat
     }
 }
 
-/// 模糊音页控件 → `Settings`。
+/// 输入页控件 → `Settings`（模糊音 10 行 + 输入模式 11 行 + 智能候选 3 行）。
 fn apply_fuzzy(settings: &mut Settings, index: usize, raw: i32) -> Option<&'static str> {
-    let key = pages::fuzzy_row_key(index)?;
-    settings.set_bool(key, raw != 0).ok()?;
-    Some(key)
+    match index {
+        pages::INPUT_SCHEME_ROW => {
+            let scheme = pages::scheme_value(raw)?;
+            settings.set_str("shuangpin_scheme", scheme).ok()?;
+            Some("shuangpin_scheme")
+        }
+        pages::INPUT_SORT_MODE_ROW => {
+            settings
+                .set_int("sort_mode", i64::from(raw.clamp(0, 2)))
+                .ok()?;
+            Some("sort_mode")
+        }
+        _ => {
+            let key = pages::input_row_key(index)?;
+            settings.set_bool(key, raw != 0).ok()?;
+            Some(key)
+        }
+    }
 }
 
 /// 外观页控件 → `Settings`。
@@ -792,6 +807,51 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             source,
             "恢复默认配色不得写盘"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── 输入页（S6-3e）──
+
+    #[test]
+    fn input_page_shuangpin_flypy_saves_single_entries() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini("input-shuangpin", "shuangpin=0\nshuangpin_scheme=mspy\n");
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+        dispatch(1, crate::view::PAGE, pages::FUZZY_PAGE as i32);
+
+        let toggle = pages::INPUT_SHUANGPIN_ROW as i32 * pages::STRIDE + 1;
+        dispatch(1, crate::view::PREFERENCE, toggle);
+        let scheme = pages::INPUT_SCHEME_ROW as i32 * pages::STRIDE + 1;
+        dispatch(1, crate::view::PREFERENCE, scheme);
+
+        let settings = current_settings().unwrap();
+        assert_eq!(settings.get_bool("shuangpin"), Some(true));
+        assert_eq!(settings.get_str("shuangpin_scheme"), Some("flypy"));
+
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("shuangpin=1"), "写盘内容：\n{text}");
+        assert!(
+            text.contains("shuangpin_scheme=flypy"),
+            "写盘内容：\n{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("shuangpin="))
+                .count(),
+            1,
+            "shuangpin 不得重复写出：\n{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("shuangpin_scheme="))
+                .count(),
+            1,
+            "shuangpin_scheme 不得重复写出：\n{text}"
         );
         let _ = std::fs::remove_file(&path);
     }

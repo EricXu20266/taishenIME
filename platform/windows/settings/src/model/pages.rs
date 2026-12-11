@@ -298,6 +298,76 @@ pub fn fuzzy_row_key(index: usize) -> Option<&'static str> {
     }
 }
 
+// ── 输入页（模糊音 10 + 输入模式 11 + 智能候选 3 = 24）──
+
+pub const INPUT_CORRECTION_ROW: usize = 10;
+pub const INPUT_MIX_ROW: usize = 11;
+pub const INPUT_TRADITIONAL_ROW: usize = 12;
+pub const INPUT_SHUANGPIN_ROW: usize = 13;
+pub const INPUT_SCHEME_ROW: usize = 14;
+pub const INPUT_FULL_PREEDIT_ROW: usize = 15;
+/// 双拼键位说明（纯文本，不可点）。
+pub const INPUT_SCHEME_HINT_ROW: usize = 16;
+pub const INPUT_PHRASE_ROW: usize = 17;
+pub const INPUT_ASCII_PUNCT_ROW: usize = 18;
+pub const INPUT_PAIR_PUNCT_ROW: usize = 19;
+pub const INPUT_EMOJI_ROW: usize = 20;
+pub const INPUT_SORT_MODE_ROW: usize = 21;
+pub const INPUT_CONTEXT_ASSOC_ROW: usize = 22;
+pub const INPUT_COMPLETION_ROW: usize = 23;
+
+/// 输入页总行数（24 = 模糊音 10 + 输入模式 11 + 智能候选 3）。
+pub const INPUT_ROW_COUNT: usize = 24;
+
+/// 双拼方案：(显示名, 存储值)。顺序与 C++ `kSchemeKeys` 一致。
+pub const SHUANGPIN_SCHEMES: [(&str, &str); 6] = [
+    ("微软双拼", "mspy"),
+    ("小鹤", "flypy"),
+    ("搜狗", "sogou"),
+    ("自然码", "zrm"),
+    ("紫光(兼容)", "ziguang"),
+    ("加加(兼容)", "jiajia"),
+];
+
+/// 未知方案值追加的占位序号。
+pub const SHUANGPIN_SCHEME_CUSTOM: i32 = SHUANGPIN_SCHEMES.len() as i32;
+
+/// 候选排序：(显示名, 存储值 0/1/2)。
+pub const SORT_MODES: [(&str, i32); 3] = [
+    ("默认（词频+长词过滤）", 0),
+    ("单字优先", 1),
+    ("长词优先", 2),
+];
+
+/// 输入页第 `index` 行的 schema 键（提示行与两个下拉返回 `None`）。
+pub fn input_row_key(index: usize) -> Option<&'static str> {
+    if index <= 9 {
+        return fuzzy_row_key(index);
+    }
+    match index {
+        INPUT_CORRECTION_ROW => Some("correction"),
+        INPUT_MIX_ROW => Some("mix_mode"),
+        INPUT_TRADITIONAL_ROW => Some("traditional"),
+        INPUT_SHUANGPIN_ROW => Some("shuangpin"),
+        INPUT_FULL_PREEDIT_ROW => Some("shuangpin_full_preedit"),
+        INPUT_PHRASE_ROW => Some("phrase"),
+        INPUT_ASCII_PUNCT_ROW => Some("ascii_punct"),
+        INPUT_PAIR_PUNCT_ROW => Some("pair_punct"),
+        INPUT_EMOJI_ROW => Some("emoji"),
+        INPUT_CONTEXT_ASSOC_ROW => Some("context_assoc"),
+        INPUT_COMPLETION_ROW => Some("completion"),
+        _ => None,
+    }
+}
+
+/// 双拼方案序号 → 存储值（越界返回 `None`）。
+pub fn scheme_value(slot: i32) -> Option<&'static str> {
+    usize::try_from(slot)
+        .ok()
+        .and_then(|index| SHUANGPIN_SCHEMES.get(index))
+        .map(|(_, value)| *value)
+}
+
 /// 基础页第 `index` 行对应的 schema 键（展示行/按钮行返回 `None`）。
 pub fn basic_row_key(index: usize) -> Option<&'static str> {
     match index {
@@ -428,7 +498,7 @@ pub fn sections_for(page: usize, settings: &Settings) -> Vec<Section> {
 pub fn sections_for_with_preset(page: usize, settings: &Settings, preset: usize) -> Vec<Section> {
     match page {
         BASIC_PAGE => basic_sections(settings, preset),
-        FUZZY_PAGE => vec![fuzzy_section(settings)],
+        FUZZY_PAGE => input_sections(settings),
         SYMBOLS_PAGE => symbols_sections(),
         KEYS_PAGE => keys_sections(settings),
         APPEARANCE_PAGE => appearance_sections(settings),
@@ -822,7 +892,7 @@ pub fn label_preset_value(index: usize) -> &'static str {
 // 模糊音页
 // ===========================================================================
 
-fn fuzzy_section(settings: &Settings) -> Section {
+fn input_sections(settings: &Settings) -> Vec<Section> {
     let mut rows = Vec::with_capacity(FUZZY_GROUPS.len() + 1);
     rows.push(Row {
         title: "模糊音总开关".to_string(),
@@ -851,11 +921,166 @@ fn fuzzy_section(settings: &Settings) -> Section {
             minimum: None,
         });
     }
-    Section {
-        title: "模糊音".to_string(),
-        note: Some("勾选后点「保存」，server 在 2 秒内热加载生效".to_string()),
-        rows,
-        buttons: Vec::new(),
+    rows.extend(input_mode_rows(settings));
+
+    vec![
+        Section {
+            title: "输入模式".to_string(),
+            note: Some("勾选后点「保存」，server 在 2 秒内热加载生效".to_string()),
+            rows,
+            buttons: Vec::new(),
+        },
+        Section {
+            title: "智能候选".to_string(),
+            note: None,
+            rows: smart_rows(settings),
+            buttons: Vec::new(),
+        },
+    ]
+}
+
+/// 输入模式后半 11 行（照 `BuildInputPage` 的 card1，模糊音 10 行之后）。
+fn input_mode_rows(settings: &Settings) -> Vec<Row> {
+    vec![
+        input_toggle_row(
+            "智能纠错（相邻键容错）",
+            INPUT_CORRECTION_ROW,
+            "correction",
+            settings,
+        ),
+        input_toggle_row("中英混输", INPUT_MIX_ROW, "mix_mode", settings),
+        input_toggle_row("简繁转换", INPUT_TRADITIONAL_ROW, "traditional", settings),
+        input_toggle_row("双拼模式", INPUT_SHUANGPIN_ROW, "shuangpin", settings),
+        scheme_row(settings),
+        input_toggle_row(
+            "双拼组合区显示全拼音节（关=显示按键）",
+            INPUT_FULL_PREEDIT_ROW,
+            "shuangpin_full_preedit",
+            settings,
+        ),
+        Row {
+            title: "键位说明：微软与搜狗完全相同；紫光/加加按微软键位兼容，不建议选用。"
+                .to_string(),
+            detail: None,
+            control: None,
+            options: Vec::new(),
+            selected: None,
+            action: None,
+            minimum: None,
+        },
+        input_toggle_row(
+            "快捷短语（简码→短语）",
+            INPUT_PHRASE_ROW,
+            "phrase",
+            settings,
+        ),
+        input_toggle_row(
+            "英文标点透传",
+            INPUT_ASCII_PUNCT_ROW,
+            "ascii_punct",
+            settings,
+        ),
+        input_toggle_row(
+            "配对符号成对上屏（《》（）等光标居中）",
+            INPUT_PAIR_PUNCT_ROW,
+            "pair_punct",
+            settings,
+        ),
+        input_toggle_row("Emoji 候选", INPUT_EMOJI_ROW, "emoji", settings),
+    ]
+}
+
+/// 智能候选 3 行（照 `BuildInputPage` 的 card2）。
+fn smart_rows(settings: &Settings) -> Vec<Row> {
+    vec![
+        sort_mode_row(settings),
+        input_toggle_row(
+            "智能联想（学习你的用词习惯）",
+            INPUT_CONTEXT_ASSOC_ROW,
+            "context_assoc",
+            settings,
+        ),
+        input_toggle_row(
+            "前缀补全（单字后跟更长词，如 ji→继续）",
+            INPUT_COMPLETION_ROW,
+            "completion",
+            settings,
+        ),
+    ]
+}
+
+/// 输入页的开关行。
+fn input_toggle_row(title: &str, row_index: usize, key: &'static str, settings: &Settings) -> Row {
+    Row {
+        title: title.to_string(),
+        detail: None,
+        control: Some(Control::Toggle),
+        options: toggle_options(row_index),
+        selected: Some(toggle_selected(
+            row_index,
+            settings.get_bool(key).unwrap_or(false),
+        )),
+        action: None,
+        minimum: None,
+    }
+}
+
+/// 双拼方案下拉：6 项；未知存储值追加「当前 xxx」并选中，不留空白。
+fn scheme_row(settings: &Settings) -> Row {
+    let current = settings
+        .get_str("shuangpin_scheme")
+        .unwrap_or("mspy")
+        .to_string();
+    let mut options: Vec<OptionValue> = SHUANGPIN_SCHEMES
+        .iter()
+        .enumerate()
+        .map(|(slot, (label, _))| OptionValue {
+            title: (*label).to_string(),
+            value: index_value(INPUT_SCHEME_ROW, slot as i32),
+        })
+        .collect();
+    let slot = match SHUANGPIN_SCHEMES
+        .iter()
+        .position(|(_, value)| *value == current.as_str())
+    {
+        Some(slot) => slot as i32,
+        None => {
+            options.push(OptionValue {
+                title: format!("当前 {current}"),
+                value: index_value(INPUT_SCHEME_ROW, SHUANGPIN_SCHEME_CUSTOM),
+            });
+            SHUANGPIN_SCHEME_CUSTOM
+        }
+    };
+    Row {
+        title: "双拼方案".to_string(),
+        detail: Some(format!("当前：{current}")),
+        control: Some(Control::Select),
+        options,
+        selected: Some(index_value(INPUT_SCHEME_ROW, slot)),
+        action: None,
+        minimum: None,
+    }
+}
+
+/// 候选排序下拉：3 项（存储值 0/1/2）。
+fn sort_mode_row(settings: &Settings) -> Row {
+    let current = settings.get_int("sort_mode").unwrap_or(0) as i32;
+    let options: Vec<OptionValue> = SORT_MODES
+        .iter()
+        .map(|(label, mode)| OptionValue {
+            title: (*label).to_string(),
+            value: index_value(INPUT_SORT_MODE_ROW, *mode),
+        })
+        .collect();
+    Row {
+        title: "候选排序".to_string(),
+        detail: None,
+        control: Some(Control::Select),
+        options,
+        selected: Some(index_value(INPUT_SORT_MODE_ROW, current)),
+        action: None,
+        minimum: None,
     }
 }
 
@@ -1806,16 +2031,20 @@ mod tests {
     fn fuzzy_page_has_one_master_plus_nine_groups() {
         let model = build_model(&Settings::defaults(), FUZZY_PAGE);
         assert_eq!(model.current, FUZZY_PAGE);
-        assert_eq!(model.sections.len(), 1);
+        assert_eq!(model.sections.len(), 2);
 
         let section = &model.sections[0];
-        assert_eq!(section.title, "模糊音");
-        assert_eq!(section.rows.len(), 10, "总开关 1 + 分项 9");
-        assert_eq!(toggle_row_count(&model), 10);
+        assert_eq!(section.title, "输入模式");
+        assert_eq!(section.rows.len(), 21, "模糊音 10 + 输入模式 11");
+        assert_eq!(
+            toggle_row_count(&model),
+            21,
+            "10 模糊音 + 9 输入模式 + 2 智能候选"
+        );
         assert_eq!(fuzzy_group_count(), 9);
 
         assert_eq!(section.rows[0].title, "模糊音总开关");
-        let labels: Vec<&str> = section.rows[1..]
+        let labels: Vec<&str> = section.rows[1..10]
             .iter()
             .map(|row| row.title.as_str())
             .collect();
@@ -1852,7 +2081,7 @@ mod tests {
     #[test]
     fn fuzzy_page_reads_all_defaults_as_off() {
         let model = build_model(&Settings::defaults(), FUZZY_PAGE);
-        for (index, row) in model.sections[0].rows.iter().enumerate() {
+        for (index, row) in model.sections[0].rows[..10].iter().enumerate() {
             assert!(!toggle_on(row), "{} 默认关", row.title);
             assert_eq!(row.control, Some(Control::Toggle));
             assert_eq!(row.options.len(), 2);
@@ -1920,6 +2149,174 @@ mod tests {
     fn out_of_range_page_clamps_to_last() {
         let model = build_model(&Settings::defaults(), 99);
         assert_eq!(model.current, PAGES.len() - 1);
+    }
+
+    #[test]
+    fn input_page_has_24_rows_in_two_sections() {
+        let model = build_model(&Settings::defaults(), FUZZY_PAGE);
+        assert_eq!(model.current, FUZZY_PAGE);
+        assert_eq!(model.sections.len(), 2);
+        assert_eq!(model.sections[0].title, "输入模式");
+        assert_eq!(model.sections[1].title, "智能候选");
+        assert_eq!(model.sections[0].rows.len(), 21, "模糊音 10 + 输入模式 11");
+        assert_eq!(model.sections[1].rows.len(), 3);
+        assert_eq!(row_count(&model), INPUT_ROW_COUNT);
+        assert_eq!(INPUT_ROW_COUNT, 24);
+    }
+
+    #[test]
+    fn input_rows_11_to_24_match_cpp() {
+        let model = build_model(&Settings::defaults(), FUZZY_PAGE);
+        let rows: Vec<&Row> = model
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .collect();
+        assert_eq!(rows.len(), INPUT_ROW_COUNT);
+
+        let expected: [(&str, Option<Control>); 14] = [
+            ("智能纠错（相邻键容错）", Some(Control::Toggle)),
+            ("中英混输", Some(Control::Toggle)),
+            ("简繁转换", Some(Control::Toggle)),
+            ("双拼模式", Some(Control::Toggle)),
+            ("双拼方案", Some(Control::Select)),
+            (
+                "双拼组合区显示全拼音节（关=显示按键）",
+                Some(Control::Toggle),
+            ),
+            (
+                "键位说明：微软与搜狗完全相同；紫光/加加按微软键位兼容，不建议选用。",
+                None,
+            ),
+            ("快捷短语（简码→短语）", Some(Control::Toggle)),
+            ("英文标点透传", Some(Control::Toggle)),
+            (
+                "配对符号成对上屏（《》（）等光标居中）",
+                Some(Control::Toggle),
+            ),
+            ("Emoji 候选", Some(Control::Toggle)),
+            ("候选排序", Some(Control::Select)),
+            ("智能联想（学习你的用词习惯）", Some(Control::Toggle)),
+            (
+                "前缀补全（单字后跟更长词，如 ji→继续）",
+                Some(Control::Toggle),
+            ),
+        ];
+        for (offset, (title, control)) in expected.iter().enumerate() {
+            let row = rows[INPUT_CORRECTION_ROW + offset];
+            assert_eq!(row.title, *title, "第 {} 行标题", 11 + offset);
+            assert_eq!(
+                row.control.clone(),
+                control.clone(),
+                "第 {} 行控件",
+                11 + offset
+            );
+        }
+
+        // 提示行不可点、不绑定键
+        let hint = &rows[INPUT_SCHEME_HINT_ROW];
+        assert!(hint.action.is_none());
+        assert!(hint.options.is_empty());
+        assert_eq!(hint.selected, None);
+        assert_eq!(input_row_key(INPUT_SCHEME_HINT_ROW), None);
+        assert_eq!(input_row_key(INPUT_SCHEME_ROW), None);
+        assert_eq!(input_row_key(INPUT_SORT_MODE_ROW), None);
+
+        // 11 个 Toggle 行的键
+        let expected_keys = [
+            (INPUT_CORRECTION_ROW, "correction"),
+            (INPUT_MIX_ROW, "mix_mode"),
+            (INPUT_TRADITIONAL_ROW, "traditional"),
+            (INPUT_SHUANGPIN_ROW, "shuangpin"),
+            (INPUT_FULL_PREEDIT_ROW, "shuangpin_full_preedit"),
+            (INPUT_PHRASE_ROW, "phrase"),
+            (INPUT_ASCII_PUNCT_ROW, "ascii_punct"),
+            (INPUT_PAIR_PUNCT_ROW, "pair_punct"),
+            (INPUT_EMOJI_ROW, "emoji"),
+            (INPUT_CONTEXT_ASSOC_ROW, "context_assoc"),
+            (INPUT_COMPLETION_ROW, "completion"),
+        ];
+        for (index, key) in expected_keys {
+            assert_eq!(input_row_key(index), Some(key), "第 {index} 行");
+        }
+    }
+
+    #[test]
+    fn shuangpin_scheme_select_encodes_six_schemes() {
+        let expected = [
+            ("微软双拼", "mspy"),
+            ("小鹤", "flypy"),
+            ("搜狗", "sogou"),
+            ("自然码", "zrm"),
+            ("紫光(兼容)", "ziguang"),
+            ("加加(兼容)", "jiajia"),
+        ];
+
+        let model = build_model(&Settings::defaults(), FUZZY_PAGE);
+        let row = &model.sections[0].rows[INPUT_SCHEME_ROW];
+        assert_eq!(row.control, Some(Control::Select));
+        assert_eq!(row.options.len(), 6);
+        for (slot, (label, value)) in expected.iter().enumerate() {
+            assert_eq!(row.options[slot].title, *label, "第 {slot} 项显示名");
+            assert_eq!(
+                scheme_value(slot as i32),
+                Some(*value),
+                "第 {slot} 项存储值"
+            );
+            assert_eq!(
+                row.options[slot].value,
+                index_value(INPUT_SCHEME_ROW, slot as i32)
+            );
+        }
+        assert_eq!(
+            row.selected,
+            Some(index_value(INPUT_SCHEME_ROW, 0)),
+            "默认 mspy"
+        );
+
+        let mut settings = Settings::defaults();
+        settings.set_str("shuangpin_scheme", "zrm").unwrap();
+        let model = build_model(&settings, FUZZY_PAGE);
+        assert_eq!(
+            model.sections[0].rows[INPUT_SCHEME_ROW].selected,
+            Some(index_value(INPUT_SCHEME_ROW, 3)),
+            "zrm 指向 idx 3"
+        );
+
+        settings.set_str("shuangpin_scheme", "xxx").unwrap();
+        let model = build_model(&settings, FUZZY_PAGE);
+        let row = &model.sections[0].rows[INPUT_SCHEME_ROW];
+        assert_eq!(row.options.len(), 7, "未知值追加一项");
+        assert_eq!(row.options[6].title, "当前 xxx");
+        assert_eq!(
+            row.selected,
+            Some(index_value(INPUT_SCHEME_ROW, SHUANGPIN_SCHEME_CUSTOM)),
+            "未知值选中兜底项，不留空白"
+        );
+    }
+
+    #[test]
+    fn sort_mode_select_encodes_three_values() {
+        let model = build_model(&Settings::defaults(), FUZZY_PAGE);
+        let row = &model.sections[1].rows[0];
+        assert_eq!(row.control, Some(Control::Select));
+        assert_eq!(row.options.len(), 3);
+        assert_eq!(row.options[0].title, "默认（词频+长词过滤）");
+        assert_eq!(row.options[1].title, "单字优先");
+        assert_eq!(row.options[2].title, "长词优先");
+        for (mode, option) in row.options.iter().enumerate() {
+            assert_eq!(option.value, index_value(INPUT_SORT_MODE_ROW, mode as i32));
+        }
+        assert_eq!(row.selected, Some(index_value(INPUT_SORT_MODE_ROW, 0)));
+
+        let mut settings = Settings::defaults();
+        settings.set_int("sort_mode", 2).unwrap();
+        let model = build_model(&settings, FUZZY_PAGE);
+        assert_eq!(
+            model.sections[1].rows[0].selected,
+            Some(index_value(INPUT_SORT_MODE_ROW, 2)),
+            "sort_mode=2 指向 idx 2"
+        );
     }
 
     #[test]
