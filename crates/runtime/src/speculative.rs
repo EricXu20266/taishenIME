@@ -176,7 +176,9 @@ impl SpeculativeController {
         self.pending_spontaneous.clear();
         self.cache.clear();
         self.published = Vec::new();
-        self.generate_frames(dict, mem, &out.view);
+        let mut predict =
+            |st: &EditState, intent: KeyIntent| step(dict, mem, st, InputEvent::Key { intent });
+        self.generate_frames(&mut predict, &out.view);
         out.speculative = self.published.clone();
         out.epoch = self.epoch;
         out
@@ -184,11 +186,14 @@ impl SpeculativeController {
 
     /// 私有：为当前权威状态预生成下一批投机帧（填充 `self.cache` 与 `self.published`）。
     ///
+    /// 预测器由调用方注入（S4-2c-1 约束 2）：host 接线时注入真实路径 step（含
+    /// `SessionMemoryView` 的 profile/opts/span_cache/学习开关），保证投机帧与真实执行逐位一致；
+    /// 控制器自用的 [`Self::apply_normal_event`] / [`Self::apply_consumed`] 注入 `dict`/`mem` 直算闭包。
+    ///
     /// `SECURE` 态或 `max_frames == 0` 时恒不生成（N11 硬守卫 + 关闭态）。
     fn generate_frames(
         &mut self,
-        dict: &dyn LexiconSnapshot,
-        mem: &dyn MemoryView,
+        predict: &mut dyn FnMut(&EditState, KeyIntent) -> StepOutput,
         view: &PresentationModel,
     ) {
         if self.cfg.max_frames == 0 {
@@ -203,7 +208,7 @@ impl SpeculativeController {
             if self.published.len() >= self.cfg.max_frames {
                 break;
             }
-            let out = step(dict, mem, &self.state, InputEvent::Key { intent });
+            let out = predict(&self.state, intent);
             let frame = SpecFrame {
                 base_hash: self.state_hash,
                 epoch: self.epoch,
@@ -221,6 +226,56 @@ impl SpeculativeController {
                 output: out,
             });
         }
+    }
+
+    /// S4-2c-1 host 接线：普通事件后同步镜像权威态，并用注入预测器再生成投机帧。
+    ///
+    /// 与 [`Self::apply_normal_event`] 普通分支语义一致，差别仅在权威态推进由 host 真实路径完成
+    /// （控制器不再自行调用 `core::step`），保证 `RuntimeSession.state` 仍是单一真源。
+    pub fn sync_normal_event(
+        &mut self,
+        next_state: EditState,
+        next_hash: u64,
+        view: &PresentationModel,
+        predict: &mut dyn FnMut(&EditState, KeyIntent) -> StepOutput,
+    ) {
+        self.state = next_state;
+        self.state_hash = next_hash;
+        self.pending_spontaneous.clear();
+        self.cache.clear();
+        self.published.clear();
+        self.generate_frames(predict, view);
+    }
+
+    /// S4-2c-1 host 接线：自发事件（`Tick`/`Focus`）后递增纪元、入 rebase 队列、同步镜像态并清空发布帧（保留缓存）。
+    pub fn sync_spontaneous_event(
+        &mut self,
+        event: InputEvent,
+        next_state: EditState,
+        next_hash: u64,
+    ) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.pending_spontaneous.push(event);
+        self.state = next_state;
+        self.state_hash = next_hash;
+        self.published.clear();
+    }
+
+    /// 单一真源守卫：权威 `EditState` 被 host `step_event` 之外的路径推进时作废全部缓存。
+    ///
+    /// 此时旧投机帧的 `base_hash` 已不再对应当前权威态，迟到的 `Consumed` 必须走未命中，
+    /// 严禁用过期帧覆盖权威态（任务单硬约束 1）。
+    pub fn invalidate(&mut self, state: EditState, state_hash: u64) {
+        self.state = state;
+        self.state_hash = state_hash;
+        self.cache.clear();
+        self.published.clear();
+        self.pending_spontaneous.clear();
+    }
+
+    /// 配置热更新入口：设定每次普通事件预生成投机帧上限（0 = 关闭，默认）。
+    pub fn set_max_frames(&mut self, n: usize) {
+        self.cfg.max_frames = n;
     }
 
     /// 处理宿主回报的 `Consumed { base_hash, intent }`（任务单 `apply_consumed`）。
@@ -278,8 +333,10 @@ impl SpeculativeController {
         self.pending_spontaneous.clear();
         self.cache.clear();
         self.published = Vec::new();
-        // 为新权威态生成下一批投机帧（此处的 core::step 是新投机，不计入 rebase 重算）。
-        self.generate_frames(dict, mem, &out.view);
+        // 为新权威态生成下一批投机帧（此处的 step 是新投机，不计入 rebase 重算）。
+        let mut predict =
+            |st: &EditState, intent: KeyIntent| step(dict, mem, st, InputEvent::Key { intent });
+        self.generate_frames(&mut predict, &out.view);
         out.speculative = self.published.clone();
         out.epoch = self.epoch;
 
@@ -293,8 +350,13 @@ impl SpeculativeController {
     /// 用 `postcard::to_allocvec` 编码当前对外 `SpecFrame` 列表（任务单 `encode_spec_frames`）。
     ///
     /// 线格式 = `varint(帧数)` + 逐帧字段，可直接喂 `interp::spec_match`（跨 crate 联合测试）。
-    /// 编码失败时安全降级为空批（DLL 侧 `spec_match` 返回 -1，回退完整 IPC）。
+    /// 契约：**空批必须编码为空字节**（`StepReply.speculative` 以「空 = 无投机」判定，
+    /// 不得发出 `varint(0)` 长度前缀）。编码失败时安全降级为空批（DLL 侧 `spec_match`
+    /// 返回 -1，回退完整 IPC）。
     pub fn encode_spec_frames(&self) -> Vec<u8> {
+        if self.published.is_empty() {
+            return Vec::new();
+        }
         postcard::to_allocvec(&self.published).unwrap_or_default()
     }
 
@@ -338,7 +400,7 @@ impl SpeculativeController {
 }
 
 /// 自发事件判定：`Tick` / `Focus`（§3.8 生命周期第 4 条，server 端自发状态变化）。
-fn is_spontaneous(event: &InputEvent) -> bool {
+pub(crate) fn is_spontaneous(event: &InputEvent) -> bool {
     matches!(event, InputEvent::Tick { .. } | InputEvent::Focus { .. })
 }
 

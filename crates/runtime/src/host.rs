@@ -20,7 +20,7 @@ use dict::LexiconSnapshot;
 use dict::pinyin;
 use protocol::{
     CandidateKind, CandidateOpKind, EditState, Hash128, InputEvent, KeyIntent, KeyVerdict,
-    MemoryDelta, ModeBits, PresentationModel, Provenance,
+    MemoryDelta, ModeBits, PresentationModel, Provenance, StepOutput,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
@@ -34,6 +34,7 @@ use crate::lexicon_store::{AppDomainProfile, LexiconStore, unix_now_ms, unix_now
 use crate::log_sink;
 use crate::neural_lm;
 use crate::secret::{SecretError, SecretKeyProvider};
+use crate::speculative::{SpeculativeConfig, SpeculativeController, is_spontaneous};
 use crate::tuning;
 use crate::user_memory::{CompositionEpochGuard, PinnedMemoryView, UserMemoryView};
 use crate::voice::{self, VoiceError, VoiceMode, VoiceSession};
@@ -58,6 +59,9 @@ pub struct RuntimeConfig {
     pub auto_tick: bool,
     pub event_log_enabled: bool,
     pub event_log_retention_days: u16,
+    /// S4-2c-1：每次普通事件预生成的投机帧上限（0 = 关闭，默认；待 V2a 实验定论后调整）。
+    #[serde(default)]
+    pub spec_max_frames: usize,
     // Why: DecodeOptions 不 derive serde（core 零依赖约束），注入点仅进程内生效，故 skip 不参与序列化。
     #[serde(skip)]
     pub decode_options_override: Option<DecodeOptions>,
@@ -85,6 +89,7 @@ impl Default for RuntimeConfig {
             auto_tick: false,
             event_log_enabled: true,
             event_log_retention_days: DEFAULT_EVENT_LOG_RETENTION_DAYS,
+            spec_max_frames: 0,
             decode_options_override: None,
         }
     }
@@ -207,6 +212,14 @@ pub struct SessionSettings {
     pub page_size: u8,
 }
 
+/// S4-2c-1：投机帧元数据侧表项（host 私有；控制器不感知 `StepMetadata`）。
+pub(crate) struct SpecMetaEntry {
+    /// 基座态缓冲（`Consumed` 命中后 `apply_memory_deltas` 的学习提示）。
+    prev_input: String,
+    /// 帧生成时预测器捕获的单步元数据（命中后回填 `last_meta`，保证快照与真实路径一致）。
+    meta: Option<StepMetadata>,
+}
+
 /// 运行时会话（由 `SessionMap` 持有，单会话串行推进 `EditState`）。
 pub struct RuntimeSession {
     pub id: u64,
@@ -221,6 +234,10 @@ pub struct RuntimeSession {
     pub voice_candidate: Option<String>,
     pub page_advances: u8,
     pub(crate) event_recorder: EventStreamRecorder,
+    /// S4-2c-1：投机帧控制器（只承担帧缓存 + `Consumed` 处理；权威态仍是 `Self::state`）。
+    pub(crate) spec: SpeculativeController,
+    /// S4-2c-1：投机帧元数据侧表——`(base_hash, intent)` → 基座缓冲 + 预测器捕获的元数据。
+    pub(crate) spec_meta: HashMap<(u64, KeyIntent), SpecMetaEntry>,
 }
 
 impl RuntimeSession {
@@ -229,6 +246,7 @@ impl RuntimeSession {
             memory_epoch,
             ..EditState::default()
         };
+        let spec_initial_state = state.clone();
         Self {
             id,
             state,
@@ -242,6 +260,13 @@ impl RuntimeSession {
             voice_candidate: None,
             page_advances: 0,
             event_recorder: EventStreamRecorder::in_memory(),
+            spec: SpeculativeController::new(
+                spec_initial_state,
+                SpeculativeConfig {
+                    max_frames: cfg.spec_max_frames,
+                },
+            ),
+            spec_meta: HashMap::new(),
         }
     }
 
@@ -1188,13 +1213,212 @@ impl RuntimeHost {
                 &snap_view_holder
             };
             let snapshot = self.build_snapshot_with(session, lex.as_ref(), snap_mem_ref);
+
+            // S4-2c-1：投机帧控制器同步——默认 `max_frames=0` 关闭态下本块只同步镜像态，
+            // 零帧生成、零额外 `core::step` 调用，既有行为与接线前逐位一致。
+            let state_hash = edit_state_hash(&session.state);
+            let (speculative, spec_epoch) = if is_spontaneous(&event) {
+                session.spec.sync_spontaneous_event(
+                    event.clone(),
+                    session.state.clone(),
+                    state_hash,
+                );
+                (Vec::new(), session.spec.epoch())
+            } else {
+                session.spec_meta.clear();
+                let opts = session.opts;
+                let mut predict = |st: &EditState, intent: KeyIntent| -> StepOutput {
+                    let view =
+                        SessionMemoryView::new(snap_mem_ref, profile, opts, true, &self.span_cache);
+                    let out = step(lex.as_ref(), &view, st, InputEvent::Key { intent });
+                    let meta = view.take_meta();
+                    session.spec_meta.insert(
+                        (edit_state_hash(st), intent),
+                        SpecMetaEntry {
+                            prev_input: st.buffer.iter().collect(),
+                            meta,
+                        },
+                    );
+                    out
+                };
+                session.spec.sync_normal_event(
+                    session.state.clone(),
+                    state_hash,
+                    &session.last_view,
+                    &mut predict,
+                );
+                (session.spec.encode_spec_frames(), session.spec.epoch())
+            };
+
             StepReply {
                 committed_text,
                 consumed,
                 snapshot,
-                speculative: Vec::new(),
-                spec_epoch: 0,
-                state_hash: 0,
+                speculative,
+                spec_epoch,
+                state_hash,
+            }
+        })
+    }
+
+    /// S4-2c-1：宿主回报已消费投机帧（`ReportConsumed { base_hash, intent }`）。
+    ///
+    /// - **命中（路径 A/B）**：采用控制器收敛后的 `StepOutput`，走与 `step_event` 相同的后处理
+    ///   （事件录制、学习写回、组合边界钉住、meta 回填），返回收敛后的 `StepReply`；
+    ///   路径 A 零重算（`recompute_count == 0`）。
+    /// - **未命中（路径 C：过期/伪造/从未生成，或权威态已偏离）**：返回 `consumed: false`，
+    ///   **绝不触碰权威态**。
+    pub fn report_consumed(&self, session_id: u64, base_hash: u64, intent: KeyIntent) -> StepReply {
+        let lex = self.store.snapshot();
+        let profile = self.store.foreground_profile();
+        let models_hash = self.store.models_provenance();
+        let mem = self.store.memory();
+        let log_active = self.event_log_active.load(Ordering::Relaxed);
+
+        self.with_session_mut(session_id, |session| {
+            // 单一真源守卫：权威态若已被 `step_event` 之外的路径推进（SetOption/置顶/
+            // notify_punctuation 等），旧帧全部失效——作废缓存并走未命中。
+            let authoritative_hash = edit_state_hash(&session.state);
+            if session.spec.state_hash() != authoritative_hash {
+                session
+                    .spec
+                    .invalidate(session.state.clone(), authoritative_hash);
+                session.spec_meta.clear();
+            }
+
+            let consumed_holder: UserMemoryView;
+            let consumed_mem_ref: &UserMemoryView = if let Some(ref pinned) = session.pinned_memory
+            {
+                pinned.view()
+            } else {
+                consumed_holder = mem.latest_view();
+                &consumed_holder
+            };
+            let consumed_view = SessionMemoryView::new(
+                consumed_mem_ref,
+                profile,
+                session.opts,
+                false,
+                &self.span_cache,
+            );
+            let outcome =
+                session
+                    .spec
+                    .apply_consumed(lex.as_ref(), &consumed_view, base_hash, intent);
+            let Ok(outcome) = outcome else {
+                // 路径 C：未命中——绝不触碰权威态。
+                let snapshot = self.build_snapshot_with(session, lex.as_ref(), consumed_mem_ref);
+                return StepReply {
+                    committed_text: None,
+                    consumed: false,
+                    snapshot,
+                    speculative: Vec::new(),
+                    spec_epoch: session.spec.epoch(),
+                    state_hash: edit_state_hash(&session.state),
+                };
+            };
+
+            // 命中：从侧表取回 meta 与学习提示（帧生成时由预测器捕获）。
+            let side = session.spec_meta.remove(&(base_hash, intent));
+            session.spec_meta.clear();
+
+            let mut out = outcome.output;
+            out.provenance.models = models_hash;
+
+            let is_secure = out.next_state.mode.contains(ModeBits::SECURE)
+                || session.state.mode.contains(ModeBits::SECURE);
+            if is_secure {
+                neural_lm::clear_global_cache();
+            }
+
+            if log_active {
+                let state_before_hash = edit_state_hash(&session.state);
+                let _ = session.event_recorder.record(
+                    is_secure,
+                    state_before_hash,
+                    InputEvent::Key { intent },
+                    &out,
+                );
+            }
+
+            // 学习写回（N11 安全模式严格丢弃全部增量）。
+            if !is_secure && !out.memory.is_empty() {
+                let prev_input = side
+                    .as_ref()
+                    .map(|s| s.prev_input.clone())
+                    .unwrap_or_default();
+                let at_secs = if out.next_state.last_ts_ms > 0 {
+                    (out.next_state.last_ts_ms / 1000) as i64
+                } else {
+                    unix_now_secs()
+                };
+                self.apply_memory_deltas(&prev_input, &out.memory, at_secs);
+            }
+
+            // 组合边界钉住管理（与 `step_event` 逐位一致）。
+            let committed_text = out.host_tx.as_ref().and_then(|tx| tx.commit_text.clone());
+            let now_empty = out.next_state.buffer.is_empty();
+            session.state = out.next_state;
+            if now_empty {
+                session.pinned_memory = None;
+                CompositionEpochGuard::advance_on_boundary(mem, &mut session.state);
+                if committed_text.is_some() && session.state.last_ts_ms > 0 {
+                    session.last_commit_ms = Some(session.state.last_ts_ms);
+                }
+            } else if session.pinned_memory.is_none() {
+                session.pinned_memory =
+                    Some(CompositionEpochGuard::pin_on_start(mem, &mut session.state));
+            }
+
+            session.last_meta = side.and_then(|s| s.meta);
+            session.last_view = out.view;
+            session.last_provenance = out.provenance;
+            if !matches!(intent, KeyIntent::PageNext | KeyIntent::PagePrev) {
+                session.page_advances = 0;
+            }
+
+            // 用 host 预测器再生成下一批投机帧（meta 入侧表，保证二轮 `Consumed` 快照一致）。
+            let state_hash = edit_state_hash(&session.state);
+            let post_holder: UserMemoryView;
+            let post_mem_ref: &UserMemoryView = if let Some(ref pinned) = session.pinned_memory {
+                pinned.view()
+            } else {
+                post_holder = mem.latest_view();
+                &post_holder
+            };
+            let opts = session.opts;
+            let mut predict = |st: &EditState, ki: KeyIntent| -> StepOutput {
+                let view =
+                    SessionMemoryView::new(post_mem_ref, profile, opts, true, &self.span_cache);
+                let o = step(lex.as_ref(), &view, st, InputEvent::Key { intent: ki });
+                let meta = view.take_meta();
+                session.spec_meta.insert(
+                    (edit_state_hash(st), ki),
+                    SpecMetaEntry {
+                        prev_input: st.buffer.iter().collect(),
+                        meta,
+                    },
+                );
+                o
+            };
+            session.spec.sync_normal_event(
+                session.state.clone(),
+                state_hash,
+                &session.last_view,
+                &mut predict,
+            );
+
+            let consumed = out.host_tx.is_some()
+                || !session.state.buffer.is_empty()
+                || committed_text.is_some();
+            let snapshot = self.build_snapshot_with(session, lex.as_ref(), post_mem_ref);
+            StepReply {
+                committed_text,
+                consumed,
+                snapshot,
+                speculative: session.spec.encode_spec_frames(),
+                spec_epoch: session.spec.epoch(),
+                state_hash,
             }
         })
     }
@@ -2715,5 +2939,281 @@ mod event_log_tests {
         assert!(!h_ok.is_event_log_active());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod speculative_wiring_tests {
+    use super::*;
+    use crate::decode_edit_state;
+    use crate::wire::{RuntimeRequest, RuntimeResponse, handle_request};
+    use protocol::{ContextSignal, SpecFrame};
+
+    /// 开启投机的内存宿主（内置兜底词库 + 纯内存 UserMemory，零磁盘 `system_dict.db`）。
+    fn spec_host(page_size: u8, max_frames: usize) -> RuntimeHost {
+        RuntimeHost::with_store_and_config(
+            Arc::new(LexiconStore::new()),
+            RuntimeConfig {
+                page_size,
+                spec_max_frames: max_frames,
+                ..RuntimeConfig::default()
+            },
+        )
+    }
+
+    /// 逐字符敲入拼音前缀，返回最后一个 `StepReply`。
+    fn type_prefix(host: &RuntimeHost, sid: u64, s: &str) -> StepReply {
+        let mut last = StepReply::default();
+        for ch in s.chars() {
+            last = host.step_event(
+                sid,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+        }
+        last
+    }
+
+    fn decode_frames(bytes: &[u8]) -> Vec<SpecFrame> {
+        postcard::from_bytes(bytes).expect("decode speculative frames")
+    }
+
+    // ── R3 帧一致性：controller 帧与真实 host 路径 step_event 逐位对拍 ──
+
+    /// 对同一 `EditState`，每个 `SpecFrame` 的 `next_state` / `next_hash` / `host_tx`
+    /// 必须与 `step_event(session, Key { intent })` 的结果逐位一致。
+    /// 覆盖三种状态：有候选 / 无候选 / 翻页。
+    #[test]
+    fn spec_frames_match_real_step_event_bit_for_bit() {
+        // 有候选：默认 page_size=7，"ni" → 你好/年（不满页 → 无 PageNext 帧）。
+        check_frames_for_prefix(7, "ni", FrameExpect::WithCandidates);
+        // 无候选："zz" 无匹配词条 → 仅 Backspace 帧。
+        check_frames_for_prefix(7, "zz", FrameExpect::OnlyBackspace);
+        // 翻页：page_size=2，两个候选满页 → 必须出现 PageNext 帧。
+        check_frames_for_prefix(2, "ni", FrameExpect::WithPageNext);
+    }
+
+    enum FrameExpect {
+        WithCandidates,
+        OnlyBackspace,
+        WithPageNext,
+    }
+
+    fn check_frames_for_prefix(page_size: u8, prefix: &str, expect: FrameExpect) {
+        let mut cfg = RuntimeConfig {
+            page_size,
+            spec_max_frames: 8,
+            ..RuntimeConfig::default()
+        };
+        if matches!(expect, FrameExpect::OnlyBackspace) {
+            // 无候选场景：关闭纠错/联想/混输，确保前缀在全通道零匹配
+            // （内置词库无 zz 条目，但默认纠错通道会把 zz 救活成候选）。
+            cfg.correction_enabled = false;
+            cfg.completion_enabled = false;
+            cfg.mix_mode_enabled = false;
+        }
+        let host_a = RuntimeHost::with_store_and_config(Arc::new(LexiconStore::new()), cfg.clone());
+        let sid_a = host_a.create_session();
+        let reply = type_prefix(&host_a, sid_a, prefix);
+        let frames = decode_frames(&reply.speculative);
+        assert!(
+            !frames.is_empty(),
+            "prefix {prefix} 应产生投机帧（内置词库需生成候选）"
+        );
+        match expect {
+            FrameExpect::OnlyBackspace => {
+                assert_eq!(frames.len(), 1, "无候选时仅 Backspace 一帧");
+                assert_eq!(frames[0].intent, KeyIntent::Backspace);
+            }
+            FrameExpect::WithCandidates => {
+                assert_eq!(frames[0].intent, KeyIntent::Confirm);
+                assert!(!frames.iter().any(|f| f.intent == KeyIntent::PageNext));
+            }
+            FrameExpect::WithPageNext => {
+                assert!(
+                    frames.iter().any(|f| f.intent == KeyIntent::PageNext),
+                    "满页必须预测 PageNext"
+                );
+            }
+        }
+        for frame in &frames {
+            // 裁判：关闭投机的新鲜 host 用同一配置重放同一前缀，再直接 step_event 该 intent。
+            let host_b = RuntimeHost::with_store_and_config(
+                Arc::new(LexiconStore::new()),
+                RuntimeConfig {
+                    spec_max_frames: 0,
+                    ..cfg.clone()
+                },
+            );
+            let sid_b = host_b.create_session();
+            type_prefix(&host_b, sid_b, prefix);
+            let ref_reply = host_b.step_event(
+                sid_b,
+                InputEvent::Key {
+                    intent: frame.intent,
+                },
+            );
+            assert_eq!(
+                frame.host_tx.as_ref().and_then(|tx| tx.commit_text.clone()),
+                ref_reply.committed_text,
+                "帧 {:?} host_tx.commit_text 必须一致",
+                frame.intent
+            );
+            // 帧 next_state 与 step_event 终态的唯一合法差异：提交类意图后 host 后处理
+            // （学习写回推进 epoch → advance_on_boundary）会推进 `memory_epoch`。
+            // 该字段是 N9 记账位而非按键语义结果，归一化后其余字段必须逐位一致。
+            let mut ref_state =
+                decode_edit_state(&ref_reply.snapshot.edit_state_bytes).expect("decode state");
+            ref_state.memory_epoch = frame.next_state.memory_epoch;
+            assert_eq!(
+                frame.next_state, ref_state,
+                "帧 {:?} next_state 必须逐位一致（memory_epoch 记账位除外）",
+                frame.intent
+            );
+            assert_eq!(
+                frame.next_hash,
+                edit_state_hash(&ref_state),
+                "帧 {:?} next_hash 必须与归一化终态哈希一致",
+                frame.intent
+            );
+            // 帧自洽：next_hash 必须等于自身 next_state 的哈希（core 域一致）。
+            assert_eq!(frame.next_hash, edit_state_hash(&frame.next_state));
+        }
+    }
+
+    // ── R4 路径 A 零重算：命中后与直接 step_event 一致且 recompute_count == 0 ──
+
+    #[test]
+    fn report_consumed_path_a_matches_step_event_with_zero_recompute() {
+        for intent in [KeyIntent::Confirm, KeyIntent::Backspace] {
+            let host_a = spec_host(7, 8);
+            let sid_a = host_a.create_session();
+            let reply = type_prefix(&host_a, sid_a, "ni");
+            let base_hash = reply.state_hash;
+
+            let hit = host_a.report_consumed(sid_a, base_hash, intent);
+            assert!(hit.consumed, "intent {intent:?} 命中后必须 consumed");
+
+            // 裁判：关闭投机的新鲜 host 同前缀后直接 step_event 该 intent。
+            let host_b = spec_host(7, 0);
+            let sid_b = host_b.create_session();
+            type_prefix(&host_b, sid_b, "ni");
+            let ref_reply = host_b.step_event(sid_b, InputEvent::Key { intent });
+
+            assert_eq!(
+                hit.committed_text, ref_reply.committed_text,
+                "intent {intent:?} committed_text 必须一致"
+            );
+            assert_eq!(
+                hit.snapshot, ref_reply.snapshot,
+                "intent {intent:?} snapshot 必须逐位一致"
+            );
+
+            let rc = host_a.with_session_mut(sid_a, |s| s.spec.recompute_count());
+            assert_eq!(rc, 0, "intent {intent:?} 路径 A 必须零重算");
+        }
+    }
+
+    // ── R5 关闭态：max_frames=0 恒空，且权威态与开启态逐位一致（帧生成零泄漏）──
+
+    #[test]
+    fn disabled_state_publishes_no_frames_and_preserves_behavior() {
+        let host = RuntimeHost::new(); // 默认配置 spec_max_frames=0
+        let sid = host.create_session();
+        let reply = type_prefix(&host, sid, "ni");
+        assert!(reply.speculative.is_empty(), "关闭态 speculative 必须恒空");
+        assert_eq!(reply.spec_epoch, 0);
+        // 既有行为不变：Confirm 正常上屏。
+        let confirm = host.confirm(sid);
+        assert!(confirm.committed_text.is_some());
+        assert!(confirm.speculative.is_empty());
+
+        // 状态等价：开启投机的 host 敲同一前缀，权威态哈希与快照必须逐位一致
+        // （证明帧生成是纯计算，对权威态零泄漏）。
+        let host_on = spec_host(7, 8);
+        let sid_on = host_on.create_session();
+        let reply_on = type_prefix(&host_on, sid_on, "ni");
+        assert!(!reply_on.speculative.is_empty());
+        assert_eq!(
+            reply.state_hash, reply_on.state_hash,
+            "关闭/开启 host 权威态哈希必须一致"
+        );
+        assert_eq!(reply.snapshot, reply_on.snapshot);
+    }
+
+    // ── R6 安全态：SECURE 恒空、旧帧清零、迟到 Consumed 必未命中 ──
+
+    #[test]
+    fn secure_state_clears_frames_and_never_speculates() {
+        let host = spec_host(7, 8);
+        let sid = host.create_session();
+        let reply = type_prefix(&host, sid, "ni");
+        assert!(!reply.speculative.is_empty());
+        let base_hash = reply.state_hash;
+
+        let secure_reply = host.step_event(
+            sid,
+            InputEvent::ContextUpdate(ContextSignal {
+                secure: true,
+                ..ContextSignal::default()
+            }),
+        );
+        assert!(
+            secure_reply.speculative.is_empty(),
+            "SECURE 切入必须清空发布帧"
+        );
+        let frames_left = host.with_session_mut(sid, |s| s.spec.spec_frames().len());
+        assert_eq!(frames_left, 0, "SECURE 态旧帧必须清零");
+
+        // 安全态下继续输入仍恒空。
+        let more = type_prefix(&host, sid, "abc");
+        assert!(more.speculative.is_empty(), "SECURE 态严禁预计算任何帧");
+
+        // 迟到的 Consumed 必未命中且不破坏状态。
+        let before = host.session_edit_state(sid);
+        let miss = host.report_consumed(sid, base_hash, KeyIntent::Confirm);
+        assert!(!miss.consumed);
+        assert_eq!(host.session_edit_state(sid), before);
+    }
+
+    // ── R7 未命中不破坏：伪造 base_hash / 未预测 intent → consumed=false，态不变 ──
+
+    #[test]
+    fn report_consumed_miss_preserves_authoritative_state() {
+        let host = spec_host(7, 8);
+        let sid = host.create_session();
+        let reply = type_prefix(&host, sid, "ni");
+        let base_hash = reply.state_hash;
+        let before_state = host.session_edit_state(sid);
+        let before_epoch = host.with_session_mut(sid, |s| s.spec.epoch());
+
+        // 伪造 base_hash → 未命中。
+        let miss = host.report_consumed(sid, 0xDEAD_BEEF_CAFE_F00D, KeyIntent::Confirm);
+        assert!(!miss.consumed);
+        assert!(miss.committed_text.is_none());
+        assert!(miss.speculative.is_empty());
+        assert_eq!(miss.state_hash, base_hash);
+        assert_eq!(host.session_edit_state(sid), before_state);
+        assert_eq!(host.with_session_mut(sid, |s| s.spec.epoch()), before_epoch);
+
+        // 真实 base_hash 但未被预测的 intent → 未命中。
+        let miss2 = host.report_consumed(sid, base_hash, KeyIntent::VimEscape);
+        assert!(!miss2.consumed);
+        assert_eq!(host.session_edit_state(sid), before_state);
+
+        // wire 层：ReportConsumed 请求 → RuntimeResponse::Step。
+        let resp = handle_request(
+            &host,
+            RuntimeRequest::ReportConsumed {
+                session_id: sid,
+                base_hash: 0xDEAD_BEEF_CAFE_F00D,
+                intent: KeyIntent::Confirm,
+            },
+        );
+        match resp {
+            RuntimeResponse::Step(r) => assert!(!r.consumed),
+            other => panic!("expected Step response, got {other:?}"),
+        }
     }
 }

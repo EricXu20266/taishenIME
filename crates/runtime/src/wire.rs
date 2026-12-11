@@ -910,10 +910,11 @@ pub fn handle_request(host: &RuntimeHost, req: RuntimeRequest) -> RuntimeRespons
         RuntimeRequest::ProtocolVersion => RuntimeResponse::ProtocolVersion {
             version: PROTOCOL_VERSION,
         },
-        RuntimeRequest::ReportConsumed { .. } => RuntimeResponse::Error {
-            code: -2,
-            message: "ReportConsumed 尚未接线（S4-2c-2 host 接线提交）".to_string(),
-        },
+        RuntimeRequest::ReportConsumed {
+            session_id,
+            base_hash,
+            intent,
+        } => RuntimeResponse::Step(host.report_consumed(session_id, base_hash, intent)),
     }
 }
 
