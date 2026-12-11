@@ -1,0 +1,18 @@
+# 泰深输入法设置窗（WP-S6-2a）— 独立 crate，不在 workspace members 内。
+# 根 Cargo.toml 的 exclude 已列本路径；独立 target 目录（platform/windows/settings/target）。
+# NSH 三件套钉死 rev，与 platform/macos/nsh 一致（ADR-006：两平台必须同版本）。
+[package]
+name = "taishen_settings"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[[bin]]
+name = "taishen_settings"
+path = "src/main.rs"
+
+[dependencies]
+nsh-base = { git = "https://github.com/longbridge/nsh", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
+nsh-core = { git = "https://github.com/longbridge/nsh", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
+nsh-platform-windows = { git = "https://github.com/longbridge/nsh", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
