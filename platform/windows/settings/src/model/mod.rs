@@ -6,6 +6,7 @@
 //!
 //! 数据源是 P1-2 的 [`ConfigStore`]：`PREFERENCE` 只改内存 `settings`，
 //! `COMMAND(SAVE)` 才写盘（`ConfigStore::save` 以读到原文为合并基础，保留未知键）。
+//! 迁移预设同样只改内存（`COMMAND(APPLY_PRESET)`），保存才落盘。
 
 pub mod pages;
 
@@ -25,6 +26,8 @@ thread_local! {
 struct State {
     store: ConfigStore,
     page: usize,
+    /// 基础页「迁移预设」下拉的当前选择（UI 状态，不写配置）。
+    preset: usize,
     /// 自上次成功保存后是否有改动（启动时为 false）。
     saved: bool,
     model: Signal<Model>,
@@ -41,7 +44,7 @@ pub fn init(store: ConfigStore) {
 /// 取（必要时创建）模型 Signal。
 ///
 /// 首次调用会消费注入的 [`ConfigStore`] 并装配「基础页」模型；
-/// 之后每次返回同一 Signal，切页/改控件/保存都由 [`dispatch`] 推送新值。
+/// 之后每次返回同一 Signal，切页/改控件/应用预设/保存都由 [`dispatch`] 推送新值。
 pub fn surface_model() -> Signal<Model> {
     STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -49,10 +52,11 @@ pub fn surface_model() -> Signal<Model> {
             let store = STORE
                 .with(|cell| cell.borrow_mut().take())
                 .unwrap_or_else(|| ConfigStore::in_memory(Settings::defaults()));
-            let model = pages::build_model(&store.settings, pages::BASIC_PAGE);
+            let model = pages::build_model_with_preset(&store.settings, pages::BASIC_PAGE, 0);
             *slot = Some(State {
                 store,
                 page: pages::BASIC_PAGE,
+                preset: 0,
                 saved: false,
                 model: signal(model),
             });
@@ -64,8 +68,8 @@ pub fn surface_model() -> Signal<Model> {
 /// 视图交互入口（替代 macOS 的 `dispatch`）。
 ///
 /// - `PAGE`：切页，重建模型并推送，打印 `[settings] page=<id> rows=<n>`。
-/// - `PREFERENCE`：改控件对应配置项（内存），标记未保存。
-/// - `COMMAND`：保存 / 编辑字体 / 编辑标签 / 打开日志。
+/// - `PREFERENCE`：改控件对应配置项（内存）；预设下拉只改 UI 选择。
+/// - `COMMAND`：保存 / 应用预设 / 编辑字体 / 编辑标签 / 打开日志。
 pub fn dispatch(_generation: u64, kind: i32, value: i32) {
     match kind {
         crate::view::PAGE => set_page(value as usize),
@@ -83,7 +87,7 @@ fn set_page(page: usize) {
         let mut slot = cell.borrow_mut();
         let state = slot.as_mut()?;
         state.page = page;
-        let mut model = pages::build_model(&state.store.settings, page);
+        let mut model = pages::build_model_with_preset(&state.store.settings, page, state.preset);
         model.generation += 1;
         let rows = pages::row_count(&model);
         Some((state.model.clone(), model, rows))
@@ -102,57 +106,71 @@ fn set_preference(action: i32) {
     let update = STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let state = slot.as_mut()?;
+
+        // 预设下拉：只更新 UI 选择，不改配置、不标记未保存。
+        if state.page == pages::BASIC_PAGE && index == pages::BASIC_PRESET_ROW {
+            state.preset = raw.clamp(0, pages::PRESET_LABELS.len() as i32 - 1) as usize;
+            let mut model =
+                pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+            model.generation += 1;
+            return Some((state.model.clone(), model, None, state.preset as i32));
+        }
+
         let key = match state.page {
             pages::BASIC_PAGE => apply_basic(&mut state.store.settings, index, raw),
             pages::FUZZY_PAGE => apply_fuzzy(&mut state.store.settings, index, raw),
             _ => None,
         }?;
         state.saved = false;
-        let mut model = pages::build_model(&state.store.settings, state.page);
+        let mut model =
+            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
         model.generation += 1;
         model.status = Some(format!("已修改 {key}（点「保存」写入 config.ini）"));
-        Some((state.model.clone(), model, key, raw))
+        Some((state.model.clone(), model, Some(key), raw))
     });
-    if let Some((model_signal, model, key, raw)) = update {
+    if let Some((model_signal, model, key, value)) = update {
         model_signal.set(model);
-        eprintln!("[settings] preference={key} value={raw}");
+        match key {
+            Some(key) => eprintln!("[settings] preference={key} value={value}"),
+            None => eprintln!("[settings] preset_selected={value}"),
+        }
     }
 }
 
 /// 基础页控件 → `Settings`。返回被修改的键名（用于日志）。
 fn apply_basic(settings: &mut Settings, index: usize, raw: i32) -> Option<&'static str> {
     match index {
-        0 => {
+        pages::BASIC_CANDIDATE_COUNT_ROW => {
             settings.set_int("candidate_count", i64::from(raw)).ok()?;
             Some("candidate_count")
         }
-        1 => {
+        pages::BASIC_VERTICAL_ROW => {
             settings.set_bool("vertical_candidates", raw != 0).ok()?;
             Some("vertical_candidates")
         }
-        2 => {
+        pages::BASIC_FONT_SIZE_ROW => {
             settings.set_int("font_size", i64::from(raw)).ok()?;
             Some("font_size")
         }
-        4 => {
+        pages::BASIC_LABEL_PRESET_ROW => {
             settings
                 .set_str("label_format", pages::label_preset_value(raw as usize))
                 .ok()?;
             Some("label_format")
         }
-        6 => {
+        pages::BASIC_INLINE_ROW => {
             settings.set_bool("inline_preedit", raw != 0).ok()?;
             Some("inline_preedit")
         }
-        7 => {
+        pages::BASIC_TOOLBAR_ROW => {
             settings.set_bool("toolbar", raw != 0).ok()?;
             Some("toolbar")
         }
-        8 => {
+        pages::BASIC_DEBUG_ROW => {
             settings.set_bool("debug_log", raw != 0).ok()?;
             Some("debug_log")
         }
-        // 3 / 5 / 9 是 action 行（字体编辑 / 标签编辑 / 打开日志），走 COMMAND。
+        // 预设选择行、提示行、action 行（字体/标签/打开日志）走 COMMAND 或独立分支。
         _ => None,
     }
 }
@@ -167,6 +185,7 @@ fn apply_fuzzy(settings: &mut Settings, index: usize, raw: i32) -> Option<&'stat
 fn handle_command(command: i32) {
     match command {
         pages::SAVE_COMMAND => save(),
+        pages::APPLY_PRESET_COMMAND => apply_preset(),
         pages::EDIT_FONT_COMMAND => note_action(
             "edit_font",
             "字体选择弹窗将在 P2-2 提供；当前字体见「候选窗字体」行",
@@ -183,12 +202,35 @@ fn handle_command(command: i32) {
     }
 }
 
+/// 应用当前下拉选中的迁移预设（只改内存）。
+fn apply_preset() {
+    let update = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.as_mut()?;
+        let changed = pages::apply_migration_preset(&mut state.store.settings, state.preset);
+        state.saved = false;
+        let mut model =
+            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
+        model.generation += 1;
+        let label = pages::PRESET_LABELS[state.preset];
+        model.status = Some(format!(
+            "已应用「{label}」预设，改动 {changed} 项（点「保存」写入 config.ini）"
+        ));
+        Some((state.model.clone(), model, state.preset, changed))
+    });
+    if let Some((model_signal, model, preset, changed)) = update {
+        model_signal.set(model);
+        eprintln!("[settings] preset={preset} changed={changed}");
+    }
+}
+
 /// action 行的统一处置：更新 footer 状态并打一行日志（不改配置）。
 fn note_action(name: &'static str, message: &str) {
     let update = STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let state = slot.as_mut()?;
-        let mut model = pages::build_model(&state.store.settings, state.page);
+        let mut model =
+            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
         model.generation += 1;
         model.status = Some(message.to_string());
         Some((state.model.clone(), model))
@@ -224,7 +266,8 @@ fn save() {
         let outcome = state.store.save();
         state.saved = outcome.is_ok();
         let status = save_status_text(&outcome, state.store.write_path.as_deref());
-        let mut model = pages::build_model(&state.store.settings, state.page);
+        let mut model =
+            pages::build_model_with_preset(&state.store.settings, state.page, state.preset);
         model.generation += 1;
         model.status = Some(status);
         let page_id = pages::PAGE_IDS.get(state.page).copied().unwrap_or("basic");
