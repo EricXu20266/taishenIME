@@ -53,25 +53,66 @@ unsafe extern "system" {
 }
 
 #[component]
-fn Settings() -> impl IntoElement {
+fn SettingsWindow() -> impl IntoElement {
     // ESC 关闭：normal kind 默认 close_on_escape=false，这里显式打开。
     // WindowAttributes 是 #[non_exhaustive]，crate 外不能用结构体字面量构造，
     // 但字段是 pub 的，可 default() 后逐项改。
     let mut attrs = nsh_core::desktop::WindowAttributes::default();
     attrs.close_on_escape = Some(true);
 
+    // nsh 的 `#[component]` 生成 unit struct，只能作为 `Root::of` 的根，
+    // 不能当子元素嵌套。这里直接用渲染函数 + `dynamic` 订阅模型 Signal。
+    let model = taishen_settings::model::surface_model();
+
     desktop::window()
         .id("main")
         .title(TITLE)
         .default_size(size(px(TARGET_W), px(TARGET_H)))
         .attributes(attrs)
-        .content(|| {
-            view()
-                .flex_col()
-                .p_4()
-                .gap_3()
-                .child(text("设置窗骨架 — P1-1").text_size(px(18.0)))
+        .content(move || {
+            let model = model.clone();
+            view().w_full().h_full().child(dynamic(move || {
+                taishen_settings::view::settings_view(&model.get())
+            }))
         })
+}
+
+/// 读取配置（只读；本包不写 `config.ini`）。
+///
+/// 用 exe 所在目录复刻 C++ 的 `dllDir` 语义；`%ProgramFiles%` 安装时
+/// `ConfigStore` 会自动解析到 `%APPDATA%\taishen-ime\config.ini`。
+fn load_settings() -> taishen_settings::config::Settings {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.to_string_lossy().into_owned()))
+        .map(|dir| taishen_settings::config::paths::normalize_dir(&dir))
+        .unwrap_or_default();
+    match taishen_settings::config::ConfigStore::open(&exe_dir) {
+        Ok(store) => {
+            eprintln!("[settings] config={}", store.read_path.display());
+            store.settings
+        }
+        Err(err) => {
+            eprintln!("[settings] config load failed ({err}); using defaults");
+            taishen_settings::config::Settings::defaults()
+        }
+    }
+}
+
+/// 无头可验证的启动自检（隔离桌面下 AI 看不到窗口，靠这行确认模型装配成功）。
+///
+/// 字段：导航页数 / 当前页语义标识 / 模糊音分项开关数 / 当前主题。
+fn log_startup(settings: &taishen_settings::config::Settings) {
+    use taishen_settings::model::pages;
+    let current = pages::FUZZY_PAGE;
+    let model = pages::build_model(settings, current);
+    eprintln!(
+        "[settings] pages={} current={} switches={} theme={}",
+        model.pages.len(),
+        pages::current_section_id(current),
+        pages::fuzzy_group_count(),
+        taishen_settings::theme::current(),
+    );
 }
 
 fn main() -> std::process::ExitCode {
@@ -80,13 +121,19 @@ fn main() -> std::process::ExitCode {
         print!("{}", taishen_settings::config::dump_defaults());
         return std::process::ExitCode::SUCCESS;
     }
+    // 启动自检必须在窗口/单实例之前：窗口起不来时日志仍可被抓取。
+    let settings = load_settings();
+    taishen_settings::model::init(settings.clone());
+    log_startup(&settings);
+    taishen_settings::theme::spawn_watcher();
+
     if !acquire_single_instance() {
         focus_existing_window();
         return std::process::ExitCode::SUCCESS;
     }
     spawn_size_guard();
     run_app(
-        AppSource::Rust(Root::of::<Settings>()),
+        AppSource::Rust(Root::of::<SettingsWindow>()),
         AppOptions {
             title: TITLE.into(),
             ..Default::default()

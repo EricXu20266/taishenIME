@@ -1,14 +1,14 @@
-//! 泰深输入法设置窗 — 配置层（WP-S6-2b · P1-2）。
+//! 泰深输入法设置窗（NSH · Windows）。
 //!
-//! 只做 `config.ini` 的读写与 schema 映射：路径解析、范围夹取、键映射、
-//! 兼容迁移、canonical 布局输出。不含 UI、server 与 Win32 窗口逻辑
-//! （窗口与生命周期在 `main.rs`，P1-1）。
-//!
-//! 兼容真源：
-//! - `platform/windows/src/config_reader.cpp` 的 `LoadConfig` / `SaveConfig`
-//! - `platform/windows/src/settings_config_io.cpp` 的 `std::clamp`
-//! - `crates/schema/settings.toml` 的键集合、类型、默认值与范围
+//! - [`config`]：`config.ini` 读写与 schema 映射（P1-2）
+//! - [`view`]：渲染器与跨平台数据结构契约（P1-3，复制自 macOS）
+//! - [`model`]：九页导航与模糊音页装配、进程内 Signal 运行时（P1-3）
+//! - [`theme`]：系统深浅色观测（P1-3）
 
 pub mod config;
+pub mod model;
+pub mod theme;
+pub mod view;
 
 pub use config::{KEY_DEFS, Settings, Value};
+pub use view::{Action, Control, Model, OptionValue, Row, Section};
