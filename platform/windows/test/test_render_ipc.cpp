@@ -361,6 +361,67 @@ int main()
                   clsRespDst.intentB64 == b64,
                   "V4 ClassifyResponse encode/decode round-trip ok");
         }
+
+        // IPC v5（S4-2c-2a）：投机帧三元组 + host_consumed 契约
+        {
+            Check(taishen::ipc::kRenderIpcVersion == 5, "kRenderIpcVersion == 5");
+            // 只追加校验：Classify 仍为 16，HostConsumed 紧随其后为 17
+            Check(static_cast<uint8_t>(taishen::ipc::RenderOp::Classify) == 16 &&
+                      static_cast<uint8_t>(taishen::ipc::RenderOp::HostConsumed) == 17,
+                  "RenderOp append-only: Classify=16, HostConsumed=17");
+
+            // v5 candidate_list 带投机帧：三元组往返
+            taishen::ipc::CandidateListResponse v5src;
+            v5src.seq = 7;
+            v5src.sessionId = 0x5678ULL;
+            v5src.pinyin = "ni";
+            v5src.specFramesB64 = "3q2+7w==";
+            v5src.specEpoch = 3;
+            v5src.stateHash = 0xDEADBEEFCAFEULL;
+            const std::string v5json = taishen::ipc::EncodeCandidateList(v5src, 5);
+            taishen::ipc::CandidateListResponse v5dst;
+            Check(taishen::ipc::DecodeCandidateList(v5json, v5dst) &&
+                      v5dst.version == 5 && v5dst.specFramesB64 == "3q2+7w==" &&
+                      v5dst.specEpoch == 3 && v5dst.stateHash == 0xDEADBEEFCAFEULL,
+                  "V5 EncodeCandidateList -> DecodeCandidateList spec triple round-trip ok");
+
+            // 空帧：三字段全部省略（禁止 "AA==" 占位），解码回空串/0
+            taishen::ipc::CandidateListResponse nospec;
+            nospec.seq = 8;
+            nospec.pinyin = "hao";
+            const std::string nospecJson = taishen::ipc::EncodeCandidateList(nospec, 5);
+            Check(nospecJson.find("specFramesB64") == std::string::npos &&
+                      nospecJson.find("specEpoch") == std::string::npos &&
+                      nospecJson.find("stateHash") == std::string::npos,
+                  "V5 empty spec frames omit all three fields (no AA== placeholder)");
+            taishen::ipc::CandidateListResponse nospecDst;
+            Check(taishen::ipc::DecodeCandidateList(nospecJson, nospecDst) &&
+                      nospecDst.specFramesB64.empty() && nospecDst.specEpoch == 0 &&
+                      nospecDst.stateHash == 0,
+                  "V5 candidate_list without spec fields decodes to empty/0");
+
+            // 旧 v4 回包：即使三元组被置位也不得下发 v5 字段（旧 DLL 兼容）
+            taishen::ipc::CandidateListResponse v4src = v5src;
+            const std::string v4json = taishen::ipc::EncodeCandidateList(v4src, 4);
+            Check(v4json.find("specFramesB64") == std::string::npos &&
+                      v4json.find("specEpoch") == std::string::npos &&
+                      v4json.find("stateHash") == std::string::npos,
+                  "V4 EncodeCandidateList suppresses v5 spec fields for legacy clients");
+
+            // host_consumed 编解码往返
+            taishen::ipc::HostConsumedRequest hcSrc;
+            hcSrc.sessionId = 0x9ABCULL;
+            hcSrc.hostPid = 4321;
+            hcSrc.baseHash = 0x1234567890ABCDEFULL;
+            hcSrc.intentB64 = "YQ==";
+            taishen::ipc::HostConsumedRequest hcDst;
+            Check(taishen::ipc::DecodeHostConsumed(
+                      taishen::ipc::EncodeHostConsumed(hcSrc), hcDst) &&
+                      hcDst.version == taishen::ipc::kRenderIpcVersion &&
+                      hcDst.sessionId == hcSrc.sessionId && hcDst.hostPid == 4321 &&
+                      hcDst.baseHash == hcSrc.baseHash && hcDst.intentB64 == hcSrc.intentB64,
+                  "V5 HostConsumedRequest encode/decode round-trip ok");
+        }
     }
 
     // 2. SDDL 合法性（不含 AU，含 OW + AC + LPAC + LW 标签在当前 Windows 上有效）

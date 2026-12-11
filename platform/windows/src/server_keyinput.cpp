@@ -89,13 +89,26 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     taishen::rt::SessionSnapshot snap = taishen::rt::GetSnapshot();
 
+    // S4-2c-2a：投机帧透传——捕获最后一个 StepReply 的投机三元组。
+    // 帧由 step_event 同步块生成，最后一步的帧对应当前权威态；
+    // SetOption 等非步进路径不产帧，runtime 侧另有 base_hash 守卫兜底。
+    std::vector<uint8_t> specBytes;
+    uint32_t specEpoch = 0;
+    uint64_t specStateHash = 0;
+    auto captureStep = [&](const taishen::rt::StepReply& reply) {
+        snap = reply.snapshot;
+        specBytes = reply.speculative;
+        specEpoch = reply.specEpoch;
+        specStateHash = reply.stateHash;
+    };
+
     // 切换活跃会话或客户端无未完成拼音时重置，杜绝跨会话拼音串串扰；
     // 保留 last_committed / context_map / pin_words / demoted_words，确保跨宿主排序一致。
     if (st.activeInputSessionId != req.sessionId) {
-        snap = taishen::rt::Reset().snapshot;
+        captureStep(taishen::rt::Reset());
         st.activeInputSessionId = req.sessionId;
     } else if (req.fresh && (snap.inCompose || !snap.pinyin.empty())) {
-        snap = taishen::rt::Reset().snapshot;
+        captureStep(taishen::rt::Reset());
     }
 
     if (snap.IsAscii() != req.asciiMode) {
@@ -137,7 +150,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
         handled = true;
     }
     if (!handled && effVk == VK_BACK && !ctrl && snap.inCompose && !snap.composePrefix.empty()) {
-        snap = taishen::rt::ComposeUndo().snapshot;
+        captureStep(taishen::rt::ComposeUndo());
         eaten = true;
         handled = true;
     }
@@ -158,7 +171,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
                 default: break;
                 }
                 if (kp != 0) {
-                    snap = taishen::rt::ProcessKey(static_cast<uint32_t>(kp)).snapshot;
+                    captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>(kp)));
                     eaten = true;
                     handled = true;
                 }
@@ -171,7 +184,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
                 else if (shift && effVk == '0') ch = ')';
                 else if (shift) badShift = true;
                 if (!badShift) {
-                    snap = taishen::rt::ProcessKey(static_cast<uint32_t>(ch)).snapshot;
+                    captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>(ch)));
                     eaten = true;
                 }
                 handled = true;
@@ -185,7 +198,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
                 else if (effVk == VK_OEM_5 && !shift) ch = '%';
                 else if (effVk == '6' && shift) ch = '^';
                 if (ch != 0) {
-                    snap = taishen::rt::ProcessKey(static_cast<uint32_t>(ch)).snapshot;
+                    captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>(ch)));
                     eaten = true;
                     handled = true;
                 }
@@ -205,7 +218,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
             const bool forward =
                 (effVk == VK_NEXT || effVk == VK_OEM_PLUS || effVk == VK_OEM_PERIOD);
             const auto reply = taishen::rt::Page(forward ? 1 : -1);
-            snap = reply.snapshot;
+            captureStep(reply);
             if (snap.CandidateCount() > 0) {
                 eaten = true;
             }
@@ -217,7 +230,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     if (!handled && (effVk == VK_OEM_4 || effVk == VK_OEM_6) && !shiftDown &&
         keys.page_brackets && snap.CandidateCount() > 0) {
         const auto reply = taishen::rt::TakeChar(effVk == VK_OEM_4);
-        snap = reply.snapshot;
+        captureStep(reply);
         if (reply.hasCommitted && !reply.committedText.empty()) {
             resp.committed = reply.committedText;
             eaten = true;
@@ -227,7 +240,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     // 5. 双拼分号编码键
     if (!handled && effVk == VK_OEM_1 && !shift && snap.semicolonActive) {
-        snap = taishen::rt::ProcessKey(static_cast<uint32_t>(';')).snapshot;
+        captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>(';')));
         eaten = true;
         handled = true;
     }
@@ -236,7 +249,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     if (!handled && effVk == VK_OEM_7 && !shift && !ctrl && !alt &&
         !req.asciiMode && !st.curShuangpin.load() &&
         !snap.inCompose && snap.inputMode == 0 && !snap.pinyin.empty()) {
-        snap = taishen::rt::ProcessKey(static_cast<uint32_t>('\'')).snapshot;
+        captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>('\'')));
         eaten = true;
         handled = true;
     }
@@ -245,7 +258,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     if (!handled && effVk >= 'A' && effVk <= 'Z') {
         if (!ctrl && !alt && !req.asciiMode && !capsLock && !shift) {
             const uint32_t ch = static_cast<uint32_t>(effVk + ('a' - 'A'));
-            snap = taishen::rt::ProcessKey(ch).snapshot;
+            captureStep(taishen::rt::ProcessKey(ch));
             eaten = true;
         }
         handled = true;
@@ -254,7 +267,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     // 7. Ctrl+BackSpace 删音节
     if (!handled && effVk == VK_BACK && ctrl) {
         if (!snap.pinyin.empty()) {
-            snap = taishen::rt::BackspaceSyllable().snapshot;
+            captureStep(taishen::rt::BackspaceSyllable());
             eaten = true;
         }
         handled = true;
@@ -263,7 +276,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     // 8. Tab / Shift+Tab 移光标
     if (!handled && effVk == VK_TAB) {
         if (!snap.pinyin.empty()) {
-            snap = taishen::rt::MoveCursor(shift ? -1 : 1).snapshot;
+            captureStep(taishen::rt::MoveCursor(shift ? -1 : 1));
             eaten = true;
         }
         handled = true;
@@ -273,7 +286,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     if (!handled && (effVk == VK_LEFT || effVk == VK_RIGHT ||
                      effVk == VK_HOME || effVk == VK_END)) {
         if (!alt && !snap.pinyin.empty()) {
-            snap = taishen::rt::MoveCursor(taishen::ipc::CursorDeltaForNavKey(effVk, ctrl)).snapshot;
+            captureStep(taishen::rt::MoveCursor(taishen::ipc::CursorDeltaForNavKey(effVk, ctrl)));
             eaten = true;
         }
         handled = true;
@@ -292,7 +305,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     // 10. 退格
     if (!handled && effVk == VK_BACK) {
         if (!snap.pinyin.empty()) {
-            snap = taishen::rt::Backspace().snapshot;
+            captureStep(taishen::rt::Backspace());
             eaten = true;
         }
         handled = true;
@@ -302,7 +315,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     if (!handled && effVk == VK_SPACE) {
         if (snap.CandidateCount() > 0) {
             const auto reply = taishen::rt::SelectCandidate(0);
-            snap = reply.snapshot;
+            captureStep(reply);
             if ((reply.hasCommitted && !reply.committedText.empty()) || snap.inCompose) {
                 if (!snap.inCompose && reply.hasCommitted && !reply.committedText.empty()) {
                     resp.committed = reply.committedText;
@@ -315,7 +328,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     // 12. v 前缀数字分类别名（v1-v9）
     if (!handled && !keypad && effVk >= '1' && effVk <= '9' && snap.isSymbolPrefix) {
-        snap = taishen::rt::ProcessKey(effVk).snapshot;
+        captureStep(taishen::rt::ProcessKey(effVk));
         eaten = true;
         handled = true;
     }
@@ -325,7 +338,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
         const int index = static_cast<int>(effVk - '1');
         if (snap.CandidateCount() > index) {
             const auto reply = taishen::rt::SelectCandidate(static_cast<uint8_t>(index));
-            snap = reply.snapshot;
+            captureStep(reply);
             if ((reply.hasCommitted && !reply.committedText.empty()) || snap.inCompose) {
                 if (!snap.inCompose && reply.hasCommitted && !reply.committedText.empty()) {
                     resp.committed = reply.committedText;
@@ -348,7 +361,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     if (!handled && effVk == VK_RETURN) {
         if (!snap.pinyin.empty()) {
             resp.committed = snap.pinyin;
-            snap = taishen::rt::Reset().snapshot;
+            captureStep(taishen::rt::Reset());
             eaten = true;
         }
         handled = true;
@@ -357,7 +370,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     // 16. Esc 取消
     if (!handled && effVk == VK_ESCAPE) {
         if (snap.inCompose || !snap.pinyin.empty()) {
-            snap = taishen::rt::Reset().snapshot;
+            captureStep(taishen::rt::Reset());
         }
         eaten = false;
         handled = true;
@@ -375,6 +388,13 @@ void ProcessServerKeyInputLocked(ServerState& st,
         resp.inCompose,
         resp.candidates.size(),
         resp.page);
+    // S4-2c-2a：投机帧透传——空字节 = 无投机，specFramesB64 保持空串
+    // （DLL 侧以空串判定「无投机」；禁止编码成 "AA==" 之类非空占位）。
+    if (!specBytes.empty()) {
+        resp.specFramesB64 = taishen::Base64Encode(specBytes.data(), specBytes.size());
+        resp.specEpoch = specEpoch;
+        resp.stateHash = specStateHash;
+    }
 }
 
 taishen::rt::ClassifyConfigWire BuildServerClassifyConfig(const taishen::ImeConfig& cfg)
@@ -621,6 +641,24 @@ void HandleServerCommit(ServerState& st, const taishen::ipc::CommitRequest& req)
         }
     }
     taishen::rt::CommitWord(req.pinyin, req.word);
+}
+
+void HandleServerHostConsumed(ServerState& st, const taishen::ipc::HostConsumedRequest& req)
+{
+    std::vector<uint8_t> intentBytes;
+    if (!taishen::Base64Decode(req.intentB64, intentBytes) || intentBytes.empty()) {
+        taishen::ForceLog("taishen_server: host_consumed with empty/invalid intentB64 sid=" +
+                          std::to_string(req.sessionId));
+        return;
+    }
+    std::lock_guard<std::mutex> lock(st.engineMutex);
+    if (st.activeInputSessionId != req.sessionId) {
+        // 会话已切换，帧必然过期（runtime 侧另有 base_hash 守卫，此处免一次无效 FFI）
+        return;
+    }
+    // S4-2c-2a 零重算：原样转 RuntimeRequest::ReportConsumed（变体 49），
+    // 命中/未命中由 runtime 裁决，C++ 侧不重跑 step、不猜测结果。
+    taishen::rt::ReportConsumed(req.baseHash, intentBytes);
 }
 
 } // namespace server

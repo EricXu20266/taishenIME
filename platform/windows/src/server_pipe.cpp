@@ -3,8 +3,8 @@
 /// 职责：
 ///   1. 以受限 DACL 创建 `\\.\pipe\taishen-ime-render` 实例（含 AppContainer 客户端）；
 ///   2. 连接上限保护 + 首帧/中帧超时读帧；
-///   3. 按 op 分发请求：ping / key_input / commit / open_settings / toggle_voice /
-///      focus_state / show_langbar_menu / reconvert / 渲染指令；
+///   3. 按 op 分发请求：ping / key_input / commit / host_consumed / open_settings /
+///      toggle_voice / focus_state / show_langbar_menu / reconvert / 渲染指令；
 ///   4. 连接断开时回收引擎会话并通知 UI 线程隐藏候选窗。
 
 #include "server_state.h"
@@ -387,6 +387,24 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
             }
             connLastSid = commitReq.sessionId;
             HandleServerCommit(*st, commitReq);
+            continue;
+        }
+
+        if (op == "host_consumed") {
+            taishen::ipc::HostConsumedRequest hcReq;
+            if (!taishen::ipc::DecodeHostConsumed(payload, hcReq)) {
+                taishen::ForceLog("taishen_server: invalid host_consumed payload clientPid=" +
+                                  std::to_string(clientPid));
+                break;
+            }
+            if (hcReq.hostPid == 0 || hcReq.hostPid != clientPid) {
+                taishen::ForceLog("taishen_server: hostPid mismatch on host_consumed claimed=" +
+                                  std::to_string(hcReq.hostPid) +
+                                  " actual=" + std::to_string(clientPid));
+                break;
+            }
+            connLastSid = hcReq.sessionId;
+            HandleServerHostConsumed(*st, hcReq);
             continue;
         }
 

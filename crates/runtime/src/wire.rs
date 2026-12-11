@@ -1127,4 +1127,45 @@ mod tests {
             Some(("kTagPunctPair".to_string(), u32::from(pair_wire[0])))
         );
     }
+
+    /// S4-2c-2a：C++ 侧（`runtime_bridge.cpp` `ReportConsumed`）手工拼接请求：
+    /// `variant(49) + varint(session_id) + varint(base_hash) + 内联 KeyIntent 字节`。
+    /// 本测试锁定该布局——若 `ReportConsumed` 字段顺序变动，C++ 拼接会静默失效、
+    /// runtime 反序列化失败，故在契约真源处设门禁。
+    #[test]
+    fn report_consumed_request_wire_layout_matches_cpp_splice() {
+        fn leb128(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+
+        let sid = 0x0102_0304_0506_0708u64;
+        let base_hash = 0xDEAD_BEEF_CAFE_F00Du64;
+        let bytes = postcard::to_allocvec(&RuntimeRequest::ReportConsumed {
+            session_id: sid,
+            base_hash,
+            intent: KeyIntent::Char('a'),
+        })
+        .expect("encode ReportConsumed");
+
+        let mut manual = vec![49u8];
+        manual.extend(leb128(sid));
+        manual.extend(leb128(base_hash));
+        manual.extend(postcard::to_allocvec(&KeyIntent::Char('a')).expect("encode intent"));
+        assert_eq!(
+            bytes, manual,
+            "ReportConsumed wire layout must match the C++ manual splice"
+        );
+    }
 }

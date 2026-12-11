@@ -82,9 +82,15 @@ bool DecodeSnapshot(postcard::Decoder& dec, SessionSnapshot& out)
 
 bool DecodeStepReply(postcard::Decoder& dec, StepReply& out)
 {
+    // 字段序严格对齐 Rust `StepReply`：committed_text / consumed / snapshot /
+    // speculative / spec_epoch / state_hash。旧 runtime 回包缺后三字段时
+    // ReadBytes 在缓冲末尾失败，投机三元组保持默认（空/0），不影响前三字段。
     return dec.ReadOptString(out.committedText, out.hasCommitted) &&
            dec.ReadBool(out.consumed) &&
-           DecodeSnapshot(dec, out.snapshot);
+           DecodeSnapshot(dec, out.snapshot) &&
+           dec.ReadBytes(out.speculative) &&
+           dec.ReadU32(out.specEpoch) &&
+           dec.ReadU64(out.stateHash);
 }
 
 bool DecodeSettings(postcard::Decoder& dec, SessionSettings& out)
@@ -407,6 +413,25 @@ StepReply TakeChar(bool first, uint64_t sid)
     enc.WriteU64(sid);
     enc.WriteBool(first);
     return CallExpectStep(enc);
+}
+
+bool ReportConsumed(uint64_t baseHash, const std::vector<uint8_t>& intentBytes, uint64_t sid)
+{
+    postcard::Encoder enc(32);
+    enc.WriteVariant(taishen::wire::kReqReportConsumed);
+    enc.WriteU64(sid);
+    enc.WriteU64(baseHash);
+    // Why: `intent: KeyIntent` 是内联枚举（非长度前缀 Vec<u8>），
+    // 必须原样追加 postcard 字节流，不能用 WriteBytes（会多写 varint 长度）。
+    enc.AppendRaw(intentBytes.data(), intentBytes.size());
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    if (!CallRaw(enc, ptr, len)) {
+        return false;
+    }
+    postcard::Decoder dec(ptr, len);
+    uint32_t tag = 0;
+    return dec.ReadVariant(tag) && tag == taishen::wire::kRespStep;
 }
 
 SessionSnapshot CommitWord(const std::string& pinyin, const std::string& word, uint64_t sid)

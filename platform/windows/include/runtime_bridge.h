@@ -145,6 +145,12 @@ struct StepReply {
     bool hasCommitted = false;
     bool consumed = false;
     SessionSnapshot snapshot;
+    /// S4-2c-2a：postcard 编码的 `Vec<SpecFrame>`；空 = 本次回复无投机帧
+    std::vector<uint8_t> speculative;
+    /// S4-2c-2a：投机帧所属会话纪元（DLL 调 `taishen_interp_spec_match` 需要）
+    uint32_t specEpoch = 0;
+    /// S4-2c-2a：权威 `EditState` 哈希（同上）
+    uint64_t stateHash = 0;
 };
 
 struct SessionSettings {
@@ -226,6 +232,10 @@ StepReply CommitRaw(uint64_t sid = 0);
 StepReply ComposeUndo(uint64_t sid = 0);
 StepReply Reset(uint64_t sid = 0);
 StepReply TakeChar(bool first, uint64_t sid = 0);
+/// S4-2c-2a：宿主回报已消费投机帧（`RuntimeRequest::ReportConsumed` 变体 49）。
+/// `intentBytes` 为 postcard 编码的 `KeyIntent` 字节流，server 原样透传、零重算；
+/// 命中与否由 runtime 裁决（返回 `RuntimeResponse::Step`，`consumed=false` 即未命中）。
+bool ReportConsumed(uint64_t baseHash, const std::vector<uint8_t>& intentBytes, uint64_t sid = 0);
 SessionSnapshot CommitWord(const std::string& pinyin, const std::string& word, uint64_t sid = 0);
 SessionSnapshot SetOption(uint8_t key, uint32_t value, uint64_t sid = 0);
 bool SetShuangpinScheme(const char* schemeId, uint64_t sid = 0);

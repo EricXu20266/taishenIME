@@ -207,6 +207,8 @@ void ProcessServerKeyInputLocked(ServerState& st,
                                  const taishen::ipc::KeyInputRequest& req,
                                  taishen::ipc::CandidateListResponse& resp);
 void HandleServerCommit(ServerState& st, const taishen::ipc::CommitRequest& req);
+/// 处理 IPC v5 宿主投机帧消费回报（须在持有 `st.engineMutex` 下调用；零重算直转 runtime）
+void HandleServerHostConsumed(ServerState& st, const taishen::ipc::HostConsumedRequest& req);
 
 // ---- server_pipe.cpp：命名管道与连接生命周期 ----
 void PostHideForSession(ServerState* st, uint64_t sid, uint32_t ownerPid);

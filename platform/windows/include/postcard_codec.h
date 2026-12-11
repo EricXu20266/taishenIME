@@ -129,6 +129,15 @@ public:
         }
     }
 
+    /// 原样追加字节（不带长度前缀）。用于内联枚举等「字节流本身即线格式」的字段拼接
+    /// （如 `RuntimeRequest::ReportConsumed` 的 `intent: KeyIntent`）。
+    void AppendRaw(const uint8_t* ptr, size_t len)
+    {
+        if (len > 0 && ptr != nullptr) {
+            m_buf.insert(m_buf.end(), ptr, ptr + len);
+        }
+    }
+
     void WriteF32Slice(const float* samples, size_t count)
     {
         WriteVarU64(static_cast<uint64_t>(count));

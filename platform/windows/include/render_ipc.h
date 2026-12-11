@@ -23,7 +23,7 @@ namespace taishen {
 namespace ipc {
 
 constexpr uint32_t kMinSupportedIpcVersion = 2;
-constexpr uint32_t kRenderIpcVersion = 4;
+constexpr uint32_t kRenderIpcVersion = 5;
 constexpr uint32_t kMaxFrameBytes = 64 * 1024;
 
 inline constexpr bool IsSupportedIpcVersion(uint32_t ver)
@@ -76,6 +76,8 @@ enum class RenderOp : uint8_t {
     FocusState,
     ShowLangBarMenu,
     Classify,
+    /// IPC v5（S4-2c-2a）：宿主回报已消费投机帧（只追加，既有编号不变）
+    HostConsumed,
 };
 
 /// 服务端通过 PostMessageW 回调宿主 TSF STA 隐藏消息窗的异步命令（跨 32/64 位与 AppContainer）
@@ -177,6 +179,12 @@ struct CandidateListResponse {
     uint16_t graphIsa = 0;
     std::string graphHash;
     std::string graphB64;
+    /// IPC v5：postcard 编码的 Vec<SpecFrame>（Base64）；**空串 = 无投机**
+    std::string specFramesB64;
+    /// IPC v5：帧所属会话纪元（DLL 调 taishen_interp_spec_match 需要）
+    uint32_t specEpoch = 0;
+    /// IPC v5：权威 EditState 哈希（同上）
+    uint64_t stateHash = 0;
 };
 
 struct CommitRequest {
@@ -229,6 +237,18 @@ struct ClassifyResponse {
     uint32_t version = 0;
     bool ok = false;
     uint8_t verdict = 0; // 0=Pass, 1=Eat, 2=EatAndStep
+    std::string intentB64;
+};
+
+/// IPC v5（S4-2c-2a）：宿主回报已消费投机帧（fire-and-forget，服务端不回包）。
+/// server 端零重算：一律转 `RuntimeRequest::ReportConsumed` 交给 runtime 裁决命中。
+struct HostConsumedRequest {
+    uint32_t version = kRenderIpcVersion;
+    uint64_t sessionId = 0;
+    uint32_t hostPid = 0;
+    /// 帧所属权威 EditState 哈希（来自 CandidateListResponse.stateHash）
+    uint64_t baseHash = 0;
+    /// postcard 编码的 KeyIntent 字节流（Base64），server 原样透传
     std::string intentB64;
 };
 
@@ -592,7 +612,8 @@ inline std::string EncodeCandidateList(const CandidateListResponse& resp,
 {
     std::string j;
     j.reserve(384 + resp.pinyin.size() + resp.preedit.size() + resp.syllable.size() +
-              resp.candidates.size() * 48 + resp.stateB64.size() + resp.graphB64.size());
+              resp.candidates.size() * 48 + resp.stateB64.size() + resp.graphB64.size() +
+              resp.specFramesB64.size());
     j += "{\"v\":";
     j += std::to_string(protocolVersion);
     j += ",\"op\":\"candidate_list\",\"seq\":";
@@ -675,6 +696,16 @@ inline std::string EncodeCandidateList(const CandidateListResponse& resp,
             AppendJsonEscaped(j, resp.graphB64);
         }
     }
+    // IPC v5（S4-2c-2a）：投机帧三元组同进同出——有帧才发三字段；
+    // 无帧时三字段全部省略，DLL 侧以 specFramesB64 缺省（空串）判定「无投机」。
+    if (protocolVersion >= 5 && !resp.specFramesB64.empty()) {
+        j += ",\"specFramesB64\":";
+        AppendJsonEscaped(j, resp.specFramesB64);
+        j += ",\"specEpoch\":";
+        j += std::to_string(resp.specEpoch);
+        j += ",\"stateHash\":";
+        j += std::to_string(resp.stateHash);
+    }
     j += "}";
     return j;
 }
@@ -736,6 +767,24 @@ inline std::string EncodeClassifyResponse(const ClassifyResponse& resp,
         j += ",\"intentB64\":";
         AppendJsonEscaped(j, resp.intentB64);
     }
+    j += "}";
+    return j;
+}
+
+inline std::string EncodeHostConsumed(const HostConsumedRequest& req)
+{
+    std::string j;
+    j.reserve(160 + req.intentB64.size());
+    j += "{\"v\":";
+    j += std::to_string(kRenderIpcVersion);
+    j += ",\"op\":\"host_consumed\",\"sid\":";
+    j += std::to_string(req.sessionId);
+    j += ",\"pid\":";
+    j += std::to_string(req.hostPid);
+    j += ",\"baseHash\":";
+    j += std::to_string(req.baseHash);
+    j += ",\"intentB64\":";
+    AppendJsonEscaped(j, req.intentB64);
     j += "}";
     return j;
 }
@@ -1377,6 +1426,10 @@ inline bool DecodeCandidateList(const std::string& json, CandidateListResponse& 
         if (key == "graphIsa") return detail::ParseUint16(json, p, out.graphIsa);
         if (key == "graphHash") return detail::ParseString(json, p, out.graphHash);
         if (key == "graphB64") return detail::ParseString(json, p, out.graphB64);
+        // IPC v5：旧 server 回包缺这三字段时保持默认（空串/0），不得报错
+        if (key == "specFramesB64") return detail::ParseString(json, p, out.specFramesB64);
+        if (key == "specEpoch") return detail::ParseUint32(json, p, out.specEpoch);
+        if (key == "stateHash") return detail::ParseUint64(json, p, out.stateHash);
         return detail::SkipValue(json, p);
     });
     return parsed && IsSupportedIpcVersion(out.version) && op == "candidate_list";
@@ -1417,6 +1470,24 @@ inline bool DecodeClassifyResponse(const std::string& json, ClassifyResponse& ou
         return detail::SkipValue(json, p);
     });
     return parsed && IsSupportedIpcVersion(out.version) && op == "classify_reply";
+}
+
+inline bool DecodeHostConsumed(const std::string& json, HostConsumedRequest& out)
+{
+    out = HostConsumedRequest{};
+    out.version = 0;
+    std::string op;
+    size_t pos = 0;
+    const bool parsed = detail::ParseJsonObject(json, pos, [&](const std::string& key, size_t& p) {
+        if (key == "v") return detail::ParseUint32(json, p, out.version);
+        if (key == "op") return detail::ParseString(json, p, op);
+        if (key == "sid") return detail::ParseUint64(json, p, out.sessionId);
+        if (key == "pid") return detail::ParseUint32(json, p, out.hostPid);
+        if (key == "baseHash") return detail::ParseUint64(json, p, out.baseHash);
+        if (key == "intentB64") return detail::ParseString(json, p, out.intentB64);
+        return detail::SkipValue(json, p);
+    });
+    return parsed && IsSupportedIpcVersion(out.version) && op == "host_consumed";
 }
 
 inline bool DecodeCommit(const std::string& json, CommitRequest& out)
