@@ -80,10 +80,10 @@ flowchart LR
 | S0.5 | 0.4.0 | `interp` + `classify.bin` v1，DLL 中删除吞键逻辑 | 之后所有语义升级都不再受旧 DLL 约束 | ✅ 完成 |
 | S1 | 0.5.0 | `dict` / `core` / `rescore` / `runtime` 落地，108 个 FFI 收敛为 4 个 | 确定性；跨平台共用内核 | ✅ 完成（S1-1…S1-7，审计 `2026-12-08-…s1-7-retire-engine-dir-review.md`） |
 | S2 | 0.6.0 | 标点 FST 编入 `classify.bin` | D2 的实证（DLL 不变） | ✅ 完成（审计 `2026-12-08-…s2-punct-fst-review.md`） |
-| S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 | 🚧 进行中（S3-5 ✅ / S3-3 ✅ / S3-1 ✅ / S3-2 ✅；**S3-4 门禁与优化闭环已跑通**——首个产物经 A3 否决后，A4b/A4c/A4a 三轮定位到 `neural_lm_weight_milli` 1200→800 并落盘；V5 回放未测） |
-| S4 | 0.8.0 | 一维网格；Windows 投机帧 | 跨平台渲染一致；关键路径零 IPC | ⏳ 待 S3 |
-| S5 | 1.0.0 | Linux / Android / iOS | 五平台 | ⏳ 待 S4 |
-| S6 | — | Windows 渲染层收敛（§11 方案 3） | 设置窗与 macOS 共用视图模型 | 🔄 S6-1 完成，S6-2…S6-4 待启 |
+| S3 | 0.7.0 | 三段管线 + `ScoreTrace`；EventLog；反事实门禁 | 排序成为可度量的优化问题 | ✅ 完成 2026-12-11（S3-1…S3-5 全闭环；A4a 定 `neural_lm_weight_milli` 1200→800 已落盘；V5 已实测判**降级** → `reviews/VERIFY-V5-2026-12-11.md`，§10 判据待产品确认） |
+| S4 | 0.8.0 | 一维网格；Windows 投机帧 | 跨平台渲染一致；关键路径零 IPC | ✅ 代码完成 2026-12-11（S4-1 ✅ 49bf8b9+1c99644 / S4-3 ✅；S4-2 全链落地 6cfa460→0d854d9 但**默认关闭**——V2a 实测投机仅省一次 server step，预测覆盖不到字母键，收益不足） |
+| S5 | 1.0.0 | Linux / Android / iOS | 五平台 | ⏳ 待启（S4 已具备跨平台内核基础） |
+| S6 | — | Windows 渲染层收敛（§11 方案 3） | 设置窗与 macOS 共用视图模型 | 🟡 S6-1 ✅ / S6-2 ✅（P1-0…P1-4 全闭环，`taishen_settings.exe` + `settings_ui` 分流）/ S6-3 进行中（九页 7/9）/ S6-4 待启 |
 
 **并行关系**：S2 与 S3 都只依赖 S1，可并行（S2 已完成）；S6 与 S2–S5 正交，可随时插入。
 
