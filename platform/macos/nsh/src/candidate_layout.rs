@@ -296,6 +296,8 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
     let mut navigation = Navigation::default();
     let mut row: Vec<Cell> = Vec::new();
     let mut used = 0.0;
+    // Why: 数字键只绑定一维逻辑页槽位（§3.6 GridSpec.digit_slots），与二维折行/展开态无关
+    let digit_slots = start..end.min(start + 10);
     for (index, desired_width) in indices.clone().zip(desired_widths) {
         let cell_width = if input.vertical {
             row_width
@@ -309,11 +311,6 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
             rows.push(std::mem::take(&mut row));
             used = 0.0;
         }
-        let base = if expanded {
-            row.first().map_or(index, |first| first.index as usize)
-        } else {
-            start
-        };
         if !row.is_empty() {
             used += style.spacing;
         }
@@ -321,7 +318,11 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
         row.push(Cell {
             index: index as i32,
             text: input.candidates[index].clone(),
-            number: label(index - base + 1),
+            number: if digit_slots.contains(&index) {
+                label(index - start + 1)
+            } else {
+                String::new()
+            },
             width: cell_width,
             selected: index == input.highlighted,
         });
@@ -335,11 +336,7 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
         .rows
         .iter()
         .position(|row| row.contains(&highlighted));
-    navigation.numbered = if expanded {
-        active_row.map(|row| navigation.rows[row].clone())
-    } else {
-        Some(start as i32..end.min(start + 10) as i32)
-    };
+    navigation.numbered = Some(digit_slots.start as i32..digit_slots.end as i32);
     let max_rows = if expanded {
         6
     } else {

@@ -387,13 +387,19 @@ pub fn step(
         next.view_rev = state.view_rev.saturating_add(1);
     }
 
+    // Why: 数字键标签只绑定一维逻辑页槽位（§3.6），槽外候选严禁回绕编号
+    let digit_slots = 0..usize::from(next.page_len);
     let items: Vec<CandidateItem> = page_slice
         .iter()
         .enumerate()
         .map(|(i, c)| CandidateItem {
             text: c.text.clone(),
             comment: c.comment.clone(),
-            label: format!("{}.", (i + 1) % 10),
+            label: if digit_slots.contains(&i) {
+                format!("{}.", if i == 9 { 0 } else { i + 1 })
+            } else {
+                String::new()
+            },
             kind: c.kind,
         })
         .collect();
@@ -423,7 +429,7 @@ pub fn step(
             expanded: false,
             page_size: page_size.min(usize::from(u8::MAX)) as u8,
             page_index: next.page_cursor,
-            digit_slots: 0..usize::from(next.page_len),
+            digit_slots,
         },
         badges: Badges {
             ascii: next.mode.contains(ModeBits::ASCII),
@@ -1146,6 +1152,12 @@ fn select_page_candidate(
     let cands = query_candidates(dict, memory, state, opts);
     let page_size = effective_page_size(opts);
     let page_start = usize::from(state.page_cursor) * page_size;
+    let page_end = page_start.saturating_add(page_size).min(cands.len());
+    // Why: 数字键只能选中一维逻辑页槽位内的候选，槽外一律不响应（§3.6 digit_slots）
+    let digit_slots = 0..page_end.saturating_sub(page_start).min(10);
+    if !digit_slots.contains(&page_slot) {
+        return;
+    }
     let abs_idx = page_start.saturating_add(page_slot);
     if let Some(cand) = cands.get(abs_idx) {
         apply_candidate_selection(
@@ -2463,7 +2475,7 @@ mod tests {
     use crate::test_support::{MockLexicon, MockMemory};
     use protocol::{
         AppClass, CandidateOpKind, ContextSignal, FieldKind, InputEvent, KeyIntent, MemoryDelta,
-        ModeBits,
+        ModeBits, PresentationModel,
     };
 
     fn step_fixture() -> (MockLexicon, MockMemory) {
@@ -2997,5 +3009,217 @@ mod tests {
             model.candidates.is_empty(),
             "SECURE 模式下管线入口不得产出任何候选"
         );
+    }
+
+    /// 构造一维网格测试词库：`word_count` 个同音合成词 + 关闭一切附加候选源，保证候选总数 == 词数。
+    fn digit_grid_fixture(word_count: usize, page_size: u8) -> (MockLexicon, MockMemory) {
+        let mut lex = MockLexicon::new().with_full_dict_ready();
+        for i in 0..word_count {
+            lex.add_sys("ni", &format!("词{i:02}"), 3000 + (word_count - i) as u32);
+        }
+        let mut mem = MockMemory::new();
+        mem.decode_opts.page_size = page_size;
+        mem.decode_opts.max_pages = 32;
+        mem.decode_opts.completion_enabled = false;
+        mem.decode_opts.correction_enabled = false;
+        mem.decode_opts.mix_mode_enabled = false;
+        mem.decode_opts.phrase_enabled = false;
+        mem.decode_opts.context_enabled = false;
+        mem.decode_opts.emoji_enabled = false;
+        mem.decode_opts.use_builtin_phrases = false;
+        mem.decode_opts.use_builtin_pins = false;
+        (lex, mem)
+    }
+
+    /// 逐键敲入 `ni`，返回末态与末态视图。
+    fn type_ni(
+        lex: &MockLexicon,
+        mem: &MockMemory,
+        init: &EditState,
+    ) -> (EditState, PresentationModel) {
+        let mut st = init.clone();
+        let mut view = None;
+        for ch in "ni".chars() {
+            let out = step(
+                lex,
+                mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            st = out.next_state;
+            view = Some(out.view);
+        }
+        (st, view.expect("ni 输入必须产出视图"))
+    }
+
+    /// 断言不变量 1/2/3：digit_slots 定义、label 非空性与槽位归属等价、槽内 label 唯一且第 10 槽为 "0."。
+    fn assert_digit_grid_invariants(view: &PresentationModel, ctx: &str) {
+        assert_eq!(
+            view.grid.digit_slots,
+            0..view.items.len().min(10),
+            "{ctx}: 不变量1 digit_slots 必须等于 0..min(items.len(),10)"
+        );
+        let mut seen: Vec<&str> = Vec::new();
+        for (i, item) in view.items.iter().enumerate() {
+            let in_slots = view.grid.digit_slots.contains(&i);
+            assert_eq!(
+                !item.label.is_empty(),
+                in_slots,
+                "{ctx}: 不变量2 items[{i}] label 非空性必须与 digit_slots 归属一致"
+            );
+            if in_slots {
+                let expected = if i == 9 {
+                    String::from("0.")
+                } else {
+                    format!("{}.", i + 1)
+                };
+                assert_eq!(
+                    item.label, expected,
+                    "{ctx}: 不变量3 槽内 items[{i}] label 必须为 {expected}"
+                );
+                assert!(
+                    !seen.contains(&item.label.as_str()),
+                    "{ctx}: 不变量3 槽内 label 重复 {:?}",
+                    item.label
+                );
+                seen.push(&item.label);
+            }
+        }
+    }
+
+    /// 断言不变量 4：数字键映射槽位在 digit_slots 内时上屏对应候选，槽外时绝不误选。
+    fn assert_digit_selection(
+        lex: &MockLexicon,
+        mem: &MockMemory,
+        st: &EditState,
+        view: &PresentationModel,
+        ctx: &str,
+    ) {
+        for d in 0..=9u8 {
+            let slot = if d == 0 { 9usize } else { usize::from(d) - 1 };
+            let in_slots = view.grid.digit_slots.contains(&slot);
+            let out = step(
+                lex,
+                mem,
+                st,
+                InputEvent::Key {
+                    intent: KeyIntent::SelectDigit(d),
+                },
+            );
+            let commit = out.host_tx.as_ref().and_then(|t| t.commit_text.as_deref());
+            if in_slots {
+                assert_eq!(
+                    commit,
+                    Some(view.items[slot].text.as_str()),
+                    "{ctx}: 不变量4 digit {d}（槽 {slot}）应上屏 items[{slot}].text"
+                );
+                assert!(
+                    out.next_state.buffer.is_empty(),
+                    "{ctx}: 不变量4 digit {d} 上屏后缓冲必须清空"
+                );
+            } else {
+                assert!(
+                    commit.is_none(),
+                    "{ctx}: 不变量4 digit {d}（槽 {slot}）落在槽外，绝不上屏"
+                );
+                assert_eq!(
+                    out.next_state.buffer, st.buffer,
+                    "{ctx}: 不变量4 digit {d}（槽 {slot}）落在槽外，缓冲不得改变"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn digit_grid_invariants_across_page_sizes_and_counts() {
+        for page_size in 1u8..=20 {
+            for &word_count in &[0usize, 1, 5, 10, 11, 15, 25] {
+                let (lex, mem) = digit_grid_fixture(word_count, page_size);
+                let (st, view) = type_ni(&lex, &mem, &EditState::default());
+                let ctx = format!("page_size={page_size} word_count={word_count}");
+                assert_eq!(
+                    view.items.len(),
+                    word_count.min(page_size as usize),
+                    "{ctx}: 页 0 候选数必须为 min(word_count, page_size)"
+                );
+                assert_digit_grid_invariants(&view, &ctx);
+                assert_digit_selection(&lex, &mem, &st, &view, &ctx);
+
+                let mut st_cur = st;
+                let mut view_cur = view;
+                let mut guard = 0usize;
+                loop {
+                    guard += 1;
+                    assert!(guard <= 64, "{ctx}: 翻页次数超出预期");
+                    let out = step(
+                        &lex,
+                        &mem,
+                        &st_cur,
+                        InputEvent::Key {
+                            intent: KeyIntent::PageNext,
+                        },
+                    );
+                    if out.view.grid.page_index == view_cur.grid.page_index {
+                        break;
+                    }
+                    st_cur = out.next_state;
+                    view_cur = out.view;
+                    let pctx = format!("{ctx} page={}", view_cur.grid.page_index);
+                    assert_digit_grid_invariants(&view_cur, &pctx);
+                    assert_digit_selection(&lex, &mem, &st_cur, &view_cur, &pctx);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn digit_grid_out_of_slot_digit_never_selects_next_page() {
+        // page_size=5 < 10 且页满：槽 5..9 落在 digit_slots(0..5) 之外，
+        // 旧实现会回绕选中下一页首候选（abs_idx=page_start+slot 仍命中），守卫必须拦截。
+        let (lex, mem) = digit_grid_fixture(25, 5);
+        let (st, view) = type_ni(&lex, &mem, &EditState::default());
+        assert_eq!(view.items.len(), 5);
+        assert_eq!(view.grid.digit_slots, 0..5);
+
+        for d in [6u8, 7, 8, 9, 0] {
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::SelectDigit(d),
+                },
+            );
+            assert!(
+                out.host_tx
+                    .as_ref()
+                    .and_then(|t| t.commit_text.as_deref())
+                    .is_none(),
+                "digit {d} 映射槽位在 digit_slots 之外，绝不上屏"
+            );
+            assert_eq!(
+                out.next_state.buffer, st.buffer,
+                "digit {d} 槽外按键不得改变缓冲"
+            );
+        }
+
+        for d in [1u8, 2, 3, 4, 5] {
+            let slot = usize::from(d) - 1;
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::SelectDigit(d),
+                },
+            );
+            assert_eq!(
+                out.host_tx.as_ref().and_then(|t| t.commit_text.as_deref()),
+                Some(view.items[slot].text.as_str()),
+                "digit {d} 映射槽 {slot} 在 digit_slots 内，应上屏对应候选"
+            );
+        }
     }
 }
