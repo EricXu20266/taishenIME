@@ -20,7 +20,7 @@
 //! 数据结构 `Model` / `Section` / `Row` / `Control` / `OptionValue` / `Action`
 //! 是跨平台契约，字段与形状未改。
 
-use nsh_base::{SelectEntry, SelectItem, button, number_input, select, switch};
+use nsh_base::{SelectEntry, SelectItem, button, input, number_input, select, switch};
 use nsh_core::{
     element::{AdaptiveColor, AnyElement, FontWeight, View},
     prelude::*,
@@ -70,6 +70,18 @@ pub enum Control {
     Number,
     Select,
     Toggle,
+    /// 可编辑文本（自由输入）。
+    ///
+    /// `index` 是行号，提交时随 `dispatch_text(generation, index, text)` 回传；
+    /// `value` 是当前文本；`placeholder` 是空值提示。若 `Row::options` 非空，
+    /// 右侧再渲染一个候选下拉（选中即把候选标题写进输入框并提交）。
+    ///
+    /// `options` 的 `value` 在这里只作候选下标（不参与 PREFERENCE 编码）。
+    Editable {
+        index: usize,
+        value: String,
+        placeholder: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -244,8 +256,13 @@ fn section_view(section: &Section, generation: u64) -> View {
             label = label.child(text(detail.clone()).text_color(MUTED).text_size(px(13.0)));
         }
         line = line.child(label);
-        if let (Some(control), Some(selected)) = (&row.control, row.selected) {
-            line = line.child(preference_control(row, control, selected, generation));
+        if let Some(control) = &row.control {
+            line = line.child(preference_control(
+                row,
+                control,
+                row.selected.unwrap_or(0),
+                generation,
+            ));
         }
         if let Some(action) = &row.action {
             line = line.child(action_button(action, generation));
@@ -266,6 +283,11 @@ fn preference_control(row: &Row, control: &Control, selected: i32, generation: u
     match control {
         Control::Number => count_control(row, selected, generation),
         Control::Select => select_control(row, selected, generation),
+        Control::Editable {
+            index,
+            value,
+            placeholder,
+        } => editable_control(row, *index, value, placeholder.as_deref(), generation),
         Control::Toggle => {
             let off = row.options[0].value;
             let on = row.options[1].value;
@@ -303,6 +325,105 @@ fn preference_control(row: &Row, control: &Control, selected: i32, generation: u
                 .into_element()
         }
     }
+}
+
+/// 可编辑文本控件：受控输入框；`Row::options` 非空时右侧追加候选下拉。
+///
+/// 输入过程中只更新本地 signal（保持光标稳定），失焦 / 回车时经
+/// `dispatch_text(generation, index, text)` 提交到模型；选中候选则立即提交。
+fn editable_control(
+    row: &Row,
+    index: usize,
+    value: &str,
+    placeholder: Option<&str>,
+    generation: u64,
+) -> AnyElement {
+    let draft = signal(value.to_string());
+    let commit = move |next: &str| crate::model::dispatch_text(generation, index, next);
+    let blur_text = draft.clone();
+    let mut wrapper = view().flex_row().items_center().gap(px(6.0));
+    wrapper = wrapper.child(
+        input()
+            .value(move || draft.get())
+            .placeholder(placeholder.unwrap_or_default().to_string())
+            .w(px(168.0))
+            .h(px(32.0))
+            .px(px(9.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(BORDER)
+            .bg(BACKGROUND)
+            .text_size(px(13.0))
+            .text_color(FOREGROUND)
+            .on_change(move |next: &str| draft.set(next.to_string()))
+            .on_submit(move |next: &str| commit(next))
+            .on_blur(move || commit(&blur_text.get_untracked()))
+            .into_element(),
+    );
+    if !row.options.is_empty() {
+        let options = row.options.clone();
+        let chosen = draft.clone();
+        wrapper = wrapper.child(
+            select()
+                .items(
+                    options
+                        .iter()
+                        .map(|option| {
+                            SelectItem::new(option.value.to_string(), option.title.clone())
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .value(move || None::<SharedString>)
+                .accessibility_label(format!("{}候选", row.title))
+                .cover(false)
+                .offset(px(4.0))
+                .trigger(
+                    view()
+                        .w(px(28.0))
+                        .h(px(32.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(BORDER)
+                        .bg(BACKGROUND)
+                        .hover(|style| style.bg(HOVER))
+                        .focus_visible(|style| style.border_color(ACCENT))
+                        .child(text("⌄").text_size(px(14.0)).text_color(MUTED)),
+                )
+                .popup_style(|style| {
+                    style
+                        .bg(BACKGROUND)
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(BORDER)
+                        .shadow_md()
+                })
+                .list_style(|style| style.p(px(4.0)))
+                .item_class("group focus:bg-blue-500/15 selected:font-semibold")
+                .item_style(|style| {
+                    style
+                        .min_h(px(30.0))
+                        .px(px(8.0))
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .text_color(FOREGROUND)
+                        .text_size(px(13.0))
+                })
+                .on_change(move |next: &Option<SharedString>| {
+                    let Some(slot) = next.as_ref().and_then(|item| item.parse::<i32>().ok()) else {
+                        return;
+                    };
+                    let Some(option) = options.iter().find(|option| option.value == slot) else {
+                        return;
+                    };
+                    chosen.set(option.title.clone());
+                    crate::model::dispatch_text(generation, index, &option.title);
+                })
+                .into_element(),
+        );
+    }
+    wrapper.into_element()
 }
 
 fn count_control(row: &Row, selected: i32, generation: u64) -> AnyElement {

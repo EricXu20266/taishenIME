@@ -87,6 +87,60 @@ pub fn dispatch(_generation: u64, kind: i32, value: i32) {
     }
 }
 
+/// 可编辑文本控件（`Control::Editable`）的提交入口。
+///
+/// 文本放不进 `PREFERENCE` 的 i32 载荷，所以单开这条通道；`generation` 与
+/// [`dispatch`] 同签名（模型重建时同样递增）。仅三处接线响应：
+/// 基础页 `font_face` / `label_format`，高级页 `app_rows[row].name`。
+pub fn dispatch_text(_generation: u64, index: usize, text: &str) {
+    let update = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.as_mut()?;
+        let key = match state.page {
+            pages::BASIC_PAGE if index == pages::BASIC_FONT_FACE_ROW => {
+                state.store.settings.set_str("font_face", text).ok()?;
+                "font_face"
+            }
+            pages::BASIC_PAGE if index == pages::BASIC_LABEL_PRESET_ROW => {
+                state.store.settings.set_str("label_format", text).ok()?;
+                "label_format"
+            }
+            pages::ADVANCED_PAGE => {
+                let (row, col) = pages::decode_app_row(index)?;
+                if col != pages::APP_COL_NAME {
+                    return None;
+                }
+                let rows = state.app_rows.as_mut()?;
+                let target = rows.get_mut(row)?;
+                target.name = text.to_string();
+                state.app_dirty = true;
+                "app_name"
+            }
+            _ => return None,
+        };
+        state.saved = false;
+        let mut model = pages::build_model_with_rows(
+            &state.store.settings,
+            state.page,
+            state.preset,
+            state.app_rows.as_deref(),
+        );
+        model.generation += 1;
+        model.status = Some(format!(
+            "已修改 {key} = {text}（点「保存」写入 config.ini）"
+        ));
+        Some((
+            state.model.clone(),
+            model,
+            format!("[settings] text={key}={text}"),
+        ))
+    });
+    if let Some((model_signal, model, log)) = update {
+        model_signal.set(model);
+        eprintln!("{log}");
+    }
+}
+
 fn set_page(page: usize) {
     if page >= pages::PAGES.len() {
         return;
@@ -1225,5 +1279,75 @@ mod tests {
             settings.get_list("app_ascii").unwrap_or(&[]).is_empty(),
             "删除后的规则不得残留"
         );
+    }
+
+    // ── 可编辑控件（S6-3h）──
+
+    #[test]
+    fn editable_font_and_label_roundtrip() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini(
+            "editable-font-label",
+            "font_face=SimSun\nlabel_format=%d.\n",
+        );
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+        dispatch(1, crate::view::PAGE, pages::BASIC_PAGE as i32);
+
+        dispatch_text(1, pages::BASIC_FONT_FACE_ROW, "Consolas");
+        dispatch_text(1, pages::BASIC_LABEL_PRESET_ROW, "[%d]");
+        let settings = current_settings().unwrap();
+        assert_eq!(settings.get_str("font_face"), Some("Consolas"));
+        assert_eq!(settings.get_str("label_format"), Some("[%d]"));
+
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+        let reloaded = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        assert_eq!(
+            reloaded.settings.get_str("font_face"),
+            Some("Consolas"),
+            "字体写入并读回"
+        );
+        assert_eq!(
+            reloaded.settings.get_str("label_format"),
+            Some("[%d]"),
+            "标签格式写入并读回"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn editable_process_name_saves_lowercase() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let path = temp_ini("editable-app-name", "candidate_count=7\n");
+        let store = ConfigStore::open_paths(path.clone(), Some(path.clone())).unwrap();
+        init(store);
+        let _ = surface_model();
+        dispatch(1, crate::view::PAGE, pages::ADVANCED_PAGE as i32);
+        dispatch(1, crate::view::COMMAND, pages::ADD_APP_ROW_COMMAND);
+
+        // 任意进程名（不在 20 项候选内）
+        dispatch_text(
+            1,
+            pages::app_row_index(0, pages::APP_COL_NAME),
+            "MyTool.exe",
+        );
+        // 中英模式设「默认英文」，才会写进 app_ascii
+        let mode_index = pages::app_row_index(0, pages::APP_COL_MODE) as i32;
+        dispatch(1, crate::view::PREFERENCE, mode_index * pages::STRIDE + 1);
+        dispatch(1, crate::view::COMMAND, pages::SAVE_COMMAND);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let ascii = text
+            .lines()
+            .find(|line| line.starts_with("app_ascii="))
+            .unwrap_or_default();
+        assert_eq!(
+            ascii, "app_ascii=mytool.exe",
+            "自由输入的进程名转小写落盘：\n{text}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

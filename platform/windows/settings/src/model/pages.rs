@@ -828,7 +828,6 @@ fn preset_section(preset: usize) -> Section {
 
 /// 候选设置 6 行（与 macOS `section.candidates` 对应）。
 fn candidate_rows(settings: &Settings) -> Vec<Row> {
-    let label_index = label_preset_index(settings.get_str("label_format").unwrap_or_default());
     vec![
         Row {
             title: "候选词数量".to_string(),
@@ -868,35 +867,40 @@ fn candidate_rows(settings: &Settings) -> Vec<Row> {
         },
         Row {
             title: "候选窗字体".to_string(),
-            detail: Some(format!(
-                "当前：{}",
-                settings.get_str("font_face").unwrap_or_default()
-            )),
-            control: None,
+            detail: Some("输入字体名（如 Microsoft YaHei、SimSun），失焦或回车生效".to_string()),
+            control: Some(Control::Editable {
+                index: BASIC_FONT_FACE_ROW,
+                value: settings
+                    .get_str("font_face")
+                    .unwrap_or_default()
+                    .to_string(),
+                placeholder: Some("Microsoft YaHei".to_string()),
+            }),
             options: Vec::new(),
             selected: None,
-            action: Some(Action {
-                title: "编辑".to_string(),
-                command: EDIT_FONT_COMMAND,
-                enabled: true,
-                primary: false,
-                destructive: false,
-            }),
+            action: None,
             minimum: None,
         },
         Row {
             title: "候选标签格式".to_string(),
-            detail: Some("序号样式预设".to_string()),
-            control: Some(Control::Select),
+            detail: Some("可自由输入，如 %d. / ① / %s、（失焦或回车生效）".to_string()),
+            control: Some(Control::Editable {
+                index: BASIC_LABEL_PRESET_ROW,
+                value: settings
+                    .get_str("label_format")
+                    .unwrap_or_default()
+                    .to_string(),
+                placeholder: Some("%d.".to_string()),
+            }),
             options: LABEL_PRESETS
                 .iter()
                 .enumerate()
-                .map(|(preset, (title, _))| OptionValue {
-                    title: (*title).to_string(),
-                    value: index_value(BASIC_LABEL_PRESET_ROW, preset as i32),
+                .map(|(slot, (title, value))| OptionValue {
+                    title: format!("{title}（{value}）"),
+                    value: slot as i32,
                 })
                 .collect(),
-            selected: Some(index_value(BASIC_LABEL_PRESET_ROW, label_index as i32)),
+            selected: None,
             action: None,
             minimum: None,
         },
@@ -909,13 +913,7 @@ fn candidate_rows(settings: &Settings) -> Vec<Row> {
             control: None,
             options: Vec::new(),
             selected: None,
-            action: Some(Action {
-                title: "编辑".to_string(),
-                command: EDIT_LABEL_COMMAND,
-                enabled: true,
-                primary: false,
-                destructive: false,
-            }),
+            action: None,
             minimum: None,
         },
     ]
@@ -1615,10 +1613,8 @@ pub const APP_PROCESS_CANDIDATES: [&str; 20] = [
     "feishu.exe",
 ];
 
-/// 「— 请选择 —」占位项（选中即清空该行进程名，保存时跳过）。
+/// 「— 请选择 —」占位项（`apply_app_row_edit` 用它清空进程名）。
 pub const APP_PROCESS_UNSET: i32 = 0;
-/// 进程名不在候选表内时追加的「当前 xxx」项序号（只读，不改值）。
-pub const APP_PROCESS_CUSTOM: i32 = APP_PROCESS_CANDIDATES.len() as i32 + 1;
 
 /// 高级页行模型（对应 C++ `AppRowData`）。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1773,36 +1769,6 @@ pub fn write_app_rows(settings: &mut Settings, rows: &[AppRow]) -> usize {
     written
 }
 
-/// 进程名列的下拉：占位项 + 20 个候选；不在表内时追加只读的「当前 xxx」。
-fn app_process_options(row_index: usize, name: &str) -> (Vec<OptionValue>, i32) {
-    let mut options = Vec::with_capacity(APP_PROCESS_CANDIDATES.len() + 2);
-    options.push(OptionValue {
-        title: "— 请选择 —".to_string(),
-        value: index_value(row_index, APP_PROCESS_UNSET),
-    });
-    for (slot, candidate) in APP_PROCESS_CANDIDATES.iter().enumerate() {
-        options.push(OptionValue {
-            title: (*candidate).to_string(),
-            value: index_value(row_index, slot as i32 + 1),
-        });
-    }
-    let selected = if name.is_empty() {
-        APP_PROCESS_UNSET
-    } else if let Some(slot) = APP_PROCESS_CANDIDATES
-        .iter()
-        .position(|candidate| candidate.eq_ignore_ascii_case(name))
-    {
-        slot as i32 + 1
-    } else {
-        options.push(OptionValue {
-            title: format!("当前 {name}"),
-            value: index_value(row_index, APP_PROCESS_CUSTOM),
-        });
-        APP_PROCESS_CUSTOM
-    };
-    (options, index_value(row_index, selected))
-}
-
 /// 规则行的控件编辑：按 (行, 列) 改行模型，返回被改的字段名（日志/状态文案用）。
 ///
 /// 选中「当前 xxx」（自定义项）或越界值时不改值，返回 `None`。
@@ -1882,14 +1848,25 @@ pub fn advanced_sections(rows: &[AppRow]) -> Vec<Section> {
 
     for (row_index, row) in rows.iter().enumerate() {
         let label = row_index + 1;
-        let name_index = app_row_index(row_index, APP_COL_NAME);
-        let (name_options, name_selected) = app_process_options(name_index, &row.name);
         rule_area.push(Row {
             title: format!("规则 {label}：进程名"),
-            control: Some(Control::Select),
-            options: name_options,
-            selected: Some(name_selected),
-            ..Row::default()
+            detail: Some("可自由输入任意进程名（失焦或回车生效）".to_string()),
+            control: Some(Control::Editable {
+                index: app_row_index(row_index, APP_COL_NAME),
+                value: row.name.clone(),
+                placeholder: Some("进程名（如 cmd.exe）".to_string()),
+            }),
+            options: APP_PROCESS_CANDIDATES
+                .iter()
+                .enumerate()
+                .map(|(slot, candidate)| OptionValue {
+                    title: (*candidate).to_string(),
+                    value: slot as i32,
+                })
+                .collect(),
+            selected: None,
+            action: None,
+            minimum: None,
         });
 
         let mode_index = app_row_index(row_index, APP_COL_MODE);
@@ -2636,14 +2613,16 @@ mod tests {
             rows[BASIC_FONT_SIZE_ROW].selected,
             Some(index_value(BASIC_FONT_SIZE_ROW, 22))
         );
-        assert_eq!(
-            rows[BASIC_FONT_FACE_ROW].detail.as_deref(),
-            Some("当前：Microsoft YaHei")
-        );
-        assert_eq!(
-            rows[BASIC_LABEL_PRESET_ROW].selected,
-            Some(index_value(BASIC_LABEL_PRESET_ROW, 0))
-        );
+        if let Some(Control::Editable { value, .. }) = &rows[BASIC_FONT_FACE_ROW].control {
+            assert_eq!(value, "Microsoft YaHei", "字体行携带当前值");
+        } else {
+            panic!("字体行应为 Editable");
+        }
+        if let Some(Control::Editable { value, .. }) = &rows[BASIC_LABEL_PRESET_ROW].control {
+            assert_eq!(value, "%d.", "标签格式行携带当前值");
+        } else {
+            panic!("标签格式行应为 Editable");
+        }
         assert_eq!(
             rows[BASIC_LABEL_CURRENT_ROW].detail.as_deref(),
             Some("当前：%d.")
@@ -3764,12 +3743,27 @@ mod tests {
 
         let base = APP_HEADER_ROWS;
         let name_row = &section.rows[base + APP_COL_NAME];
-        assert_eq!(name_row.control, Some(Control::Select));
-        assert_eq!(
-            name_row.selected,
-            Some(index_value(app_row_index(0, APP_COL_NAME), 1)),
-            "cmd.exe 是候选表第 1 项"
+        assert!(
+            matches!(name_row.control, Some(Control::Editable { .. })),
+            "进程名是可编辑文本"
         );
+        if let Some(Control::Editable {
+            index,
+            value,
+            placeholder,
+        }) = &name_row.control
+        {
+            assert_eq!(*index, app_row_index(0, APP_COL_NAME));
+            assert_eq!(value, "cmd.exe");
+            assert!(placeholder.is_some());
+        }
+        assert_eq!(
+            name_row.options.len(),
+            APP_PROCESS_CANDIDATES.len(),
+            "候选表保留为可选项"
+        );
+        assert_eq!(name_row.options[0].title, "cmd.exe");
+        assert_eq!(name_row.options[0].value, 0, "候选值只作下标");
         assert_eq!(
             section.rows[base + APP_COL_MODE].selected,
             Some(index_value(app_row_index(0, APP_COL_MODE), 1))
@@ -4003,28 +3997,12 @@ mod tests {
         assert_eq!(apply_app_row_edit(&mut rows, 0, APP_COL_DELETE, 1), None);
         assert_eq!(apply_app_row_edit(&mut rows, 9, APP_COL_MODE, 1), None);
         assert_eq!(
-            apply_app_row_edit(&mut rows, 0, APP_COL_NAME, APP_PROCESS_CUSTOM),
+            apply_app_row_edit(&mut rows, 0, APP_COL_NAME, 99),
             None,
-            "自定义项只读"
+            "越界候选值不改名"
         );
         assert_eq!(decode_app_row(name_slot), Some((0, APP_COL_NAME)));
         assert_eq!(decode_app_row(1), None, "按钮行不是规则行");
-    }
-
-    #[test]
-    fn app_name_options_append_custom_value() {
-        let (options, selected) = app_process_options(0, "unknown.exe");
-        assert_eq!(options.len(), APP_PROCESS_CANDIDATES.len() + 2);
-        assert_eq!(options[0].title, "— 请选择 —");
-        assert_eq!(
-            options[APP_PROCESS_CANDIDATES.len() + 1].title,
-            "当前 unknown.exe"
-        );
-        assert_eq!(selected, APP_PROCESS_CUSTOM);
-
-        let (options, selected) = app_process_options(0, "");
-        assert_eq!(options.len(), APP_PROCESS_CANDIDATES.len() + 1);
-        assert_eq!(selected, APP_PROCESS_UNSET);
     }
 
     #[test]
@@ -4056,5 +4034,87 @@ mod tests {
             "mode=2 不写 ascii"
         );
         assert_eq!(settings.get_list("app_self_draw"), Some([].as_slice()));
+    }
+
+    // ── 可编辑控件（S6-3h）──
+
+    fn editable_of(row: &Row) -> (&usize, &str, Option<&str>) {
+        match &row.control {
+            Some(Control::Editable {
+                index,
+                value,
+                placeholder,
+            }) => (index, value.as_str(), placeholder.as_deref()),
+            other => panic!("期望 Editable，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn editable_rows_expose_current_values() {
+        // 基础页：字体（无候选）+ 标签格式（3 候选）
+        let mut settings = Settings::defaults();
+        settings.set_str("font_face", "SimSun").unwrap();
+        settings.set_str("label_format", "①").unwrap();
+        let model = build_model(&settings, BASIC_PAGE);
+        let rows: Vec<&Row> = model
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .collect();
+        let (font_index, font_value, font_placeholder) = editable_of(&rows[BASIC_FONT_FACE_ROW]);
+        assert_eq!(*font_index, BASIC_FONT_FACE_ROW);
+        assert_eq!(font_value, "SimSun");
+        assert!(font_placeholder.is_some());
+        assert!(rows[BASIC_FONT_FACE_ROW].options.is_empty(), "字体无候选");
+
+        let (label_index, label_value, _) = editable_of(&rows[BASIC_LABEL_PRESET_ROW]);
+        assert_eq!(*label_index, BASIC_LABEL_PRESET_ROW);
+        assert_eq!(label_value, "①");
+        assert_eq!(
+            rows[BASIC_LABEL_PRESET_ROW].options.len(),
+            LABEL_PRESETS.len(),
+            "标签格式保留 3 个候选"
+        );
+
+        // 高级页：进程名 Editable + 20 候选
+        let app_rows = vec![AppRow {
+            name: "mytool.exe".to_string(),
+            ..AppRow::default()
+        }];
+        let model = build_model_with_rows(&Settings::defaults(), ADVANCED_PAGE, 0, Some(&app_rows));
+        let name_row = &model.sections[0].rows[APP_HEADER_ROWS + APP_COL_NAME];
+        let (name_index, name_value, _) = editable_of(name_row);
+        assert_eq!(*name_index, app_row_index(0, APP_COL_NAME));
+        assert_eq!(name_value, "mytool.exe");
+        assert_eq!(name_row.options.len(), APP_PROCESS_CANDIDATES.len());
+    }
+
+    #[test]
+    fn keys_page_control_sequence_is_unchanged() {
+        let model = build_model(&Settings::defaults(), KEYS_PAGE);
+        let controls: Vec<Option<&Control>> = model
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .map(|row| row.control.as_ref())
+            .collect();
+        let expected: [Option<Control>; 12] = [
+            Some(Control::Toggle),
+            Some(Control::Toggle),
+            Some(Control::Select),
+            Some(Control::Select),
+            Some(Control::Select),
+            None,
+            Some(Control::Toggle),
+            Some(Control::Toggle),
+            Some(Control::Toggle),
+            Some(Control::Toggle),
+            None,
+            None,
+        ];
+        assert_eq!(controls.len(), 12, "按键页 12 行不变");
+        for (index, (actual, expected)) in controls.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(*actual, expected.as_ref(), "第 {} 行控件", index + 1);
+        }
     }
 }
