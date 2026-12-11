@@ -6,7 +6,7 @@
 //! - 证明目标：
 //!   1. `eval_key` 在任意通过 `parse_and_validate` 的合法图上永不 panic、不越界、严格有界终止；
 //!   2. `parse_and_validate` 在任意有界畸形字节流上永不 panic、不越界；
-//!   3. `spec_match` 对任意输入均永不 panic 且安全返回 `-1`。
+//!   3. `spec_match` 对任意输入均永不 panic、不越界，且返回值恒为合法下标（`>= -1`）。
 //!
 //! 运行命令（Linux CI / WSL）：
 //!   `cargo kani -p interp --harness prove_eval_key_no_panic_bounded_dag`
@@ -180,8 +180,8 @@ fn prove_load_rejects_arbitrary_bytes_without_panic() {
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
     let _ = crate::load(&raw[..len]);
-    assert_eq!(
-        crate::spec_match(&raw[..len], kani::any(), kani::any(), &KeyIntent::Confirm),
-        -1
-    );
+    // S4-2a 起 spec_match 做真实逐帧解码：随机字节流极小概率可撞出合法帧，不再恒为 -1。
+    // 此处只证永不 panic、不越界，且返回值恒为合法下标（-1 或非负帧下标）。
+    let idx = crate::spec_match(&raw[..len], kani::any(), kani::any(), &KeyIntent::Confirm);
+    assert!(idx >= -1);
 }

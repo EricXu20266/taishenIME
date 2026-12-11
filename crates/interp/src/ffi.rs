@@ -18,7 +18,7 @@ use core::hint::spin_loop;
 use core::ptr;
 use core::slice;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use protocol::{CapsMode, EditState, KeyVerdict, Mods};
+use protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, Mods};
 
 use crate::ClassifyGraph;
 
@@ -249,19 +249,40 @@ pub unsafe extern "C" fn taishen_interp_key(
 
 /// 在缓存的投机帧中查找；命中返回下标，未命中或 epoch 不符返回 `-1`。
 ///
-/// S4-2 才落地真实投机帧查找；当前阶段固定返回 `-1`，生产路径绝不 panic。
+/// `frames_ptr/frames_len` 为标准 postcard 编码的 `Vec<protocol::SpecFrame>`；
+/// `intent_ptr/intent_len` 为标准 postcard 编码的 `protocol::KeyIntent`。
+/// 全程零堆分配、永不 panic：空指针 / 零长度 / 畸形 postcard 一律 fail-safe 返回 `-1`。
 ///
 /// # Safety
-/// 本阶段未解引用任何指针，调用方仍应遵守 §4.1 签名约定。
+/// - `frames_ptr` 在 `frames_len > 0` 时必须指向至少 `frames_len` 字节可读内存。
+/// - `intent_ptr` 在 `intent_len > 0` 时必须指向至少 `intent_len` 字节可读内存。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn taishen_interp_spec_match(
-    _frames_ptr: *const u8,
-    _frames_len: usize,
-    _state_hash: u64,
-    _epoch: u32,
-    _intent_ptr: *const u8,
-    _intent_len: usize,
+    frames_ptr: *const u8,
+    frames_len: usize,
+    state_hash: u64,
+    epoch: u32,
+    intent_ptr: *const u8,
+    intent_len: usize,
 ) -> i32 {
-    // UNIMPLEMENTED: S4-2
-    -1
+    if frames_ptr.is_null() || frames_len == 0 || intent_ptr.is_null() || intent_len == 0 {
+        return -1;
+    }
+    // 防御性上限：与 taishen_interp_key 口径一致，拒绝超过 isize::MAX 的长度（from_raw_parts 前置条件）。
+    if frames_len > isize::MAX as usize || intent_len > isize::MAX as usize {
+        return -1;
+    }
+
+    // SAFETY: 已校验非空与长度上限，调用方按契约保证可读区间有效。
+    let frames = unsafe { slice::from_raw_parts(frames_ptr, frames_len) };
+    let intent_bytes = unsafe { slice::from_raw_parts(intent_ptr, intent_len) };
+
+    let Ok((intent, rest)) = postcard::take_from_bytes::<KeyIntent>(intent_bytes) else {
+        return -1;
+    };
+    if !rest.is_empty() {
+        return -1;
+    }
+
+    crate::spec_match(frames, state_hash, epoch, &intent)
 }

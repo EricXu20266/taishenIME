@@ -2,44 +2,62 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
 
-use protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, Mods};
+use protocol::{
+    CapsMode, EditState, HostTransaction, KeyIntent, KeyVerdict, Mods, Preedit, SpecFrame,
+};
 
 struct CountingAlloc;
 
+// 计数与跟踪均为 thread_local：cargo test 并行运行多个 #[test] 时各自独立，互不污染。
 thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static DEALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// 清零计数并开启本线程跟踪窗口。
+fn tracking_begin() {
+    ALLOC_COUNT.with(|c| c.set(0));
+    DEALLOC_COUNT.with(|c| c.set(0));
+    TRACKING.with(|f| f.set(true));
+}
+
+/// 关闭跟踪窗口，返回 (alloc 次数, dealloc 次数)。
+fn tracking_end() -> (usize, usize) {
+    TRACKING.with(|f| f.set(false));
+    (
+        ALLOC_COUNT.with(|c| c.get()),
+        DEALLOC_COUNT.with(|c| c.get()),
+    )
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if TRACKING.with(Cell::get) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_COUNT.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if TRACKING.with(Cell::get) {
-            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            DEALLOC_COUNT.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if TRACKING.with(Cell::get) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_COUNT.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if TRACKING.with(Cell::get) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_COUNT.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -293,16 +311,14 @@ fn key_and_ffi_paths_perform_zero_heap_allocations() {
     let state = EditState::default();
 
     // 1. Rust API: interp::key 零堆分配验证（含 KeyIntent::PunctPair）
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.with(|f| f.set(true));
+    tracking_begin();
 
     let r1 = interp::key(&graph, &state, 0x20, Mods::NONE, CapsMode::Lower);
     let r2 = interp::key(&graph, &state, 0xBE, Mods::NONE, CapsMode::Lower);
     let r2_pair = interp::key(&graph, &state, 0xDB, Mods::NONE, CapsMode::Lower);
     let r3 = interp::key(&graph, &state, 0x41, Mods::NONE, CapsMode::Lower);
 
-    TRACKING.with(|f| f.set(false));
-    let rust_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let (rust_allocs, _) = tracking_end();
 
     assert_eq!(r1, (KeyVerdict::EatAndStep, Some(KeyIntent::Confirm)));
     assert_eq!(r2, (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。'))));
@@ -342,8 +358,7 @@ fn key_and_ffi_paths_perform_zero_heap_allocations() {
     let mut intent_out = [0u8; 64];
     let mut intent_len = 0usize;
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.with(|f| f.set(true));
+    tracking_begin();
 
     // Space -> EatAndStep(2) + Confirm
     let v1 = unsafe {
@@ -425,8 +440,7 @@ fn key_and_ffi_paths_perform_zero_heap_allocations() {
         )
     };
 
-    TRACKING.with(|f| f.set(false));
-    let ffi_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let (ffi_allocs, _) = tracking_end();
 
     assert_eq!(v1, 2);
     assert_eq!(intent1, KeyIntent::Confirm);
@@ -507,20 +521,142 @@ fn key_and_ffi_paths_perform_zero_heap_allocations() {
     assert_eq!(v_stale, 0, "过期句柄必须安全返回 Pass(0)");
 
     let variants: Vec<Vec<u8>> = (0..50u32).map(|i| build_variant(0x42 + i)).collect();
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    DEALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.with(|f| f.set(true));
+    tracking_begin();
     for v in &variants {
         let next = unsafe { interp::taishen_interp_load(v.as_ptr(), v.len()) };
         assert!(!next.is_null());
         prev_handle = next;
     }
-    TRACKING.with(|f| f.set(false));
-    let reload_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
-    let reload_deallocs = DEALLOC_COUNT.load(Ordering::SeqCst);
+    let (reload_allocs, reload_deallocs) = tracking_end();
     assert_eq!(
         reload_allocs, reload_deallocs,
         "热替换 50 次不同图后存在内存泄漏: allocs={reload_allocs}, deallocs={reload_deallocs}"
     );
     assert!(!prev_handle.is_null());
+}
+
+/// WP-Q5（S4-2a）：`spec_match` 与 `taishen_interp_spec_match` 在命中 / 未命中 / 畸形三条路径
+/// 全程零堆分配。测试数据为真实多帧 postcard 编码（含非空 `commit_text` 与 `preedit` 字符串）。
+#[test]
+fn spec_match_and_ffi_spec_paths_perform_zero_heap_allocations() {
+    let epoch = 7u32;
+    let frames = vec![
+        SpecFrame {
+            base_hash: 0xAAAA,
+            epoch,
+            intent: KeyIntent::Confirm,
+            verdict: KeyVerdict::EatAndStep,
+            host_tx: None,
+            next_state: EditState::default(),
+            next_hash: 0x11,
+        },
+        SpecFrame {
+            base_hash: 0xBBBB,
+            epoch,
+            intent: KeyIntent::Char('a'),
+            verdict: KeyVerdict::EatAndStep,
+            host_tx: Some(HostTransaction {
+                delete_before_caret: 1,
+                commit_text: Some(String::from("你好世界")),
+                preedit: Some(Preedit {
+                    text: String::from("ni'haoshi"),
+                    caret_grapheme: 4,
+                }),
+                caret_delta: -1,
+            }),
+            next_state: EditState::default(),
+            next_hash: 0x22,
+        },
+        SpecFrame {
+            base_hash: 0xCCCC,
+            epoch,
+            intent: KeyIntent::SelectDigit(3),
+            verdict: KeyVerdict::EatAndStep,
+            host_tx: Some(HostTransaction {
+                delete_before_caret: 0,
+                commit_text: None,
+                preedit: None,
+                caret_delta: 0,
+            }),
+            next_state: EditState::default(),
+            next_hash: 0x33,
+        },
+    ];
+    let frames_bytes = postcard::to_allocvec(&frames).expect("encode frames");
+    let intent_a = postcard::to_allocvec(&KeyIntent::Char('a')).expect("encode intent");
+    let intent_confirm = postcard::to_allocvec(&KeyIntent::Confirm).expect("encode intent");
+    let bad_intent = [0x80u8]; // 不完整 varint → 畸形
+
+    // ── spec_match（纯 Rust 入口）三条路径 ──
+    tracking_begin();
+    let hit = interp::spec_match(&frames_bytes, 0xBBBB, epoch, &KeyIntent::Char('a'));
+    let (n, _) = tracking_end();
+    assert_eq!(hit, 1);
+    assert_eq!(n, 0, "spec_match 命中路径必须零堆分配");
+
+    tracking_begin();
+    let miss = interp::spec_match(&frames_bytes, 0x9999, epoch, &KeyIntent::Confirm);
+    let (n, _) = tracking_end();
+    assert_eq!(miss, -1);
+    assert_eq!(n, 0, "spec_match 未命中路径必须零堆分配");
+
+    tracking_begin();
+    let bad = interp::spec_match(
+        &frames_bytes[..frames_bytes.len() / 2],
+        0xBBBB,
+        epoch,
+        &KeyIntent::Char('a'),
+    );
+    let (n, _) = tracking_end();
+    assert_eq!(bad, -1);
+    assert_eq!(n, 0, "spec_match 畸形/截断路径必须零堆分配");
+
+    // ── taishen_interp_spec_match（C FFI 入口）三条路径 ──
+    tracking_begin();
+    // SAFETY: frames_bytes / intent_a 非空且指针有效。
+    let ffi_hit = unsafe {
+        interp::taishen_interp_spec_match(
+            frames_bytes.as_ptr(),
+            frames_bytes.len(),
+            0xBBBB,
+            epoch,
+            intent_a.as_ptr(),
+            intent_a.len(),
+        )
+    };
+    let (n, _) = tracking_end();
+    assert_eq!(ffi_hit, 1);
+    assert_eq!(n, 0, "FFI spec_match 命中路径必须零堆分配");
+
+    tracking_begin();
+    // SAFETY: 指针有效，base_hash 不匹配。
+    let ffi_miss = unsafe {
+        interp::taishen_interp_spec_match(
+            frames_bytes.as_ptr(),
+            frames_bytes.len(),
+            0x9999,
+            epoch,
+            intent_confirm.as_ptr(),
+            intent_confirm.len(),
+        )
+    };
+    let (n, _) = tracking_end();
+    assert_eq!(ffi_miss, -1);
+    assert_eq!(n, 0, "FFI spec_match 未命中路径必须零堆分配");
+
+    tracking_begin();
+    // SAFETY: bad_intent 为畸形 postcard，指针有效。
+    let ffi_bad = unsafe {
+        interp::taishen_interp_spec_match(
+            frames_bytes.as_ptr(),
+            frames_bytes.len(),
+            0xBBBB,
+            epoch,
+            bad_intent.as_ptr(),
+            bad_intent.len(),
+        )
+    };
+    let (n, _) = tracking_end();
+    assert_eq!(ffi_bad, -1);
+    assert_eq!(n, 0, "FFI spec_match 畸形输入路径必须零堆分配");
 }
