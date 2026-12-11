@@ -347,7 +347,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 |---|---|---|---|---|
 | **S6-1** `xtask` 生成 wire/IPC 契约 `[已完成 2026-12-09]` | 从 `crates/runtime/src/wire.rs` 变体序生成 C++ `kReq*`/`kResp*` 常量头；`render_ipc.h` 帧结构双端对齐 | S | 不改任何协议语义 | 生成物与现有手写常量逐项一致后才替换；`check_structure.py` 的 wire 门禁改为比对生成物 |
 | **S6-2** 设置进程骨架与回退开关 `[✅ 完成 2026-12-11：P1-0 4bb17b0 / P1-1 396a733 / P1-2 7e3f87a / P1-3 928862b / P1-4 99aa609（含 98268ad SaveConfig 保留未知键）；五项验收达成——双模式可切换（settings_ui=legacy\|nsh，非法值与拉起失败均回落 legacy）、回退即时生效（config.ini 热读）、零输入热路径介入（只碰 open_settings 分支与 SaveConfig）]` | `taishen_settings.exe` 骨架 + `settings_ui = legacy\|nsh` 开关 + `config.ini` 单写者约束 | M | 不迁任何页面 | 双模式可切换、回退即时生效、零输入热路径介入（依据 `docs/modules/nsh-settings-pilot/PLAN.md`；P1-3 结构保真脚本核验 PARITY_FAILS=0；P1-4 端到端仅验到 config.ini 重载，候选窗出候选需实机） |
-| **S6-3** 9 页设置迁移 `[🟡 P1 切片已闭环（骨架/配置/视图/端到端），P2 九页待启]` | 设置页 + 自研 D2D 控件库迁 Rust/NSH，复用 macOS `settings_view.rs`（460 行） | L | 不动候选窗/工具栏/UIA | 9 页功能对等、DPI 150%/200%、配置即时生效、回退可用 |
+| **S6-3** 9 页设置迁移 `[🟡 P2 进行中：P2-1 基础页 6c9c0e4（候选设置 6 行 + 输入行为 4 行，64 lib + 10 integration 测试）；待 P2-1b 迁移预设 → P2-2..P2-9]` | 设置页 + 自研 D2D 控件库迁 Rust/NSH，复用 macOS `settings_view.rs`（460 行） | L | 不动候选窗/工具栏/UIA | 9 页功能对等、DPI 150%/200%、配置即时生效、回退可用 |
 | **S6-4** 打包与安装器适配 | NSIS 与 `package.ps1` 双进程产物；安装/卸载/升级路径 | M | 不改薄 DLL 与 TSF 注册 | 打包含双 exe、升级与卸载干净、CTest 与 CI 全绿 |
 
 **明确不随本 WP 变动的边界**（「不同渲染」的落点）：`platform/windows/src/tsf_*`（11,132 行薄 DLL）、`candidate_window`/`banner_window`/`candidate_uia`（ZBID + UIA Provider）、`audio_capture`/`voice_manager`（WASAPI）、`runtime_bridge` 与唯一 C FFI `taishen_step`。
