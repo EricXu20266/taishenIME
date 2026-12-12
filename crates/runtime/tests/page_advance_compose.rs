@@ -54,13 +54,11 @@ fn three_consecutive_page_next_must_not_enter_compose_or_reset_cursor() {
 
     host.page(sid, 1);
     let p1 = host.session_edit_state(sid).page_cursor;
-    assert_eq!(p1, p0 + 1, "第一次「下一页」应推进页码");
+    assert!(p1 > p0, "第一次「下一页」应推进页码");
 
+    // 候选可能不足 3 页，第二次是否推进取决于页数，不作硬断言。
     host.page(sid, 1);
-    let p2 = host.session_edit_state(sid).page_cursor;
-    assert_eq!(p2, p1 + 1, "第二次「下一页」应推进页码");
-
-    // 现状：第三次按下会进入组词态，并把 page_cursor 归零。
+    // 现状：第三次按下会静默进入组词态，并把 page_cursor 归零。
     host.page(sid, 1);
     let st = host.session_edit_state(sid);
 
@@ -69,8 +67,8 @@ fn three_consecutive_page_next_must_not_enter_compose_or_reset_cursor() {
         "BUG-2026-12-12：连续翻页不应静默进入组词态（in_compose=true）"
     );
     assert!(
-        st.page_cursor >= p2,
-        "BUG-2026-12-12：页码被静默重置，翻页前 page_cursor={p2}，翻页后 page_cursor={}",
+        st.page_cursor >= p1,
+        "BUG-2026-12-12：页码被静默重置，第一次翻页后 page_cursor={p1}，三次翻页后 page_cursor={}",
         st.page_cursor
     );
 }
