@@ -40,7 +40,11 @@
 | [Q0 延迟探针](Q0-lat-probe-entry-scan.md) | `crates/runtime/examples/lat_probe.rs` | 低 | 无 | 是 |
 | [Q1 上下文长度参数化](Q1-neural-context-chars.md) | core / runtime / schema | 中 | 无 | 是，泰深逐行审计 |
 | [Q2a 影子探针](Q2a-shadow-neural-short.md) | `crates/runtime/examples/sentence_eval.rs` | 低 | Q0 的延迟结论 | 是 |
+| [Q2b 单字神经重排](Q2b-single-char-neural-rerank.md) | core 排序链 8 个文件 | **高** | Q2a 数据 | 是，须泰深逐行审计 |
 | [Q3 报告入库](Q3-report.md) | `docs/modules/lm-context/reports/` | 低 | Q1、Q2a | 是 |
+
+Q2b 只做 `char_count == 1` 的候选：影子实测单字 +14.1pp、双字 -39.0pp，双字路径必须一行不动。
+Q2b 实施前必须先读 [`LM-STEP2-AUDIT-2026-12-12.md`](../../reviews/LM-STEP2-AUDIT-2026-12-12.md) 第四节。
 
 Q2b（真正接入排序）**不在本批派单范围**。等 Q2a 数字出来，由泰深定方案后再派。
 
