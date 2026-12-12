@@ -5,6 +5,7 @@
 //! 用法：
 //!   `cargo run --release -p runtime --example sentence_eval -- --file tools/eval/sentence-blind-500.tsv`
 //!   `cargo run --release -p runtime --example sentence_eval -- --file <ctx.tsv> --paired`
+//!   `cargo run --release -p runtime --example sentence_eval -- --file <ctx.tsv> --paired --shadow-neural-short`
 //!   `TAISHEN_TUNING=<wide.json> cargo run --release -p runtime --example sentence_eval -- ...`
 //!
 //! 输入：`id<TAB>category<TAB>pinyin<TAB>expected[<TAB>ctx]`，第 5 列可选（缺省 = 无上文）。
@@ -35,6 +36,8 @@ struct Run {
     edit_dist: usize,
     ctx_chars: usize,
     elapsed_us: u128,
+    /// 完整候选列表（rank 序）；Q2a 影子重排消费，其余路径不读。
+    cands: Vec<String>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -145,6 +148,54 @@ fn mcnemar_exact_p(b: usize, c: usize) -> f64 {
     (2.0 * sum).min(1.0)
 }
 
+/// 影子重排计数（Q2a）：原 top1 vs 神经分 shadow top1 的配对比较。
+#[derive(Default, Clone, Copy)]
+struct ShadowStats {
+    n: usize,
+    orig_hit: usize,
+    shadow_hit: usize,
+    saved: usize,
+    hurt: usize,
+}
+
+impl ShadowStats {
+    fn add(&mut self, orig_ok: bool, shadow_ok: bool) {
+        self.n += 1;
+        self.orig_hit += usize::from(orig_ok);
+        self.shadow_hit += usize::from(shadow_ok);
+        if !orig_ok && shadow_ok {
+            self.saved += 1;
+        } else if orig_ok && !shadow_ok {
+            self.hurt += 1;
+        }
+    }
+
+    fn print_row(&self, label: &str) {
+        let pct = |x: usize| Stats::pct(x, self.n);
+        println!(
+            "[shadow] {label:<24} {:>5}  {:>6.1}%  {:>6.1}%  {:>+6.1}pp  {:>5}  {:>4}  {:>9.2e}",
+            self.n,
+            pct(self.orig_hit),
+            pct(self.shadow_hit),
+            pct(self.shadow_hit) - pct(self.orig_hit),
+            self.saved,
+            self.hurt,
+            mcnemar_exact_p(self.saved, self.hurt),
+        );
+    }
+}
+
+/// 影子 top1 索引：按（分数降序、原索引升序）取最优；平局保留更小索引。
+fn shadow_best_index(scores: &[i32]) -> usize {
+    let mut best = 0usize;
+    for (i, s) in scores.iter().enumerate().skip(1) {
+        if *s > scores[best] {
+            best = i;
+        }
+    }
+    best
+}
+
 fn char_edit_distance(a: &str, b: &str) -> usize {
     let va: Vec<char> = a.chars().collect();
     let vb: Vec<char> = b.chars().collect();
@@ -243,6 +294,7 @@ fn run_one(host: &RuntimeHost, sid: u64, case: &Case, with_ctx: bool, top_n: usi
         top1,
         ctx_chars,
         elapsed_us,
+        cands,
     }
 }
 
@@ -293,7 +345,7 @@ fn group_keys(category: &str) -> Vec<String> {
 
 fn usage() -> ! {
     eprintln!(
-        "用法: sentence_eval [--file <tsv>] [--top N] [--category <前缀>] [--no-ctx] [--paired] [--dump-cases <tsv>] [--dict <db>]"
+        "用法: sentence_eval [--file <tsv>] [--top N] [--category <前缀>] [--no-ctx] [--paired] [--shadow-neural-short] [--dump-cases <tsv>] [--dict <db>]"
     );
     std::process::exit(2);
 }
@@ -306,6 +358,7 @@ fn main() {
     let mut filter_cat: Option<String> = None;
     let mut use_ctx = true;
     let mut paired = false;
+    let mut shadow_neural_short = false;
     let mut dump_path: Option<PathBuf> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -339,6 +392,7 @@ fn main() {
             }
             "--no-ctx" => use_ctx = false,
             "--paired" => paired = true,
+            "--shadow-neural-short" => shadow_neural_short = true,
             "--help" | "-h" => usage(),
             other => {
                 eprintln!("未知参数: {other}");
@@ -372,6 +426,20 @@ fn main() {
     if bigram.exists() {
         let _ = host.store().set_bigram_path(&bigram, 1, usize::MAX);
     }
+
+    // Q2a 影子探针：神经 LM 不可用时快速失败，避免产出全 skipped 的空表。
+    let lex_snapshot = if shadow_neural_short {
+        let snap = host.store().snapshot();
+        if !snap.neural_lm_available() {
+            eprintln!(
+                "--shadow-neural-short 需要神经 LM 可用：检查 TS_NEURAL_LM_OFF、TAISHEN_NEURAL_LM_FILE 与 neural_lm_weight_milli"
+            );
+            std::process::exit(2);
+        }
+        Some(snap)
+    } else {
+        None
+    };
 
     let tuning_env = std::env::var("TAISHEN_TUNING").unwrap_or_else(|_| "<unset>".into());
     let nlm_env = std::env::var("TAISHEN_NEURAL_LM_FILE").unwrap_or_else(|_| "<default>".into());
@@ -409,6 +477,9 @@ fn main() {
     let mut by_group: BTreeMap<String, Stats> = BTreeMap::new();
     let mut by_group_noctx: BTreeMap<String, Stats> = BTreeMap::new();
     let mut paired_by_group: BTreeMap<String, Paired> = BTreeMap::new();
+    let mut shadow_by_group: BTreeMap<String, ShadowStats> = BTreeMap::new();
+    let mut shadow_total = ShadowStats::default();
+    let mut shadow_skipped = 0usize;
     let (mut full_sub, mut abbrev_sub, mut total) =
         (Stats::default(), Stats::default(), Stats::default());
     let mut paired_total = Paired::default();
@@ -451,6 +522,39 @@ fn main() {
         } else {
             None
         };
+
+        // Q2a 影子重排：只统计不改排序；无上文 / 候选不足 / 分数长度不符记 skipped。
+        if let Some(lex) = lex_snapshot.as_ref() {
+            if !case.ctx.is_empty() && main_run.cands.len() >= 2 {
+                let refs: Vec<&str> = main_run.cands.iter().map(String::as_str).collect();
+                match lex.score_neural_candidates(&case.ctx, &refs, 128) {
+                    Some(scores) if scores.len() == main_run.cands.len() => {
+                        let best = shadow_best_index(&scores);
+                        let orig_ok = main_run.cands[0] == case.expected;
+                        let shadow_ok = main_run.cands[best] == case.expected;
+                        let head = match case.category.split_once(':') {
+                            Some((h, _)) => h,
+                            None => case.category.as_str(),
+                        };
+                        let nchar = case.expected.chars().count();
+                        for key in group_keys(&case.category) {
+                            shadow_by_group
+                                .entry(key)
+                                .or_default()
+                                .add(orig_ok, shadow_ok);
+                        }
+                        shadow_by_group
+                            .entry(format!("{head}:{nchar}char"))
+                            .or_default()
+                            .add(orig_ok, shadow_ok);
+                        shadow_total.add(orig_ok, shadow_ok);
+                    }
+                    _ => shadow_skipped += 1,
+                }
+            } else {
+                shadow_skipped += 1;
+            }
+        }
 
         if let Some(w) = dump.as_mut() {
             let fmt_rank = |r: Option<usize>| r.map_or("INF".to_string(), |v| (v + 1).to_string());
@@ -514,6 +618,20 @@ fn main() {
         paired_total.print_row("TOTAL");
     }
 
+    if shadow_neural_short {
+        println!();
+        println!("== 影子重排（P3_D1 神经分 · 乐观上界，未施加 tier 约束）==");
+        println!(
+            "[shadow] {:<24} {:>5}  {:>7}  {:>7}  {:>8}  {:>5}  {:>4}  {:>9}",
+            "group", "N", "orig", "shadow", "delta", "saved", "hurt", "p"
+        );
+        for (k, st) in &shadow_by_group {
+            st.print_row(k);
+        }
+        shadow_total.print_row("TOTAL");
+        println!("[shadow] skipped={shadow_skipped}（无上文 / 候选<2 / 分数长度不符）");
+    }
+
     latencies.sort_unstable();
     println!();
     if has_ctx {
@@ -550,5 +668,27 @@ mod tests {
     fn mcnemar_known_value() {
         // b=10,c=0：p = 2 / 2^10
         assert!((mcnemar_exact_p(10, 0) - 2.0 / 1024.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn shadow_best_index_prefers_higher_score_then_earlier() {
+        assert_eq!(shadow_best_index(&[1, 5, 5, 2]), 1);
+        assert_eq!(shadow_best_index(&[9]), 0);
+        assert_eq!(shadow_best_index(&[-3, -1, -2]), 1);
+        assert_eq!(shadow_best_index(&[0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn shadow_stats_counts_saved_and_hurt() {
+        let mut st = ShadowStats::default();
+        st.add(true, true);
+        st.add(false, true);
+        st.add(true, false);
+        st.add(false, false);
+        assert_eq!(st.n, 4);
+        assert_eq!(st.orig_hit, 2);
+        assert_eq!(st.shadow_hit, 2);
+        assert_eq!(st.saved, 1);
+        assert_eq!(st.hurt, 1);
     }
 }
