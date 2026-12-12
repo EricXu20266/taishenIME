@@ -521,22 +521,44 @@ pub struct RankKey(
     pub u8,  // 1: demoted
     pub u8,  // 2: rare_rank
     pub u8,  // 3: effective_match_tier
-    pub u8,  // 4: pref_rank
-    pub u8,  // 5: extent_rank
-    pub u8,  // 6: user_tier
-    pub u32, // 7: user_freq_rank
-    pub u8,  // 8: segment_count
-    pub u8,  // 9: context_rank
-    pub u32, // 10: common_order
-    pub u32, // 11: freq_rank
-    pub u8,  // 12: form_rank
+    pub u32, // 4: neural_short_rank（Q2b；`u32::MAX` = 无分，tier 内按神经分重排）
+    pub u8,  // 5: pref_rank
+    pub u8,  // 6: extent_rank
+    pub u8,  // 7: user_tier
+    pub u32, // 8: user_freq_rank
+    pub u8,  // 9: segment_count
+    pub u8,  // 10: context_rank
+    pub u32, // 11: common_order
+    pub u32, // 12: freq_rank
+    pub u8,  // 13: form_rank
 );
 
-pub type RankKeyPrefix = (u8, u8, u8, u8, u8, u8, u8, u32, u8, u8, u32, u32);
+/// 排序键前缀（第 0..=12 槽，不含 `form_rank`）。
+///
+/// Why: 标准库元组的 `Ord` 只实现到 12 元，Q2b 新增一级后必须改用结构体；
+/// 派生 `Ord` 按声明顺序逐字段比较，与原元组语义等价。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RankKeyPrefix(
+    pub u8,
+    pub u8,
+    pub u8,
+    pub u8,
+    pub u32,
+    pub u8,
+    pub u8,
+    pub u8,
+    pub u32,
+    pub u8,
+    pub u8,
+    pub u32,
+    pub u32,
+);
 
 #[inline]
 pub const fn rank_key_prefix(k: &RankKey) -> RankKeyPrefix {
-    (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8, k.9, k.10, k.11)
+    RankKeyPrefix(
+        k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8, k.9, k.10, k.11, k.12,
+    )
 }
 
 /// 纯函数单次簇感知排序（零 `HashMap`，使用确定性 `BTreeMap`）。
@@ -577,7 +599,7 @@ where
         pa.cmp(&pb)
             .then_with(|| ca.cmp(cb))
             .then_with(|| fa.rank().cmp(&fb.rank()))
-            .then_with(|| ka.11.cmp(&kb.11))
+            .then_with(|| ka.12.cmp(&kb.12))
             .then_with(|| ta.cmp(tb))
     });
     order
@@ -615,6 +637,8 @@ pub struct Attestation {
     pub is_polyphone: bool,
     pub is_exact_spelling_single: bool,
     pub is_two_letter_typo: bool,
+    /// Q2b：单字神经前置分排序键（默认 0 = 无分）。
+    pub neural_short_rank: u32,
 }
 
 impl Default for Attestation {
@@ -650,6 +674,7 @@ impl Default for Attestation {
             is_polyphone: false,
             is_exact_spelling_single: false,
             is_two_letter_typo: false,
+            neural_short_rank: 0,
         }
     }
 }
@@ -842,6 +867,7 @@ impl Attestation {
             u8::from(self.demoted),
             u8::from(self.rare_demoted()),
             self.effective_match_tier_with(exact_has_credible, credible_exact_freq),
+            u32::MAX.saturating_sub(self.neural_short_rank),
             pref_rank,
             self.extent_rank,
             self.user_tier,
@@ -909,59 +935,66 @@ pub fn explain_pair(
     }
     if winner_key.4 != loser_key.4 {
         return format!(
-            "pref: {winner_text}({}) < {loser_text}({})",
-            winner_key.4, loser_key.4
+            "neural_short: {winner_text}({}) > {loser_text}({})",
+            u32::MAX - winner_key.4,
+            u32::MAX - loser_key.4
         );
     }
     if winner_key.5 != loser_key.5 {
         return format!(
-            "extent: {winner_text}({}) < {loser_text}({})",
+            "pref: {winner_text}({}) < {loser_text}({})",
             winner_key.5, loser_key.5
         );
     }
     if winner_key.6 != loser_key.6 {
         return format!(
-            "user_tier: {winner_text}({}) < {loser_text}({})",
+            "extent: {winner_text}({}) < {loser_text}({})",
             winner_key.6, loser_key.6
         );
     }
     if winner_key.7 != loser_key.7 {
         return format!(
-            "user_freq: {winner_text}({}) > {loser_text}({})",
-            u32::MAX - winner_key.7,
-            u32::MAX - loser_key.7
+            "user_tier: {winner_text}({}) < {loser_text}({})",
+            winner_key.7, loser_key.7
         );
     }
     if winner_key.8 != loser_key.8 {
         return format!(
-            "segment: {winner_text}({}) < {loser_text}({})",
-            winner_key.8, loser_key.8
+            "user_freq: {winner_text}({}) > {loser_text}({})",
+            u32::MAX - winner_key.8,
+            u32::MAX - loser_key.8
         );
     }
     if winner_key.9 != loser_key.9 {
         return format!(
-            "context: {winner_text}(lift={}) > {loser_text}(lift={})",
-            u8::MAX - winner_key.9,
-            u8::MAX - loser_key.9
+            "segment: {winner_text}({}) < {loser_text}({})",
+            winner_key.9, loser_key.9
         );
     }
     if winner_key.10 != loser_key.10 {
         return format!(
-            "common_order: {winner_text}({}) < {loser_text}({})",
-            winner_key.10, loser_key.10
+            "context: {winner_text}(lift={}) > {loser_text}(lift={})",
+            u8::MAX - winner_key.10,
+            u8::MAX - loser_key.10
         );
     }
     if winner_key.11 != loser_key.11 {
         return format!(
-            "freq: {winner_text}({}) > {loser_text}({})",
-            u32::MAX - winner_key.11,
-            u32::MAX - loser_key.11
+            "common_order: {winner_text}({}) < {loser_text}({})",
+            winner_key.11, loser_key.11
         );
     }
     if winner_key.12 != loser_key.12 {
         return format!(
+            "freq: {winner_text}({}) > {loser_text}({})",
+            u32::MAX - winner_key.12,
+            u32::MAX - loser_key.12
+        );
+    }
+    if winner_key.13 != loser_key.13 {
+        return format!(
             "form: {winner_text}({}) < {loser_text}({})",
-            winner_key.12, loser_key.12
+            winner_key.13, loser_key.13
         );
     }
     format!("tiebreak(text): {winner_text} < {loser_text}")

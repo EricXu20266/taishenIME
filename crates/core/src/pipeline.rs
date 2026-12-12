@@ -17,6 +17,7 @@ pub(crate) mod recall_stages;
 pub(crate) mod record;
 pub(crate) mod score;
 
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -164,6 +165,7 @@ impl DecodeConfig {
                 neural_rerank_top_n: usize::from(opts.neural_rerank_top_n.clamp(1, 64)),
                 neural_beam_width: usize::from(opts.neural_beam_width.clamp(4, 64)),
                 neural_context_chars: usize::from(opts.neural_context_chars),
+                neural_short_rerank_top_k: usize::from(opts.neural_short_rerank_top_k.clamp(0, 16)),
             },
         }
     }
@@ -786,6 +788,22 @@ pub(crate) fn decode(
     // 3. Score
     let shape = InputShape::build(&space.shape_key);
     let score_cfg = score::ScoreConfig::from_decode_config(cfg);
+    // Q2b：单字候选神经前置分（开关 0 时零开销，不调用神经打分）
+    let short_nn = if cfg.sentence_tuning.neural_short_rerank_top_k > 0
+        && !req.secure_mode
+        && shape.splits_clean
+        && shape.syllable_count == 1
+    {
+        score::short_neural_scores(
+            dict,
+            neural_ctx,
+            &shape,
+            &records,
+            cfg.sentence_tuning.neural_short_rerank_top_k,
+        )
+    } else {
+        BTreeMap::new()
+    };
     let score_ctx = score::ScoreCtx {
         dict,
         memory,
@@ -793,6 +811,7 @@ pub(crate) fn decode(
         traditional_mode: req.traditional_mode,
         shape: &shape,
         prev_word,
+        short_nn: &short_nn,
     };
     let batch = score::score_candidates_with_reasons(&score_ctx, &score_cfg, &records);
     for ((rec, trace), extra_r) in records
@@ -925,5 +944,47 @@ mod tests {
         assert_eq!(syls, vec!["ni", "hao", "a"]);
         assert_eq!(split_syllables_lenient_str("zg"), vec!["z", "g"]);
         assert_eq!(split_syllables_lenient_str("xi'an"), vec!["xi", "an"]);
+    }
+
+    #[test]
+    fn q2b_short_neural_rerank_reorders_single_char_in_single_syllable() {
+        let (mut lex, mem) = pipeline_fixture();
+        lex.neural_enabled = true;
+        // 神经分：电(0) 远高于 点(-8000)，与词频顺序相反（点 3600 > 电 3500）
+        lex.neural_scores.insert("电".to_string(), 0);
+        lex.neural_scores.insert("点".to_string(), -8000);
+
+        let mut state = EditState::default();
+        state.rolling_cjk.push('昨').ok();
+        state.rolling_cjk.push('天').ok();
+        let raw: Vec<char> = "dian".chars().collect();
+
+        let cfg_off = DecodeConfig::default();
+        let off = decode_pinyin_candidates(&lex, &mem, &state, &raw, &cfg_off);
+        assert_eq!(off[0].text, "点", "开关 0 应保持词频顺序");
+
+        let mut cfg_on = DecodeConfig::default();
+        cfg_on.sentence_tuning.neural_short_rerank_top_k = 8;
+        let on = decode_pinyin_candidates(&lex, &mem, &state, &raw, &cfg_on);
+        assert_eq!(on[0].text, "电", "开关 8 应按神经分重排单字候选");
+    }
+
+    #[test]
+    fn q2b_short_neural_rank_applies_when_freq_equal() {
+        let mut lex = MockLexicon::new().with_full_dict_ready();
+        lex.add_sys("dian", "点", 3500);
+        lex.add_sys("dian", "电", 3500);
+        lex.neural_enabled = true;
+        lex.neural_scores.insert("电".to_string(), 0);
+        lex.neural_scores.insert("点".to_string(), -8000);
+        let mem = MockMemory::new();
+        let mut state = EditState::default();
+        state.rolling_cjk.push('昨').ok();
+        state.rolling_cjk.push('天').ok();
+        let raw: Vec<char> = "dian".chars().collect();
+        let mut cfg_on = DecodeConfig::default();
+        cfg_on.sentence_tuning.neural_short_rerank_top_k = 8;
+        let on = decode_pinyin_candidates(&lex, &mem, &state, &raw, &cfg_on);
+        assert_eq!(on[0].text, "电", "同频次下神经分应决定胜负");
     }
 }

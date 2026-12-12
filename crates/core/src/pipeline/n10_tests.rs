@@ -110,6 +110,7 @@ fn random_config(lcg: &mut Lcg) -> DecodeConfig {
             neural_rerank_top_n: lcg.usize_in(1, 64),
             neural_beam_width: lcg.usize_in(4, 64),
             neural_context_chars: lcg.usize_in(0, 32),
+            neural_short_rerank_top_k: lcg.usize_in(0, 16),
         },
     }
 }

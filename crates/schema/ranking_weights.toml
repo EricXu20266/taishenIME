@@ -82,6 +82,8 @@ neural_beam_width = 12
 neural_sentence_lm_floor_q20 = -12792627
 # 神经 LM 上文最大汉字数（0 = 关闭上下文；钳制 0..=32，硬上限见 core::sentence）
 neural_context_chars = 16
+# Q2b 单字候选神经重排 Top-K（0 = 关闭；仅 char_count==1 的精确候选参与，延迟预算项，不可调）
+neural_short_rerank_top_k = 0
 
 [linear_tiebreak]
 # 线性决胜开关（S3-1 锁死 false，S3-4 开启）
@@ -251,6 +253,12 @@ tunable = true
 [bounds.neural_context_chars]
 min = 0
 max = 32
+step = 1
+tunable = false
+
+[bounds.neural_short_rerank_top_k]
+min = 0
+max = 16
 step = 1
 tunable = false
 

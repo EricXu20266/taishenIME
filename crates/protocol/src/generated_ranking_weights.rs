@@ -203,6 +203,13 @@ pub const WEIGHT_BOUNDS: &[WeightBound] = &[
         tunable: true,
     },
     WeightBound {
+        name: "neural_short_rerank_top_k",
+        min: 0,
+        max: 16,
+        step: 1,
+        tunable: false,
+    },
+    WeightBound {
         name: "phrase_group_consensus_lift_q20",
         min: 0,
         max: 10485760,

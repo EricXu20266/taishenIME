@@ -287,6 +287,8 @@ pub struct ScoreTrace {
     pub lm_unigram_q20: i32,
     pub lm_calib_delta: i16,
     pub lexicon_freq: u32,
+    /// Q2b：单字神经前置分排序键（`u32::MAX` = 无分，排最后）。
+    pub neural_short_rank: u32,
     // 6. 整句信道惩罚与 rescore 神经 LM（Q20 / Q10 LogProb）
     pub sentence_lattice_q20: i64,
     pub channel_penalty_q20: i64,
@@ -327,6 +329,7 @@ impl Default for ScoreTrace {
             lm_unigram_q20: i32::MIN,
             lm_calib_delta: 0,
             lexicon_freq: 0,
+            neural_short_rank: 0,
             sentence_lattice_q20: 0,
             channel_penalty_q20: 0,
             neural_logprob: i32::MIN,
@@ -348,6 +351,7 @@ impl ScoreTrace {
             self.demoted as u8,
             self.rare_demoted as u8,
             self.effective_match_tier,
+            u32::MAX.saturating_sub(self.neural_short_rank),
             self.pref_rank,
             self.extent_rank,
             self.user_tier,
@@ -430,6 +434,7 @@ impl ScoreTrace {
             lm_unigram_q20: i32::MIN,
             lm_calib_delta: 0,
             lexicon_freq: a.freq.unwrap_or(0),
+            neural_short_rank: a.neural_short_rank,
             ..Self::default()
         }
     }
@@ -822,5 +827,61 @@ mod tests {
             assert_eq!(seen_bits & bit, 0, "duplicate StageId bit for {id}");
             seen_bits |= bit;
         }
+    }
+
+    #[test]
+    fn q2b_neural_short_rank_zero_is_noop_for_rank_key() {
+        let a = ScoreTrace {
+            scored: true,
+            effective_match_tier: 1,
+            common_order: 30,
+            lexicon_freq: 900,
+            ..ScoreTrace::default()
+        };
+        let b = ScoreTrace {
+            scored: true,
+            effective_match_tier: 1,
+            common_order: 30,
+            lexicon_freq: 100,
+            ..ScoreTrace::default()
+        };
+        assert_eq!(a.neural_short_rank, 0);
+        assert_eq!(b.neural_short_rank, 0);
+
+        let (ka, kb) = (a.to_rank_key(), b.to_rank_key());
+
+        // 新槽：无分恒为 u32::MAX，不参与全部候选间的胜负
+        assert_eq!(ka.4, u32::MAX);
+        assert_eq!(kb.4, u32::MAX);
+
+        // 既有槽位未位移：第 12 槽仍是 freq_rank，第 13 槽仍是 form_rank
+        assert_eq!(ka.12, u32::MAX.saturating_sub(a.lexicon_freq));
+        assert_eq!(kb.12, u32::MAX.saturating_sub(b.lexicon_freq));
+        assert_eq!(ka.13, a.form_rank);
+        assert_eq!(kb.13, b.form_rank);
+
+        // 前 12 槽与改动前的键逐字段相等（第 4 槽为新增的无分值）
+        assert_eq!(
+            (
+                ka.0, ka.1, ka.2, ka.3, ka.4, ka.5, ka.6, ka.7, ka.8, ka.9, ka.10, ka.11
+            ),
+            (
+                a.explicit_rank,
+                a.demoted as u8,
+                a.rare_demoted as u8,
+                a.effective_match_tier,
+                u32::MAX,
+                a.pref_rank,
+                a.extent_rank,
+                a.user_tier,
+                u32::MAX.saturating_sub(a.user_freq),
+                a.segment_count,
+                u8::MAX.saturating_sub(a.context_lift),
+                a.common_order,
+            )
+        );
+
+        // 胜负完全由既有轴决定：lexicon_freq 大的排前
+        assert!(ka < kb);
     }
 }

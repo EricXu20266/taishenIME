@@ -60,6 +60,8 @@ pub(crate) struct ScoreCtx<'a> {
     pub traditional_mode: bool,
     pub shape: &'a InputShape,
     pub prev_word: Option<&'a str>,
+    /// Q2b：单字候选神经前置分（空表 = 开关关闭，所有候选 `neural_short_rank = 0`）。
+    pub short_nn: &'a BTreeMap<String, i32>,
 }
 
 /// 打分段完整批输出（等长 `traces` 与可合并诊断 `extra_reasons`）。
@@ -67,6 +69,78 @@ pub(crate) struct ScoreBatch {
     pub traces: Vec<ScoreTrace>,
     #[allow(dead_code)]
     pub extra_reasons: Vec<u32>,
+}
+
+/// Q2b：单字候选神经前置分（打分前批量调用，开关关闭时调用方不进入本函数）。
+///
+/// 触发条件（三条全中）：
+/// 1. 上文经 `sanitize_neural_context` 后非空且 ≥2 字；
+/// 2. 输入为 1 个干净音节（`shape.splits_clean && shape.syllable_count == 1`，由调用方保证）；
+/// 3. 候选为 `Source::Dictionary` + `Match::Exact` + `char_count == 1`。
+///
+/// 分组：Exact 单字的 `effective_match_tier` 在打分前置不可得（依赖池级信号），
+/// 故按 `match_level` 单组处理；跨 tier 的段位隔离由 `RankKey` 第 3 级保证。
+/// 组内按 `records` 顺序取前 `top_k` 条送神经打分。
+pub(crate) fn short_neural_scores(
+    dict: &dyn LexiconSnapshot,
+    neural_ctx: Option<&str>,
+    shape: &InputShape,
+    records: &[CandidateRecord],
+    top_k: usize,
+) -> BTreeMap<String, i32> {
+    let mut out: BTreeMap<String, i32> = BTreeMap::new();
+    if top_k == 0 {
+        return out;
+    }
+    let Some(ctx) = neural_ctx.filter(|c| c.chars().count() >= 2) else {
+        return out;
+    };
+
+    let mut refs: Vec<&str> = Vec::new();
+    for r in records {
+        if r.source != Source::Dictionary {
+            continue;
+        }
+        let char_count = r.text.chars().filter(|ch| is_hanzi(*ch)).count();
+        if char_count != 1 {
+            continue;
+        }
+        let total_chars = r.text.chars().count();
+        let flags = r.evidence.flags;
+        let match_in = MatchInput {
+            source: r.source,
+            reasons: r.evidence.reasons,
+            pinyin: r.evidence.matched_pinyin.as_deref(),
+            pinyin_len: usize::from(r.length.pinyin_bytes),
+            char_count,
+            total_chars,
+            clean_coverage: flags.has(EvidenceFlags::CLEAN_COVERAGE),
+            is_loose_combo: flags.has(EvidenceFlags::LOOSE_COMBO),
+        };
+        if ranking::match_of(shape, &match_in) != Match::Exact {
+            continue;
+        }
+        refs.push(r.text.as_str());
+        if refs.len() >= top_k {
+            break;
+        }
+    }
+    if refs.is_empty() {
+        return out;
+    }
+
+    let Some(scores) =
+        dict.score_neural_candidates(ctx, &refs, crate::sentence::DEFAULT_MAX_TRIE_NODES)
+    else {
+        return out;
+    };
+    if scores.len() != refs.len() {
+        return out;
+    }
+    for (text, lp) in refs.into_iter().zip(scores) {
+        out.insert(text.to_string(), lp);
+    }
+    out
 }
 
 /// 带归因细节的精确词频一元 LM 校准：返回 `(calibrated_freq, lm_unigram_q20, lm_calib_delta, used_lm)`。
@@ -665,6 +739,7 @@ pub(crate) fn score_candidates_with_reasons(
             is_polyphone: (r.evidence.reasons & reason::POLYPHONE) != 0,
             is_exact_spelling_single: flags.has(EvidenceFlags::EXACT_SPELLING_SINGLE),
             is_two_letter_typo: flags.has(EvidenceFlags::TWO_LETTER_TYPO),
+            neural_short_rank: 0,
         };
         attestations.push(att);
 
@@ -685,6 +760,11 @@ pub(crate) fn score_candidates_with_reasons(
             char_count,
             r.source == Source::English,
         );
+        // Q2b：神经前置分 → 排序键（`u32::MAX - 0` = 无分，排在所有有分候选之后）
+        let neural_short_rank = match ctx.short_nn.get(&r.text) {
+            Some(lp) => ((*lp as i64 - i32::MIN as i64) / 1024) as u32,
+            None => 0,
+        };
         traces.push(ScoreTrace {
             scored: true,
             explicit_rank,
@@ -711,6 +791,7 @@ pub(crate) fn score_candidates_with_reasons(
             lm_unigram_q20,
             lm_calib_delta,
             lexicon_freq: freq.unwrap_or(0),
+            neural_short_rank,
             sentence_lattice_q20: sent_lattice,
             channel_penalty_q20: sent_penalty,
             neural_logprob: sent_nn_lp,

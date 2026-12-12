@@ -68,6 +68,8 @@ pub struct DecodeOptions {
     pub neural_beam_width: u16,
     /// 神经 LM 上文汉字数（`0..=32`，`0` = 关闭上下文）。追加在哈希末尾，不插中间。
     pub neural_context_chars: u8,
+    /// Q2b：单字候选神经重排 Top-K（`0` = 关闭，`0..=16`）。追加在哈希末尾，不插中间。
+    pub neural_short_rerank_top_k: u8,
 }
 
 impl Default for DecodeOptions {
@@ -113,6 +115,7 @@ impl Default for DecodeOptions {
             neural_rerank_top_n: 16,
             neural_beam_width: 12,
             neural_context_chars: 16,
+            neural_short_rerank_top_k: 0,
         }
     }
 }
@@ -160,6 +163,7 @@ impl DecodeOptions {
         h.update(&self.neural_rerank_top_n.to_le_bytes());
         h.update(&self.neural_beam_width.to_le_bytes());
         h.update(&[self.neural_context_chars]);
+        h.update(&[self.neural_short_rerank_top_k]);
         h.finalize_trunc128()
     }
 }
@@ -461,5 +465,20 @@ mod tests {
         let mut zeroed = base;
         zeroed.neural_context_chars = 0;
         assert_ne!(base.config_hash128(), zeroed.config_hash128());
+    }
+
+    #[test]
+    fn decode_options_hash_covers_neural_short_rerank_top_k() {
+        let base = DecodeOptions::default();
+        let mut changed = base;
+        changed.neural_short_rerank_top_k = 8;
+        assert_ne!(
+            base.config_hash128(),
+            changed.config_hash128(),
+            "neural_short_rerank_top_k 0→8 必须改变 config_hash128"
+        );
+        let mut maxed = base;
+        maxed.neural_short_rerank_top_k = 16;
+        assert_ne!(base.config_hash128(), maxed.config_hash128());
     }
 }

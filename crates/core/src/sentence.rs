@@ -56,6 +56,8 @@ const TWO_CHAR_STRONG_MARGIN_Q20: i64 = 2 * Q_ONE; // 2.0
 pub const NEURAL_LM_WEIGHT_MILLI: i64 = 800; // 0.8
 pub const NEURAL_RERANK_TOP_N: usize = 16;
 pub const NEURAL_BEAM_WIDTH: usize = 12;
+// Q2b：单字候选神经重排开关（0 = 关闭，`ranking_weights.toml` 同名字段为准）。
+pub const NEURAL_SHORT_RERANK_TOP_K: usize = 0;
 
 const BACKOFF_MIN_Q20: i64 = -4 * Q_ONE; // -4.0
 const OOV_PREV_BACKOFF_Q20: i64 = -838_861; // -0.8
@@ -135,6 +137,8 @@ pub struct SentenceTuning {
     pub neural_rerank_top_n: usize,
     pub neural_beam_width: usize,
     pub neural_context_chars: usize,
+    /// Q2b：单字候选神经重排开关（`0` = 关闭）。
+    pub neural_short_rerank_top_k: usize,
 }
 
 impl Default for SentenceTuning {
@@ -151,6 +155,7 @@ impl Default for SentenceTuning {
             neural_rerank_top_n: NEURAL_RERANK_TOP_N,
             neural_beam_width: NEURAL_BEAM_WIDTH,
             neural_context_chars: DEFAULT_NEURAL_CONTEXT_CHARS,
+            neural_short_rerank_top_k: NEURAL_SHORT_RERANK_TOP_K,
         }
     }
 }

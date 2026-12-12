@@ -43,6 +43,8 @@ pub struct Tuning {
     pub neural_beam_width: usize,
     pub neural_sentence_lm_floor_q20: i64,
     pub neural_context_chars: usize,
+    /// Q2b：单字候选神经重排 Top-K（`0` = 关闭）。
+    pub neural_short_rerank_top_k: usize,
 }
 
 impl Default for Tuning {
@@ -73,6 +75,7 @@ impl Default for Tuning {
             neural_beam_width: 12,
             neural_sentence_lm_floor_q20: a.neural_sentence_lm_floor_q20,
             neural_context_chars: 16,
+            neural_short_rerank_top_k: 0,
         }
     }
 }
@@ -260,6 +263,13 @@ const FIELDS: &[FieldSpec] = &[
         max: 32,
         default: 16,
     },
+    FieldSpec {
+        key: "neural_short_rerank_top_k",
+        kind: FieldKind::Int,
+        min: 0,
+        max: 16,
+        default: 0,
+    },
 ];
 
 /// `ranking_weights.toml` 按节反序列化；字段一律 `Option` 容忍缺键，
@@ -346,6 +356,8 @@ struct NeuralLmSection {
     neural_sentence_lm_floor_q20: Option<i64>,
     #[serde(default)]
     neural_context_chars: Option<i64>,
+    #[serde(default)]
+    neural_short_rerank_top_k: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -388,6 +400,7 @@ impl Tuning {
         opts.neural_beam_width = beam.clamp(4, 64) as u16;
         opts.neural_sentence_lm_floor_q20 = self.neural_sentence_lm_floor_q20;
         opts.neural_context_chars = self.neural_context_chars.clamp(0, 32) as u8;
+        opts.neural_short_rerank_top_k = self.neural_short_rerank_top_k.clamp(0, 16) as u8;
         opts
     }
 
@@ -490,6 +503,11 @@ impl Tuning {
                 sec.neural_sentence_lm_floor_q20,
             );
             push_opt(&mut flat, "neural_context_chars", sec.neural_context_chars);
+            push_opt(
+                &mut flat,
+                "neural_short_rerank_top_k",
+                sec.neural_short_rerank_top_k,
+            );
         }
         if let Some(sec) = doc.filter.as_ref() {
             push_opt(&mut flat, "cluster_slot_limit", sec.cluster_slot_limit);
@@ -540,6 +558,7 @@ impl Tuning {
                         "neural_rerank_top_n" => tuning.neural_rerank_top_n = clamped,
                         "neural_beam_width" => tuning.neural_beam_width = clamped,
                         "neural_context_chars" => tuning.neural_context_chars = clamped,
+                        "neural_short_rerank_top_k" => tuning.neural_short_rerank_top_k = clamped,
                         _ => {}
                     }
                 }
