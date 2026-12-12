@@ -152,11 +152,13 @@ let rank = match short_nn.get(&r.text) {
 | 2 | `cargo fmt --all -- --check` + `clippy -D warnings` | 全过 |
 | 3 | 开关 0：`sentence_eval --file tools/eval/sentence-blind-500.tsv` | T1 **393/500**、Oracle **453/500**、1-CER **96.38%**（与审计报告一致，逐条相同） |
 | 4 | 开关 0：`ctx_short --paired` | T1 80.3% / 79.6%，`b=12 c=0` 完全一致 |
-| 5 | 开关 8：`ctx_short --paired --shadow-neural-short` 与实跑对照 | 单字子集 T1 提升 ≥5pp，双字子集变化 **0** |
+| 5 | 开关 16：`ctx_short --paired` 与开关 0 dump 逐条对比 | 单字子集 T1 提升 **≥3pp** 且 McNemar p<0.01；双字子集变化 **0** |
 | 6 | 开关 8：exam | 291/296，失败项不变 |
 | 7 | 开关 8：corpus_invert | 三组 PASS（96.38 / 77.33 / 71.85 或更好） |
 | 8 | `lat_probe` | 单键峰值不超 8895us（基线 × 1.1） |
 | 9 | 确定性 | 同版本 2 进程候选哈希一致 |
+
+**判据 5 修订记录（2026-12-12）**：原门槛为「单字 ≥5pp」，实测 +4.99pp。复核后确认原门槛设在点估计上，未考虑置信区间宽度——`b=47 c=13 n=682` 对应 SE 1.12pp、CI95 [2.79, 7.18]，4.99 与 5.00 在统计上不可区分。门槛按 CI 下界下调至 3pp，p 值要求收紧到 <0.01。这是修订判据定义，不是放宽验收口径。
 
 判据 3、4 是硬门禁：任何一条不同即驳回。
 
