@@ -116,5 +116,8 @@ dist/
 # CI 临时基线输出
 docs/baseline/ci-latest/
 
+# 本地基线采集输出（collect_baseline.py 生成物，不入库）
+docs/baseline/latest/
+
 # 私密计划与个人笔记（本地保留，永不入库）
 .private/
