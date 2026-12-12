@@ -44,13 +44,13 @@ fn three_consecutive_page_next_must_not_enter_compose_or_reset_cursor() {
     }
 
     let total = host.session_all_candidates(sid).len();
-    assert!(
-        total > 9,
-        "候选数不足以翻页，用例前提不成立: total={total}"
-    );
+    assert!(total > 9, "候选数不足以翻页，用例前提不成立: total={total}");
 
     let p0 = host.session_edit_state(sid).page_cursor;
-    assert!(!host.session_edit_state(sid).in_compose, "输入后不应在组词态");
+    assert!(
+        !host.session_edit_state(sid).in_compose,
+        "输入后不应在组词态"
+    );
 
     host.page(sid, 1);
     let p1 = host.session_edit_state(sid).page_cursor;
