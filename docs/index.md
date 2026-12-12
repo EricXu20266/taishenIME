@@ -11,6 +11,10 @@
 | [ARCHITECT.md](ARCHITECT.md) | 架构骨架 v3.1：双仓库分工 + 引擎 24 模块 + TSF/IMM32 双链路 + 整句/组词/渲染层（v2 见 archive/architecture-v2.md） | ✅ 现行结构 |
 | [modules/nsh-settings-pilot/DESIGN.md](modules/nsh-settings-pilot/DESIGN.md) | **NSH 跨平台 UI 试点设计稿**（issue #5 / PR #1）：Windows 与 macOS UI 现状盘点、NSH 平台能力与性能实证（含无激活浮层/UIA 源码证据）、三方案比较（只迁设置窗）、目标进程拓扑、复用矩阵与 Phase 0–3 门禁 | 📋 待评审 |
 | [modules/nsh-settings-pilot/PLAN.md](modules/nsh-settings-pilot/PLAN.md) | **NSH 设置窗迁移实施计划书**：Phase 0 实测快照（构建 226 s / 首帧 81–109 ms / 内存 36.7–42.5 MB / 产物 14.3 MB）、三个构建坑与处置、P1–P4 工作包、G1–G3 门禁、8 项风险登记与回退路径 | 📋 待执行 |
+| [modules/lm-context/SPEC.md](modules/lm-context/SPEC.md) | **神经 LM 上下文层增强 SPEC**：现状盘点（字级 Transformer、≤16 字上文、末端 top16 重排、≥4 字母门槛）+ 三个缺口 + 五项参数化 + 上下文评测语料与扫档计划 | ⚠️ 已评审（保留 D1/M3 与哈希纪律，D2/D4 重构为短输入词条神经重排，见 [REVIEW](modules/lm-routes/REVIEW.md)） |
+| [modules/lm-routes/SPEC.md](modules/lm-routes/SPEC.md) | **神经排序路线差异化评审**：`Acc = Recall × RankAcc` 土地公式；A 自回归 LM / B 判别式意图模型 / C 召回扩张 / D 混合四路线的 L3–L1 数学基础评级、目标同构性、覆盖上界、定点排序不变性证明与开放问题 | ⚠️ 已评审（修正 §2.3 召回口径，路线 B 改为模拟池定点线性融合，见 [REVIEW](modules/lm-routes/REVIEW.md)） |
+| [modules/lm-routes/REVIEW.md](modules/lm-routes/REVIEW.md) | **`lm-context` 与 `lm-routes` 联合代码核查与实证评审**：`RankKey` 13 级分层墙与 `MIN_SYLLABLES=3` 代码实证、P2/P3 判别微调历史对齐、R-1..R-5 与 C-1..C-6 逐项核查、五场景召回/排序瓶颈地图与 Step 0–4 新实施路线 | ✅ 评审定稿 |
+| [modules/lm-eval/SPEC.md](modules/lm-eval/SPEC.md) | **召回漏斗与上下文配对评测 SPEC（`lm-eval`）**：恢复新 `runtime` 分域漏斗评测器 `sentence_eval`（E0）+ 从开发集自动生成 3,600 条确定性短/长上下文配对集（E1）+ McNemar 精确双侧检验（E2） | ✅ 已交付（基线报告 [20261208-baseline](modules/lm-eval/reports/20261208-baseline.md)） |
 | [business-flow.md](business-flow.md) | 核心数据流 v3：按键→候选装配（27 阶段）→排序→渲染→上屏；含整句与组词支线 | ✅ |
 | [DEV-TRACKER.md](DEV-TRACKER.md) | 需求看板，新需求先记账（当前主线：v0.1.90 后 V4 打薄与工程强化 Wave 0–5） | ✅ |
 | [IME-审计与解决方案-2026-11-20.md](IME-审计与解决方案-2026-11-20.md) | **设计稿审计 + 问题全景 + 解决方案（K1–K5）**：交付断层、来源统一裁决、文档漂移、验收口径、V4 四缺口；含 A–G 工作流与 5 项待拍板 | 📋 待执行（与 0.1.77 的 D1/D2 并行） |
@@ -58,6 +62,7 @@
 |------|------|------|
 | 输入法考试 | 分级考试：正向/反向/来源/多字词/总数/窗宽断言，L1-L5 通过率矩阵 | `cargo run --release -p runtime --example exam -- --cases tools/eval/exam-cases.tsv`（用例：[tools/eval/exam-cases.tsv](../tools/eval/exam-cases.tsv)；规范 [SPEC](modules/exam/SPEC.md)；报告 [REPORT](modules/exam/REPORT.md)；修复记录 [FIX-A2-SCAN](modules/exam/FIX-A2-SCAN.md)、[FIX-COMBO-SHORT](modules/exam/FIX-COMBO-SHORT.md)） |
 | 语料反演评测 | 500 句盲测集 + 手误注入 + 真实文章逐词反演（Top-1/KSPC 与 95% CI 门禁） | `cargo run --release -p corpus_invert -- --baseline tools/baseline/2026-12/corpus_invert.json`（语料：[tools/eval/sentence-blind-500.tsv](../tools/eval/sentence-blind-500.tsv)、[tools/eval/article-real-2026-11-19.json](../tools/eval/article-real-2026-11-19.json)；样例 [article-sample.json](../tools/eval/article-sample.json)；说明 [ARTICLE-MODE](modules/exam/ARTICLE-MODE.md)） |
+| 整句漏斗与上下文配对评测 | 分域 Top-1/3/5/Oracle@N/1-CER 漏斗 + 有无上文 McNemar 精确配对检验 | `cargo run --release -p runtime --example sentence_eval -- --file tools/eval/sentence-blind-500.tsv`；上下文集生成 `python tools/eval/build_context_cases.py` + `--paired`（规范 [SPEC](modules/lm-eval/SPEC.md)；基线 [20261208-baseline](modules/lm-eval/reports/20261208-baseline.md)） |
 | 延迟与内存探针 | 单键峰值延迟与私有内存基线采集 | `cargo run --release -p runtime --example lat_probe`（配合 `python tools/baseline/collect_baseline.py`） |
 | 容器探针 | AppContainer 内词库可达性与加载状态码 | `tmp/probe-appcontainer.cpp` |
 
