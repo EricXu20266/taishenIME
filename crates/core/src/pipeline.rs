@@ -163,6 +163,7 @@ impl DecodeConfig {
                 neural_lm_weight_milli: opts.neural_lm_weight_milli,
                 neural_rerank_top_n: usize::from(opts.neural_rerank_top_n.clamp(1, 64)),
                 neural_beam_width: usize::from(opts.neural_beam_width.clamp(4, 64)),
+                neural_context_chars: usize::from(opts.neural_context_chars),
             },
         }
     }
@@ -594,9 +595,12 @@ pub fn decode_pinyin_candidates_with_compose(
     };
     let prev_word: Option<&str> = (!prev_word_owned.is_empty()).then_some(prev_word_owned.as_str());
     let neural_ctx_owned = if !rolling_str.is_empty() {
-        sentence::sanitize_neural_context(Some(&rolling_str))
+        sentence::sanitize_neural_context_len(
+            Some(&rolling_str),
+            cfg.sentence_tuning.neural_context_chars,
+        )
     } else if let Some(ov) = prev_override {
-        sentence::sanitize_neural_context(Some(ov))
+        sentence::sanitize_neural_context_len(Some(ov), cfg.sentence_tuning.neural_context_chars)
     } else {
         String::new()
     };
@@ -674,7 +678,10 @@ pub(crate) fn decode_shuangpin_via_channel(
     };
     let prev_word: Option<&str> = (!prev_word_owned.is_empty()).then_some(prev_word_owned.as_str());
     let neural_ctx_owned = if !rolling_str.is_empty() {
-        sentence::sanitize_neural_context(Some(&rolling_str))
+        sentence::sanitize_neural_context_len(
+            Some(&rolling_str),
+            cfg.sentence_tuning.neural_context_chars,
+        )
     } else {
         String::new()
     };

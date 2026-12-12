@@ -80,6 +80,8 @@ neural_rerank_top_n = 16
 neural_beam_width = 12
 # 神经整句 LM 地板（Q20，-12.2 * 2^20）
 neural_sentence_lm_floor_q20 = -12792627
+# 神经 LM 上文最大汉字数（0 = 关闭上下文；钳制 0..=32，硬上限见 core::sentence）
+neural_context_chars = 16
 
 [linear_tiebreak]
 # 线性决胜开关（S3-1 锁死 false，S3-4 开启）
@@ -245,6 +247,12 @@ min = -62914560
 max = 0
 step = 524288
 tunable = true
+
+[bounds.neural_context_chars]
+min = 0
+max = 32
+step = 1
+tunable = false
 
 [bounds.w_user_decay_milli]
 min = -10000

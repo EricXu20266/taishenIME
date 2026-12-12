@@ -83,19 +83,34 @@ const BIGRAM_BONUS_Q20: [i64; 17] = [
 
 const CJK_BASE: u32 = 0x4E00;
 const CJK_END: u32 = 0x9FFF;
-const MAX_NEURAL_CONTEXT_CHARS: usize = 16;
 
-/// 提取已上屏前文的尾部连续汉字（与 `neural_lm::sanitize_context` 严格等价）。
+/// 神经 LM 上文汉字数硬上限（保证 `1 + ctx + 30 <= max_seq_len(64)`，永不触发左截断回退）。
+pub const MAX_NEURAL_CONTEXT_CHARS: usize = 32;
+/// 生产默认神经 LM 上文长度（`0` = 关闭上下文）。
+pub const DEFAULT_NEURAL_CONTEXT_CHARS: usize = 16;
+
+/// 提取已上屏前文的尾部连续汉字（唯一实现，`runtime::neural_lm::sanitize_context` 转发至此；
+/// 默认长度 [`DEFAULT_NEURAL_CONTEXT_CHARS`]）。
 pub fn sanitize_neural_context(prev: Option<&str>) -> String {
+    sanitize_neural_context_len(prev, DEFAULT_NEURAL_CONTEXT_CHARS)
+}
+
+/// 提取已上屏前文的尾部连续汉字并按 `max_chars` 截断；`max_chars` 钳到硬上限
+/// [`MAX_NEURAL_CONTEXT_CHARS`]，`0` 返回空串（关闭上下文）。句末标点或英文结尾返回空串。
+pub fn sanitize_neural_context_len(prev: Option<&str>, max_chars: usize) -> String {
+    let cap = max_chars.min(MAX_NEURAL_CONTEXT_CHARS);
+    if cap == 0 {
+        return String::new();
+    }
     let Some(s) = prev else {
         return String::new();
     };
-    let mut rev_cjk: Vec<char> = Vec::with_capacity(MAX_NEURAL_CONTEXT_CHARS);
+    let mut rev_cjk: Vec<char> = Vec::with_capacity(cap);
     for ch in s.chars().rev() {
         let code = ch as u32;
         if (CJK_BASE..=CJK_END).contains(&code) {
             rev_cjk.push(ch);
-            if rev_cjk.len() >= MAX_NEURAL_CONTEXT_CHARS {
+            if rev_cjk.len() >= cap {
                 break;
             }
         } else {
@@ -119,6 +134,7 @@ pub struct SentenceTuning {
     pub neural_lm_weight_milli: i64,
     pub neural_rerank_top_n: usize,
     pub neural_beam_width: usize,
+    pub neural_context_chars: usize,
 }
 
 impl Default for SentenceTuning {
@@ -134,6 +150,7 @@ impl Default for SentenceTuning {
             neural_lm_weight_milli: NEURAL_LM_WEIGHT_MILLI,
             neural_rerank_top_n: NEURAL_RERANK_TOP_N,
             neural_beam_width: NEURAL_BEAM_WIDTH,
+            neural_context_chars: DEFAULT_NEURAL_CONTEXT_CHARS,
         }
     }
 }
@@ -358,7 +375,7 @@ pub fn decode_meta_with_context(
         out.push(entry.clone());
     }
     if neural_active && !out.is_empty() {
-        let nn_ctx = sanitize_neural_context(neural_ctx);
+        let nn_ctx = sanitize_neural_context_len(neural_ctx, t.neural_context_chars);
         apply_neural_rerank(
             &mut out,
             &skipped_refs,
@@ -627,7 +644,7 @@ pub fn decode_syllable_lattice(
         out.push(entry.clone());
     }
     if neural_active && !out.is_empty() {
-        let nn_ctx = sanitize_neural_context(neural_ctx);
+        let nn_ctx = sanitize_neural_context_len(neural_ctx, t.neural_context_chars);
         apply_neural_rerank(
             &mut out,
             &skipped_refs,
@@ -2243,5 +2260,32 @@ mod tests {
         let ord_ba = cmp_sentence_entry(&b, &a);
         assert_ne!(ord_ab, Ordering::Equal);
         assert_eq!(ord_ab.reverse(), ord_ba);
+    }
+
+    #[test]
+    fn sanitize_neural_context_len_caps_and_zero_disables() {
+        let long20 = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸";
+        // 默认长度薄封装与显式传 DEFAULT 等价
+        assert_eq!(
+            sanitize_neural_context(Some(long20)),
+            sanitize_neural_context_len(Some(long20), DEFAULT_NEURAL_CONTEXT_CHARS)
+        );
+        assert_eq!(
+            sanitize_neural_context_len(Some(long20), 8).chars().count(),
+            8
+        );
+        // 0 = 关闭上下文
+        assert_eq!(sanitize_neural_context_len(Some(long20), 0), "");
+        // 超硬上限钳到 MAX_NEURAL_CONTEXT_CHARS
+        let long50: String = "一二三四五六七八九十".repeat(5);
+        assert_eq!(
+            sanitize_neural_context_len(Some(&long50), 64)
+                .chars()
+                .count(),
+            MAX_NEURAL_CONTEXT_CHARS
+        );
+        // 非汉字结尾 / None 返回空串
+        assert_eq!(sanitize_neural_context_len(Some("你好。"), 16), "");
+        assert_eq!(sanitize_neural_context_len(None, 16), "");
     }
 }

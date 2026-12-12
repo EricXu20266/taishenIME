@@ -182,6 +182,13 @@ pub const WEIGHT_BOUNDS: &[WeightBound] = &[
         tunable: true,
     },
     WeightBound {
+        name: "neural_context_chars",
+        min: 0,
+        max: 32,
+        step: 1,
+        tunable: false,
+    },
+    WeightBound {
         name: "neural_lm_weight_milli",
         min: 0,
         max: 10000,

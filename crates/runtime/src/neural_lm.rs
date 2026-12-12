@@ -59,8 +59,9 @@ pub const UNK_ID: u16 = 3;
 pub const DEFAULT_MAX_TRIE_NODES: usize = 128;
 /// 生产默认跨按键前缀 LRU 槽位数（`E5 d=256, L=2` 约 2.7 MB <= 4 MB 硬上限）。
 pub const DEFAULT_LRU_CAPACITY: usize = 512;
-/// 传入神经 LM 的已上屏上文最大汉字数（保证 `1 + ctx + 30 <= max_seq_len(64)`，永不触发左截断回退）。
-pub const MAX_NEURAL_CONTEXT_CHARS: usize = 16;
+/// 传入神经 LM 的已上屏上文最大汉字数（生产默认，引用 core 唯一真源；
+/// 硬上限见 `core_engine::MAX_NEURAL_CONTEXT_CHARS`）。
+pub const MAX_NEURAL_CONTEXT_CHARS: usize = core_engine::DEFAULT_NEURAL_CONTEXT_CHARS;
 
 /// 全局只读神经 LM 单例：`None` 表示未启用、文件缺失或校验失败（静默回退纯 n-gram）。
 static NEURAL_LM: OnceLock<Option<NeuralLm>> = OnceLock::new();
@@ -100,26 +101,11 @@ pub fn parse_neural_lm_override(raw: Option<&str>) -> NeuralLmOverride {
     }
 }
 
-/// 提取已上屏前文的尾部连续汉字（上限 [`MAX_NEURAL_CONTEXT_CHARS`]），
-/// 句末标点或英文结尾返回空串，确保不将非汉字噪声送入字级 LM 且绝不记录日志。
+/// 提取已上屏前文的尾部连续汉字（转发 `core::sentence::sanitize_neural_context` 唯一实现，
+/// 上限 [`MAX_NEURAL_CONTEXT_CHARS`]），句末标点或英文结尾返回空串，
+/// 确保不将非汉字噪声送入字级 LM 且绝不记录日志。
 pub fn sanitize_context(prev: Option<&str>) -> String {
-    let Some(s) = prev else {
-        return String::new();
-    };
-    let mut rev_cjk: Vec<char> = Vec::with_capacity(MAX_NEURAL_CONTEXT_CHARS);
-    for ch in s.chars().rev() {
-        let code = ch as u32;
-        if (CJK_BASE..=CJK_END).contains(&code) {
-            rev_cjk.push(ch);
-            if rev_cjk.len() >= MAX_NEURAL_CONTEXT_CHARS {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    rev_cjk.reverse();
-    rev_cjk.into_iter().collect()
+    core_engine::sanitize_neural_context(prev)
 }
 
 /// 初始化全局神经 LM（幂等）。

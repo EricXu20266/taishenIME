@@ -42,6 +42,7 @@ pub struct Tuning {
     pub neural_rerank_top_n: usize,
     pub neural_beam_width: usize,
     pub neural_sentence_lm_floor_q20: i64,
+    pub neural_context_chars: usize,
 }
 
 impl Default for Tuning {
@@ -71,6 +72,7 @@ impl Default for Tuning {
             neural_rerank_top_n: 16,
             neural_beam_width: 12,
             neural_sentence_lm_floor_q20: a.neural_sentence_lm_floor_q20,
+            neural_context_chars: 16,
         }
     }
 }
@@ -251,6 +253,13 @@ const FIELDS: &[FieldSpec] = &[
         max: 0,
         default: BASELINE_RANKING_WEIGHTS.neural_sentence_lm_floor_q20,
     },
+    FieldSpec {
+        key: "neural_context_chars",
+        kind: FieldKind::Int,
+        min: 0,
+        max: 32,
+        default: 16,
+    },
 ];
 
 /// `ranking_weights.toml` 按节反序列化；字段一律 `Option` 容忍缺键，
@@ -335,6 +344,8 @@ struct NeuralLmSection {
     neural_beam_width: Option<i64>,
     #[serde(default)]
     neural_sentence_lm_floor_q20: Option<i64>,
+    #[serde(default)]
+    neural_context_chars: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -376,12 +387,13 @@ impl Tuning {
             .unwrap_or(self.neural_beam_width);
         opts.neural_beam_width = beam.clamp(4, 64) as u16;
         opts.neural_sentence_lm_floor_q20 = self.neural_sentence_lm_floor_q20;
+        opts.neural_context_chars = self.neural_context_chars.clamp(0, 32) as u8;
         opts
     }
 
     /// 解析 TOML：缺失字段用默认值，越界钳制，非法值回退并记录告警。
     ///
-    /// 只消费 [context]/[credibility]/[sentence]/[neural_lm]/[filter] 的 19 个同名键；
+    /// 只消费 [context]/[credibility]/[sentence]/[neural_lm]/[filter] 的 20 个同名键；
     /// 其余节（[user_memory]/[linear_tiebreak]/[bounds.*] 等）忽略；
     /// 4 个 Tuning 独有字段（context_file_weight/context_prior_max_weight/learned_context_cap/demote_position）
     /// 在 TOML 中无对应键，恒保持默认值。
@@ -477,6 +489,7 @@ impl Tuning {
                 "neural_sentence_lm_floor_q20",
                 sec.neural_sentence_lm_floor_q20,
             );
+            push_opt(&mut flat, "neural_context_chars", sec.neural_context_chars);
         }
         if let Some(sec) = doc.filter.as_ref() {
             push_opt(&mut flat, "cluster_slot_limit", sec.cluster_slot_limit);
@@ -526,6 +539,7 @@ impl Tuning {
                         }
                         "neural_rerank_top_n" => tuning.neural_rerank_top_n = clamped,
                         "neural_beam_width" => tuning.neural_beam_width = clamped,
+                        "neural_context_chars" => tuning.neural_context_chars = clamped,
                         _ => {}
                     }
                 }
@@ -698,6 +712,28 @@ two_char_strong_score_q20 = 123
         );
         assert_eq!(t2.two_char_strong_score_q20, 0);
         assert_eq!(w2.len(), 1);
+    }
+
+    #[test]
+    fn neural_context_chars_out_of_range_clamps_to_hard_cap() {
+        // Q1 判据 4：写 64 应被钳到硬上限 32；告警生产经 log_sink 落 ime_debug.log，
+        // sentence_eval 未挂 sink，故此处以单测捕获告警原文作为可见证据。
+        let (t, w) = Tuning::parse_toml(
+            r#"
+[meta]
+schema_version = 1
+
+[neural_lm]
+neural_context_chars = 64
+"#,
+        );
+        assert_eq!(t.neural_context_chars, 32, "64 应被钳到硬上限 32");
+        let clamp = w
+            .iter()
+            .find(|msg| msg.contains("neural_context_chars"))
+            .expect("应产生 neural_context_chars 钳制告警");
+        assert!(clamp.contains("已钳制为 32"), "告警应说明钳制结果: {clamp}");
+        println!("钳制日志原文: {clamp}");
     }
 
     #[test]

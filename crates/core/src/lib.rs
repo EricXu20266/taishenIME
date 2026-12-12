@@ -33,6 +33,9 @@ pub use memory::{
     StepMetadata,
 };
 pub use pipeline::record::{FreqOrigin, GuardMoves, PageGuardTrace, ScoreTrace};
+pub use sentence::{
+    DEFAULT_NEURAL_CONTEXT_CHARS, MAX_NEURAL_CONTEXT_CHARS, sanitize_neural_context,
+};
 
 /// 吞键裁决与标点 Mealy 参考实现（仅用于 `compiler` 翻译验证与 Kani 证明，不进入宿主 DLL，C4）。
 ///

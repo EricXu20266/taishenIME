@@ -66,6 +66,8 @@ pub struct DecodeOptions {
     pub neural_lm_weight_milli: i64,
     pub neural_rerank_top_n: u16,
     pub neural_beam_width: u16,
+    /// 神经 LM 上文汉字数（`0..=32`，`0` = 关闭上下文）。追加在哈希末尾，不插中间。
+    pub neural_context_chars: u8,
 }
 
 impl Default for DecodeOptions {
@@ -110,6 +112,7 @@ impl Default for DecodeOptions {
             neural_lm_weight_milli: 800,
             neural_rerank_top_n: 16,
             neural_beam_width: 12,
+            neural_context_chars: 16,
         }
     }
 }
@@ -156,6 +159,7 @@ impl DecodeOptions {
         h.update(&self.neural_lm_weight_milli.to_le_bytes());
         h.update(&self.neural_rerank_top_n.to_le_bytes());
         h.update(&self.neural_beam_width.to_le_bytes());
+        h.update(&[self.neural_context_chars]);
         h.finalize_trunc128()
     }
 }
@@ -442,5 +446,20 @@ mod tests {
         assert!(!view.is_demoted_for("de", "的"));
         assert!(!view.is_user_word("泰深"));
         assert_eq!(view.domain_heat(0), 0);
+    }
+
+    #[test]
+    fn decode_options_hash_covers_neural_context_chars() {
+        let base = DecodeOptions::default();
+        let mut changed = base;
+        changed.neural_context_chars = 8;
+        assert_ne!(
+            base.config_hash128(),
+            changed.config_hash128(),
+            "neural_context_chars 16→8 必须改变 config_hash128"
+        );
+        let mut zeroed = base;
+        zeroed.neural_context_chars = 0;
+        assert_ne!(base.config_hash128(), zeroed.config_hash128());
     }
 }
