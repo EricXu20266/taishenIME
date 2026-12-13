@@ -70,7 +70,7 @@
 
 | 文件 | 日期 |
 |------|------|
-| [changelogs/CHANGELOG_2026-12-13.md](changelogs/CHANGELOG_2026-12-13.md) | 2026-12-13 全平台修复 §零 + F0–F3：α 完备性门禁、IPC 版本 6、数字选词意图修正、翻页进组词归位、digit_slots 接线（提交 `df07310`/`16c1843`/`7d04570`/`b2b46f3`/`91cff24`/`face4a7`） |
+| [changelogs/CHANGELOG_2026-12-13.md](changelogs/CHANGELOG_2026-12-13.md) | 2026-12-13 全平台修复 §零 + F0–F3 + F4a/F4b：α 完备性门禁、IPC 版本 6、数字选词意图修正、翻页进组词归位、digit_slots 接线、StepEvent 能力 + intent 驱动（提交 `df07310`…`face4a7`/`0a65fc5`/`0dfbd3f`） |
 | [changelogs/CHANGELOG_2026-12-05.md](changelogs/CHANGELOG_2026-12-05.md) | 2026-12-05 C++ 单文件行数棘轮清账：taishen_server 2523→813、settings_window 1820→782、imm32_ime 1461→957，棘轮表移除 |
 | [changelogs/CHANGELOG_2026-11-27.md](changelogs/CHANGELOG_2026-11-27.md) | 2026-11-27 v0.1.96 自动组词退场 + 整句分差剪枝（M1–M4）及后续候选六项整改（2 字母纯英文、2 音节 OOV 净屏、简拼词序校准、英文长前缀补全、全简混热词统一学习、`1.23.6. 6.2` 数字标点稳定性，提交 `688a4b4`） |
 | [changelogs/CHANGELOG_2026-11-16.md](changelogs/CHANGELOG_2026-11-16.md) | 2026-11-16 长句整句解码（词图 Viterbi + 束搜索）+ 同日审计修复 |
