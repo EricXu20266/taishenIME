@@ -406,9 +406,9 @@ int main()
                   "V4 ClassifyResponse encode/decode round-trip ok");
         }
 
-        // IPC v5（S4-2c-2a）：投机帧三元组 + host_consumed 契约
+        // IPC v6（FIX-PLAN-OMNIPLATFORM F0）：版本 bump 至 6（v5 投机帧三元组 + host_consumed 契约延续）
         {
-            Check(taishen::ipc::kRenderIpcVersion == 5, "kRenderIpcVersion == 5");
+            Check(taishen::ipc::kRenderIpcVersion == 6, "kRenderIpcVersion == 6");
             // 只追加校验：Classify 仍为 16，HostConsumed 紧随其后为 17
             Check(static_cast<uint8_t>(taishen::ipc::RenderOp::Classify) == 16 &&
                       static_cast<uint8_t>(taishen::ipc::RenderOp::HostConsumed) == 17,

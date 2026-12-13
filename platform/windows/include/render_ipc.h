@@ -23,7 +23,7 @@ namespace taishen {
 namespace ipc {
 
 constexpr uint32_t kMinSupportedIpcVersion = 2;
-constexpr uint32_t kRenderIpcVersion = 5;
+constexpr uint32_t kRenderIpcVersion = 6;
 constexpr uint32_t kMaxFrameBytes = 64 * 1024;
 
 inline constexpr bool IsSupportedIpcVersion(uint32_t ver)
