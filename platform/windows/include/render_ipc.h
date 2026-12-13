@@ -150,6 +150,10 @@ struct KeyInputRequest {
     uint32_t flags = 0;
     /// IPC v4：客户端当前加载的 `classify.bin` 世代号（与服务端不一致时由回包顺带推送新图）
     uint64_t graphGen = 0;
+    /// IPC v6（F4b）：postcard 编码的 `KeyIntent` 字节流（Base64）。
+    /// DLL 侧本地 classify verdict==EatAndStep 且 intent 非空时填充；
+    /// server 见到即走 `rt::StepEvent` 直接步进，缺失/解码失败回落 16 路由（v5 旧 DLL 兼容）。
+    std::string intentB64;
 };
 
 struct CandidateListResponse {
@@ -604,6 +608,10 @@ inline std::string EncodeKeyInput(const KeyInputRequest& req)
     if (req.graphGen > 0) {
         j += ",\"graphGen\":";
         j += std::to_string(req.graphGen);
+    }
+    if (!req.intentB64.empty()) {
+        j += ",\"intentB64\":";
+        AppendJsonEscaped(j, req.intentB64);
     }
     j += "}";
     return j;
@@ -1372,6 +1380,7 @@ inline bool DecodeKeyInput(const std::string& json, KeyInputRequest& out)
         if (key == "fresh") return detail::ParseBoolOrInt(json, p, out.fresh);
         if (key == "flags") return detail::ParseUint32(json, p, out.flags);
         if (key == "graphGen") return detail::ParseUint64(json, p, out.graphGen);
+        if (key == "intentB64") return detail::ParseString(json, p, out.intentB64);
         return detail::SkipValue(json, p);
     });
     return parsed && IsSupportedIpcVersion(out.version) && op == "key_input";

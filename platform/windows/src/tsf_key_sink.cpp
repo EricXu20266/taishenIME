@@ -826,6 +826,11 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
     LARGE_INTEGER qpcFreq{}, qpcStart{}, qpcEnd{};
     QueryPerformanceFrequency(&qpcFreq);
     if (!ipcOk) {
+        // F4b：投机未命中但本地 classify 已产出 EatAndStep 意图 → 随 KeyInput 带上，
+        // server 走 StepEvent 直接路径；v5 旧 server 忽略此字段仍走 16 路由。
+        if (specVerdict == taishen::kKeyVerdictEatAndStep && !specIntent.empty()) {
+            req.intentB64 = taishen::Base64Encode(specIntent.data(), specIntent.size());
+        }
         QueryPerformanceCounter(&qpcStart);
         ipcOk = m_renderClient.SendKeyInput(req, resp, 200);
         QueryPerformanceCounter(&qpcEnd);

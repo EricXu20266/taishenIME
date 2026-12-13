@@ -12,7 +12,9 @@
 #include <vector>
 
 #include "debug_log.h"
+#include "generated_input_event_tags.h"
 #include "interp_host.h"
+#include "postcard_codec.h"
 #include "render_ipc.h"
 #include "runtime_bridge.h"
 
@@ -147,6 +149,33 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     bool handled = false;
     bool eaten = false;
+
+    // F4b：intent 驱动（v6 新 DLL 发 classify 意图）。v5 旧 DLL 不发 intentB64，
+    // 或解码失败 / StepEvent 未消费 → handled 保持 false，无损回落下方 16 路由。
+    if (!req.intentB64.empty()) {
+        std::vector<uint8_t> intentBytes;
+        if (taishen::Base64Decode(req.intentB64, intentBytes) && !intentBytes.empty()) {
+            // 包成 InputEvent::Key{intent}：tag + 原样 KeyIntent 字节（内联枚举，无长度前缀）
+            std::vector<uint8_t> eventBytes;
+            {
+                taishen::postcard::Encoder enc(8 + intentBytes.size());
+                enc.WriteVariant(taishen::inputevent::kTagKey);
+                enc.AppendRaw(intentBytes.data(), intentBytes.size());
+                eventBytes = enc.Bytes();
+            }
+            const taishen::rt::StepReply reply = taishen::rt::StepEvent(eventBytes);
+            captureStep(reply);
+            if (reply.consumed) {
+                eaten = true;
+                handled = true;
+                if (reply.hasCommitted && !reply.committedText.empty()) {
+                    resp.committed = reply.committedText;
+                }
+            }
+            // consumed=false：权威态零触碰，不置 handled → 回落 16 路由
+        }
+        // 解码失败：不置 handled → 回落 16 路由
+    }
 
     // 1. 组词中间态回车 / 退格优先接管
     if (effVk == VK_RETURN && snap.inCompose && !snap.composePrefix.empty()) {

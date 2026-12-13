@@ -223,6 +223,7 @@ int main()
         ksrc.flags = taishen::ipc::kFlagHasTraditional |
                      taishen::ipc::kFlagTraditional |
                      taishen::ipc::kFlagHasShuangpin;
+        ksrc.intentB64 = "YWJjZA==";  // F4b：v6 意图字段
 
         const std::string kjson = taishen::ipc::EncodeKeyInput(ksrc);
         taishen::ipc::KeyInputRequest kdst;
@@ -230,8 +231,17 @@ int main()
         Check(kdst.seq == 42 && kdst.sessionId == ksrc.sessionId && kdst.hostPid == 7788 &&
               kdst.vk == 'N' && kdst.rawVk == VK_NUMPAD1 &&
               kdst.modifiers == ksrc.modifiers && kdst.asciiMode && kdst.fresh &&
-              kdst.flags == ksrc.flags,
-              "KeyInputRequest fields exact match");
+              kdst.flags == ksrc.flags && kdst.intentB64 == "YWJjZA==",
+              "KeyInputRequest fields exact match (incl. intentB64)");
+        // F4b 向后兼容：无 intentB64 字段的旧 JSON → 解码为空（v5 旧 DLL）
+        {
+            taishen::ipc::KeyInputRequest legacy;
+            const std::string legacyJson =
+                "{\"v\":6,\"op\":\"key_input\",\"seq\":1,\"sid\":2,\"pid\":3,\"vk\":65,"
+                "\"rawVk\":65,\"modifiers\":0,\"asciiMode\":0,\"fresh\":1,\"flags\":0}";
+            Check(taishen::ipc::DecodeKeyInput(legacyJson, legacy) && legacy.intentB64.empty(),
+                  "DecodeKeyInput without intentB64 -> empty (v5 compat)");
+        }
 
         taishen::ipc::CandidateListResponse csrc;
         csrc.seq = 42;
