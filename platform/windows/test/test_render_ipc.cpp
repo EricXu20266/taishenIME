@@ -1582,6 +1582,272 @@ int main()
         }
     }
 
+    // 7. F4c 差分 harness：同一按键序列跑两遍——A 不带 intentB64（16 路由），B 带（intent 路径）。
+    //    吞键裁决两条路径共用同一 classify（真实链路亦如此），故差异只可能来自 server 路由语义。
+    //    语料：手工边界序列（组词 Enter / SPACE / 翻页 / Esc / 分号 / 隔音符 / 以词定字 / 数字选词 / 标点）。
+    {
+        const DWORD pid = GetCurrentProcessId();
+        struct DiffSeq {
+            const char* name;
+            std::vector<uint32_t> keys;
+            std::vector<uint32_t> mods; // 短于 keys 时余下视为 0
+        };
+        const std::vector<DiffSeq> corpus = {
+            {"nihao+space", {'N', 'I', 'H', 'A', 'O', VK_SPACE}, {}},
+            {"zhongguo+space+space", {'Z', 'H', 'O', 'N', 'G', 'G', 'U', 'O', VK_SPACE, VK_SPACE}, {}},
+            {"zhongguo+space+enter", {'Z', 'H', 'O', 'N', 'G', 'G', 'U', 'O', VK_SPACE, VK_RETURN}, {}},
+            {"ni+next+next+space", {'N', 'I', VK_NEXT, VK_NEXT, VK_SPACE}, {}},
+            {"ni+minus+plus+space", {'N', 'I', VK_OEM_MINUS, VK_OEM_PLUS, VK_SPACE}, {}},
+            {"ni+brackets", {'N', 'I', VK_OEM_4, VK_OEM_6}, {}},
+            {"ni+back+back", {'N', 'I', VK_BACK, VK_BACK}, {}},
+            {"nihao+left+left+right", {'N', 'I', 'H', 'A', 'O', VK_LEFT, VK_LEFT, VK_RIGHT}, {}},
+            {"nihao+tab", {'N', 'I', 'H', 'A', 'O', VK_TAB}, {}},
+            {"ni+digit1", {'N', 'I', '1'}, {}},
+            {"ni+digit0", {'N', 'I', '0'}, {}},
+            {"ni+esc", {'N', 'I', VK_ESCAPE}, {}},
+            {"nihao+enter", {'N', 'I', 'H', 'A', 'O', VK_RETURN}, {}},
+            {"v+digit1", {'V', '1'}, {}},
+            {"ni+comma", {'N', 'I', VK_OEM_COMMA}, {}},
+            {"ni+period", {'N', 'I', VK_OEM_PERIOD}, {}},
+            {"ni+semicolon", {'N', 'I', VK_OEM_1}, {}},
+            {"ni+apostrophe", {'N', 'I', VK_OEM_7}, {}},
+            {"nihao+minus+space", {'N', 'I', 'H', 'A', 'O', VK_OEM_MINUS, VK_SPACE}, {}},
+            {"zhongguo+ctrl+back",
+             {'Z', 'H', 'O', 'N', 'G', 'G', 'U', 'O', VK_BACK},
+             {0, 0, 0, 0, 0, 0, 0, 0, taishen::kInterpModCtrl}},
+        };
+
+        // A/B 必须在独立进程 + 独立用户词库上跑：server 的选词学习会写用户库，
+        // 同进程先跑 A 再跑 B 会让 A 的学习结果影响 B 的候选排序（假分歧）。
+        auto toUtf8 = [](const std::wstring& w) {
+            if (w.empty()) {
+                return std::string();
+            }
+            const int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(),
+                                                static_cast<int>(w.size()), nullptr, 0,
+                                                nullptr, nullptr);
+            std::string out(static_cast<size_t>(len), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(),
+                                len, nullptr, nullptr);
+            return out;
+        };
+        const std::wstring diffDirA = testCfgDir + L"\\diff_a";
+        const std::wstring diffDirB = testCfgDir + L"\\diff_b";
+        CreateDirectoryW(diffDirA.c_str(), nullptr);
+        CreateDirectoryW(diffDirB.c_str(), nullptr);
+        auto writeDiffCfg = [&](const std::wstring& dir) {
+            std::ofstream ofs(dir + L"\\config.ini", std::ios::binary | std::ios::trunc);
+            if (ofs) {
+                ofs << "key_page_extra=minus_equal\n";
+                ofs << "pair_punct=1\n";
+                ofs << "user_dict_path=" << toUtf8(dir + L"\\user.db") << "\n";
+            }
+            DeleteFileW((dir + L"\\user.db").c_str());
+        };
+        writeDiffCfg(diffDirA);
+        writeDiffCfg(diffDirB);
+
+        const std::wstring pipeA =
+            L"\\\\.\\pipe\\taishen-ime-test-diff-a-" + std::to_wstring(pid);
+        const std::wstring pipeB =
+            L"\\\\.\\pipe\\taishen-ime-test-diff-b-" + std::to_wstring(pid);
+        HANDLE procA = spawnTestServer(pipeA, L"--test-config-dir \"" + diffDirA + L"\"");
+        HANDLE procB = spawnTestServer(pipeB, L"--test-config-dir \"" + diffDirB + L"\"");
+        taishen::CRenderIpcClient clientA(pipeA);
+        taishen::CRenderIpcClient clientB(pipeB);
+        auto waitReady = [](taishen::CRenderIpcClient& cl) {
+            for (int i = 0; i < 120; ++i) {
+                if (cl.Ping() && cl.LastPongInfo().dictReady) {
+                    return true;
+                }
+                Sleep(50);
+            }
+            return false;
+        };
+        const bool diffReadyA = waitReady(clientA);
+        const bool diffReadyB = waitReady(clientB);
+        Check(diffReadyA && diffReadyB, "F4c diff: isolated A/B servers ready");
+        Check(clientA.LastPongInfo().stateB64.size() > 0 &&
+                  clientB.LastPongInfo().stateB64.size() > 0,
+              "F4c diff: initial stateB64 present");
+
+        // 探针：区分「classify 规则缺失」与「harness 传入的 state.pageLen 有损」。
+        {
+            taishen::EditStateCache probe;
+            probe.bufferUtf8 = "ni";
+            probe.cursor = 2;
+            probe.pageLen = 5;
+            std::vector<uint8_t> pi;
+            const uint8_t vp5 = clientA.ClassifyKey(probe, VK_OEM_MINUS, 0, 0, 7001, &pi);
+            std::printf("[PROBE] minus pageLen=5 -> verdict=%u tag=%02X\n",
+                        static_cast<unsigned>(vp5),
+                        pi.empty() ? 0u : static_cast<unsigned>(pi[0]));
+            probe.pageLen = 0;
+            std::vector<uint8_t> pi0;
+            const uint8_t vp0 = clientA.ClassifyKey(probe, VK_OEM_MINUS, 0, 0, 7001, &pi0);
+            std::printf("[PROBE] minus pageLen=0 -> verdict=%u tag=%02X\n",
+                        static_cast<unsigned>(vp0),
+                        pi0.empty() ? 0u : static_cast<unsigned>(pi0[0]));
+        }
+
+        if (diffReadyA && diffReadyB) {
+            struct Frame {
+                bool sent = false;
+                bool eaten = false;
+                std::string pinyin;
+                std::string preedit;
+                std::string committed;
+                int page = 0;
+                int totalCands = 0;
+                int cursor = 0;
+                bool inCompose = false;
+                std::vector<std::string> cands;
+                std::string diag; // "verdict=N intent=XX"
+            };
+
+            auto runSeq = [&](taishen::CRenderIpcClient& cl, const DiffSeq& s, uint64_t sid,
+                              bool withIntent) {
+                std::vector<Frame> frames;
+                std::string stateB64 = cl.LastPongInfo().stateB64;
+                for (size_t i = 0; i < s.keys.size(); ++i) {
+                    Frame f;
+                    const uint32_t vk = s.keys[i];
+                    const uint32_t mods = (i < s.mods.size()) ? s.mods[i] : 0u;
+                    uint8_t verdict = taishen::kKeyVerdictPass;
+                    std::vector<uint8_t> intentBytes;
+                    std::vector<uint8_t> curState;
+                    const bool haveState =
+                        taishen::Base64Decode(stateB64, curState) && !curState.empty();
+                    if (haveState) {
+                        cl.SendClassifySync(sid, vk, mods, 0, curState.data(),
+                                            curState.size(), verdict, &intentBytes, 50);
+                    }
+                    if (verdict == taishen::kKeyVerdictPass) {
+                        frames.push_back(f); // 不吞键：两条路径都不发送，帧占位保持对齐
+                        continue;
+                    }
+                    taishen::ipc::KeyInputRequest req;
+                    req.seq = static_cast<uint64_t>(i + 1);
+                    req.sessionId = sid;
+                    req.hostPid = GetCurrentProcessId();
+                    req.vk = vk;
+                    req.rawVk = vk;
+                    req.modifiers =
+                        ((mods & taishen::kInterpModShift) != 0 ? taishen::ipc::kModShift : 0u) |
+                        ((mods & taishen::kInterpModCtrl) != 0 ? taishen::ipc::kModCtrl : 0u);
+                    req.fresh = (i == 0);
+                    if (withIntent && verdict == taishen::kKeyVerdictEatAndStep &&
+                        !intentBytes.empty()) {
+                        req.intentB64 =
+                            taishen::Base64Encode(intentBytes.data(), intentBytes.size());
+                    }
+                    taishen::ipc::CandidateListResponse resp;
+                    if (cl.SendKeyInput(req, resp, 200)) {
+                        f.sent = true;
+                        f.eaten = resp.eaten;
+                        f.pinyin = resp.pinyin;
+                        f.preedit = resp.preedit;
+                        f.committed = resp.committed;
+                        f.page = resp.page;
+                        f.totalCands = resp.totalCandidates;
+                        f.cursor = resp.cursor;
+                        f.inCompose = resp.inCompose;
+                        for (const auto& item : resp.candidates) {
+                            f.cands.push_back(item.text);
+                        }
+                        stateB64 = resp.stateB64;
+                    }
+                    {
+                        char tagbuf[8] = "none";
+                        if (!intentBytes.empty()) {
+                            std::snprintf(tagbuf, sizeof(tagbuf), "%02X",
+                                          static_cast<unsigned>(intentBytes[0]));
+                        }
+                        char buf[96];
+                        std::snprintf(buf, sizeof(buf),
+                                      "v=%u it=%s sent=%d eat=%d pg=%d cnd=%zu",
+                                      static_cast<unsigned>(verdict), tagbuf,
+                                      f.sent ? 1 : 0, f.eaten ? 1 : 0, f.page, f.cands.size());
+                        f.diag = buf;
+                    }
+                    frames.push_back(f);
+                }
+                return frames;
+            };
+
+            auto diffFrames = [](const Frame& a, const Frame& b, std::string& why) {
+                if (a.sent != b.sent) {
+                    why = a.sent ? "sent[A=1 B=0]" : "sent[A=0 B=1]";
+                    return false;
+                }
+                if (!a.sent) return true;
+                if (a.eaten != b.eaten) {
+                    why = a.eaten ? "eaten[A=1 B=0]" : "eaten[A=0 B=1]";
+                    return false;
+                }
+                if (a.pinyin != b.pinyin) {
+                    why = "pinyin[" + (a.pinyin.empty() ? "<empty>" : a.pinyin) + "!=" +
+                          (b.pinyin.empty() ? "<empty>" : b.pinyin) + "]";
+                    return false;
+                }
+                if (a.preedit != b.preedit) { why = "preedit"; return false; }
+                if (a.committed != b.committed) {
+                    why = "committed[" + (a.committed.empty() ? "<empty>" : a.committed) + "!=" +
+                          (b.committed.empty() ? "<empty>" : b.committed) + "]";
+                    return false;
+                }
+                if (a.page != b.page) { why = "page"; return false; }
+                if (a.totalCands != b.totalCands) { why = "totalCandidates"; return false; }
+                if (a.cursor != b.cursor) { why = "cursor"; return false; }
+                if (a.inCompose != b.inCompose) { why = "inCompose"; return false; }
+                if (a.cands != b.cands) {
+                    why = "candidates[";
+                    for (size_t i = 0; i < a.cands.size() && i < 3; ++i) {
+                        why += a.cands[i] + (i + 1 < a.cands.size() && i < 2 ? "/" : "");
+                    }
+                    why += " != ";
+                    for (size_t i = 0; i < b.cands.size() && i < 3; ++i) {
+                        why += b.cands[i] + (i + 1 < b.cands.size() && i < 2 ? "/" : "");
+                    }
+                    why += "]";
+                    return false;
+                }
+                return true;
+            };
+
+            int seqFail = 0;
+            int frameFail = 0;
+            for (size_t k = 0; k < corpus.size(); ++k) {
+                // 两条路径在同一按键序列、各自的独立进程上跑；会话用固定 sid + fresh 首键重置。
+                const auto legacy = runSeq(clientA, corpus[k], 7001, false);
+                const auto intent = runSeq(clientB, corpus[k], 7001, true);
+                if (legacy.size() != intent.size()) {
+                    std::printf("[DIFF] %-24s frame count %zu vs %zu\n", corpus[k].name,
+                                legacy.size(), intent.size());
+                    ++seqFail;
+                    continue;
+                }
+                for (size_t i = 0; i < legacy.size(); ++i) {
+                    std::string why;
+                    if (!diffFrames(legacy[i], intent[i], why)) {
+                        std::printf("[DIFF] %-24s key#%zu vk=0x%02X: %s | A[%s] B[%s]\n",
+                                    corpus[k].name, i,
+                                    static_cast<unsigned>(corpus[k].keys[i]), why.c_str(),
+                                    legacy[i].diag.c_str(), intent[i].diag.c_str());
+                        ++frameFail;
+                    }
+                }
+            }
+            Check(seqFail == 0 && frameFail == 0, "F4c diff: intent path == 16 routes on boundary corpus");
+            std::printf("[INFO] F4c diff: %zu sequences, %d frame divergences\n", corpus.size(),
+                        frameFail);
+        }
+        clientA.Disconnect();
+        clientB.Disconnect();
+        killTestServer(procA);
+        killTestServer(procB);
+    }
+
     // ── S4-2c-2b（WP-Q8b）：DLL 侧投机帧消费与 HostConsumed 回报 ──────────────
 
     // 1) SpecFramesCache 单元：空缓存恒未命中；真实 postcard 帧命中/不命中；
