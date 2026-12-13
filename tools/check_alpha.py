@@ -51,8 +51,11 @@ STATE_ONLY_ALLOWLIST = {
     "punct.double_quote_open": "引号开闭奇偶，由 punct_fst Mealy 机（eval_chinese_punct）消费，非 classify `when` 输入",
     "punct.single_quote_open": "引号开闭奇偶，由 punct_fst Mealy 机（eval_chinese_punct）消费，非 classify `when` 输入",
     "punct.after_digit": "数字后小数点态，由 punct_fst Mealy 机（eval_chinese_punct）消费，非 classify `when` 输入",
-    # state-only：由 core::step 翻页进组词逻辑消费，非 classify 规则输入
-    "page_advances": "§零 新增；F2 core::step PageNext 分支消费，非 classify 规则输入",
+    # state-only：由 core::step 维护（PageNext 累加 / 非 PageNext 清零），非 classify 规则输入。
+    # **不进** edit_state_hash：serde(skip) 字段进哈希会令哈希非序列化稳定（SpecFrame.next_state
+    # 序列化丢字段后 next_hash ≠ hash(解码态)，帧自洽破裂）。F2 已废除「翻页计数进组词」触发，
+    # 本字段为跟踪态，组词新入口待产品决策。
+    "page_advances": "§零 新增；F2 core::step 跟踪态（不进 hash、非 classify 规则输入；进组词触发已废除）",
 }
 
 # ── 非 α 词汇：`when` 中合法出现但不属 α 状态的标识符 ──
@@ -95,9 +98,12 @@ def resolve_alpha_to_field(alpha_field: str) -> str:
 
 
 def extract_when_refs(when: str) -> list[str]:
-    """从 `when` 表达式提取候选 α 状态引用标识符（已剔除括号/区间/setting/mods/关键字）。"""
+    """从 `when` 表达式提取候选 α 状态引用标识符（已剔除方括号列表/区间/setting/mods/关键字）。
+
+    注：不删圆括号——括号非标识符字符，`re.findall` 天然以之为分隔；删括号会误删
+    括号内的 α 引用（如规则 20 的 `(special != None || symbol_prefix)`）。
+    """
     s = re.sub(r"\[[^\]]*\]", " ", when)          # 去 [...] 列表
-    s = re.sub(r"\([^)]*\)", " ", s)               # 去 (...) 分组
     s = re.sub(r"\b\w+\.\.\w+\b", " ", s)          # 去 X..Y 区间
     s = re.sub(r"\b(?:setting|mods)\.\w+", " ", s)  # 去 setting.* / mods.*
     ids = re.findall(

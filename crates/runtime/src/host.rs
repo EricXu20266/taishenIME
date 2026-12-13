@@ -232,7 +232,6 @@ pub struct RuntimeSession {
     pub last_provenance: Provenance,
     pub last_commit_ms: Option<u64>,
     pub voice_candidate: Option<String>,
-    pub page_advances: u8,
     pub(crate) event_recorder: EventStreamRecorder,
     /// S4-2c-1：投机帧控制器（只承担帧缓存 + `Consumed` 处理；权威态仍是 `Self::state`）。
     pub(crate) spec: SpeculativeController,
@@ -258,7 +257,6 @@ impl RuntimeSession {
             last_provenance: Provenance::default(),
             last_commit_ms: None,
             voice_candidate: None,
-            page_advances: 0,
             event_recorder: EventStreamRecorder::in_memory(),
             spec: SpeculativeController::new(
                 spec_initial_state,
@@ -617,6 +615,8 @@ pub fn edit_state_hash(state: &EditState) -> u64 {
         h.update(&(ch as u32).to_le_bytes());
     }
     h.update(&state.page_cursor.to_le_bytes());
+    // F2：page_advances 是 serde(skip) 跟踪态，不进哈希（与 core::step::edit_state_hash 一致，
+    // 保 SpecFrame 序列化自洽——serde(skip) 字段进哈希会致 next_hash ≠ hash(解码态)）。
     h.update(&state.memory_epoch.to_le_bytes());
     h.update(&state.view_rev.to_le_bytes());
     h.update(&state.last_ts_ms.to_le_bytes());
@@ -1193,14 +1193,8 @@ impl RuntimeHost {
             session.last_view = out.view;
             session.last_meta = meta;
             session.last_provenance = out.provenance;
-            if !matches!(
-                event,
-                InputEvent::Key {
-                    intent: KeyIntent::PageNext | KeyIntent::PagePrev
-                }
-            ) {
-                session.page_advances = 0;
-            }
+            // F2：page_advances 清零已移入 core::step（EditState 维护，非 PageNext 事件清零，
+            // 含 PagePrev——修复旧逻辑豁免 PagePrev 的 bug）；runtime 侧不再维护会话级计数。
 
             let consumed = out.host_tx.is_some()
                 || !session.state.buffer.is_empty()
@@ -1373,9 +1367,7 @@ impl RuntimeHost {
             session.last_meta = side.and_then(|s| s.meta);
             session.last_view = out.view;
             session.last_provenance = out.provenance;
-            if !matches!(intent, KeyIntent::PageNext | KeyIntent::PagePrev) {
-                session.page_advances = 0;
-            }
+            // F2：page_advances 清零已移入 core::step（见 step_event 主路径注释）。
 
             // 用 host 预测器再生成下一批投机帧（meta 入侧表，保证二轮 `Consumed` 快照一致）。
             let state_hash = edit_state_hash(&session.state);
@@ -1911,52 +1903,9 @@ impl RuntimeHost {
     }
 
     pub fn page(&self, session_id: u64, delta: i32) -> StepReply {
-        if delta > 0 {
-            let entered_compose = self.with_session_mut(session_id, |s| {
-                if s.state.in_compose
-                    || s.state.buffer.is_empty()
-                    || s.state.special != protocol::SpecialMode::None
-                    || s.state.mode.contains(ModeBits::ASCII)
-                {
-                    return None;
-                }
-                s.page_advances = s.page_advances.saturating_add(1);
-                if s.page_advances < 3 {
-                    return None;
-                }
-                let raw_lower: String = s
-                    .state
-                    .buffer
-                    .iter()
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
-                let can_compose = if s.opts.shuangpin_mode {
-                    raw_lower.len() >= 3
-                } else {
-                    let norm = pinyin::normalize_v(&raw_lower);
-                    pinyin::split_first_syllable(&norm).is_some_and(|(_, rest)| !rest.is_empty())
-                };
-                if !can_compose {
-                    return None;
-                }
-                s.state.in_compose = true;
-                s.state.compose_stack.clear();
-                s.state.page_cursor = 0;
-                s.page_advances = 0;
-                self.refresh_session_locked(s);
-                Some(StepReply {
-                    committed_text: None,
-                    consumed: true,
-                    snapshot: self.build_snapshot(s),
-                    speculative: Vec::new(),
-                    spec_epoch: 0,
-                    state_hash: 0,
-                })
-            });
-            if let Some(reply) = entered_compose {
-                return reply;
-            }
-        }
+        // F2（BUG-2026-12-12 验收判据 #2 · 产品决策「测试为准」）：废除「3 次翻页进组词」启发式。
+        // 翻页只发 PageNext/PagePrev；进组词交由 core::step 的部分选词增量组词（apply_candidate_selection）。
+        // page_advances 由 core::step 在 EditState 内维护（非 PageNext 清零），runtime 侧不再改 in_compose。
         let intent = if delta > 0 {
             KeyIntent::PageNext
         } else {

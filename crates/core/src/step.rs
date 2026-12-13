@@ -82,6 +82,10 @@ pub fn edit_state_hash(state: &EditState) -> u64 {
         h.update(&(ch as u32).to_le_bytes());
     }
     h.update(&state.page_cursor.to_le_bytes());
+    // Why: page_advances 是 serde(skip) 跟踪态（不进 postcard 线格式，保旧 DLL 混跑），
+    // 故**不进** edit_state_hash——serde(skip) 字段进哈希会让哈希非序列化稳定：SpecFrame.next_state
+    // 序列化丢该字段后，next_hash（真实态算）≠ hash(解码态)，帧自洽性破裂（BUG-2026-12-13 实测）。
+    // page_advances 由 core::step 确定性维护（EventLog 回放可复现），无需进哈希锚定。
     h.update(&state.memory_epoch.to_le_bytes());
     h.update(&state.view_rev.to_le_bytes());
     h.update(&state.last_ts_ms.to_le_bytes());
@@ -132,6 +136,15 @@ pub fn step(
     let initial_buf_len = next.buffer.len() as u8;
     if next.cursor > initial_buf_len {
         next.cursor = initial_buf_len;
+    }
+
+    // F2（BUG-2026-12-12 验收判据 #2）：page_advances 计连续「下一页」次数，任何非 PageNext
+    // 事件清零（修复旧 host.rs 把 PagePrev 也豁免清零、致 Next,Prev,Next,Next 误累计的 bug）。
+    // 产品决策：废除「翻页计数进组词」启发式——3 次翻页 in_compose 保持 false；组词入口保留
+    // core::step 的部分选词增量组词（apply_candidate_selection）。page_advances 仅作回放一致的
+    // 跟踪态进 edit_state_hash，不再触发任何状态转移。
+    if !matches!(event, InputEvent::Key { intent: KeyIntent::PageNext }) {
+        next.page_advances = 0;
     }
 
     let mut host_tx: Option<HostTransaction> = None;
@@ -580,6 +593,8 @@ fn handle_key_intent(
         }
         KeyIntent::PageNext => {
             state.page_cursor = state.page_cursor.saturating_add(1);
+            // F2：连续「下一页」计数（非 PageNext 事件在 step() 顶部清零）。
+            state.page_advances = state.page_advances.saturating_add(1);
         }
         KeyIntent::CandidatePrev => {
             state.page_cursor = state.page_cursor.saturating_sub(1);

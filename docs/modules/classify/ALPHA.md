@@ -57,7 +57,7 @@
 | `punct.single_quote_open` | `punct` | 0x0D | 在 | Mealy 机 |
 | `punct.after_digit` | `punct` | 0x0E | 在 | Mealy 机；TSF/IMM32 探测 |
 | `symbol_prefix` | `symbol_prefix`（§零 新增，`#[serde(skip)]`） | 0x20（F1 分配） | **不在** | F1 规则 20；从 `buffer` 派生 |
-| `page_advances` | `page_advances`（§零 新增，`#[serde(skip)]`） | 无 | **不在** | F2 `core::step` 翻页进组词 |
+| `page_advances` | `page_advances`（§零 新增，`#[serde(skip)]`） | 无 | **不在** | F2 `core::step` 跟踪态：PageNext 累加 / 非 PageNext 清零；**不进 `edit_state_hash`**（serde(skip) 字段进哈希会令哈希非序列化稳定、破 SpecFrame 自洽）；「翻页计数进组词」触发已按产品决策废除（BUG-2026-12-12 判据 #2），组词新入口待决策 |
 
 ### 线格式说明（为什么两个新字段 `#[serde(skip)]`）
 
@@ -124,4 +124,4 @@ pwsh -NoProfile -File tools/check-structure.ps1
 |---|---|---|
 | 2026-12-13 | 建立清单；新增 `symbol_prefix` / `page_advances`；落地 `check_alpha.py` | FIX-PLAN-OMNIPLATFORM §零 |
 | （F1） | `symbol_prefix` 分配 VAR 0x20，规则 20 收窄引用，移出允许清单 | 数字选词意图修正 |
-| （F2） | `page_advances` 进 `edit_state_hash`，`core::step` 翻页进组词消费 | 翻页进组词归位 |
+| （F2） | `page_advances` 由 `core::step` 维护（PageNext 累加/非 PageNext 清零，修 PagePrev 豁免 bug）；**不进 `edit_state_hash`**（serde(skip) 进哈希会破 SpecFrame 序列化自洽）；「翻页计数进组词」触发按产品决策废除（测试为准，BUG 判据 #2），组词入口保留部分选词增量组词 | 翻页进组词归位 |

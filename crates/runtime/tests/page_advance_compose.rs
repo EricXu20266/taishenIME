@@ -2,11 +2,10 @@
 //!
 //! 复现步骤见 `docs/bugs/BUG_2026-12-12.md`。
 //!
-//! 当前标记 `#[ignore]`：修复前该测试必然失败，而仓库规则禁止提交红色测试。
-//! 运行方式：
-//!   `cargo test -p runtime --test page_advance_compose -- --ignored --nocapture`
-//!
-//! 修复后：移除 `#[ignore]`，并入常规回归集。
+//! F2 修复（产品决策「测试为准」· 验收判据 #2）：废除「3 次翻页进组词」启发式，
+//! `host.page()` 只发 PageNext/PagePrev；进组词交由 core::step 的部分选词增量组词。
+//! `page_advances` 由 core::step 维护（非 PageNext 事件清零，含 PagePrev）并进 edit_state_hash。
+//! 本测试已去 `#[ignore]`，并入常规回归集。
 
 use std::path::Path;
 
@@ -30,7 +29,6 @@ fn host_with_dict() -> RuntimeHost {
 
 /// 连续三次「下一页」不应把 `in_compose` 置为 true，也不应把 `page_cursor` 归零。
 #[test]
-#[ignore = "复现 BUG-2026-12-12；修复后移除 ignore"]
 fn three_consecutive_page_next_must_not_enter_compose_or_reset_cursor() {
     let host = host_with_dict();
     if !host.store().is_ready() {
@@ -58,7 +56,7 @@ fn three_consecutive_page_next_must_not_enter_compose_or_reset_cursor() {
 
     // 候选可能不足 3 页，第二次是否推进取决于页数，不作硬断言。
     host.page(sid, 1);
-    // 现状：第三次按下会静默进入组词态，并把 page_cursor 归零。
+    // F2 修复后：第三次按下不再进组词，page_cursor 单调不减（钳在末页）。
     host.page(sid, 1);
     let st = host.session_edit_state(sid);
 
@@ -70,5 +68,38 @@ fn three_consecutive_page_next_must_not_enter_compose_or_reset_cursor() {
         st.page_cursor >= p1,
         "BUG-2026-12-12：页码被静默重置，第一次翻页后 page_cursor={p1}，三次翻页后 page_cursor={}",
         st.page_cursor
+    );
+}
+
+/// F2 回归：PagePrev 必须清零 page_advances（修复旧逻辑把 Prev 也豁免清零、
+/// 致 Next,Prev,Next,Next 误累计到 3 的 bug）。Next,Prev,Next,Next → page_advances==2 且不进组词。
+#[test]
+fn next_prev_next_next_resets_page_advances_and_not_compose() {
+    let host = host_with_dict();
+    if !host.store().is_ready() {
+        eprintln!("system_dict.db 不可用，跳过（本测试依赖真实词库）");
+        return;
+    }
+
+    let sid = host.create_session();
+    for ch in "jiuyeyu".chars() {
+        host.process_key(sid, ch);
+    }
+    let total = host.session_all_candidates(sid).len();
+    assert!(total > 9, "候选数不足以翻页，用例前提不成立: total={total}");
+
+    host.page(sid, 1); // PageNext → page_advances=1
+    host.page(sid, -1); // PagePrev → 清零 page_advances=0（旧 bug：豁免不清）
+    host.page(sid, 1); // PageNext → page_advances=1
+    host.page(sid, 1); // PageNext → page_advances=2
+
+    let st = host.session_edit_state(sid);
+    assert!(
+        !st.in_compose,
+        "Next,Prev,Next,Next 不应进入组词态（F2 已废除翻页计数进组词）"
+    );
+    assert_eq!(
+        st.page_advances, 2,
+        "PagePrev 应清零 page_advances：Next,Prev,Next,Next → 2（旧 bug 豁免 Prev 会累计到 3）"
     );
 }
