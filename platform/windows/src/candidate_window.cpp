@@ -5,6 +5,7 @@
 ///       → CandidatePanel（自绘内容：圆角背景/拼音/候选/高亮/悬停/翻页指示）。
 /// 布局算法与 0.1.x 完全一致（字号比例估算字宽），保证视觉零回归。
 
+#include "candidate_format.h"
 #include "candidate_window.h"
 #include "debug_log.h"
 #include "theme.h"
@@ -33,46 +34,6 @@ std::wstring Utf8ToWide(const std::string& utf8)
     MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
                         static_cast<int>(utf8.size()), &result[0], len);
     return result;
-}
-
-/// P0-1：按 label_format 生成候选标签文本（%d / %s 替换为序号数字）。
-/// 如 "%d." → "1."；无占位符时若为连续序号字符（如 ①②③…）按索引取第 index 个。
-std::wstring FormatLabel(const std::wstring& fmt, int index)
-{
-    if (fmt.find(L"%d") != std::wstring::npos ||
-        fmt.find(L"%s") != std::wstring::npos) {
-        // S4-1b：第 10 槽位输出 "0"（数字键 0），与 core / macOS 统一；0..8 → "1".."9"
-        const std::wstring num = index == 9 ? L"0" : std::to_wstring(index + 1);
-        const wchar_t token = fmt.find(L"%d") != std::wstring::npos ? L'd' : L's';
-        std::wstring out = fmt;
-        const std::wstring pat = std::wstring(L"%") + token;
-        size_t pos = 0;
-        while ((pos = out.find(pat, pos)) != std::wstring::npos) {
-            out.replace(pos, 2, num);
-            pos += num.size();
-        }
-        return out;
-    }
-    // 无占位符：若为连续序号字符（如 ①②③…）则按索引取第 index 个
-    if (static_cast<size_t>(index) < fmt.size()) {
-        return fmt.substr(index, 1);
-    }
-    return fmt;
-}
-
-/// P2-5：拆分候选正文与注释（支持 `\t` 分隔，如 "参差\tcenci"）
-void SplitCandidateComment(const std::wstring& raw,
-                           std::wstring& word,
-                           std::wstring& comment)
-{
-    const size_t tab = raw.find(L'\t');
-    if (tab != std::wstring::npos) {
-        word = raw.substr(0, tab);
-        comment = raw.substr(tab + 1);
-    } else {
-        word = raw;
-        comment.clear();
-    }
 }
 
 } // namespace
