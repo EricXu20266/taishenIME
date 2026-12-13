@@ -32,6 +32,8 @@ const VAR_SEMICOLON_ACTIVE: u8 = 0x07;
 const VAR_IN_COMPOSE: u8 = 0x08;
 const VAR_BUFFER_EMPTY: u8 = 0x09;
 const VAR_PAGE_LEN: u8 = 0x0B;
+/// 符号前缀态（buffer 首字符 v）——ISA v1 预留扩展位 0x20（FIX-PLAN F1），与 interp/compiler 同值。
+const VAR_SYMBOL_PREFIX: u8 = 0x20;
 const VAR_CODE: u8 = 0x10;
 const VAR_MODS: u8 = 0x11;
 const VAR_KEYPAD: u8 = 0x12;
@@ -1180,21 +1182,23 @@ fn compile_platform_classify_bin(
         cur = dag.gt(VAR_PAGE_LEN, 0, body, cur);
     }
 
+    // Rule 21: digit_select_candidate → F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit
     {
         let mut digit_chain = cur;
-        for d in (1u8..=9).rev() {
+        for d in (0u8..=9).rev() {
             let sel = dag.ret_eat_step(Some(KeyIntent::SelectDigit(d)));
-            let check_len = dag.gt(VAR_PAGE_LEN, u32::from(d - 1), sel, cur);
             let codes = codes_for(keys, LogicalKey::Digit(d));
-            digit_chain = dag.match_codes(&codes, check_len, digit_chain);
+            digit_chain = dag.match_codes(&codes, sel, digit_chain);
         }
-        cur = dag.eq(VAR_KEYPAD, 0, digit_chain, cur);
+        let gate_len = dag.gt(VAR_PAGE_LEN, 0, digit_chain, cur);
+        cur = dag.eq(VAR_KEYPAD, 0, gate_len, cur);
     }
 
+    // Rule 20: digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态数字按字符吞键
     {
         let digits_body = build_all_digits_char(&mut dag, keys, cur);
-        let if_has_buf = dag.eq(VAR_BUFFER_EMPTY, 0, digits_body, cur);
-        cur = dag.eq(VAR_IN_COMPOSE, 1, digits_body, if_has_buf);
+        let if_symbol = dag.eq(VAR_SYMBOL_PREFIX, 1, digits_body, cur);
+        cur = dag.eq(VAR_SPECIAL, 0, if_symbol, digits_body);
     }
 
     {

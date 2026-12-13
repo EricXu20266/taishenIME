@@ -330,7 +330,7 @@ mod tests {
             (KeyVerdict::EatAndStep, Some(KeyIntent::Char('”')))
         );
 
-        // K1 page_len 边界：page_len = 3 时，主键盘 3 吞键选词，4 放行，小键盘 1 放行
+        // F1 page_len 边界：page_len > 0 时主键盘 0..9 一律 SelectDigit（越界槽由 core 吞键无操作）；小键盘放行
         st.page_len = 3;
         assert_eq!(
             classify_ref(
@@ -340,13 +340,15 @@ mod tests {
             ),
             (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(3)))
         );
+        // page_len=3 时 Digit4 仍返回 SelectDigit(4)：槽 3 越界，由 core select_page_candidate 吞键无操作
+        // （F1 前旧语义为 page_len > d-1 逐位判定，Digit4 放行；现统一 page_len>0 → SelectDigit）
         assert_eq!(
             classify_ref(
                 &cfg,
                 &st,
                 ev(LogicalKey::Digit(4), Mods::NONE, CapsMode::Lower)
             ),
-            (KeyVerdict::Pass, None)
+            (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(4)))
         );
         assert_eq!(
             classify_ref(

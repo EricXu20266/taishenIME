@@ -212,9 +212,9 @@ pub(crate) extern "C" fn taishen_composition_key(
         Some(KeyIntent::SelectEdgeLeft) if !shifted && has_highlight => (SelectEdge, -1),
         Some(KeyIntent::SelectEdgeRight) if !shifted && has_highlight => (SelectEdge, 1),
         Some(KeyIntent::SelectDigit(d)) if !shifted => (SelectNumber, i32::from(d)),
-        Some(KeyIntent::Char(ch @ '0'..='9')) if !shifted && !keypad => {
-            (SelectNumber, i32::from((ch as u8) - b'0'))
-        }
+        // F1：删除旧 `Char('0'..='9') → SelectNumber` 补偿。修正后数字键在 page_len>0 时
+        // 由 classify 统一返回 SelectDigit（上行处理）；`0` 键映射槽 9 恒越界 → core 吞键无操作，
+        // 不再出现 macOS「Char('0') 选第 0 候选」与 Windows「0 不选」相反的问题（审计 P0-2）。
         _ => (None, 0),
     };
     KeyAction { kind, value }

@@ -144,14 +144,14 @@ verdict = "EatAndStep"
 
 [[rule]]
 id = "digit_in_buffer_or_compose"
-desc = "tsf_keyevent.cpp:380 组词或有拼音时数字键吞键"
-when = "key in Digit0..Digit9 && (in_compose || !buffer_empty)"
+desc = "F1 收窄：特殊模式或符号前缀态（v 前缀）数字键按字符吞键（旧条件 in_compose||!buffer_empty 会把正常拼音的数字选词误判为字符，审计 P0-2）"
+when = "key in Digit0..Digit9 && (special != None || symbol_prefix)"
 verdict = "EatAndStep"
 
 [[rule]]
 id = "digit_select_candidate"
-desc = "tsf_keyevent.cpp:383 非小键盘 1..9 按 page_len 选词（K1）"
-when = "!keypad && key in Digit1..Digit9 && page_len > digit_index(key)"
+desc = "F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit（0 键映射槽 9 恒越界 → core 吞键无操作，已定决策 2）"
+when = "!keypad && key in Digit0..Digit9 && page_len > 0"
 verdict = "EatAndStep"
 
 [[rule]]

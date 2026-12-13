@@ -82,7 +82,8 @@
 | 光标投影 | `cursor_at_end` | 当前规则不消费 |
 | Mealy 机输入 | `punct.double_quote_open` / `punct.single_quote_open` / `punct.after_digit` | 由 `punct_fst` Mealy 机消费，不在 classify `when` 里 |
 | state-only（step 消费） | `page_advances` | F2 翻页进组词，`core::step` 消费，非规则输入 |
-| 待接线 | `symbol_prefix` | §零 登记，F1 规则 20 收窄后引用（届时移出允许清单） |
+
+> `symbol_prefix` 曾以「待接线」身份登记，F1 规则 20 收窄后已被 `when` 引用，已从允许清单移出（门禁覆盖检查改走「被规则引用」路径）。
 
 **维护纪律**：新增 state-only α 字段必须同时（a）进 `alpha_fields`、（b）进允许清单并写理由、（c）更新本文件第三节表格。三者缺一，门禁或评审会拦下。
 

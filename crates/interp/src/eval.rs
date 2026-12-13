@@ -13,7 +13,7 @@ use crate::format::{
     VAR_KEYPAD, VAR_MAPPED_INTENT, VAR_MODE_ASCII, VAR_MODE_ASCII_PUNCT, VAR_MODE_FULL_WIDTH,
     VAR_MODE_SECURE, VAR_MODE_TRADITIONAL, VAR_MODE_VIM_APP, VAR_MODS, VAR_PAGE_LEN,
     VAR_PUNCT_AFTER_DIGIT, VAR_PUNCT_DOUBLE_QUOTE_OPEN, VAR_PUNCT_SINGLE_QUOTE_OPEN,
-    VAR_SEMICOLON_ACTIVE, VAR_SPECIAL, decode_intent,
+    VAR_SEMICOLON_ACTIVE, VAR_SPECIAL, VAR_SYMBOL_PREFIX, decode_intent,
 };
 
 /// Mealy 标点转移命中结果（零拷贝指向 `strpool` 只读 UTF-8 切片）。
@@ -70,6 +70,15 @@ fn read_var(
         VAR_PUNCT_DOUBLE_QUOTE_OPEN => u32::from(state.punct.double_quote_open),
         VAR_PUNCT_SINGLE_QUOTE_OPEN => u32::from(state.punct.single_quote_open),
         VAR_PUNCT_AFTER_DIGIT => u32::from(state.punct.after_digit),
+        // 符号前缀态：派生自 buffer 首字符（与 AlphaView/classify_ref 同口径，大小写不敏感）。
+        // 不读 EditState.symbol_prefix 存储字段——该字段 serde(skip) 不进线格式，
+        // ClassifySync 解码态的存储值为默认 false，唯有从 buffer 派生才权威。
+        VAR_SYMBOL_PREFIX => u32::from(
+            state
+                .buffer
+                .first()
+                .is_some_and(|ch| ch.eq_ignore_ascii_case(&'v')),
+        ),
         VAR_CODE => code,
         VAR_MODS => u32::from(mods.0),
         VAR_KEYPAD => u32::from(mods.contains(Mods::KEYPAD)),

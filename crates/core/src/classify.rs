@@ -116,7 +116,7 @@ pub struct ClassifyKeyEvent {
     pub caps: CapsMode,
 }
 
-/// `EditState` 的 α 抽象投影（严格对应 `ISA-v1.md` §三 15 项状态变量）。
+/// `EditState` 的 α 抽象投影（严格对应 `ISA-v1.md` §三 状态变量表：15 项基础 + 扩展位 `symbol_prefix`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AlphaView {
     ascii: bool,
@@ -134,6 +134,9 @@ pub(crate) struct AlphaView {
     double_quote_open: bool,
     single_quote_open: bool,
     after_digit: bool,
+    /// F1：符号前缀态（buffer 首字符 v），ISA 扩展 VAR 0x20。从 buffer 派生（大小写不敏感），
+    /// 不读 `EditState.symbol_prefix` 存储字段（该字段 serde(skip)，ClassifySync 解码态不可信）。
+    symbol_prefix: bool,
 }
 
 impl AlphaView {
@@ -154,6 +157,10 @@ impl AlphaView {
             double_quote_open: state.punct.double_quote_open,
             single_quote_open: state.punct.single_quote_open,
             after_digit: state.punct.after_digit,
+            symbol_prefix: state
+                .buffer
+                .first()
+                .is_some_and(|ch| ch.eq_ignore_ascii_case(&'v')),
         }
     }
 }
@@ -282,7 +289,8 @@ pub(crate) fn classify_ref_impl(
     event: ClassifyKeyEvent,
 ) -> (KeyVerdict, Option<KeyIntent>) {
     let a = AlphaView::from_state(state);
-    // 显式读入全部 α 字段，提醒未来维护者保持与 ISA-v1.md §三 15 项表一致
+    // 显式读入未被规则消费的 α 字段，提醒未来维护者保持与 ISA-v1.md §三 状态变量表一致
+    // （symbol_prefix 自 F1 起被规则 20 消费，不在此列）
     let _ = (a.full_width, a.traditional, a.cursor_at_end);
 
     let key = event.key;
@@ -456,9 +464,10 @@ pub(crate) fn classify_ref_impl(
         return (KeyVerdict::EatAndStep, Some(KeyIntent::Confirm));
     }
 
-    // 20. digit_in_buffer_or_compose (tsf_keyevent.cpp:380)
+    // 20. digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态的数字键按字符吞键。
+    //     旧条件 `in_compose || !buffer_empty` 会把正常拼音输入中的数字选词误判为字符输入（审计 P0-2）。
     if let LogicalKey::Digit(d @ 0..=9) | LogicalKey::NumpadDigit(d @ 0..=9) = key
-        && (a.in_compose || !a.buffer_empty)
+        && (a.special != SpecialMode::None || a.symbol_prefix)
     {
         return (
             KeyVerdict::EatAndStep,
@@ -466,11 +475,9 @@ pub(crate) fn classify_ref_impl(
         );
     }
 
-    // 21. digit_select_candidate (tsf_keyevent.cpp:383, K1 page_len)
-    if !keypad
-        && let LogicalKey::Digit(d @ 1..=9) = key
-        && a.page_len > (d - 1)
-    {
+    // 21. digit_select_candidate → F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit。
+    //     `0` 键映射槽 9 恒越界 → core select_page_candidate 直接 return（吞键无操作）。
+    if !keypad && let LogicalKey::Digit(d @ 0..=9) = key && a.page_len > 0 {
         return (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(d)));
     }
 
@@ -706,6 +713,48 @@ mod tests {
                     caret_delta: 0,
                 })
             )
+        );
+    }
+
+    /// F1 数字选词意图修正（FIX-PLAN-OMNIPLATFORM F1 / 审计 P0-2）：
+    /// page_len>0 时非小键盘数字统一 SelectDigit；符号前缀态（v）回落 Char；无候选透传。
+    #[test]
+    fn f1_digit_select_intent_normal_symbol_idle() {
+        let cfg = ClassifyConfig::default();
+
+        // 1. 正常拼音（buffer="ni"）+ page_len=5 + Digit3 → SelectDigit(3)（数字选词，非字符）
+        let mut st = EditState::default();
+        for ch in "ni".chars() {
+            let _ = st.buffer.push(ch);
+        }
+        st.cursor = 2;
+        st.page_len = 5;
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Digit(3), false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(3)))
+        );
+
+        // 2. 符号前缀态（buffer="v"）+ page_len=5 + Digit3 → Char('3')（v 前缀符号分类，非选词）
+        //    注：直接置 buffer 而不走 step，验证 classify_ref 从 buffer 派生 symbol_prefix（非读存储字段）
+        let mut st_v = EditState::default();
+        let _ = st_v.buffer.push('v');
+        st_v.cursor = 1;
+        st_v.page_len = 5;
+        assert_eq!(
+            classify_ref(&cfg, &st_v, ev(LogicalKey::Digit(3), false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('3')))
+        );
+
+        // 3. 正常拼音（buffer="ni"）+ page_len=0 + Digit3 → Pass（无候选不吞键）
+        let mut st_idle = EditState::default();
+        for ch in "ni".chars() {
+            let _ = st_idle.buffer.push(ch);
+        }
+        st_idle.cursor = 2;
+        st_idle.page_len = 0;
+        assert_eq!(
+            classify_ref(&cfg, &st_idle, ev(LogicalKey::Digit(3), false)),
+            (KeyVerdict::Pass, None)
         );
     }
 

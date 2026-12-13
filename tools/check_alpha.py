@@ -51,8 +51,6 @@ STATE_ONLY_ALLOWLIST = {
     "punct.double_quote_open": "引号开闭奇偶，由 punct_fst Mealy 机（eval_chinese_punct）消费，非 classify `when` 输入",
     "punct.single_quote_open": "引号开闭奇偶，由 punct_fst Mealy 机（eval_chinese_punct）消费，非 classify `when` 输入",
     "punct.after_digit": "数字后小数点态，由 punct_fst Mealy 机（eval_chinese_punct）消费，非 classify `when` 输入",
-    # §零 新增，F1 规则 20 收窄后将被引用（届时可移出本清单）
-    "symbol_prefix": "§零 新增；F1 规则 20（digit_in_buffer_or_compose 收窄）消费",
     # state-only：由 core::step 翻页进组词逻辑消费，非 classify 规则输入
     "page_advances": "§零 新增；F2 core::step PageNext 分支消费，非 classify 规则输入",
 }

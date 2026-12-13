@@ -334,6 +334,8 @@ void ProcessServerKeyInputLocked(ServerState& st,
     }
 
     // 13. 数字键 1-9 选词
+    // F4 完成后删除：F1 起 classify 已对 page_len>0 的数字键统一返回 SelectDigit，
+    // 此 vk 路由是 F4 intent 驱动收口前的生产路径过渡保留（旧 DLL 混跑期仍依赖）。
     if (!handled && !keypad && effVk >= '1' && effVk <= '9') {
         const int index = static_cast<int>(effVk - '1');
         if (snap.CandidateCount() > index) {

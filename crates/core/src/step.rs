@@ -42,9 +42,12 @@ use crate::symbol;
 /// K4 溢出最长前缀探测上限（覆盖绝大多数多音节词条并保证确定性有界耗时）。
 const OVERFLOW_PREFIX_MAX_SCAN: usize = 32;
 
+/// 候选页大小硬上限 = 9（FIX-PLAN-OMNIPLATFORM F1 / 已定决策 2）：
+/// 数字键 1..9 绑定槽 0..8，`0` 键只吞不选（映射槽 9 恒越界 → 无操作）。
+/// 与 runtime `host.rs` 三处 `clamp(1, 9)` 及 `DecodeOptions` 默认 7 对齐，消除审计 P1-6 两端不一致。
 #[inline]
 fn effective_page_size(opts: &DecodeOptions) -> usize {
-    usize::from(opts.page_size.clamp(1, 20))
+    usize::from(opts.page_size.clamp(1, 9))
 }
 
 /// 计算 `EditState` 的确定性 64 位状态哈希（域分离 SHA-256 截断前 8 字节，零 `RandomState`）。
@@ -328,6 +331,12 @@ pub fn step(
 
     // 重算特殊模式标志、双拼分号位并更新组合边界 epoch（N9）
     next.special = detect_special_mode(&next.buffer);
+    // F1：符号前缀态派生（buffer 首字符为 v，大小写不敏感）。存储字段供权威会话态使用；
+    // classify_ref 的 AlphaView 与图 VAR 0x20 均从 buffer 独立派生（不读此字段，保 ClassifySync 解码态权威）。
+    next.symbol_prefix = next
+        .buffer
+        .first()
+        .is_some_and(|ch| ch.eq_ignore_ascii_case(&'v'));
     if next.buffer.is_empty() {
         next.in_compose = false;
         next.compose_stack.clear();
@@ -382,12 +391,13 @@ pub fn step(
         &[]
     };
 
-    next.page_len = page_slice.len().min(10) as u8;
+    next.page_len = page_slice.len().min(9) as u8;
     if bump_view_rev {
         next.view_rev = state.view_rev.saturating_add(1);
     }
 
-    // Why: 数字键标签只绑定一维逻辑页槽位（§3.6），槽外候选严禁回绕编号
+    // Why: 数字键标签只绑定一维逻辑页槽位（§3.6），槽外候选严禁回绕编号。
+    // F1：页上限固定 9，槽 0..8 标 "1.".."9."；无第 10 槽（`0` 键只吞不选）。
     let digit_slots = 0..usize::from(next.page_len);
     let items: Vec<CandidateItem> = page_slice
         .iter()
@@ -396,7 +406,7 @@ pub fn step(
             text: c.text.clone(),
             comment: c.comment.clone(),
             label: if digit_slots.contains(&i) {
-                format!("{}.", if i == 9 { 0 } else { i + 1 })
+                format!("{}.", i + 1)
             } else {
                 String::new()
             },
@@ -1153,8 +1163,9 @@ fn select_page_candidate(
     let page_size = effective_page_size(opts);
     let page_start = usize::from(state.page_cursor) * page_size;
     let page_end = page_start.saturating_add(page_size).min(cands.len());
-    // Why: 数字键只能选中一维逻辑页槽位内的候选，槽外一律不响应（§3.6 digit_slots）
-    let digit_slots = 0..page_end.saturating_sub(page_start).min(10);
+    // Why: 数字键只能选中一维逻辑页槽位内的候选，槽外一律不响应（§3.6 digit_slots）。
+    // F1：页上限 9，`SelectDigit(0)` 映射槽 9 恒越界 → 此处直接 return（吞键无操作）。
+    let digit_slots = 0..page_end.saturating_sub(page_start).min(9);
     if !digit_slots.contains(&page_slot) {
         return;
     }
@@ -3134,7 +3145,8 @@ mod tests {
 
     #[test]
     fn digit_grid_invariants_across_page_sizes_and_counts() {
-        for page_size in 1u8..=20 {
+        // F1：候选页硬上限 9（effective_page_size clamp(1,9)），遍历合法页大小 1..=9
+        for page_size in 1u8..=9 {
             for &word_count in &[0usize, 1, 5, 10, 11, 15, 25] {
                 let (lex, mem) = digit_grid_fixture(word_count, page_size);
                 let (st, view) = type_ni(&lex, &mem, &EditState::default());

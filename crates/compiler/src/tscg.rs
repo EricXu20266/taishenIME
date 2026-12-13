@@ -37,6 +37,8 @@ pub const VAR_PUNCT_DOUBLE_QUOTE_OPEN: u8 = 0x0C;
 pub const VAR_PUNCT_SINGLE_QUOTE_OPEN: u8 = 0x0D;
 #[allow(dead_code)]
 pub const VAR_PUNCT_AFTER_DIGIT: u8 = 0x0E;
+/// 符号前缀态（buffer 首字符 v）——ISA v1 预留扩展位 0x20 首个分配（FIX-PLAN F1）。
+pub const VAR_SYMBOL_PREFIX: u8 = 0x20;
 pub const VAR_CODE: u8 = 0x10;
 pub const VAR_MODS: u8 = 0x11;
 pub const VAR_KEYPAD: u8 = 0x12;
