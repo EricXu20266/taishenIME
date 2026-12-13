@@ -440,8 +440,9 @@ pub struct EditState {
     /// 派生字段，不进线格式；`core::step` 在 buffer 更新后维护，classify/图 VAR 从 buffer 派生。
     #[serde(skip)]
     pub symbol_prefix: bool,
-    /// 连续翻页计数（F2 翻页进组词）：`PageNext` 累加，任何非 `PageNext` 事件清零。
-    /// 达 3 触发进组词；不进 postcard 线格式，仅 server 权威态维护并进 `edit_state_hash`。
+    /// 连续翻页计数（F2）：`PageNext` 累加，任何非 `PageNext` 事件清零。
+    /// 只写不读——「达 3 进组词」启发式已废除，也不进 `edit_state_hash`（`serde(skip)` 字段
+    /// 进哈希会破坏 `SpecFrame` 序列化自洽）；故它不影响任何可观测输出，不得作为判据消费。
     #[serde(skip)]
     pub page_advances: u8,
 }

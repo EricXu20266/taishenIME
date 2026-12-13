@@ -86,6 +86,7 @@ pub fn edit_state_hash(state: &EditState) -> u64 {
     // 故**不进** edit_state_hash——serde(skip) 字段进哈希会让哈希非序列化稳定：SpecFrame.next_state
     // 序列化丢该字段后，next_hash（真实态算）≠ hash(解码态)，帧自洽性破裂（BUG-2026-12-13 实测）。
     // page_advances 由 core::step 确定性维护（EventLog 回放可复现），无需进哈希锚定。
+    // 它同样不影响任何可观测输出（只写不读），不变量由 tests::page_advances_is_unobservable_and_not_hashed 锁死。
     h.update(&state.memory_epoch.to_le_bytes());
     h.update(&state.view_rev.to_le_bytes());
     h.update(&state.last_ts_ms.to_le_bytes());
@@ -142,8 +143,14 @@ pub fn step(
     // 事件清零（修复旧 host.rs 把 PagePrev 也豁免清零、致 Next,Prev,Next,Next 误累计的 bug）。
     // 产品决策：废除「翻页计数进组词」启发式——3 次翻页 in_compose 保持 false；组词入口保留
     // core::step 的部分选词增量组词（apply_candidate_selection）。page_advances 仅作回放一致的
-    // 跟踪态进 edit_state_hash，不再触发任何状态转移。
-    if !matches!(event, InputEvent::Key { intent: KeyIntent::PageNext }) {
+    // 跟踪态：**不进** edit_state_hash（理由见本文件 edit_state_hash 注释），不触发任何状态转移，
+    // 也不影响任何可观测输出——只写不读，不得再次作为判据消费。
+    if !matches!(
+        event,
+        InputEvent::Key {
+            intent: KeyIntent::PageNext
+        }
+    ) {
         next.page_advances = 0;
     }
 
@@ -2853,6 +2860,82 @@ mod tests {
         assert_eq!(out_page.provenance.config, custom_hash);
         assert_eq!(out_page.view.items.len(), 3);
         assert_eq!(out_page.view.grid.page_index, 1);
+    }
+
+    /// 阻塞项2 收口：`page_advances` 是「只写不读」的跟踪态。
+    ///
+    /// 两条不变量：
+    /// 1. 仅 `page_advances` 不同的两个状态，`edit_state_hash` 必须相等（`serde(skip)` 字段进哈希
+    ///    会破坏 `SpecFrame` 序列化自洽，见 `edit_state_hash` 注释）。
+    /// 2. 从这两个状态出发执行同一事件序列，每一帧的可观测输出（`host_tx` / `view` /
+    ///    `memory` / `state_hash` / `provenance`）与除 `page_advances` 外的 `next_state` 必须逐位相等。
+    ///
+    /// 若将来有人恢复「翻页计数进组词」或把它接进任何判据，断言 2 会在首个分歧帧失败。
+    #[test]
+    fn page_advances_is_unobservable_and_not_hashed() {
+        let (lex, mem) = step_fixture();
+        let base = EditState::default();
+
+        let mut low = base.clone();
+        low.page_advances = 0;
+        let mut high = base.clone();
+        high.page_advances = 3;
+        assert_eq!(
+            edit_state_hash(&low),
+            edit_state_hash(&high),
+            "page_advances 不得进入 edit_state_hash"
+        );
+
+        // 前四帧连按 PageNext，让两态的计数在整个序列里持续不同（low 1..4，high 4..7）。
+        let seq = [
+            KeyIntent::PageNext,
+            KeyIntent::PageNext,
+            KeyIntent::PageNext,
+            KeyIntent::PageNext,
+            KeyIntent::Char('n'),
+            KeyIntent::Char('i'),
+            KeyIntent::PageNext,
+            KeyIntent::PageNext,
+            KeyIntent::PagePrev,
+            KeyIntent::Confirm,
+            KeyIntent::Cancel,
+            KeyIntent::Backspace,
+            KeyIntent::PageNext,
+        ];
+
+        let mut st_low = low;
+        let mut st_high = high;
+        for (i, intent) in seq.iter().enumerate() {
+            let out_low = step(&lex, &mem, &st_low, InputEvent::Key { intent: *intent });
+            let out_high = step(&lex, &mem, &st_high, InputEvent::Key { intent: *intent });
+            assert_eq!(out_low.host_tx, out_high.host_tx, "帧 {i} host_tx 分歧");
+            assert_eq!(out_low.view, out_high.view, "帧 {i} view 分歧");
+            assert_eq!(out_low.memory, out_high.memory, "帧 {i} memory 分歧");
+            assert_eq!(
+                out_low.state_hash, out_high.state_hash,
+                "帧 {i} state_hash 分歧：page_advances 不得影响哈希"
+            );
+            assert_eq!(
+                out_low.provenance, out_high.provenance,
+                "帧 {i} provenance 分歧"
+            );
+
+            let mut nl = out_low.next_state.clone();
+            let mut nh = out_high.next_state.clone();
+            nl.page_advances = 0;
+            nh.page_advances = 0;
+            assert_eq!(nl, nh, "帧 {i} next_state（除 page_advances）分歧");
+
+            st_low = out_low.next_state;
+            st_high = out_high.next_state;
+            if i < 4 {
+                // 前四帧都是 PageNext，两态计数必须保持不同，否则用例本身失效。
+                assert_ne!(
+                    st_low.page_advances, st_high.page_advances,
+                    "帧 {i} 用例失效：两态计数应持续不同"
+                );
+            }
+        }
     }
 
     #[test]
