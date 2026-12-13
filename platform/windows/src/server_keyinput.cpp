@@ -245,26 +245,6 @@ void ProcessServerKeyInputLocked(ServerState& st,
         }
     }
 
-    // 3. 翻页（优先于标点语义）
-    if (!handled && snap.CandidateCount() > 0) {
-        const bool plusMinus =
-            (effVk == VK_OEM_PLUS || effVk == VK_OEM_MINUS) &&
-            (keypad ? keys.page_numpad : keys.page_minus_equal);
-        const bool commaPeriod =
-            (effVk == VK_OEM_COMMA || effVk == VK_OEM_PERIOD) &&
-            !keypad && !shiftDown && keys.page_comma_period;
-        if (effVk == VK_PRIOR || effVk == VK_NEXT || plusMinus || commaPeriod) {
-            const bool forward =
-                (effVk == VK_NEXT || effVk == VK_OEM_PLUS || effVk == VK_OEM_PERIOD);
-            const auto reply = taishen::rt::Page(forward ? 1 : -1);
-            captureStep(reply);
-            if (snap.CandidateCount() > 0) {
-                eaten = true;
-            }
-            handled = true;
-        }
-    }
-
     // 4. 以词定字（[ 首字 / ] 末字）
     if (!handled && (effVk == VK_OEM_4 || effVk == VK_OEM_6) && !shiftDown &&
         keys.page_brackets && snap.CandidateCount() > 0) {
@@ -293,16 +273,6 @@ void ProcessServerKeyInputLocked(ServerState& st,
         handled = true;
     }
 
-    // 6. 字母 A-Z
-    if (!handled && effVk >= 'A' && effVk <= 'Z') {
-        if (!ctrl && !alt && !req.asciiMode && !capsLock && !shift) {
-            const uint32_t ch = static_cast<uint32_t>(effVk + ('a' - 'A'));
-            captureStep(taishen::rt::ProcessKey(ch));
-            eaten = true;
-        }
-        handled = true;
-    }
-
     // 7. Ctrl+BackSpace 删音节
     if (!handled && effVk == VK_BACK && ctrl) {
         if (!snap.pinyin.empty()) {
@@ -321,16 +291,6 @@ void ProcessServerKeyInputLocked(ServerState& st,
         handled = true;
     }
 
-    // 8b. ←/→/Home/End 移光标（S2.1：逐字符 ±2 / Ctrl 音节 ±1 / 首尾 ∓3）
-    if (!handled && (effVk == VK_LEFT || effVk == VK_RIGHT ||
-                     effVk == VK_HOME || effVk == VK_END)) {
-        if (!alt && !snap.pinyin.empty()) {
-            captureStep(taishen::rt::MoveCursor(taishen::ipc::CursorDeltaForNavKey(effVk, ctrl)));
-            eaten = true;
-        }
-        handled = true;
-    }
-
     // 9. Ctrl+Delete 删候选
     if (!handled && effVk == VK_DELETE && ctrl) {
         if (snap.CandidateCount() > 0) {
@@ -341,81 +301,11 @@ void ProcessServerKeyInputLocked(ServerState& st,
         handled = true;
     }
 
-    // 10. 退格
-    if (!handled && effVk == VK_BACK) {
-        if (!snap.pinyin.empty()) {
-            captureStep(taishen::rt::Backspace());
-            eaten = true;
-        }
-        handled = true;
-    }
-
-    // 11. 空格选第 0 候选（组词态中间音节继续留组词，末音节返回整词 committed）
-    if (!handled && effVk == VK_SPACE) {
-        if (snap.CandidateCount() > 0) {
-            const auto reply = taishen::rt::SelectCandidate(0);
-            captureStep(reply);
-            if ((reply.hasCommitted && !reply.committedText.empty()) || snap.inCompose) {
-                if (!snap.inCompose && reply.hasCommitted && !reply.committedText.empty()) {
-                    resp.committed = reply.committedText;
-                }
-                eaten = true;
-            }
-        }
-        handled = true;
-    }
-
-    // 12. v 前缀数字分类别名（v1-v9）
-    if (!handled && !keypad && effVk >= '1' && effVk <= '9' && snap.isSymbolPrefix) {
-        captureStep(taishen::rt::ProcessKey(effVk));
-        eaten = true;
-        handled = true;
-    }
-
-    // 13. 数字键 1-9 选词
-    // F4 完成后删除：F1 起 classify 已对 page_len>0 的数字键统一返回 SelectDigit，
-    // 此 vk 路由是 F4 intent 驱动收口前的生产路径过渡保留（旧 DLL 混跑期仍依赖）。
-    if (!handled && !keypad && effVk >= '1' && effVk <= '9') {
-        const int index = static_cast<int>(effVk - '1');
-        if (snap.CandidateCount() > index) {
-            const auto reply = taishen::rt::SelectCandidate(static_cast<uint8_t>(index));
-            captureStep(reply);
-            if ((reply.hasCommitted && !reply.committedText.empty()) || snap.inCompose) {
-                if (!snap.inCompose && reply.hasCommitted && !reply.committedText.empty()) {
-                    resp.committed = reply.committedText;
-                }
-                eaten = true;
-            }
-        } else if (snap.inCompose || !snap.pinyin.empty()) {
-            eaten = true;
-        }
-        handled = true;
-    }
-
-    // 14. 输入进行中按 0 或小键盘数字
-    if (!handled && effVk >= '0' && effVk <= '9' && (snap.inCompose || !snap.pinyin.empty())) {
-        eaten = true;
-        handled = true;
-    }
-
-    // 15. 回车提交原拼音串
-    if (!handled && effVk == VK_RETURN) {
-        if (!snap.pinyin.empty()) {
-            resp.committed = snap.pinyin;
-            captureStep(taishen::rt::Reset());
-            eaten = true;
-        }
-        handled = true;
-    }
-
-    // 16. Esc 取消
-    if (!handled && effVk == VK_ESCAPE) {
-        if (snap.inCompose || !snap.pinyin.empty()) {
-            captureStep(taishen::rt::Reset());
-        }
-        eaten = false;
-        handled = true;
-    }
+    // ── 第一刀（F4c）已删除的路由：翻页 / 字母 / 光标 / 退格 / 空格 / 数字选词 /
+    // v 前缀数字 / 回车提交 / Esc 取消。这些键的语义已完整由 classify 意图 + core::step 承担，
+    // server 不再做 vk 判定；不带 intentB64 的旧 DLL 在这些键上会透传（A1 决策：新 DLL 直接上线）。
+    // 保留未删：#1 组词中间态、#2 特殊模式、#4 以词定字、#5 分号、#5b 隔音符、
+    // #7 Ctrl+Backspace、#8 Tab、#9 Ctrl+Delete —— 后六项缺 KeyIntent 变体，随 F5 下沉后第二刀删除。
 
     resp.eaten = eaten;
     if (intentConsumed) {

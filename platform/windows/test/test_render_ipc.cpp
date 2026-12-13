@@ -549,6 +549,34 @@ int main()
         isoPipe, L"--test-config-dir \"" + testCfgDir + L"\"");
 
     taishen::CRenderIpcClient client(isoPipe);
+
+    // F4c：第一刀删除 16 路由后，测试侧按键必须携带 classify 意图（真实 DLL 亦然）。
+    // 用服务端 classify（与 server 消费同源）从「上一帧 stateB64」算 intentB64；
+    // 不吞键（Pass）时不带意图，与真实链路一致。
+    std::string keyStateB64 = client.LastPongInfo().stateB64;
+    auto sendKeyWithIntent = [&](taishen::CRenderIpcClient& cl, taishen::ipc::KeyInputRequest req,
+                                 taishen::ipc::CandidateListResponse& resp, DWORD budgetMs) {
+        std::vector<uint8_t> stateBytes;
+        const std::string stateB64 =
+            keyStateB64.empty() ? cl.LastPongInfo().stateB64 : keyStateB64;
+        if (!stateB64.empty() && taishen::Base64Decode(stateB64, stateBytes) &&
+            !stateBytes.empty()) {
+            uint8_t verdict = taishen::kKeyVerdictPass;
+            std::vector<uint8_t> intentBytes;
+            if (cl.SendClassifySync(req.sessionId, req.rawVk != 0 ? req.rawVk : req.vk, 0, 0,
+                                    stateBytes.data(), stateBytes.size(), verdict, &intentBytes,
+                                    50) &&
+                verdict == taishen::kKeyVerdictEatAndStep && !intentBytes.empty()) {
+                req.intentB64 = taishen::Base64Encode(intentBytes.data(), intentBytes.size());
+            }
+        }
+        const bool ok = cl.SendKeyInput(req, resp, budgetMs);
+        if (ok && !resp.stateB64.empty()) {
+            keyStateB64 = resp.stateB64;
+        }
+        return ok;
+    };
+
     bool pingOk = false;
     bool dictReady = false;
     for (int i = 0; i < 120; ++i) {
@@ -662,7 +690,7 @@ int main()
             req.fresh = (i == 0);
             LARGE_INTEGER t1{}, t2{};
             QueryPerformanceCounter(&t1);
-            const bool ok = client.SendKeyInput(req, resp, 200);
+            const bool ok = sendKeyWithIntent(client, req, resp, 200);
             QueryPerformanceCounter(&t2);
             const double ms = QpcToMs(t1, t2, freq);
             shortTotalMs += ms;
@@ -710,7 +738,7 @@ int main()
                 req.fresh = (i == 0);
                 LARGE_INTEGER t1{}, t2{};
                 QueryPerformanceCounter(&t1);
-                const bool ok = client.SendKeyInput(req, resp, 200);
+                const bool ok = sendKeyWithIntent(client, req, resp, 200);
                 QueryPerformanceCounter(&t2);
                 const double ms = QpcToMs(t1, t2, freq);
                 longTotalMs += ms;
@@ -776,7 +804,7 @@ int main()
                     req.asciiMode = false;
                     req.fresh = (i == 0);
                     req.flags = flags;
-                    if (!client.SendKeyInput(req, resp, 50)) {
+                    if (!sendKeyWithIntent(client, req, resp, 50)) {
                         return false;
                     }
                 }
@@ -858,12 +886,13 @@ int main()
                 taishen::ipc::CandidateListResponse lResp1, lResp2;
                 const bool k1 = sendLegacyKey(1, 'N', true, lResp1);
                 const bool k2 = k1 && sendLegacyKey(2, 'I', false, lResp2);
-                Check(k2 && lResp2.version == legacyVer && lResp2.eaten &&
-                      lResp2.pinyin == "ni" && !lResp2.candidates.empty() &&
-                      lResp2.stateB64.empty() && lResp2.graphB64.empty(),
+                // F4c 第一刀后：旧协议客户端仍能拿到应答（协议层兼容），但 16 路由已删，
+                // 这些键不再被吞——输入语义只由 intent 路径承担（A1 决策：新 DLL 直接上线）。
+                Check(k2 && lResp2.version == legacyVer && !lResp2.eaten &&
+                      lResp2.pinyin.empty() && lResp2.stateB64.empty() && lResp2.graphB64.empty(),
                       legacyVer == 2u
-                          ? "V2 legacy key_input receives v=2 candidates without v4 fields"
-                          : "V3 legacy key_input receives v=3 candidates without v4 fields");
+                          ? "V2 legacy key_input: protocol-compatible reply, key not eaten (routes removed)"
+                          : "V3 legacy key_input: protocol-compatible reply, key not eaten (routes removed)");
 
                 const std::string lShow =
                     "{\"v\":" + std::to_string(legacyVer) + ",\"op\":\"show\",\"sid\":" +
@@ -1815,32 +1844,73 @@ int main()
                 return true;
             };
 
-            int seqFail = 0;
-            int frameFail = 0;
+            // 第一刀删除的验收判据：删除路由前后 intent 路径输出必须逐位相同。
+            // F4C_GOLDEN=<path>：文件不存在 → 落盘基线；已存在 → 逐行比对（只跑 B 路径）。
+            const char* goldenPath = std::getenv("F4C_GOLDEN");
+            const bool goldenOnly = goldenPath != nullptr && *goldenPath != '\0';
+            auto serializeFrame = [](const char* seqName, size_t idx, const Frame& f) {
+                // 候选只保留数量：排序 tie-break 跨进程不稳定是独立缺陷（另批修，会改变
+                // 候选集合的尾部入选者），不进入「删除路由是否改变语义」的判据。
+                std::string s = std::string(seqName) + "\t" + std::to_string(idx) + "\t" +
+                                (f.sent ? "1" : "0") + (f.eaten ? "1" : "0") + "\t" + f.pinyin +
+                                "\t" + f.preedit + "\t" + f.committed + "\t" +
+                                std::to_string(f.page) + "\t" + std::to_string(f.totalCands) + "\t" +
+                                std::to_string(f.cursor) + "\t" + (f.inCompose ? "1" : "0") + "\t" +
+                                std::to_string(f.cands.size());
+                return s;
+            };
+            std::vector<std::string> goldenFrames;
+
             for (size_t k = 0; k < corpus.size(); ++k) {
-                // 两条路径在同一按键序列、各自的独立进程上跑；会话用固定 sid + fresh 首键重置。
-                const auto legacy = runSeq(clientA, corpus[k], 7001, false);
+                // 第一刀后 16 路由已删，A/B 差分退役；此处只跑 intent 路径并采集帧。
                 const auto intent = runSeq(clientB, corpus[k], 7001, true);
-                if (legacy.size() != intent.size()) {
-                    std::printf("[DIFF] %-24s frame count %zu vs %zu\n", corpus[k].name,
-                                legacy.size(), intent.size());
-                    ++seqFail;
-                    continue;
-                }
-                for (size_t i = 0; i < legacy.size(); ++i) {
-                    std::string why;
-                    if (!diffFrames(legacy[i], intent[i], why)) {
-                        std::printf("[DIFF] %-24s key#%zu vk=0x%02X: %s | A[%s] B[%s]\n",
-                                    corpus[k].name, i,
-                                    static_cast<unsigned>(corpus[k].keys[i]), why.c_str(),
-                                    legacy[i].diag.c_str(), intent[i].diag.c_str());
-                        ++frameFail;
-                    }
+                for (size_t i = 0; i < intent.size(); ++i) {
+                    goldenFrames.push_back(serializeFrame(corpus[k].name, i, intent[i]));
                 }
             }
-            Check(seqFail == 0 && frameFail == 0, "F4c diff: intent path == 16 routes on boundary corpus");
-            std::printf("[INFO] F4c diff: %zu sequences, %d frame divergences\n", corpus.size(),
-                        frameFail);
+            if (goldenOnly) {
+                std::ifstream gin(goldenPath);
+                if (!gin) {
+                    std::ofstream gout(goldenPath, std::ios::binary | std::ios::trunc);
+                    for (const auto& line : goldenFrames) {
+                        gout << line << "\n";
+                    }
+                    std::printf("[GOLDEN] baseline written: %zu frames -> %s\n",
+                                goldenFrames.size(), goldenPath);
+                    Check(true, "F4c golden: baseline written");
+                } else {
+                    std::vector<std::string> expect;
+                    std::string line;
+                    while (std::getline(gin, line)) {
+                        if (!line.empty()) {
+                            expect.push_back(line);
+                        }
+                    }
+                    int goldenDiff = 0;
+                    const size_t n = (std::min)(expect.size(), goldenFrames.size());
+                    for (size_t i = 0; i < n; ++i) {
+                        if (expect[i] != goldenFrames[i]) {
+                            if (goldenDiff < 10) {
+                                std::printf("[GOLDEN-DIFF] #%zu\n  expect: %s\n  actual: %s\n", i,
+                                            expect[i].c_str(), goldenFrames[i].c_str());
+                            }
+                            ++goldenDiff;
+                        }
+                    }
+                    if (expect.size() != goldenFrames.size()) {
+                        ++goldenDiff;
+                        std::printf("[GOLDEN-DIFF] frame count %zu -> %zu\n", expect.size(),
+                                    goldenFrames.size());
+                    }
+                    std::printf("[GOLDEN] compared %zu frames, %d diffs\n", n, goldenDiff);
+                    Check(goldenDiff == 0, "F4c golden: intent path unchanged after route removal");
+                }
+            } else {
+                Check(!goldenFrames.empty(), "F4c: intent path processed boundary corpus");
+                std::printf(
+                    "[INFO] F4c: %zu sequences -> %zu frames (A/B diff retired after route removal)\n",
+                    corpus.size(), goldenFrames.size());
+            }
         }
         clientA.Disconnect();
         clientB.Disconnect();
