@@ -609,6 +609,29 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                                  ? taishen::ipc::kFlagShuangpin
                                  : 0u);
 
+                // F4c：把 classify 意图随键上报，与 TSF（tsf_key_sink 填 specIntent）同构。
+                // Why 重算而不跨调用传状态：ImeProcessKey 与 ImeToAsciiEx 是两次独立 IME API 调用，
+                // 局部变量不共享；此处用当前 DLL 镜像态重跑同一纯函数 (state, rawVk, mods, caps)，
+                // 结果与 ImeProcessKey 的裁决同源。仅 EatAndStep 携带意图，Eat/Pass 留空
+                // → server 保持旧行为（无损回落 16 路由）。
+                {
+                    uint32_t keyMods = 0;
+                    uint32_t keyCaps = taishen::kInterpCapsLower;
+                    taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown,
+                                                    superDown, keypad, capsLock,
+                                                    keyMods, keyCaps);
+                    taishen::EditStateCache intentSnap = g_editState;
+                    intentSnap.SetVimApp(taishen::AppStateIsVimForeground(g_appCfg));
+                    std::vector<uint8_t> keyIntent;
+                    const uint8_t intentVerdict = Client().ClassifyKey(
+                        intentSnap, static_cast<uint32_t>(rawVk), keyMods, keyCaps,
+                        g_renderSessionId, &keyIntent);
+                    if (intentVerdict == taishen::kKeyVerdictEatAndStep && !keyIntent.empty()) {
+                        req.intentB64 =
+                            taishen::Base64Encode(keyIntent.data(), keyIntent.size());
+                    }
+                }
+
                 taishen::ipc::CandidateListResponse resp;
                 const bool ipcOk = Client().SendKeyInput(req, resp, 50);
                 if (!ipcOk) {

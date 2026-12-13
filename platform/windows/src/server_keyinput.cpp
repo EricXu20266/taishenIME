@@ -149,6 +149,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
 
     bool handled = false;
     bool eaten = false;
+    bool intentConsumed = false;
 
     // F4b：intent 驱动（v6 新 DLL 发 classify 意图）。v5 旧 DLL 不发 intentB64，
     // 或解码失败 / StepEvent 未消费 → handled 保持 false，无损回落下方 16 路由。
@@ -168,6 +169,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
             if (reply.consumed) {
                 eaten = true;
                 handled = true;
+                intentConsumed = true;
                 if (reply.hasCommitted && !reply.committedText.empty()) {
                     resp.committed = reply.committedText;
                 }
@@ -183,6 +185,8 @@ void ProcessServerKeyInputLocked(ServerState& st,
         snap = taishen::rt::Reset().snapshot;
         eaten = true;
         handled = true;
+        // F4c 观测：该键的最终语义由路由决定（意图已执行但结果被覆盖），计入 legacy。
+        intentConsumed = false;
     }
     if (!handled && effVk == VK_BACK && !ctrl && snap.inCompose && !snap.composePrefix.empty()) {
         captureStep(taishen::rt::ComposeUndo());
@@ -414,6 +418,11 @@ void ProcessServerKeyInputLocked(ServerState& st,
     }
 
     resp.eaten = eaten;
+    if (intentConsumed) {
+        st.intentPathCount.fetch_add(1, std::memory_order_relaxed);
+    } else if (handled) {
+        st.legacyPathCount.fetch_add(1, std::memory_order_relaxed);
+    }
     PopulateCandidateResponse(st, snap, resp);
     resp.stateB64 = BuildServerEditStateB64Locked(
         st,

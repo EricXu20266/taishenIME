@@ -1356,12 +1356,59 @@ int main()
         taishen::EditStateCache secState;
         secState.SetSecure(true);
 
+        // 6p. F4c 路径覆盖计数：intent 键计 intentPath、legacy 键计 legacyPath。
+        //     「legacyPath == 0」是删除 16 路由的门槛判据；本用例同时充当差分 harness 的路径守卫——
+        //     证明 server 真的消费了 intentB64，而不是静默回落 16 路由导致差分「假通过」。
+        {
+            const std::wstring pipe6p =
+                L"\\\\.\\pipe\\taishen-ime-test-pathcount-" + std::to_wstring(pid);
+            HANDLE proc = spawnTestServer(
+                pipe6p, L"--test-config-dir \"" + testCfgDir + L"\"");
+            taishen::CRenderIpcClient c(pipe6p);
+            const bool ready = waitServerReady(c);
+
+            bool intentOk = false;
+            if (ready) {
+                std::vector<uint8_t> stateBytes;
+                std::vector<uint8_t> intentBytes;
+                uint8_t verdict = taishen::kKeyVerdictPass;
+                const bool classified =
+                    taishen::Base64Decode(c.LastPongInfo().stateB64, stateBytes) &&
+                    !stateBytes.empty() &&
+                    c.SendClassifySync(1001, 'A', 0, 0, stateBytes.data(), stateBytes.size(),
+                                       verdict, &intentBytes, 50) &&
+                    verdict == taishen::kKeyVerdictEatAndStep && !intentBytes.empty();
+                if (classified) {
+                    taishen::ipc::KeyInputRequest req;
+                    req.seq = 1;
+                    req.sessionId = 1001;
+                    req.hostPid = GetCurrentProcessId();
+                    req.vk = 'A';
+                    req.rawVk = 'A';
+                    req.fresh = true;
+                    req.intentB64 =
+                        taishen::Base64Encode(intentBytes.data(), intentBytes.size());
+                    taishen::ipc::CandidateListResponse resp;
+                    intentOk = c.SendKeyInput(req, resp, 200) && resp.eaten && resp.pinyin == "a";
+                }
+            }
+            const bool pingOk = ready && c.Ping();
+            const taishen::ipc::PongInfo pathPong = c.LastPongInfo();
+            Check(ready, "F4c path counters: isolated server ready");
+            Check(intentOk, "F4c path counters: intentB64 key consumed by intent path");
+            Check(pingOk && pathPong.intentPath == 1 && pathPong.legacyPath == 0,
+                  "F4c path counters: intent key -> intentPath==1, legacyPath==0");
+            c.Disconnect();
+            killTestServer(proc);
+        }
+
         // 6a. ISA v2 服务端 + N-1 降级：自动协商并下发 ISA v1 图，宿主零 IPC 本地判定
         {
             const std::wstring pipe6a =
                 L"\\\\.\\pipe\\taishen-ime-test-isa2-downgrade-" + std::to_wstring(pid);
             HANDLE proc = spawnTestServer(pipe6a, L"--test-isa 2");
             taishen::CRenderIpcClient c(pipe6a);
+            c.SetInterpIsaOverride(1); // F4c：模拟只支持 ISA v1 的旧 DLL
             const bool ready = waitServerReady(c);
             Check(ready &&
                   c.LastPongInfo().serverIsa == 2 &&
@@ -1381,6 +1428,7 @@ int main()
                 L"\\\\.\\pipe\\taishen-ime-test-isa2-sync-" + std::to_wstring(pid);
             HANDLE proc = spawnTestServer(pipe6b, L"--test-isa 2 --test-no-v1-fallback");
             taishen::CRenderIpcClient c(pipe6b);
+            c.SetInterpIsaOverride(1); // F4c：模拟只支持 ISA v1 的旧 DLL
             const bool ready = waitServerReady(c);
             std::vector<uint8_t> syncIntent;
             Check(ready &&
@@ -1405,6 +1453,7 @@ int main()
             HANDLE proc = spawnTestServer(
                 pipe6c, L"--test-isa 2 --test-no-v1-fallback --test-classify-delay-ms 200");
             taishen::CRenderIpcClient c(pipe6c);
+            c.SetInterpIsaOverride(1); // F4c：模拟只支持 ISA v1 的旧 DLL
             const bool ready = waitServerReady(c);
             LARGE_INTEGER freq{}, t1{}, t2{};
             QueryPerformanceFrequency(&freq);

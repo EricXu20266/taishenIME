@@ -179,6 +179,15 @@ public:
     uint16_t ClassifyGraphIsa() const { return m_classifyGraphIsa; }
     const std::string& ClassifyGraphHash() const { return m_classifyGraphHash; }
 
+    /// F4c：测试注入——模拟旧 DLL 的 ISA 版本（0 = 用本地真实 `kSupportedInterpIsa`）。
+    /// 作用面：握手上报的 interpIsa 与所有图装载/回退判定，等价于「这台宿主只支持该 ISA」。
+    /// 生产代码从不设置，故行为与注入前完全一致。
+    void SetInterpIsaOverride(uint16_t isaVersion) { m_interpIsaOverride = isaVersion; }
+    uint16_t EffectiveInterpIsa() const
+    {
+        return m_interpIsaOverride != 0 ? m_interpIsaOverride : kSupportedInterpIsa;
+    }
+
     /// 最近一次服务端下发的权威 `EditState` postcard 字节流（用于诊断与测试对拍）
     const std::vector<uint8_t>& LastServerStatePostcard() const { return m_lastServerStatePostcard; }
 
@@ -244,6 +253,8 @@ private:
     ULONGLONG m_mismatchRetryAfter = 0;
     ULONGLONG m_lastMismatchLogTick = 0;
     ipc::PongInfo m_lastPong;
+    /// F4c 测试注入：0 = 使用本地真实 ISA（见 `EffectiveInterpIsa`）
+    uint16_t m_interpIsaOverride = 0;
     const TaishenClassifyGraph* m_classifyGraph = nullptr;
     uint64_t m_classifyGraphGen = 0;
     uint16_t m_classifyGraphIsa = 0;

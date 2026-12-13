@@ -224,6 +224,10 @@ struct PongInfo {
     std::string stateB64;
     /// S6-1：服务端经 `RuntimeRequest::ProtocolVersion` 查得的线协议版本（旧 server 未携带时为 0）
     uint32_t protocolVersion = 0;
+    /// F4c：按键路径覆盖统计（server 进程内累计）。
+    /// 删除 16 路由的门槛判据是 `legacyPath == 0`——全部被处理的键都经 intent 消费。
+    uint64_t intentPath = 0;
+    uint64_t legacyPath = 0;
 };
 
 /// IPC v4（S0.5-6）：宿主 ISA 超出本地解释器版本时的同步 IPC classify 回退请求（50ms 预算）
@@ -464,7 +468,8 @@ inline std::string EncodePongReply(bool dictReady, int32_t entries, const std::s
                                    uint64_t graphGen = 0, const std::string& graphHash = "",
                                    const std::string& graphB64 = "",
                                    const std::string& stateB64 = "",
-                                   uint32_t wireProtocolVersion = taishen::wire::kProtocolVersion)
+                                   uint32_t wireProtocolVersion = taishen::wire::kProtocolVersion,
+                                   uint64_t intentPath = 0, uint64_t legacyPath = 0)
 {
     std::string j;
     j.reserve(256 + build.size() + graphHash.size() + graphB64.size() + stateB64.size());
@@ -511,6 +516,13 @@ inline std::string EncodePongReply(bool dictReady, int32_t entries, const std::s
             j += ",\"stateB64\":";
             AppendJsonEscaped(j, stateB64);
         }
+    }
+    // F4c：路径覆盖统计，零值时整体省略（旧报文形态不变）。
+    if (intentPath != 0 || legacyPath != 0) {
+        j += ",\"intentPath\":";
+        j += std::to_string(intentPath);
+        j += ",\"legacyPath\":";
+        j += std::to_string(legacyPath);
     }
     j += "}";
     return j;
@@ -1353,6 +1365,12 @@ inline bool DecodePong(const std::string& json, PongInfo& out)
         }
         if (key == "proto") {
             return detail::ParseUint32(json, p, out.protocolVersion);
+        }
+        if (key == "intentPath") {
+            return detail::ParseUint64(json, p, out.intentPath);
+        }
+        if (key == "legacyPath") {
+            return detail::ParseUint64(json, p, out.legacyPath);
         }
         return detail::SkipValue(json, p);
     });

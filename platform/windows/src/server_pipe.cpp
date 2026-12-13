@@ -282,7 +282,9 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 graphHash,
                 graphB64,
                 stateB64,
-                serverProto);
+                serverProto,
+                st->intentPathCount.load(std::memory_order_relaxed),
+                st->legacyPathCount.load(std::memory_order_relaxed));
             if (!taishen::ipc::WritePipeFrameTimed(hPipe, reply, kServerWriteTimeoutMs)) {
                 break;
             }

@@ -214,18 +214,18 @@ void CRenderIpcClient::ApplyGraphPayload(uint16_t serverIsa,
                                          bool isPong)
 {
     if (graphB64.empty()) {
-        if (!isPong && graphIsa <= kSupportedInterpIsa) {
+        if (!isPong && graphIsa <= EffectiveInterpIsa()) {
             // 普通 key_input 未附带新图时维持既有已装载图
             return;
         }
         m_classifyGraph = nullptr;
-        if (serverIsa > kSupportedInterpIsa || graphIsa > kSupportedInterpIsa) {
+        if (serverIsa > EffectiveInterpIsa() || graphIsa > EffectiveInterpIsa()) {
             m_needsSyncClassifyFallback = true;
             m_classifyGraphIsa = (graphIsa > 0) ? graphIsa : serverIsa;
             m_classifyGraphGen = graphGen;
             m_classifyGraphHash = graphHash;
             ForceLog("RenderIpc: server ISA=" + std::to_string(m_classifyGraphIsa) +
-                     " exceeds local interp ISA=" + std::to_string(kSupportedInterpIsa) +
+                     " exceeds local interp ISA=" + std::to_string(EffectiveInterpIsa()) +
                      " without v1 graph -> sync IPC classify fallback (50ms)");
         } else {
             m_needsSyncClassifyFallback = false;
@@ -248,7 +248,7 @@ void CRenderIpcClient::ApplyGraphPayload(uint16_t serverIsa,
     }
 
     const uint16_t headerIsa = PeekTscgIsaVersion(raw.data(), raw.size());
-    if (graphIsa > kSupportedInterpIsa || headerIsa > kSupportedInterpIsa) {
+    if (graphIsa > EffectiveInterpIsa() || headerIsa > EffectiveInterpIsa()) {
         // 依然过一遍 taishen_interp_load 确认高 ISA 被 fail-closed 拒绝
         (void)taishen_interp_load(raw.data(), raw.size());
         m_classifyGraph = nullptr;
@@ -258,7 +258,7 @@ void CRenderIpcClient::ApplyGraphPayload(uint16_t serverIsa,
         m_classifyGraphHash = graphHash;
         ForceLog("RenderIpc: unsupported classify.bin ISA=" +
                  std::to_string(m_classifyGraphIsa) +
-                 " (local=" + std::to_string(kSupportedInterpIsa) +
+                 " (local=" + std::to_string(EffectiveInterpIsa()) +
                  ") -> sync IPC classify fallback (50ms)");
         return;
     }
@@ -276,7 +276,7 @@ void CRenderIpcClient::ApplyGraphPayload(uint16_t serverIsa,
 
     m_classifyGraph = loaded;
     m_needsSyncClassifyFallback = false;
-    m_classifyGraphIsa = (graphIsa > 0) ? graphIsa : kSupportedInterpIsa;
+    m_classifyGraphIsa = (graphIsa > 0) ? graphIsa : EffectiveInterpIsa();
     m_classifyGraphGen = graphGen;
     m_classifyGraphHash = graphHash;
     DebugLog("RenderIpc: loaded classify.bin isa=" + std::to_string(m_classifyGraphIsa) +
@@ -414,7 +414,7 @@ bool CRenderIpcClient::PerformHandshake(HANDLE hPipe, DWORD timeoutMs, ipc::Pong
         !ipc::WritePipeFrameTimed(
             hPipe,
             ipc::EncodePingCommand(
-                0, GetCurrentProcessId(), kSupportedInterpIsa, wire::kProtocolVersion),
+                0, GetCurrentProcessId(), EffectiveInterpIsa(), wire::kProtocolVersion),
             writeMs)) {
         return false;
     }
@@ -918,7 +918,7 @@ bool CRenderIpcClient::SendKeyInput(const ipc::KeyInputRequest& req,
         }
         ApplyServerStateB64(outResp.stateB64);
         UpdateSpecFrames(outResp); // S4-2c-2b：缓存本回包投机三元组（空串 → 清缓存）
-        if (!outResp.graphB64.empty() || outResp.graphIsa > kSupportedInterpIsa) {
+        if (!outResp.graphB64.empty() || outResp.graphIsa > EffectiveInterpIsa()) {
             ApplyGraphPayload(m_lastPong.serverIsa, outResp.graphIsa, outResp.graphGen,
                               outResp.graphHash, outResp.graphB64, false);
         }

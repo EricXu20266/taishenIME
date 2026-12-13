@@ -153,6 +153,10 @@ struct ServerState {
     std::atomic<int> activeConnections{0};
     std::atomic<ULONGLONG> lastDictNotReadyLogTick{0};
     std::atomic<ULONGLONG> lastConnLimitLogTick{0};
+    // F4c：按键路径覆盖统计（server 进程内累计，Pong 上报）。
+    // 门槛判据：legacyPath == 0 才允许删除 16 路由。
+    std::atomic<uint64_t> intentPathCount{0};
+    std::atomic<uint64_t> legacyPathCount{0};
     std::atomic<ULONGLONG> lastCompatClientLogTick{0};
     HWND msgHwnd = nullptr;
 };
