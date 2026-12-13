@@ -132,6 +132,10 @@ struct SessionSnapshot {
     uint64_t viewRev = 0;
     uint64_t memoryEpoch = 0;
     std::vector<uint8_t> editStateBytes;
+    /// F3：权威数字槽位半开区间 [start, end)，源自 core `grid.digit_slots`。
+    /// 候选窗据此判定编号；旧 runtime 缺字段时保持 (0,0) → 回退自算。
+    uint8_t digitSlotStart = 0;
+    uint8_t digitSlotEnd = 0;
 
     bool IsAscii() const { return (modeBits & kModeAscii) != 0; }
     bool IsAsciiPunct() const { return (modeBits & kModeAsciiPunct) != 0; }

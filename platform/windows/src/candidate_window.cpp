@@ -157,6 +157,27 @@ public:
         m_layoutDirty = true;
         Invalidate();
     }
+    /// F3：服务端权威槽位区间（快照驱动，生产路径）。触发重算布局。
+    void SetServerDigitSlots(size_t start, size_t end)
+    {
+        if (m_hasServerDigitSlots && m_serverDigitSlotStart == start &&
+            m_serverDigitSlotEnd == end) {
+            return;
+        }
+        m_hasServerDigitSlots = true;
+        m_serverDigitSlotStart = start;
+        m_serverDigitSlotEnd = end;
+        m_layoutDirty = true;
+        Invalidate();
+    }
+    /// F3：清除服务端槽位 → 回退手动 override / 自算（v5 兼容）。
+    void ClearServerDigitSlots()
+    {
+        if (!m_hasServerDigitSlots) return;
+        m_hasServerDigitSlots = false;
+        m_layoutDirty = true;
+        Invalidate();
+    }
     /// S4-3：最近一次布局中实际绘制了非空数字标签的候选下标
     const std::vector<size_t>& DrawnDigitSlots() const
     {
@@ -264,7 +285,8 @@ public:
         m_maxItemW = 0.0f;
         float sumHorizontalW = 0.0f;
         const float maxAllowed = MaxItemWidthDip();
-        // S4-1b：有效数字槽位区间 — override 钳位至 [min(start,n), min(end,n)) 且长度 ≤10；默认 [0, min(n,10))
+        // S4-1b/F3：有效数字槽位区间优先级 — 手动 override（逃生口）> 服务端权威区间
+        // （快照驱动，生产路径）> 自算 [0, min(n,10))（v5 回退）。
         const size_t nCand = m_candidates.size();
         size_t slotStart = 0;
         size_t slotEnd = (std::min)(nCand, static_cast<size_t>(10));
@@ -272,6 +294,11 @@ public:
             slotStart = (std::min)(m_digitSlotStart, nCand);
             slotEnd = (std::min)(m_digitSlotEnd, nCand);
             slotEnd = (std::min)(slotEnd, slotStart + 10);
+            if (slotEnd < slotStart) slotEnd = slotStart;
+        } else if (m_hasServerDigitSlots) {
+            // F3：服务端权威区间仅钳到候选数（core 已保证 ≤9，不再钳 10）。
+            slotStart = (std::min)(m_serverDigitSlotStart, nCand);
+            slotEnd = (std::min)(m_serverDigitSlotEnd, nCand);
             if (slotEnd < slotStart) slotEnd = slotStart;
         }
         m_drawnDigitSlots.clear();
@@ -713,6 +740,10 @@ private:
     bool m_digitSlotsOverride = false;
     size_t m_digitSlotStart = 0;
     size_t m_digitSlotEnd = 0;
+    // F3：服务端权威槽位区间（快照驱动，生产路径）。优先级低于手动 override。
+    bool m_hasServerDigitSlots = false;
+    size_t m_serverDigitSlotStart = 0;
+    size_t m_serverDigitSlotEnd = 0;
     mutable std::vector<size_t> m_drawnDigitSlots;
     float m_corner = 4.0f;
     float m_hilite = 3.0f;
@@ -950,6 +981,18 @@ void CCandidateWindow::SetDigitSlots(size_t start, size_t end)
 void CCandidateWindow::ClearDigitSlotsOverride()
 {
     m_panel->ClearDigitSlots();
+    RefreshVisibleLayout();
+}
+
+void CCandidateWindow::SetServerDigitSlots(size_t start, size_t end)
+{
+    m_panel->SetServerDigitSlots(start, end);
+    RefreshVisibleLayout();
+}
+
+void CCandidateWindow::ClearServerDigitSlots()
+{
+    m_panel->ClearServerDigitSlots();
     RefreshVisibleLayout();
 }
 

@@ -173,6 +173,12 @@ pub struct SessionSnapshot {
     pub view_rev: u64,
     pub memory_epoch: u64,
     pub edit_state_bytes: Vec<u8>,
+    /// F3：权威数字槽位半开区间 `[start, end)`（§3.6），源自 core
+    /// `PresentationModel.grid.digit_slots`。候选窗据此判定编号，不再自算。
+    /// 位于线格式末尾：旧 runtime 缺字段时 C++ 解码保持默认（候选窗回退自算）。
+    /// 页上限 9（F1），u8 足够。
+    pub digit_slot_start: u8,
+    pub digit_slot_end: u8,
 }
 
 /// 一次步进动作的完整回复（含上屏文本与最新会话呈现快照）。
@@ -1551,6 +1557,9 @@ impl RuntimeHost {
                 view_rev: session.state.view_rev,
                 memory_epoch: session.state.memory_epoch,
                 edit_state_bytes,
+                // F3：语音候选无数字槽位语义（不参与数字选词）。
+                digit_slot_start: 0,
+                digit_slot_end: 0,
             };
         }
 
@@ -1642,6 +1651,12 @@ impl RuntimeHost {
         let edit_state_bytes =
             classify_builder::encode_edit_state(&session.state).unwrap_or_default();
 
+        // F3：权威数字槽位取自 core PresentationModel.grid.digit_slots（§3.6）。
+        let digit_slot_start =
+            u8::try_from(session.last_view.grid.digit_slots.start).unwrap_or(0);
+        let digit_slot_end =
+            u8::try_from(session.last_view.grid.digit_slots.end).unwrap_or(0);
+
         SessionSnapshot {
             session_id: session.id,
             pinyin,
@@ -1663,6 +1678,8 @@ impl RuntimeHost {
             view_rev: session.state.view_rev,
             memory_epoch: session.state.memory_epoch,
             edit_state_bytes,
+            digit_slot_start,
+            digit_slot_end,
         }
     }
 

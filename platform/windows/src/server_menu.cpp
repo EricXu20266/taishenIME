@@ -37,6 +37,9 @@ void ExecuteCandidateMenuCommand(ServerState& st, uint32_t cmd)
     std::vector<std::string> refreshedCands;
     int refreshedPage = 0;
     int refreshedTotalPages = 0;
+    // F3：锁块内提取的权威槽位区间（refreshedSnap 作用域止于锁块，需带出）。
+    size_t refreshedDigitSlotStart = 0;
+    size_t refreshedDigitSlotEnd = 0;
     bool mutated = false;
     {
         std::lock_guard<std::mutex> lock(st.engineMutex);
@@ -91,6 +94,8 @@ void ExecuteCandidateMenuCommand(ServerState& st, uint32_t cmd)
         if (mutated && st.activeInputSessionId == ctx.sessionId) {
             refreshedPage = static_cast<int>(refreshedSnap.currentPage);
             refreshedTotalPages = static_cast<int>(refreshedSnap.totalPages);
+            refreshedDigitSlotStart = refreshedSnap.digitSlotStart;
+            refreshedDigitSlotEnd = refreshedSnap.digitSlotEnd;
             refreshedCands.reserve(refreshedSnap.pageCandidates.size());
             for (const auto& c : refreshedSnap.pageCandidates) {
                 refreshedCands.push_back(c.DisplayText());
@@ -116,6 +121,9 @@ void ExecuteCandidateMenuCommand(ServerState& st, uint32_t cmd)
             st.candidateWindow.Hide();
         } else {
             st.candidateWindow.SetSelectedIndex(0);
+            // F3：菜单操作（尤其删除）后候选列表变化，用刷新快照的权威槽位区间同步候选窗。
+            st.candidateWindow.SetServerDigitSlots(
+                refreshedDigitSlotStart, refreshedDigitSlotEnd);
             st.candidateWindow.UpdateState(
                 st.lastShow.pinyin,
                 st.lastShow.candidates,

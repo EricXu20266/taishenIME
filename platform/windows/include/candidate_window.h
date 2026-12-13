@@ -89,6 +89,14 @@ public:
     /// S4-1b：恢复默认一维语义 [0, min(candidates.size(), 10))
     void ClearDigitSlotsOverride();
 
+    /// F3：服务端权威数字槽位半开区间 [start, end)（快照驱动，生产路径）。
+    /// 候选窗据此判定编号，不再自算；标签文本仍按用户 label_format 渲染。
+    /// 优先级低于 SetDigitSlots 手动 override（逃生口）。
+    void SetServerDigitSlots(size_t start, size_t end);
+
+    /// F3：清除服务端槽位 → 回退手动 override / 自算（v5 兼容）。
+    void ClearServerDigitSlots();
+
     /// 设置候选窗字体与字号（V0.2.21）
     void SetFont(const std::wstring& face, float size);
 

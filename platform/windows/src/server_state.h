@@ -134,6 +134,9 @@ struct ServerState {
     // 引擎互斥锁与活跃输入会话（管道工作线程 + 维护定时器共用）
     std::mutex engineMutex;
     uint64_t activeInputSessionId = 0;
+    // F3：服务端权威数字槽位区间（管道线程持 engineMutex 写入，UI 线程 Show handler 原子读）。
+    // packed = start | (end << 16)；0xFFFFFFFF = 未设置（候选窗回退自算，v5 兼容）。
+    std::atomic<uint32_t> serverDigitSlotsPacked{0xFFFFFFFFu};
     std::atomic<bool> engineReady{false};
     std::atomic<bool> shuttingDown{false};
     std::atomic<uint32_t> windowBand{0};
@@ -172,7 +175,10 @@ void SendVirtualKey(WORD vk);
 LONG WINAPI ServerCrashFilter(EXCEPTION_POINTERS* info);
 
 // ---- server_keyinput.cpp：按键语义与候选响应 ----
-void PopulateCandidateResponse(const taishen::rt::SessionSnapshot& snap,
+/// 用快照填充候选响应，并把权威数字槽位区间记入 `st.serverDigitSlotsPacked`
+/// （F3：供 UI 线程 Show handler 喂候选窗，管道线程持 engineMutex 写入）。
+void PopulateCandidateResponse(ServerState& st,
+                               const taishen::rt::SessionSnapshot& snap,
                                taishen::ipc::CandidateListResponse& resp);
 /// 将 `ImeConfig` 映射为 `ClassifyConfigWire`（仅含 `affects_classify = true` 字段）
 taishen::rt::ClassifyConfigWire BuildServerClassifyConfig(const taishen::ImeConfig& cfg);

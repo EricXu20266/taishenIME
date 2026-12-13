@@ -46,12 +46,18 @@ bool ServerKeypadShiftEquivalent(uint32_t rawVk)
 
 } // namespace
 
-void PopulateCandidateResponse(const taishen::rt::SessionSnapshot& snap,
+void PopulateCandidateResponse(ServerState& st,
+                               const taishen::rt::SessionSnapshot& snap,
                                taishen::ipc::CandidateListResponse& resp)
 {
     resp.preedit = snap.preedit;
     resp.pinyin = snap.pinyin;
     resp.syllable = snap.syllableDisplay;
+
+    // F3：把权威数字槽位区间记入 ServerState（start | end<<16）。
+    // UI 线程 Show handler 原子读取后喂候选窗；0xFFFFFFFF 才是「未设置」哨兵。
+    st.serverDigitSlotsPacked.store(static_cast<uint32_t>(snap.digitSlotStart) |
+                                    (static_cast<uint32_t>(snap.digitSlotEnd) << 16));
 
     resp.inCompose = snap.inCompose;
     resp.composePrefix = snap.inCompose ? snap.composePrefix : std::string();
@@ -379,7 +385,7 @@ void ProcessServerKeyInputLocked(ServerState& st,
     }
 
     resp.eaten = eaten;
-    PopulateCandidateResponse(snap, resp);
+    PopulateCandidateResponse(st, snap, resp);
     resp.stateB64 = BuildServerEditStateB64Locked(
         st,
         req.asciiMode,
@@ -657,13 +663,13 @@ void HandleServerHostConsumed(ServerState& st,
     if (!taishen::Base64Decode(req.intentB64, intentBytes) || intentBytes.empty()) {
         taishen::ForceLog("taishen_server: host_consumed with empty/invalid intentB64 sid=" +
                           std::to_string(req.sessionId));
-        PopulateCandidateResponse(taishen::rt::GetSnapshot(), resp);
+        PopulateCandidateResponse(st, taishen::rt::GetSnapshot(), resp);
         return;
     }
     std::lock_guard<std::mutex> lock(st.engineMutex);
     if (st.activeInputSessionId != req.sessionId) {
         // 会话已切换：帧必然过期。回当前快照让宿主按正常路径刷新，不置 eaten。
-        PopulateCandidateResponse(taishen::rt::GetSnapshot(), resp);
+        PopulateCandidateResponse(st, taishen::rt::GetSnapshot(), resp);
         return;
     }
     // S4-2c-2a 零重算：原样转 RuntimeRequest::ReportConsumed（变体 49），
@@ -680,7 +686,7 @@ void HandleServerHostConsumed(ServerState& st,
     }
     resp.specEpoch = reply.specEpoch;
     resp.stateHash = reply.stateHash;
-    PopulateCandidateResponse(reply.snapshot, resp);
+    PopulateCandidateResponse(st, reply.snapshot, resp);
     resp.stateB64 = BuildServerEditStateB64Locked(
         st,
         reply.snapshot.IsAscii(),

@@ -1,6 +1,6 @@
 ﻿/// 候选窗口测试 — 独立 exe（控制台目标）
 ///
-/// 默认：S4-1b/S4-3 数字槽位渲染一致性矩阵（无头，不创建 HWND），返回 0 = 通过。
+/// 默认：F3 服务端权威数字槽位渲染一致性矩阵（无头，不创建 HWND），返回 0 = 通过。
 /// 传 --gui 参数：额外运行窗口冒烟（Initialize + 渲染 + 定位 + 隐藏）。
 /// 用法：test_candidate_window.exe [--gui]
 
@@ -30,17 +30,6 @@ std::vector<std::string> MakeCands(size_t n)
     return v;
 }
 
-/// 预期槽位序列：override 钳位至 [min(start,n), min(end,n)) 且长度 ≤10；默认 [0, min(n,10))
-std::vector<size_t> ExpectSlots(size_t n, bool override, size_t start, size_t end)
-{
-    if (!override) return SlotRange(0, (std::min)(n, size_t(10)));
-    size_t s = (std::min)(start, n);
-    size_t e = (std::min)(end, n);
-    e = (std::min)(e, s + 10);
-    if (e < s) e = s;
-    return SlotRange(s, e);
-}
-
 bool CheckSlots(const char* name,
                 const std::vector<size_t>& drawn,
                 const std::vector<size_t>& expect)
@@ -54,74 +43,51 @@ bool CheckSlots(const char* name,
     return false;
 }
 
-/// S4-1b/S4-3 渲染一致性矩阵：布局模式 × 候选数 × 槽位配置。
-/// 断言 DrawnDigitSlotsForTest() 与预期 digit_slots 序列逐项一致；
-/// 多行展开 15 条候选时仅 0..9 标号（槽外 10..14 无数字标签）。
+/// F3：服务端权威槽位区间（快照驱动）渲染一致性矩阵。
+/// 模拟生产路径：server 经 SetServerDigitSlots 把 core `grid.digit_slots` 区间喂给候选窗，
+/// 断言 DrawnDigitSlotsForTest() 与权威区间逐项一致（页上限 9，不再有第 10 槽用例）。
+/// 五组页面场景 + 两组判别用例（证明「服务端区间优先于自算」，而非平凡相等）。
 int RunDigitSlotMatrix()
 {
     struct SlotCase {
         const char* name;
-        bool override;
-        size_t start;
-        size_t end;
+        size_t n;     // 候选数
+        size_t start; // 服务端权威区间 start
+        size_t end;   // 服务端权威区间 end（开区间）
     };
     const SlotCase cases[] = {
-        { "default",            false,  0,  0 },
-        { "slots(0,5)",         true,   0,  5 },
-        { "slots(2,7)",         true,   2,  7 },
-        { "slots(8,20)-hi-clamp", true, 8, 20 },
-        { "slots(12,18)-both-clamp", true, 12, 18 },
-        { "slots(20,25)-all-oob",  true, 20, 25 },
-        { "slots(0,15)-len-cap",   true, 0, 15 },
+        // 五组页面场景（grid.digit_slots = 0..page_len）
+        { "page7-full",         7, 0, 7 },
+        { "page9-full",         9, 0, 9 },
+        { "last-page-3",        3, 0, 3 },
+        { "page3-of-many",      7, 0, 7 },
+        { "v-symbol-page",      5, 0, 5 },
+        // 判别 1：服务端区间为自算 [0,min(n,10)) 的真子集 → 证明走服务端而非自算
+        { "server-subset-5of9", 9, 0, 5 },
+        // 判别 2：非零 start 区间（未来跨页编号）→ 自算永远得不出
+        { "server-offset-2to7", 9, 2, 7 },
     };
-    const size_t counts[] = { 0, 1, 5, 10, 15 };
+
     int failed = 0;
     int total = 0;
-    for (int mode = 0; mode < 3; ++mode) {  // 0=横排单行 1=竖排 2=多行展开
-        for (size_t n : counts) {
-            for (const auto& c : cases) {
-                taishen::CCandidateWindow wnd;
-                if (mode == 1) wnd.SetVerticalLayout(true);
-                if (mode == 2) wnd.SetMultiRow(true);
-                if (c.override) wnd.SetDigitSlots(c.start, c.end);
-                int w = 0;
-                int h = 0;
-                wnd.PrepareLayoutForTest("zhong", MakeCands(n), 0, 1, w, h);
-                const std::vector<size_t> expect =
-                    ExpectSlots(n, c.override, c.start, c.end);
-                char name[128];
-                std::snprintf(name, sizeof(name), "mode=%d n=%zu %s", mode, n, c.name);
-                ++total;
-                if (!CheckSlots(name, wnd.DrawnDigitSlotsForTest(), expect)) ++failed;
-            }
-        }
-    }
-
-    // 边界：反向区间 (7,2) → 空槽位序列
-    {
+    for (const auto& c : cases) {
         taishen::CCandidateWindow wnd;
-        wnd.SetDigitSlots(7, 2);
+        wnd.SetServerDigitSlots(c.start, c.end);
         int w = 0;
         int h = 0;
-        wnd.PrepareLayoutForTest("zhong", MakeCands(15), 0, 1, w, h);
+        wnd.PrepareLayoutForTest("zhong", MakeCands(c.n), 0, 1, w, h);
+        // 服务端区间钳位至候选数（core 已保证 end ≤ 9；用例 end ≤ n 不触发钳位）
+        size_t expStart = (std::min)(c.start, c.n);
+        size_t expEnd = (std::min)(c.end, c.n);
+        if (expEnd < expStart) expEnd = expStart;
+        const std::vector<size_t> expect = SlotRange(expStart, expEnd);
+        char name[128];
+        std::snprintf(name, sizeof(name), "n=%zu %s", c.n, c.name);
         ++total;
-        if (!CheckSlots("reversed(7,2)", wnd.DrawnDigitSlotsForTest(),
-                        SlotRange(0, 0))) ++failed;
-    }
-    // 边界：ClearDigitSlotsOverride 后恢复默认 [0, min(n,10))
-    {
-        taishen::CCandidateWindow wnd;
-        wnd.SetDigitSlots(2, 5);
-        int w = 0;
-        int h = 0;
-        wnd.PrepareLayoutForTest("zhong", MakeCands(15), 0, 1, w, h);
-        wnd.ClearDigitSlotsOverride();
-        ++total;
-        if (!CheckSlots("clear-restore-default", wnd.DrawnDigitSlotsForTest(),
-                        SlotRange(0, 10))) ++failed;
+        if (!CheckSlots(name, wnd.DrawnDigitSlotsForTest(), expect)) ++failed;
     }
 
-    std::printf("[S4-3] digit slot matrix: %d/%d passed\n", total - failed, total);
+    std::printf("[F3] server digit slot matrix: %d/%d passed\n", total - failed, total);
     return failed;
 }
 

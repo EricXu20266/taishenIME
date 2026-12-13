@@ -68,16 +68,23 @@ bool DecodeSnapshot(postcard::Decoder& dec, SessionSnapshot& out)
         }
         out.pageCandidates.push_back(std::move(item));
     }
-    return dec.ReadBool(out.inCompose) &&
-           dec.ReadString(out.composePrefix) &&
-           dec.ReadString(out.composeRemaining) &&
-           dec.ReadU16(out.modeBits) &&
-           dec.ReadU8(out.inputMode) &&
-           dec.ReadBool(out.isSymbolPrefix) &&
-           dec.ReadBool(out.semicolonActive) &&
-           dec.ReadU64(out.viewRev) &&
-           dec.ReadU64(out.memoryEpoch) &&
-           dec.ReadBytes(out.editStateBytes);
+    if (!(dec.ReadBool(out.inCompose) &&
+          dec.ReadString(out.composePrefix) &&
+          dec.ReadString(out.composeRemaining) &&
+          dec.ReadU16(out.modeBits) &&
+          dec.ReadU8(out.inputMode) &&
+          dec.ReadBool(out.isSymbolPrefix) &&
+          dec.ReadBool(out.semicolonActive) &&
+          dec.ReadU64(out.viewRev) &&
+          dec.ReadU64(out.memoryEpoch) &&
+          dec.ReadBytes(out.editStateBytes))) {
+        return false;
+    }
+    // F3：线格式末尾新增字段——旧 runtime 未写入时 ReadU8 失败，
+    // 保持默认 (0,0)，候选窗回退自算（v5 兼容，不影响前面字段）。
+    if (!dec.ReadU8(out.digitSlotStart)) out.digitSlotStart = 0;
+    if (!dec.ReadU8(out.digitSlotEnd)) out.digitSlotEnd = 0;
+    return true;
 }
 
 bool DecodeStepReply(postcard::Decoder& dec, StepReply& out)

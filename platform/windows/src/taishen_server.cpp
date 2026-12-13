@@ -405,6 +405,15 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             } else {
                 g_state->holdShowActive = false;
                 KillTimer(g_state->msgHwnd, kTimerHoldShowId);
+                // F3：喂服务端权威数字槽位区间（快照驱动）；未设置则回退自算。
+                const uint32_t packedSlots = g_state->serverDigitSlotsPacked.load();
+                if (packedSlots == 0xFFFFFFFFu) {
+                    g_state->candidateWindow.ClearServerDigitSlots();
+                } else {
+                    g_state->candidateWindow.SetServerDigitSlots(
+                        static_cast<size_t>(packedSlots & 0xFFFFu),
+                        static_cast<size_t>(packedSlots >> 16));
+                }
                 g_state->candidateWindow.UpdateState(
                     cmd->pinyin, cmd->candidates, cmd->caret, cmd->page,
                     cmd->totalPages);
