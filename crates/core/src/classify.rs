@@ -611,6 +611,86 @@ mod tests {
         );
     }
 
+    /// F4c 第一刀删除门槛：列出待删键在典型状态下的 `(verdict, intent)`。
+    ///
+    /// 判据：`EatAndStep` 且 `intent == None` 的键**不能删路由**——intent 路径无从执行，
+    /// 删了就是丢键。当前已知缺口：Tab（缺专用变体）、Ctrl+Backspace（删音节无变体）。
+    /// 本测试先把覆盖矩阵固定下来，删除路由后再按矩阵补第二刀。
+    #[test]
+    fn f4c_intent_coverage_matrix() {
+        let cfg = ClassifyConfig::default();
+
+        let empty = EditState::default();
+        let mut buf = EditState::default();
+        buf.buffer.push('n').unwrap();
+        buf.buffer.push('i').unwrap();
+        buf.cursor = 2;
+        buf.page_len = 7;
+        let mut compose = EditState::default();
+        for ch in ['z', 'h', 'o', 'n', 'g'] {
+            compose.buffer.push(ch).unwrap();
+        }
+        compose.cursor = 5;
+        compose.page_len = 7;
+        compose.in_compose = true;
+        let mut ascii = EditState::default();
+        ascii.mode = ModeBits(ModeBits::ASCII);
+
+        let states: [(&str, &EditState); 4] =
+            [("empty", &empty), ("buf", &buf), ("compose", &compose), ("ascii", &ascii)];
+        let keys: [(&str, LogicalKey); 14] = [
+            ("A", LogicalKey::Alpha(b'A')),
+            ("1", LogicalKey::Digit(1)),
+            ("9", LogicalKey::Digit(9)),
+            ("Back", LogicalKey::Backspace),
+            ("Left", LogicalKey::Left),
+            ("Right", LogicalKey::Right),
+            ("Home", LogicalKey::Home),
+            ("End", LogicalKey::End),
+            ("PgUp", LogicalKey::PageUp),
+            ("PgDn", LogicalKey::PageDown),
+            ("Space", LogicalKey::Space),
+            ("Return", LogicalKey::Return),
+            ("Esc", LogicalKey::Escape),
+            ("Tab", LogicalKey::Tab),
+        ];
+
+        let mut missing: alloc::string::String = alloc::string::String::new();
+        for (sname, st) in states {
+            for (kname, key) in keys {
+                for (mods, mname) in
+                    [(Mods::NONE, "none"), (Mods(Mods::SHIFT), "shift"), (Mods(Mods::CTRL), "ctrl")]
+                {
+                    let ev = ClassifyKeyEvent {
+                        key,
+                        mods,
+                        caps: CapsMode::Lower,
+                    };
+                    let (verdict, intent) = classify_ref(&cfg, st, ev);
+                    if verdict == KeyVerdict::EatAndStep && intent.is_none() {
+                        missing.push_str(&alloc::format!("{sname}/{kname}/{mname}; "));
+                    }
+                }
+            }
+        }
+        // 已知缺口（第二刀补）：Tab 缺专用变体；Ctrl+Backspace 缺删音节变体（现由 server 路由兜底）。
+        // 其它任何 EatAndStep+None 组合都意味着「吞了键却没有意图可执行」，不允许删路由。
+        for part in missing.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let known = part.ends_with("/Tab/none")
+                || part.ends_with("/Tab/shift")
+                || part.ends_with("/Tab/ctrl")
+                || part.ends_with("/Back/ctrl");
+            assert!(
+                known,
+                "出现未登记的 EatAndStep+None 组合：{part}（该键不可删路由）"
+            );
+        }
+    }
+
     #[test]
     fn s2_punct_all_10_pairs_open_close_and_step_transactions() {
         let lex = MockLexicon::new().with_full_dict_ready();
