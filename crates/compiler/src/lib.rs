@@ -28,6 +28,7 @@ pub const fn compiler_ready() -> bool {
 mod tests {
     use super::*;
     use core_engine::ClassifyConfig;
+    use protocol::ISA_VERSION;
 
     #[test]
     fn compiler_is_ready_and_loads_all_schemas() {
@@ -71,7 +72,7 @@ mod tests {
 
         for platform in [TargetPlatform::Windows, TargetPlatform::MacOs] {
             for cfg in &configs {
-                let compiled = compile_classify(&bundle, platform, cfg)
+                let compiled = compile_classify(&bundle, platform, cfg, ISA_VERSION)
                     .expect("compile_classify must produce valid TSCG graph");
                 assert!(
                     compiled.stats.dag_nodes <= tscg::MAX_DAG_NODES,
@@ -159,13 +160,13 @@ mod tests {
             ..ClassifyConfig::default()
         };
         let g_pair = interp::load(
-            &compile_classify(&bundle, TargetPlatform::Windows, &cfg_pair)
+            &compile_classify(&bundle, TargetPlatform::Windows, &cfg_pair, ISA_VERSION)
                 .unwrap()
                 .bytes,
         )
         .unwrap();
         let g_single = interp::load(
-            &compile_classify(&bundle, TargetPlatform::Windows, &cfg_single)
+            &compile_classify(&bundle, TargetPlatform::Windows, &cfg_single, ISA_VERSION)
                 .unwrap()
                 .bytes,
         )
@@ -255,7 +256,7 @@ mod tests {
             page_numpad: true,
             ..ClassifyConfig::default()
         };
-        let compiled = compile_classify(&bundle, TargetPlatform::Windows, &cfg).unwrap();
+        let compiled = compile_classify(&bundle, TargetPlatform::Windows, &cfg, ISA_VERSION).unwrap();
         let graph = interp::load(&compiled.bytes).unwrap();
 
         // 1. 中文标点态：VK_ADD (0x6B) 与 VK_MULTIPLY (0x6A) 不按 Shift 也直接产出 '+' / '*'
@@ -303,7 +304,7 @@ mod tests {
 
         let bundle = SchemaBundle::load_default().unwrap();
         let cfg = ClassifyConfig::default();
-        let mut compiled = compile_classify(&bundle, TargetPlatform::Windows, &cfg).unwrap();
+        let mut compiled = compile_classify(&bundle, TargetPlatform::Windows, &cfg, ISA_VERSION).unwrap();
         // 把首个 RET_EAT_STEP(ToggleAscii) 节点改写为 RET_PASS，并重算 content_hash
         let dag_off = u32::from_le_bytes(compiled.bytes[0x24..0x28].try_into().unwrap()) as usize;
         let dag_len = u32::from_le_bytes(compiled.bytes[0x28..0x2C].try_into().unwrap()) as usize;
@@ -364,7 +365,7 @@ mod tests {
         });
 
         for cfg in &extra_configs {
-            let compiled = compile_classify(&bundle, TargetPlatform::Windows, cfg).unwrap();
+            let compiled = compile_classify(&bundle, TargetPlatform::Windows, cfg, ISA_VERSION).unwrap();
             let rt_bytes = runtime::compile_windows_classify_bin(cfg).unwrap();
             assert_eq!(
                 rt_bytes, compiled.bytes,
@@ -404,7 +405,7 @@ mod tests {
         let configs: Vec<ClassifyConfig> =
             standard_config_profiles().iter().map(|&(_, c)| c).collect();
         for cfg in &configs {
-            let compiled = compile_classify(&bundle, TargetPlatform::MacOs, cfg).unwrap();
+            let compiled = compile_classify(&bundle, TargetPlatform::MacOs, cfg, ISA_VERSION).unwrap();
             let rt_bytes = runtime::compile_macos_classify_bin(cfg).unwrap();
             assert_eq!(
                 rt_bytes, compiled.bytes,

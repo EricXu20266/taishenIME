@@ -119,7 +119,7 @@ pub fn compile_and_verify(
     cfg: &ClassifyConfig,
 ) -> Result<VerificationReport, String> {
     let start = Instant::now();
-    let compiled = compile_classify(bundle, platform, cfg)?;
+    let compiled = compile_classify(bundle, platform, cfg, bundle.classify.meta.isa_target)?;
     let graph = interp::load(&compiled.bytes).ok_or_else(|| {
         format!(
             "interp::load 拒绝了 {} ({profile_name}) 图",

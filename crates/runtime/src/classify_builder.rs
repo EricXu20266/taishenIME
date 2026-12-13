@@ -958,15 +958,44 @@ fn sha256_128(data: &[u8]) -> [u8; 16] {
     out
 }
 
-/// 根据给定 `ClassifyConfig` 编译 Windows ISA v1 `classify.bin`（TSCG）并经 `interp::load` 校验。
+/// 根据给定 `ClassifyConfig` 编译 Windows 当前 ISA（`ISA_VERSION`）`classify.bin`（TSCG）并经 `interp::load` 校验。
 pub fn compile_windows_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, String> {
-    compile_platform_classify_bin("Windows", &windows_physical_keys(), WIN_KEYMAP_BINDS, cfg)
+    compile_windows_classify_bin_isa(cfg, ISA_VERSION)
 }
 
-/// 根据给定 `ClassifyConfig` 编译 macOS ISA v1 `classify.bin`（TSCG，消费 `keymaps/mac.toml` + `punct_fst.toml`）
+/// 按指定 ISA 版本编译 Windows `classify.bin`。`isa_version = ISA_VERSION - 1`（N-1）时规则 20
+/// 退化为 `special != None`（不读 `VAR_SYMBOL_PREFIX`），供旧 DLL 快路径；当前 ISA 用完整规则。
+pub fn compile_windows_classify_bin_isa(
+    cfg: &ClassifyConfig,
+    isa_version: u16,
+) -> Result<Vec<u8>, String> {
+    compile_platform_classify_bin(
+        "Windows",
+        &windows_physical_keys(),
+        WIN_KEYMAP_BINDS,
+        cfg,
+        isa_version,
+    )
+}
+
+/// 根据给定 `ClassifyConfig` 编译 macOS 当前 ISA `classify.bin`（TSCG，消费 `keymaps/mac.toml` + `punct_fst.toml`）
 /// 并经 `interp::load` 校验。
 pub fn compile_macos_classify_bin(cfg: &ClassifyConfig) -> Result<Vec<u8>, String> {
-    compile_platform_classify_bin("macOS", &macos_physical_keys(), MAC_KEYMAP_BINDS, cfg)
+    compile_macos_classify_bin_isa(cfg, ISA_VERSION)
+}
+
+/// 按指定 ISA 版本编译 macOS `classify.bin`（语义同 [`compile_windows_classify_bin_isa`]）。
+pub fn compile_macos_classify_bin_isa(
+    cfg: &ClassifyConfig,
+    isa_version: u16,
+) -> Result<Vec<u8>, String> {
+    compile_platform_classify_bin(
+        "macOS",
+        &macos_physical_keys(),
+        MAC_KEYMAP_BINDS,
+        cfg,
+        isa_version,
+    )
 }
 
 fn compile_platform_classify_bin(
@@ -974,6 +1003,7 @@ fn compile_platform_classify_bin(
     keys: &[PlatformPhysicalKey],
     keymap_binds: &[KeymapBindDef],
     cfg: &ClassifyConfig,
+    isa_version: u16,
 ) -> Result<Vec<u8>, String> {
     // 1. Keymap（消费 xtask codegen 生成的平台 keymaps/*.toml 真源表）
     let mut keymap = Vec::with_capacity(keymap_binds.len());
@@ -1195,10 +1225,15 @@ fn compile_platform_classify_bin(
     }
 
     // Rule 20: digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态数字按字符吞键
+    // N-1 图（isa_version < 2）不读 VAR_SYMBOL_PREFIX，退化为仅 special 态吞数字（决策 A2）。
     {
         let digits_body = build_all_digits_char(&mut dag, keys, cur);
-        let if_symbol = dag.eq(VAR_SYMBOL_PREFIX, 1, digits_body, cur);
-        cur = dag.eq(VAR_SPECIAL, 0, if_symbol, digits_body);
+        if isa_version >= 2 {
+            let if_symbol = dag.eq(VAR_SYMBOL_PREFIX, 1, digits_body, cur);
+            cur = dag.eq(VAR_SPECIAL, 0, if_symbol, digits_body);
+        } else {
+            cur = dag.eq(VAR_SPECIAL, 0, cur, digits_body);
+        }
     }
 
     {
@@ -1463,7 +1498,7 @@ fn compile_platform_classify_bin(
         Vec::with_capacity(HEADER_SIZE + km_bytes + dag_bytes + mealy_bytes + sp_bytes.len());
 
     out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&ISA_VERSION.to_le_bytes());
+    out.extend_from_slice(&isa_version.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&feature_bits.to_le_bytes());
     out.extend_from_slice(&[0u8; 16]);

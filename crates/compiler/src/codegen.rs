@@ -282,6 +282,7 @@ fn build_all_digits_char(
 fn compile_dag(
     keys: &[PhysicalKey],
     cfg: &ClassifyConfig,
+    isa_version: u16,
 ) -> Result<Vec<crate::tscg::FinalDagNode>, String> {
     let mut dag = DagBuilder::new();
     let pass = dag.ret_pass();
@@ -376,10 +377,15 @@ fn compile_dag(
 
     // ── Rule 20: digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态数字按字符吞键 ──
     //     旧条件 `in_compose || !buffer_empty` 会把正常拼音的数字选词误判为字符（审计 P0-2）。
+    //     N-1 图（isa_version < 2）不读 VAR_SYMBOL_PREFIX，退化为仅 special 态吞数字（决策 A2）。
     {
         let digits_body = build_all_digits_char(&mut dag, keys, cur);
-        let if_symbol = dag.eq(VAR_SYMBOL_PREFIX, 1, digits_body, cur);
-        cur = dag.eq(VAR_SPECIAL, 0, if_symbol, digits_body);
+        if isa_version >= 2 {
+            let if_symbol = dag.eq(VAR_SYMBOL_PREFIX, 1, digits_body, cur);
+            cur = dag.eq(VAR_SPECIAL, 0, if_symbol, digits_body);
+        } else {
+            cur = dag.eq(VAR_SPECIAL, 0, cur, digits_body);
+        }
     }
 
     // ── Rule 19: space_commit_first (tsf_keyevent.cpp:377-379) ──
@@ -678,6 +684,7 @@ pub fn compile_classify(
     bundle: &SchemaBundle,
     platform: TargetPlatform,
     cfg: &ClassifyConfig,
+    isa_version: u16,
 ) -> Result<CompiledClassify, String> {
     let keymap_schema = match platform {
         TargetPlatform::Windows => &bundle.keymap_win,
@@ -687,8 +694,8 @@ pub fn compile_classify(
     let keymap = compile_keymap(keymap_schema, cfg)?;
     let mut strpool = StrPoolBuilder::new();
     let mealy = compile_mealy(&bundle.punct_fst, cfg, &mut strpool)?;
-    let dag = compile_dag(&keys, cfg)?;
-    let bytes = emit_tscg(&keymap, &dag, &mealy, strpool.as_bytes())?;
+    let dag = compile_dag(&keys, cfg, isa_version)?;
+    let bytes = emit_tscg(&keymap, &dag, &mealy, strpool.as_bytes(), isa_version)?;
 
     // 编译后即刻由真实 interp::load 校验（确保任何编译产物 100% 合法）
     let loaded = interp::load(&bytes).ok_or_else(|| {

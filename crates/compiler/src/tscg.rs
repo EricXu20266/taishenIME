@@ -2,7 +2,7 @@
 //!
 //! 线格式严格与 `docs/modules/interp/ISA-v1.md` 及 `crates/interp/src/format.rs` 逐字节一致。
 
-use protocol::{ISA_VERSION, KeyIntent};
+use protocol::KeyIntent;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAGIC: [u8; 4] = *b"TSCG";
@@ -369,6 +369,7 @@ pub fn emit_tscg(
     dag: &[FinalDagNode],
     mealy: &[MealyRecord],
     strpool: &[u8],
+    isa_version: u16,
 ) -> Result<Vec<u8>, String> {
     if dag.is_empty() || dag.len() > MAX_DAG_NODES {
         return Err(format!("DAG 节点数非法: {}", dag.len()));
@@ -400,7 +401,7 @@ pub fn emit_tscg(
     let mut out = Vec::with_capacity(total);
 
     out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&ISA_VERSION.to_le_bytes());
+    out.extend_from_slice(&isa_version.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // flags = 0
     out.extend_from_slice(&feature_bits.to_le_bytes());
     out.extend_from_slice(&[0u8; 16]); // content_hash 占位（0x0C..0x1C）
