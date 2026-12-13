@@ -518,7 +518,10 @@ void RebuildServerClassifyGraph(ServerState& st, const taishen::ImeConfig& cfg)
         taishen::ForceLog("taishen_server: compiled classify.bin isa=" +
                           std::to_string(taishen::kSupportedInterpIsa) + " gen=" +
                           std::to_string(newGen) + " bytes=" + std::to_string(len) +
-                          " hash=" + newHash + (haveN1 ? " +N1" : ""));
+                          " hash=" + newHash + (haveN1 ? " +N1" : "") +
+                          " minusEqual=" + (nextCfg.pageMinusEqual ? "1" : "0") +
+                          " numpad=" + (nextCfg.pageNumpad ? "1" : "0") +
+                          " trad=" + std::to_string(nextCfg.keyToggleTraditional));
     }
 }
 

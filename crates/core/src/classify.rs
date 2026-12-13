@@ -413,8 +413,12 @@ pub(crate) fn classify_ref_impl(
     }
 
     // 14. chinese_fullwidth_punct (tsf_keyevent.cpp:336 + punct_fst.toml Mealy 机)
+    // Why: 有候选（page_len > 0）时必须让位给后续翻页/以词定字/逗号翻页规则——
+    // 与 server_keyinput「翻页优先于标点语义」一致。缺此守卫会让 '-' ',' '.' ';' '[' ']'
+    // 被中文标点 Mealy 抢走，吞键从「翻页」漂移成「插标点」（F4c 差分类 1/2/3 根因）。
     if !a.ascii
         && !a.ascii_punct
+        && a.page_len == 0
         && let Some(res) = eval_chinese_punct(cfg, &a, key, shift)
     {
         return res;
@@ -440,6 +444,9 @@ pub(crate) fn classify_ref_impl(
     // 17. edit_keys_with_buffer (tsf_keyevent.cpp:360-373)
     if !a.buffer_empty {
         match key {
+            // Ctrl+Backspace 是「删音节」，KeyIntent 缺该变体（S0.5-2 §五登记缺口）：
+            // 按 Tab / 删词的既有约定返回 None，由 server 16 路由执行 BackspaceSyllable。
+            LogicalKey::Backspace if ctrl => return (KeyVerdict::EatAndStep, None),
             LogicalKey::Backspace => return (KeyVerdict::EatAndStep, Some(KeyIntent::Backspace)),
             LogicalKey::Return => return (KeyVerdict::EatAndStep, Some(KeyIntent::CommitRaw)),
             // Tab 缺专用变体（S0.5-2 审计 §五登记缺口），按约定返回 None
@@ -550,6 +557,58 @@ mod tests {
             mods: if shift { Mods(Mods::SHIFT) } else { Mods::NONE },
             caps: CapsMode::Lower,
         }
+    }
+
+    /// F4c 差分类 1/2/3：有候选时中文标点必须让位给翻页/以词定字。
+    ///
+    /// 依据：`server_keyinput`「翻页优先于标点语义」。缺此守卫时 `-`/`,`/`.`/`;`/`[`/`]`
+    /// 会被 punct Mealy 抢走，吞键从「翻页」漂移成「插标点」。
+    #[test]
+    fn page_len_positive_yields_page_keys_not_chinese_punct() {
+        let cfg = ClassifyConfig::default();
+        let mut st = EditState::default();
+        st.buffer.push('n').unwrap();
+        st.buffer.push('i').unwrap();
+        st.cursor = 2;
+        st.page_len = 5;
+
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Minus, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::PagePrev)),
+            "有候选时 '-' 必须翻页"
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Equal, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::PageNext)),
+            "有候选时 '=' 必须翻页"
+        );
+
+        for key in [
+            LogicalKey::Comma,
+            LogicalKey::Period,
+            LogicalKey::Semicolon,
+            LogicalKey::LeftBracket,
+            LogicalKey::RightBracket,
+        ] {
+            let (verdict, intent) = classify_ref(&cfg, &st, ev(key, false));
+            let stole_punct = matches!(
+                intent,
+                Some(KeyIntent::Char('，' | '。' | '；' | '【' | '】'))
+                    | Some(KeyIntent::PunctPair { .. })
+            );
+            assert!(
+                !(verdict == KeyVerdict::EatAndStep && stole_punct),
+                "有候选时 {key:?} 不得被中文标点规则吞掉：verdict={verdict:?} intent={intent:?}"
+            );
+        }
+
+        // 无候选：标点规则必须原样生效（回归保护）。
+        st.page_len = 0;
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Comma, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('，'))),
+            "无候选时 ',' 仍应全角化"
+        );
     }
 
     #[test]

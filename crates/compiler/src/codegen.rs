@@ -416,13 +416,17 @@ fn compile_dag(
         let mv_end = dag.ret_eat_step(Some(KeyIntent::MoveEnd));
         let left = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), mv_left, cur);
         let right = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), mv_right, cur);
+        // Ctrl+Backspace 是「删音节」，KeyIntent 缺该变体（S0.5-2 §五）：
+        // ctrl 时返回 EatAndStep+None，由 server 16 路由执行 BackspaceSyllable（与 Tab/删词同约定）。
+        let bs_ctrl_none = dag.ret_eat_step(None);
+        let ctrl_bs = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL), bs_ctrl_none, bs);
         let home = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), mv_home, cur);
         let end = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), mv_end, cur);
         let body = dispatch_logical_keys(
             &mut dag,
             keys,
             &[
-                (LogicalKey::Backspace, bs),
+                (LogicalKey::Backspace, ctrl_bs),
                 (LogicalKey::Return, ret),
                 (LogicalKey::Tab, tab),
                 (LogicalKey::Left, left),
@@ -494,7 +498,9 @@ fn compile_dag(
         let punct_dispatch =
             dispatch_logical_keys(&mut dag, keys, &always_punct_arms, after_always_punct);
         let check_ascii_punct = dag.eq(VAR_MODE_ASCII_PUNCT, 0, punct_dispatch, cur);
-        cur = dag.eq(VAR_MODE_ASCII, 0, check_ascii_punct, cur);
+        let check_ascii = dag.eq(VAR_MODE_ASCII, 0, check_ascii_punct, cur);
+        // 有候选时标点让位（page_len > 0 回退到 cur，继续翻页/以词定字/逗号翻页规则）
+        cur = dag.eq(VAR_PAGE_LEN, 0, check_ascii, cur);
     }
 
     // ── Rule 13: pinyin_apostrophe_separator (tsf_keyevent.cpp:326-333) ──

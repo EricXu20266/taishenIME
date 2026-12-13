@@ -109,7 +109,7 @@ verdict = "EatAndStep"
 [[rule]]
 id = "chinese_fullwidth_punct"
 desc = "tsf_keyevent.cpp:336 中文模式标点全角化（交由 punct_fst Mealy 机）"
-when = "!mode.ascii && !mode.ascii_punct && key in PunctSet"
+when = "!mode.ascii && !mode.ascii_punct && page_len == 0 && key in PunctSet"
 verdict = "EatAndStep"
 
 [[rule]]
