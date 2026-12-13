@@ -135,7 +135,8 @@ int main()
     taishen::rt::ClassifyConfigWire cfgPair{};
     cfgPair.pairPunct = true;
     std::vector<uint8_t> binPair;
-    if (!taishen::rt::BuildClassifyGraph(cfgPair, binPair) || binPair.size() >= 8192) {
+    if (!taishen::rt::BuildClassifyGraph(cfgPair, taishen::kSupportedInterpIsa, binPair) ||
+        binPair.size() >= 8192) {
         printf("FAIL: BuildClassifyGraph(pair=true) failed or exceeded 8KB (size=%zu)\n",
                binPair.size());
         return 1;
@@ -275,7 +276,8 @@ int main()
         taishen::rt::ClassifyConfigWire cfgSingle{};
         cfgSingle.pairPunct = false;
         std::vector<uint8_t> binSingle;
-        if (!taishen::rt::BuildClassifyGraph(cfgSingle, binSingle) || binSingle.size() >= 8192) {
+        if (!taishen::rt::BuildClassifyGraph(cfgSingle, taishen::kSupportedInterpIsa, binSingle) ||
+            binSingle.size() >= 8192) {
             printf("FAIL: BuildClassifyGraph(pair=false) failed\n");
             return 1;
         }

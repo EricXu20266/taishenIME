@@ -326,9 +326,11 @@ pub enum RuntimeRequest {
         taishen_bin: Option<String>,
         port: i32,
     },
-    // 40: 编译 Windows ISA v1 `classify.bin`（TSCG）
+    // 40: 编译 Windows `classify.bin`（TSCG）。`isa_version` 指定目标 ISA：当前 ISA 用完整规则，
+    // N-1（ISA_VERSION-1）图规则 20 退化为仅 special（不读 VAR_SYMBOL_PREFIX），供旧 DLL 快路径。
     BuildClassifyGraph {
         cfg: ClassifyConfigWire,
+        isa_version: u16,
     },
     // 41: 将指定会话当前 `EditState` 编码为 postcard 字节流
     EncodeEditState {
@@ -815,9 +817,9 @@ pub fn handle_request(host: &RuntimeHost, req: RuntimeRequest) -> RuntimeRespons
                 .map(Path::new);
             RuntimeResponse::Int(host.detect_taishen(p, port))
         }
-        RuntimeRequest::BuildClassifyGraph { cfg } => {
+        RuntimeRequest::BuildClassifyGraph { cfg, isa_version } => {
             let rust_cfg = ClassifyConfig::from(cfg);
-            match classify_builder::compile_windows_classify_bin(&rust_cfg) {
+            match classify_builder::compile_windows_classify_bin_isa(&rust_cfg, isa_version) {
                 Ok(bytes) => RuntimeResponse::Bytes(bytes),
                 Err(e) => RuntimeResponse::Error {
                     code: -2,

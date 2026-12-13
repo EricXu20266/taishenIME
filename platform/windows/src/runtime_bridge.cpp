@@ -794,12 +794,13 @@ int32_t DetectTaishen(const char* taishenBin, int32_t port)
     return CallExpectInt(enc, 0);
 }
 
-bool BuildClassifyGraph(const ClassifyConfigWire& cfg, std::vector<uint8_t>& outBytes)
+bool BuildClassifyGraph(const ClassifyConfigWire& cfg, uint16_t isaVersion, std::vector<uint8_t>& outBytes)
 {
     outBytes.clear();
     postcard::Encoder enc(32);
     enc.WriteVariant(taishen::wire::kReqBuildClassifyGraph);
     EncodeClassifyConfig(enc, cfg);
+    enc.WriteU16(isaVersion);
 
     const uint8_t* ptr = nullptr;
     size_t len = 0;

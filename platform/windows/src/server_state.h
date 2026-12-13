@@ -90,7 +90,7 @@ struct ServerState {
 
     // 测试隔离与 S0.5-6 / S6-1 故障注入开关（仅在命令行显式携带 --test-pipe 时启用）
     bool testIsolatedMode = false;
-    uint16_t serverMaxIsa = 1;
+    uint16_t serverMaxIsa = 2;
     bool testNoV1Fallback = false;
     bool testCorruptGraph = false;
     bool testNoGraph = false;
@@ -102,10 +102,16 @@ struct ServerState {
     std::mutex classifyMutex;
     taishen::rt::ClassifyConfigWire classifyCfg{};
     uint64_t classifyGraphGen = 0;
-    uint16_t classifyGraphIsa = 1;
+    uint16_t classifyGraphIsa = 2;
     std::string classifyGraphHash;
     std::string classifyGraphB64;
     std::vector<uint8_t> classifyGraphRaw;
+    // N-1（ISA_VERSION-1）降级图：供旧 DLL 快路径。规则 20 退化为仅 special（不读 VAR_SYMBOL_PREFIX）。
+    // 为空表示无 N-1 图，旧 DLL 将降级 50ms 同步 IPC classify。
+    uint64_t classifyGraphN1Gen = 0;
+    std::string classifyGraphN1Hash;
+    std::string classifyGraphN1B64;
+    std::vector<uint8_t> classifyGraphN1Raw;
     std::atomic<uint64_t> stateViewRev{0};
 
     // 渲染活跃会话（UI 线程独占）

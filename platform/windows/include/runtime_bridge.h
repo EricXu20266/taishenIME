@@ -286,7 +286,8 @@ bool VoiceInjectResult(const char* text, SessionSnapshot* outSnap = nullptr, uin
 int32_t DetectTaishen(const char* taishenBin, int32_t port);
 
 // ─── classify.bin 编译、EditState 权威编码与同步 IPC classify 回退 ───
-bool BuildClassifyGraph(const ClassifyConfigWire& cfg, std::vector<uint8_t>& outBytes);
+// `isaVersion` 指定目标 ISA：当前 ISA 用完整规则；N-1（ISA_VERSION-1）图规则 20 退化为仅 special。
+bool BuildClassifyGraph(const ClassifyConfigWire& cfg, uint16_t isaVersion, std::vector<uint8_t>& outBytes);
 bool EncodeEditState(uint64_t sid, std::vector<uint8_t>& outBytes);
 bool EncodeExplicitEditState(const ExplicitEditStateWire& state, std::vector<uint8_t>& outBytes);
 uint8_t ClassifySync(

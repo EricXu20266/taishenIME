@@ -611,7 +611,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         bool isolated = false;
         std::wstring pipeName;
         std::wstring configDir;
-        uint16_t serverMaxIsa = 1;
+        uint16_t serverMaxIsa = 2;
         bool noV1Fallback = false;
         bool corruptGraph = false;
         bool noGraph = false;

@@ -49,7 +49,7 @@ int32_t taishen_interp_spec_match(const uint8_t* frames_ptr,
 namespace taishen {
 
 /// 宿主侧冻结解释器支持的 ISA 版本号（与 `crates/schema/protocol.toml` isa_version 对齐）
-constexpr uint16_t kSupportedInterpIsa = 1;
+constexpr uint16_t kSupportedInterpIsa = 2;
 
 /// `protocol::EditState` 编码长度上限（N4：≤ 2048 字节）
 constexpr size_t kEditStateMaxBytes = 2048;
