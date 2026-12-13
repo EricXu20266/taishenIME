@@ -234,7 +234,7 @@ pub(crate) struct MealyEntry {
 /// 校验通过的只读分类图句柄。
 ///
 /// 仅能由 [`crate::load`] 构造，构造完成后全部结构不变量均已在加载期验证成立：
-/// - `isa_version == protocol::ISA_VERSION`
+/// - `isa_version ∈ {protocol::ISA_VERSION, protocol::ISA_VERSION - 1}`（N-1 协商，架构 §7）
 /// - `content_hash` 与 `bytes[0x1C..]` 的 SHA-256 前 128 位一致
 /// - `keymap` 按 `(code, keypad, mods)` 严格升序且 `intent` 合法
 /// - `dag` 满足 `1 <= dag.len() <= 4096`，所有非终止节点跳转严格前向且不越界，操作码与 `var_id` 合法
@@ -325,7 +325,11 @@ pub(crate) fn parse_and_validate(bytes: &[u8]) -> Option<ClassifyGraph> {
     }
 
     let isa_version = read_u16_le(bytes, 0x04)?;
-    if isa_version != ISA_VERSION {
+    // Why: N-1 协商（架构 §7）——server 为当前 ISA 与前一 ISA 各生成一份 classify.bin，
+    // 当前解释器须能校验 N-1 图，否则双图生成时 compile 期 interp::load 拒载旧版图。
+    let isa_ok =
+        isa_version == ISA_VERSION || (ISA_VERSION >= 2 && isa_version == ISA_VERSION - 1);
+    if !isa_ok {
         return None;
     }
 

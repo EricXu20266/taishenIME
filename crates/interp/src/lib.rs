@@ -277,6 +277,19 @@ mod tests {
     }
 
     #[test]
+    fn load_accepts_n_minus_1_isa_version() {
+        if protocol::ISA_VERSION < 2 {
+            return;
+        }
+        let mut b = RawGraphBuilder::new();
+        b.isa_version = protocol::ISA_VERSION - 1;
+        b.dag.push(ret_pass());
+        let mut bytes = b.build();
+        rehash(&mut bytes);
+        assert!(load(&bytes).is_some());
+    }
+
+    #[test]
     fn load_rejects_nonzero_flags_and_unknown_features() {
         let mut b = RawGraphBuilder::new();
         b.flags = 1;
