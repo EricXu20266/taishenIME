@@ -101,6 +101,35 @@ public:
         m_buf.insert(m_buf.end(), p, p + n);
     }
 
+    /// postcard `char` 线格式：varint(UTF-8 字节长 1–4) + UTF-8 字节。
+    /// 与 Rust postcard `serialize_char` 逐字节一致（对拍 `ReadPostcardCharUtf8`）。
+    void WriteChar(uint32_t codePoint)
+    {
+        char utf8[4] = {0};
+        size_t n = 0;
+        if (codePoint < 0x80u) {
+            utf8[0] = static_cast<char>(codePoint);
+            n = 1;
+        } else if (codePoint < 0x800u) {
+            utf8[0] = static_cast<char>(0xC0u | (codePoint >> 6));
+            utf8[1] = static_cast<char>(0x80u | (codePoint & 0x3Fu));
+            n = 2;
+        } else if (codePoint < 0x10000u) {
+            utf8[0] = static_cast<char>(0xE0u | (codePoint >> 12));
+            utf8[1] = static_cast<char>(0x80u | ((codePoint >> 6) & 0x3Fu));
+            utf8[2] = static_cast<char>(0x80u | (codePoint & 0x3Fu));
+            n = 3;
+        } else {
+            utf8[0] = static_cast<char>(0xF0u | (codePoint >> 18));
+            utf8[1] = static_cast<char>(0x80u | ((codePoint >> 12) & 0x3Fu));
+            utf8[2] = static_cast<char>(0x80u | ((codePoint >> 6) & 0x3Fu));
+            utf8[3] = static_cast<char>(0x80u | (codePoint & 0x3Fu));
+            n = 4;
+        }
+        WriteVarU64(n);
+        m_buf.insert(m_buf.end(), utf8, utf8 + n);
+    }
+
     void WriteOptCStr(const char* s)
     {
         if (s == nullptr || s[0] == '\0') {

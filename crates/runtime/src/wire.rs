@@ -1126,6 +1126,33 @@ mod tests {
             tag_consts.last().cloned(),
             Some(("kTagPunctPair".to_string(), u32::from(pair_wire[0])))
         );
+
+        // InputEvent 生成头：判别值连续对齐 + Key 判别与 postcard 线一致
+        let ie_hdr_path =
+            repo_root.join("platform/windows/include/generated_input_event_tags.h");
+        let ie_hdr = std::fs::read_to_string(&ie_hdr_path)
+            .expect("read platform/windows/include/generated_input_event_tags.h");
+        let ie_tag_consts = parse_generated_cpp_u32_consts(&ie_hdr, "kTag");
+        let ie_count_consts = parse_generated_cpp_u32_consts(&ie_hdr, "kInputEventCount");
+        assert_eq!(
+            ie_count_consts,
+            vec![("kInputEventCount".to_string(), ie_tag_consts.len() as u32)]
+        );
+        for (idx, (_, val)) in ie_tag_consts.iter().enumerate() {
+            assert_eq!(
+                *val,
+                idx as u32,
+                "InputEvent kTag* 判别值必须连续对齐 0..N"
+            );
+        }
+        let key_wire = postcard::to_allocvec(&protocol::InputEvent::Key {
+            intent: protocol::KeyIntent::Char('a'),
+        })
+        .expect("encode InputEvent::Key");
+        assert_eq!(
+            ie_tag_consts[0],
+            ("kTagKey".to_string(), u32::from(key_wire[0]))
+        );
     }
 
     /// S4-2c-2a：C++ 侧（`runtime_bridge.cpp` `ReportConsumed`）手工拼接请求：
@@ -1167,5 +1194,38 @@ mod tests {
             bytes, manual,
             "ReportConsumed wire layout must match the C++ manual splice"
         );
+    }
+
+    /// F4a：C++ 侧（`runtime_bridge.cpp` `StepEvent`/`StepEventChar`）手工拼接：
+    /// `variant(10) + varint(session_id) + InputEvent postcard 字节（内联枚举，无长度前缀）`。
+    /// 本测试锁定该布局与 `InputEvent::Key{Char('n')}` 的精确字节
+    /// （`[0x00, 0x00, 0x01, 0x6E]` = Key 判别 + Char 判别 + varint(1) + 'n'）——
+    /// C++ `WriteChar` 路径必须逐字节一致，Rust 序列化变动时本门禁报警。
+    #[test]
+    fn step_event_request_wire_layout_matches_cpp_splice() {
+        let sid = 7u64;
+        let bytes = postcard::to_allocvec(&RuntimeRequest::StepEvent {
+            session_id: sid,
+            event: InputEvent::Key {
+                intent: KeyIntent::Char('n'),
+            },
+        })
+        .expect("encode StepEvent");
+        // variant(10) + varint(7) + InputEvent::Key{Char('n')}
+        assert_eq!(bytes, vec![0x0A, 0x07, 0x00, 0x00, 0x01, 0x6E]);
+
+        // 独立锁定 InputEvent::Key{Char} 字节（C++ StepEventChar 构造路径）
+        let ev = postcard::to_allocvec(&InputEvent::Key {
+            intent: KeyIntent::Char('n'),
+        })
+        .expect("encode InputEvent::Key");
+        assert_eq!(ev, vec![0x00, 0x00, 0x01, 0x6E]);
+
+        // 多字节 UTF-8 char：U+4E2D → [Key=0, Char=0, varint(3), 0xE4, 0xB8, 0xAD]
+        let ev_zh = postcard::to_allocvec(&InputEvent::Key {
+            intent: KeyIntent::Char('\u{4E2D}'),
+        })
+        .expect("encode InputEvent::Key U+4E2D");
+        assert_eq!(ev_zh, vec![0x00, 0x00, 0x03, 0xE4, 0xB8, 0xAD]);
     }
 }

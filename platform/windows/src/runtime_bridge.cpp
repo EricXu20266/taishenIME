@@ -6,6 +6,8 @@
 
 #include <cstring>
 
+#include "generated_input_event_tags.h"
+#include "generated_key_intent_tags.h"
 #include "generated_wire_tags.h"
 #include "postcard_codec.h"
 
@@ -336,6 +338,31 @@ StepReply ProcessKey(uint32_t ch, uint64_t sid)
     enc.WriteU64(sid);
     enc.WriteU32(ch);
     return CallExpectStep(enc);
+}
+
+StepReply StepEvent(const std::vector<uint8_t>& eventBytes, uint64_t sid)
+{
+    postcard::Encoder enc(16 + eventBytes.size());
+    enc.WriteVariant(taishen::wire::kReqStepEvent);
+    enc.WriteU64(sid);
+    // Why: `event: InputEvent` 是内联枚举（非长度前缀 Vec<u8>），
+    // 必须原样追加 postcard 字节流，不能用 WriteBytes（会多写 varint 长度）。
+    enc.AppendRaw(eventBytes.data(), eventBytes.size());
+    return CallExpectStep(enc);
+}
+
+StepReply StepEventChar(uint32_t codePoint, uint64_t sid)
+{
+    // InputEvent::Key{Char} = kTagKey 判别 + KeyIntent::Char 判别 + postcard char
+    std::vector<uint8_t> event;
+    {
+        postcard::Encoder enc(8);
+        enc.WriteVariant(taishen::inputevent::kTagKey);
+        enc.WriteVariant(taishen::keyintent::kTagChar);
+        enc.WriteChar(codePoint);
+        event = enc.Bytes();
+    }
+    return StepEvent(event, sid);
 }
 
 StepReply Backspace(uint64_t sid)

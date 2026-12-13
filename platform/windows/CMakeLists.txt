@@ -483,6 +483,15 @@ target_link_libraries(test_ui_controls PRIVATE
     )
     set_target_properties(test_q31_contracts PROPERTIES LINK_DEPENDS "${RUNTIME_LIB_FILE}")
 
+    # F4a StepEvent 能力对拍测试（ProcessKey vs StepEvent 行为一致 + WriteChar 编码）
+    add_executable(test_step_event test/test_step_event.cpp src/runtime_bridge.cpp)
+    target_include_directories(test_step_event PRIVATE ${ENGINE_INCLUDE_DIR})
+    target_link_directories(test_step_event PRIVATE ${RUNTIME_LIB_DIR})
+    target_link_libraries(test_step_event PRIVATE
+        runtime ${TAISHEN_RUST_WIN_LIBS} advapi32 user32 shell32
+    )
+    set_target_properties(test_step_event PROPERTIES LINK_DEPENDS "${RUNTIME_LIB_FILE}")
+
     # Q4.1 候选窗 IDWriteTextLayout LRU 缓存与布局快照冒烟测试
     add_executable(test_q41_layout_cache test/test_q41_layout_cache.cpp
         src/candidate_window.cpp src/candidate_uia.cpp src/config_reader.cpp src/debug_log.cpp
@@ -516,13 +525,13 @@ target_link_libraries(test_ui_controls PRIVATE
         advapi32 ole32 oleaut32 uuid user32 gdi32 comctl32 ws2_32 ntdll bcrypt userenv shell32
     )
 
-foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu test_candidate_window)
+foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu test_candidate_window test_step_event)
     set_target_properties(${t} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/out"
     )
 endforeach()
 
-foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu test_candidate_window)
+foreach(t test_tsf_load test_ascii_mode test_punctuation test_config_reader test_banner_window test_settings_dialog test_settings_fuzzy_layout test_ui_framework test_ui_controls test_imm32_load test_voice test_render_ipc test_q22_usability test_q31_contracts test_q41_layout_cache test_candidate_context_menu test_candidate_window test_step_event)
     add_test(NAME ${t}
         COMMAND "${CMAKE_SOURCE_DIR}/out/${t}.exe"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/out"

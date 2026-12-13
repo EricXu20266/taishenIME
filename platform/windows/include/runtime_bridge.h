@@ -226,6 +226,11 @@ bool FlushUserWrites(bool force);
 SessionSnapshot GetSnapshot(uint64_t sid = 0);
 SessionSettings GetSettings(uint64_t sid = 0);
 StepReply ProcessKey(uint32_t ch, uint64_t sid = 0);
+/// F4a：直接步进完整 `InputEvent`（postcard 编码字节，原样透传 `RuntimeRequest::StepEvent` 变体 10）。
+/// `eventBytes` 为 `protocol::InputEvent` 的完整 postcard 序列化（含变体判别值）。
+StepReply StepEvent(const std::vector<uint8_t>& eventBytes, uint64_t sid = 0);
+/// F4a 便捷封装：`InputEvent::Key { Char(codePoint) }` 步进（与 `ProcessKey` 对拍用）。
+StepReply StepEventChar(uint32_t codePoint, uint64_t sid = 0);
 StepReply Backspace(uint64_t sid = 0);
 StepReply BackspaceSyllable(uint64_t sid = 0);
 StepReply MoveCursor(int32_t delta, uint64_t sid = 0);
