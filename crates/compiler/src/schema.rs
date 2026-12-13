@@ -1,7 +1,7 @@
 //! 声明式 schema 解析与一致性校验（消费 `crates/schema/*.toml`）。
 //!
 //! 本模块读取并校验：
-//! - `classify.toml`（26 条吞键规则与 15 项 α 状态字段）
+//! - `classify.toml`（26 条吞键规则与 17 项 α 状态字段）
 //! - `punct_fst.toml`（10 组配对符号 + 30 条 Mealy 转移与无冲突校验）
 //! - `keymaps/win.toml` & `keymaps/mac.toml`（`(code, keypad, mods) -> intent` 绑定）
 //! - `settings.toml`（核对 `ClassifyConfig::default()` 与 `affects_classify` 默认值一致）
@@ -62,6 +62,10 @@ pub const EXPECTED_ALPHA_FIELDS: &[&str] = &[
     "punct.double_quote_open",
     "punct.single_quote_open",
     "punct.after_digit",
+    // FIX-PLAN-OMNIPLATFORM §零：α 完备性清单新增（symbol_prefix 由 F1 规则 20 消费，
+    // page_advances 为 state-only，由 F2 core::step 翻页进组词消费）。
+    "symbol_prefix",
+    "page_advances",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -230,7 +234,7 @@ fn validate_classify(classify: &ClassifySchema) -> Result<(), String> {
         .collect();
     if alpha_refs.as_slice() != EXPECTED_ALPHA_FIELDS {
         return Err(format!(
-            "classify.toml alpha_fields 与 ISA v1 15 项表不一致: actual={alpha_refs:?}"
+            "classify.toml alpha_fields 与 ISA v1 17 项表不一致: actual={alpha_refs:?}"
         ));
     }
     if classify.rule.len() != CLASSIFY_RULE_SPEC.len() {

@@ -414,6 +414,12 @@ pub struct PunctState {
 }
 
 /// 会话级极薄瞬时态（§3.10，N4 强约束 ≤ 2KB）
+///
+/// α 完备性清单真源见 `docs/modules/classify/ALPHA.md`；`symbol_prefix` / `page_advances`
+/// 为 FIX-PLAN-OMNIPLATFORM §零 新增 α 字段，`#[serde(skip)]` 不进 postcard 线格式
+/// （线格式由 `platform/windows/include/interp_host.h::EncodeEditStatePostcard` 手写镜像，
+/// 加线字段会破坏旧 DLL(v5) → 新 server 的 ClassifySync 解码，违反「旧 DLL 混跑不破」）。
+/// 二者均由 `buffer` 派生或由 `core::step` 维护，消费侧从 buffer 派生而非读线值。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditState {
     pub buffer: heapless::Vec<char, BUFFER_CAPACITY>,
@@ -430,6 +436,14 @@ pub struct EditState {
     pub memory_epoch: u64,
     pub view_rev: u64,
     pub last_ts_ms: u64,
+    /// 符号前缀态：`buffer` 首字符为 `v`（F1 数字选词规则 20 收窄判据）。
+    /// 派生字段，不进线格式；`core::step` 在 buffer 更新后维护，classify/图 VAR 从 buffer 派生。
+    #[serde(skip)]
+    pub symbol_prefix: bool,
+    /// 连续翻页计数（F2 翻页进组词）：`PageNext` 累加，任何非 `PageNext` 事件清零。
+    /// 达 3 触发进组词；不进 postcard 线格式，仅 server 权威态维护并进 `edit_state_hash`。
+    #[serde(skip)]
+    pub page_advances: u8,
 }
 
 // N4 编译期硬断言：EditState 内存大小严格 <= EDIT_STATE_MAX_BYTES (2048 字节)

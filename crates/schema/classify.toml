@@ -22,6 +22,8 @@ alpha_fields = [
     "punct.double_quote_open",
     "punct.single_quote_open",
     "punct.after_digit",
+    "symbol_prefix",
+    "page_advances",
 ]
 
 # ── 规则按自顶向下无回跳 DAG 优先级求值 ──

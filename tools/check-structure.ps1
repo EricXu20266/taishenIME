@@ -95,6 +95,15 @@ if ($python) {
     }
 }
 
+# 5. α 完备性门禁（FIX-PLAN-OMNIPLATFORM §零）：classify.toml alpha_fields ↔ EditState 双向对账
+if ($python) {
+    $alphaCheck = & $python.Source (Join-Path $repoRoot "tools\check_alpha.py") 2>&1 | Out-String
+    Write-Host $alphaCheck.TrimEnd()
+    if ($LASTEXITCODE -ne 0) {
+        $failed++
+    }
+}
+
 if ($failed -gt 0) {
     Write-Host "`n[FAIL] 共 $failed 项边界检查失败" -ForegroundColor Red
     exit 1

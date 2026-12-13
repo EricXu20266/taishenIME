@@ -161,6 +161,7 @@
 | #2 · 引擎审计与优化方案 | [modules/ENGINE-AUDIT-20261031.md](modules/ENGINE-AUDIT-20261031.md) | ✅ 审计完成，A/B 批已落地 |
 | #2 · 引擎层重构独立复审 | [modules/AUDIT-REVIEW-20261031.md](modules/AUDIT-REVIEW-20261031.md) | ✅ 已闭环（2 P1 + 8 P2 全部修复） |
 | #4 · 宿主侧冻结解释器 ISA v1 | [modules/interp/ISA-v1.md](modules/interp/ISA-v1.md) | 📐 S0.5-1 草案（静态推演通过，真实 `compiler` 试编验证待 S0.5-2/S0.5-3） |
+| #4 · α 完备性清单（平台可见状态权威清单） | [modules/classify/ALPHA.md](modules/classify/ALPHA.md) | ✅ 2026-12-13 建立（FIX-PLAN §零；17 项 α + `check_alpha.py` 双向门禁） |
 
 ## 归档
 
