@@ -5,7 +5,7 @@
 #     S0.5-3 翻译验证须将本表逐条与 tsf_keyevent.cpp 行号对照勾销。
 
 [meta]
-isa_target = 1
+isa_target = 2
 alpha_fields = [
     "mode.ascii",
     "mode.ascii_punct",

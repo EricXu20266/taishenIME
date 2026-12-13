@@ -2,7 +2,7 @@
 // 单一真源：crates/schema/protocol.toml
 
 pub const PROTOCOL_VERSION: u32 = 3;
-pub const ISA_VERSION: u16 = 1;
+pub const ISA_VERSION: u16 = 2;
 pub const MIN_IPC_VERSION: u32 = 2;
 pub const CURRENT_IPC_VERSION: u32 = 6;
 pub const PLANNED_IPC_VERSION: u32 = 6;

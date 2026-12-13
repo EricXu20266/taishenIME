@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn load_rejects_wrong_isa_version() {
         let mut b = RawGraphBuilder::new();
-        b.isa_version = 2;
+        b.isa_version = protocol::ISA_VERSION + 1;
         b.dag.push(ret_pass());
         assert!(load(&b.build()).is_none());
 

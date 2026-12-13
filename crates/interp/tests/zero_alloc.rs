@@ -239,7 +239,7 @@ fn build_sample_graph() -> Vec<u8> {
 
     let mut buf = Vec::new();
     buf.extend_from_slice(b"TSCG");
-    buf.extend_from_slice(&1u16.to_le_bytes()); // isa_version = 1
+    buf.extend_from_slice(&protocol::ISA_VERSION.to_le_bytes()); // isa_version = 当前 ISA
     buf.extend_from_slice(&0u16.to_le_bytes()); // flags = 0
     buf.extend_from_slice(&0x07u32.to_le_bytes()); // KEYMAP | MODE_DAG | PUNCT_MEALY
     buf.extend_from_slice(&[0u8; 16]); // content_hash 占位

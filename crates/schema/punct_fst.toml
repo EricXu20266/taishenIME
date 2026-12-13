@@ -6,7 +6,7 @@
 #   pair_punct_enabled: bool (编译期配置位)
 
 [meta]
-isa_target = 1
+isa_target = 2
 pair_count = 10
 
 # 10 组全角配对表（取 Win/Mac 并集，统一 tsf_keyevent.cpp:67-72 与 punctuation.rs:81-91）
