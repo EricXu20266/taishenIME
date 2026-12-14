@@ -522,64 +522,24 @@ int wmain(int argc, wchar_t** argv)
                    r.committed.size(), cur.c_str(), snap.composeRemaining.c_str(),
                    snap.composePrefix.c_str());
         }
-        {
-            std::string first;
-            taishen::rt::GetCandidateAt(0, first);
-            const int firstChars =
-                MultiByteToWideChar(CP_UTF8, 0, first.c_str(), -1, nullptr, 0) - 1;
-            const auto snap = taishen::rt::GetSnapshot();
-            printf("STEP12 compose first=[%s] chars=%d compose=%d\n", first.c_str(),
-                   firstChars, (int)snap.inCompose);
-            if (!snap.inCompose) {
-                printf("STEP12 FAIL: expected compose mode after 3 pages\n");
-                return 1;
-            }
-            if (firstChars != 1) {
-                printf("STEP12 FAIL: compose first candidate must be single char, "
-                       "got [%s]\n", first.c_str());
-                return 1;
-            }
-            taishen::KeyEventResult r;
-            const bool eat = taishen::HandleKeyDown('1', 0, r);
-            const auto afterPick = taishen::rt::GetSnapshot();
-            printf("STEP12 pick1 eat=%d compose=%d committed_len=%zu remain=[%s]\n",
-                   (int)eat, (int)afterPick.inCompose, r.committed.size(),
-                   afterPick.composeRemaining.c_str());
-            if (!eat || r.committed.size() != 1) {
-                printf("STEP12 FAIL: picking first candidate should commit one char\n");
-                return 1;
-            }
-            if (!afterPick.inCompose) {
-                printf("STEP12 FAIL: picking first char must keep compose alive "
-                       "(this is the 12-digit root cause), compose=%d\n",
-                       (int)afterPick.inCompose);
-                return 1;
-            }
-        }
-        {
-            const struct {
-                int vk;
-                int raw;
-                const char* name;
-            } digits[] = {{'0', '0', "main-0"}, {'5', VK_NUMPAD5, "numpad-5"}};
-            for (const auto& d : digits) {
-                taishen::KeyEventResult rd;
-                const bool eatTest = taishen::ShouldEatKey(d.vk, false, d.raw);
-                const bool eat = taishen::HandleKeyDown(d.vk, 0, rd, d.raw);
-                printf("STEP12 digit %s eat=%d eatTest=%d compose=%d\n", d.name,
-                       (int)eat, (int)eatTest, (int)taishen::rt::GetSnapshot().inCompose);
-                if (!eat || !eatTest) {
-                    printf("STEP12 FAIL: %s must be eaten while composing\n", d.name);
-                    return 1;
-                }
-            }
+        // F2 决策（BUG-2026-12-12 验收判据 #2，测试为准）：「3 次翻页进组词」启发式已废除。
+        // 连续翻页后 inCompose 保持 false、页码不重置；进组词交由 core::step 的部分选词
+        // 增量组词（apply_candidate_selection）。旧「选字 '1' / 组词中数字吞掉」断言依赖
+        // 翻页进组词前提，随前提移除；核心回归（翻页不进组词 + 数字不泄漏）保留。
+        const auto snapAfter = taishen::rt::GetSnapshot();
+        printf("STEP12 after-paging compose=%d page=%u cands=%d\n",
+               (int)snapAfter.inCompose, (unsigned)snapAfter.currentPage,
+               snapAfter.CandidateCount());
+        if (snapAfter.inCompose) {
+            printf("STEP12 FAIL: F2 — consecutive page-turns must not enter compose mode\n");
+            return 1;
         }
         printf("STEP12 pinyin_has_digit=%d leaked=%d\n", (int)pinyinHasDigit(), (int)leaked);
         if (leaked) {
             printf("STEP12 FAIL: digit leaked during compose paging\n");
             return 1;
         }
-        printf("STEP12 OK compose first is single char, digits swallowed\n");
+        printf("STEP12 OK paging does not enter compose (F2), digits do not leak\n");
     }
 
     // STEP14：S2.1 拼音中部插入与光标移动

@@ -1050,6 +1050,162 @@ int main()
                   "S0.5-5: key_input piggybacks updated classify.bin & EditState on graphGen drift");
             staleClient.Disconnect();
         }
+
+        // 3i. B1/F5：SurroundingSync 透传上报 + StepEvent 标点端到端（真实 taishen_server 管道）。
+        //     覆盖 3.14 保半角、after_digit 清零、配对符 caretDelta、Shift+数字标点提交。
+        //     权威语义对齐 core::step 测试 b1_after_digit_surrounding_sync_and_buffer_entry_reset。
+        {
+            const uint64_t f5Sid =
+                (static_cast<uint64_t>(GetCurrentProcessId()) << 32) | 2050ULL;
+            std::string f5StateB64; // 权威态跟踪（SurroundingSync / key_input 回包）
+            // 缓冲态跟踪：req.fresh 语义 = 「开始新输入」，仅当缓冲空且非组词时为 true。
+            // 缓冲非空时发 fresh=true 会触发 server 跨输入 Reset，清掉已累积拼音
+            // （F5-3/5 buffer=ni 红灯根因；对齐 3b 的 req.fresh=(i==0) 与 TSF 生产路径
+            //  req.fresh = !HasBuffer() && !inCompose）。
+            bool f5BufferNonEmpty = false;
+
+            auto syncF5 = [&](const std::string& before,
+                              taishen::ipc::CandidateListResponse& r) -> bool {
+                const bool ok = client.SendSurroundingSync(f5Sid, before, "", r);
+                if (ok && !r.stateB64.empty()) {
+                    f5StateB64 = r.stateB64;
+                }
+                if (ok) {
+                    f5BufferNonEmpty = !r.pinyin.empty() || r.inCompose;
+                }
+                return ok;
+            };
+            auto sendKeyF5 = [&](uint32_t vk, uint32_t interpMods,
+                                 taishen::ipc::CandidateListResponse& r) -> bool {
+                taishen::ipc::KeyInputRequest req;
+                req.seq = seq++;
+                req.sessionId = f5Sid;
+                req.hostPid = GetCurrentProcessId();
+                req.vk = vk;
+                req.rawVk = vk;
+                req.modifiers =
+                    ((interpMods & taishen::kInterpModShift) != 0
+                         ? taishen::ipc::kModShift
+                         : 0u) |
+                    ((interpMods & taishen::kInterpModCtrl) != 0
+                         ? taishen::ipc::kModCtrl
+                         : 0u);
+                req.asciiMode = false;
+                req.fresh = !f5BufferNonEmpty;
+                // LastPongInfo().stateB64 是 BuildInitialEditStateB64 的干净初始态
+                const std::string stateB64 =
+                    f5StateB64.empty() ? client.LastPongInfo().stateB64 : f5StateB64;
+                std::vector<uint8_t> stateBytes;
+                if (!stateB64.empty() && taishen::Base64Decode(stateB64, stateBytes) &&
+                    !stateBytes.empty()) {
+                    uint8_t verdict = taishen::kKeyVerdictPass;
+                    std::vector<uint8_t> intentBytes;
+                    if (client.SendClassifySync(f5Sid, vk, interpMods, 0,
+                                                stateBytes.data(), stateBytes.size(),
+                                                verdict, &intentBytes, 50) &&
+                        verdict == taishen::kKeyVerdictEatAndStep &&
+                        !intentBytes.empty()) {
+                        req.intentB64 =
+                            taishen::Base64Encode(intentBytes.data(), intentBytes.size());
+                    }
+                }
+                const bool ok = client.SendKeyInput(req, r, 200);
+                if (ok && !r.stateB64.empty()) {
+                    f5StateB64 = r.stateB64;
+                }
+                if (ok) {
+                    f5BufferNonEmpty = !r.pinyin.empty() || r.inCompose;
+                }
+                return ok;
+            };
+
+            // 会话建立：首个 key_input 令 server Reset 并置 activeInputSessionId=f5Sid；
+            // 后续同 sid 的 SurroundingSync / key_input 不再被跨会话 Reset 清掉权威态。
+            // 用空缓冲态 Pass 的 '8' 键（无 intent，Reset 后状态保持干净）。
+            taishen::ipc::CandidateListResponse r;
+            Check(sendKeyF5('8', 0, r), "F5: session-establish key_input ok");
+
+            // 断言 1：surrounding_sync("3") → '.' 半角 '.'，再按 '.' → 全角 '。'
+            Check(syncF5("3", r), "F5-1: SurroundingSync(before=3) ok");
+            Check(r.afterDigit, "F5-1: SurroundingSync(3) -> afterDigit=true");
+            Check(sendKeyF5(VK_OEM_PERIOD, 0, r), "F5-1: send '.' ok");
+            Check(r.committed == ".", "F5-1: after digit '.' -> halfwidth .");
+            Check(!r.afterDigit, "F5-1: '.' commit clears afterDigit");
+            Check(sendKeyF5(VK_OEM_PERIOD, 0, r), "F5-1: send '.' again ok");
+            Check(r.committed == "。", "F5-1: second '.' -> fullwidth 。");
+
+            // 断言 2：surrounding_sync("3") → surrounding_sync(" ") → '.' → '。'
+            Check(syncF5("3", r), "F5-2: SurroundingSync(3) ok");
+            Check(r.afterDigit, "F5-2: afterDigit=true after sync(3)");
+            Check(syncF5(" ", r), "F5-2: SurroundingSync(space) ok");
+            Check(!r.afterDigit, "F5-2: sync(space) clears afterDigit");
+            Check(sendKeyF5(VK_OEM_PERIOD, 0, r), "F5-2: send '.' ok");
+            Check(r.committed == "。", "F5-2: '.' after space-sync -> fullwidth 。");
+
+            // 断言 3：surrounding_sync("1") → n → i → '.' → '你。'（全角）。
+            // 注：任务单原断言「返回 你.」与 core 权威测试相反；core::step 字母入缓冲即清
+            // after_digit（step.rs:805），1+ni+. 必须输出 你。（b1_after_digit...:3435）。
+            Check(syncF5("1", r), "F5-3: SurroundingSync(1) ok");
+            Check(r.afterDigit, "F5-3: afterDigit=true after sync(1)");
+            Check(sendKeyF5('N', 0, r), "F5-3: send n ok");
+            Check(!r.afterDigit, "F5-3: letter into buffer clears afterDigit");
+            Check(sendKeyF5('I', 0, r), "F5-3: send i ok");
+            Check(r.pinyin == "ni", "F5-3: buffer=ni");
+            Check(sendKeyF5(VK_OEM_PERIOD, 0, r), "F5-3: send '.' ok");
+            Check(r.committed == "你。", "F5-3: 1+ni+. -> 你。 (fullwidth, not 你.)");
+
+            // 断言 4：配对符 caretDelta==-1，双字符破折号 caretDelta==0
+            Check(sendKeyF5('9', taishen::kInterpModShift, r), "F5-4: send Shift+9 ok");
+            Check(r.committed == "（）", "F5-4: Shift+9 -> （）");
+            Check(r.caretDelta == -1, "F5-4: pair symbol caretDelta == -1");
+            Check(sendKeyF5(VK_OEM_MINUS, taishen::kInterpModShift, r),
+                  "F5-4: send Shift+- ok");
+            Check(r.committed == "——", "F5-4: Shift+- -> ——");
+            Check(r.caretDelta == 0, "F5-4: two-char dash caretDelta == 0");
+
+            // 断言 5：Shift+1（！）/ Shift+0（））空缓冲与 ni 有候选两态均正常提交
+            Check(sendKeyF5('1', taishen::kInterpModShift, r),
+                  "F5-5: send Shift+1 (empty buffer) ok");
+            Check(r.committed == "！", "F5-5: Shift+1 empty buffer -> ！");
+            Check(sendKeyF5('0', taishen::kInterpModShift, r),
+                  "F5-5: send Shift+0 (empty buffer) ok");
+            Check(r.committed == "）", "F5-5: Shift+0 empty buffer -> ）");
+            Check(sendKeyF5('N', 0, r), "F5-5: send n ok");
+            Check(sendKeyF5('I', 0, r), "F5-5: send i ok");
+            Check(r.pinyin == "ni", "F5-5: buffer=ni");
+            Check(sendKeyF5('1', taishen::kInterpModShift, r),
+                  "F5-5: send Shift+1 (ni candidates) ok");
+            Check(r.committed == "你！", "F5-5: Shift+1 with ni -> 你！");
+
+            // 断言 6：非配对态引号 " 连按两次交替输出 “ / ”（权威 stateB64 驱动）。
+            // 临时切 pair_punct=0，测后恢复。
+            {
+                // 显式作用域：ofs 出作用域即析构、配置 flush 到盘，再触发 reload，
+                // 避免 server 读到未落盘的旧配置（F5-6 红灯根因：pair_punct 未生效）。
+                {
+                    std::ofstream ofs(testCfgPath, std::ios::binary | std::ios::trunc);
+                    if (ofs) {
+                        ofs << "key_page_extra=minus_equal\n";
+                        ofs << "pair_punct=0\n";
+                    }
+                }
+                const uint64_t quoteGenBefore = client.ClassifyGraphGen();
+                Check(client.SendReloadConfig() && client.RefreshClassifyGraph(100),
+                      "F5-6: reload pair_punct=0 config");
+                Check(client.ClassifyGraphGen() > quoteGenBefore,
+                      "F5-6: classify graph rebuilt after pair_punct=0 reload");
+                taishen::ipc::CandidateListResponse q;
+                Check(sendKeyF5(VK_OEM_7, taishen::kInterpModShift, q),
+                      "F5-6: send quote (1st) ok");
+                Check(q.committed == "\xE2\x80\x9C", "F5-6: 1st quote -> “ (open)");
+                Check(sendKeyF5(VK_OEM_7, taishen::kInterpModShift, q),
+                      "F5-6: send quote (2nd) ok");
+                Check(q.committed == "\xE2\x80\x9D", "F5-6: 2nd quote -> ” (close)");
+                writeTestConfig(false);
+                Check(client.SendReloadConfig() && client.RefreshClassifyGraph(100),
+                      "F5-6: restore pair_punct=1 config");
+            }
+        }
     }
 
     client.Disconnect();

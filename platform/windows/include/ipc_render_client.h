@@ -305,4 +305,62 @@ private:
     uint64_t m_hostConsumedSeq = 0;
 };
 
+/// B1/F5：透传事实上报——刚透传的按键字符成为光标前新事实。
+///
+/// TSF `OnTestKeyDown` 与 IMM32 `ImeProcessKey` 的 `!eat`（Pass）分支共用本函数，
+/// 标点语义决策权唯一在 `core::step`：DLL 侧不做本地语义计算，仅经回包覆盖镜像。
+/// 触发条件（仅中文标点态，英文态零额外 IPC）：
+///   ① 空缓冲 + 透传数字（主键盘 !shift 0..9 或小键盘 VK_NUMPAD0..9）→ before = "<digit>"；
+///   ② afterDigit 已置 + 任意非纯修饰键（字母/空格/回车/退格/方向键等）→ before = " "，
+///      让 core::step 清零 after_digit（纯修饰键 VK_SHIFT/VK_CONTROL/VK_MENU/VK_CAPITAL 豁免）。
+/// 回包成功时覆盖 afterDigit / doubleQuoteOpen / singleQuoteOpen / serverPostcardBytes。
+inline void ReportSurroundingPassthrough(EditStateCache& editState,
+                                         CRenderIpcClient& client,
+                                         uint64_t sessionId,
+                                         int effVk,
+                                         int rawVk,
+                                         bool shiftDown,
+                                         bool ctrlDown,
+                                         bool altDown)
+{
+    // 英文态（中英/中英标点）零额外 IPC
+    if (editState.IsAscii() || editState.IsAsciiPunct()) {
+        return;
+    }
+    if (ctrlDown || altDown) {
+        return;
+    }
+    // 纯修饰键自身不构成光标前事实
+    if (rawVk == VK_SHIFT || rawVk == VK_LSHIFT || rawVk == VK_RSHIFT ||
+        rawVk == VK_CONTROL || rawVk == VK_LCONTROL || rawVk == VK_RCONTROL ||
+        rawVk == VK_MENU || rawVk == VK_LMENU || rawVk == VK_RMENU ||
+        rawVk == VK_CAPITAL) {
+        return;
+    }
+    const bool isEmptyBuffer = !editState.HasBuffer() && !editState.inCompose;
+    const bool isMainDigit = !shiftDown && effVk >= '0' && effVk <= '9';
+    const bool isPadDigit = rawVk >= VK_NUMPAD0 && rawVk <= VK_NUMPAD9;
+
+    std::string before;
+    if (isEmptyBuffer && (isMainDigit || isPadDigit)) {
+        // 3.14 场景：空缓冲透传数字 → 上报数字本身，core 置 after_digit
+        before = isMainDigit
+                     ? std::string(1, static_cast<char>(effVk))
+                     : std::string(1, static_cast<char>('0' + (rawVk - VK_NUMPAD0)));
+    } else if (editState.afterDigit) {
+        // afterDigit 已置 + 任意非修饰键 → 发空格让 core 清零 after_digit
+        before = " ";
+    } else {
+        return;
+    }
+
+    ipc::CandidateListResponse syncResp;
+    if (client.SendSurroundingSync(sessionId, before, "", syncResp)) {
+        editState.afterDigit = syncResp.afterDigit;
+        editState.doubleQuoteOpen = syncResp.doubleQuoteOpen;
+        editState.singleQuoteOpen = syncResp.singleQuoteOpen;
+        editState.serverPostcardBytes = client.LastServerStatePostcard();
+    }
+}
+
 } // namespace taishen

@@ -213,6 +213,15 @@ BOOL WINAPI ImeProcessKey(HIMC /*hIMC*/, UINT uVirKey, LPARAM /*lParam*/,
     const bool eat = (verdict != taishen::kKeyVerdictPass);
     // B1/F5：透传判定路径不再本地维护 afterDigit——权威 punct 状态由 core::step 维护，
     // DLL 侧镜像经 server 回包更新（ApplyRemoteResponseLocked）。
+    if (!eat) {
+        // B1/F5：透传事实上报——刚透传的按键成为光标前新事实（core 权威维护 punct 状态）。
+        // 与 TSF OnTestKeyDown !eat 分支共用 ReportSurroundingPassthrough，补齐 IMM32 留置。
+        const int effVk = taishen::NormalizeKeypad(rawVk);
+        const bool shiftDown = shiftRaw || taishen::KeypadShiftEquivalent(rawVk);
+        taishen::ReportSurroundingPassthrough(g_editState, Client(),
+                                              g_renderSessionId, effVk, rawVk,
+                                              shiftDown, ctrlDown, altDown);
+    }
     return eat ? TRUE : FALSE;
 }
 
@@ -430,7 +439,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
             }
             if (!routeToServer && !g_viewCache.candidates.empty()) {
                 const bool plusMinus =
-                    (effVk == VK_OEM_PLUS || effVk == VK_OEM_MINUS) &&
+                    (effVk == VK_OEM_PLUS || effVk == VK_OEM_MINUS) && !shiftDown &&
                     (keypad ? kb.pageNumpad : kb.pageMinusEqual);
                 const bool commaPeriod =
                     (effVk == VK_OEM_COMMA || effVk == VK_OEM_PERIOD) &&
@@ -487,7 +496,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                            (!g_viewCache.candidates.empty() || g_editState.inCompose)) {
                     // 统一交服务端实时选词，保证候选窗右键提降权/删词后与提交严格一致
                     routeToServer = true;
-                } else if (!keypad && effVk >= '1' && effVk <= '9') {
+                } else if (!keypad && !shiftDown && effVk >= '1' && effVk <= '9') {
                     if (g_viewCache.isSymbolPrefix ||
                         !g_viewCache.candidates.empty() ||
                         g_editState.HasBuffer() ||

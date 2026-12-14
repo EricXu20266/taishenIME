@@ -96,6 +96,15 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam,
     const bool eat = (verdict != taishen::kKeyVerdictPass);
     // B1/F5：测试路径不再本地维护 afterDigit——权威 punct 状态由 core::step 维护，
     // DLL 侧镜像经 server 回包更新（生产路径 ApplyRemoteResponse）。
+    if (!eat) {
+        // B1/F5：透传事实上报——刚透传的按键成为光标前新事实（core 权威维护 punct 状态）。
+        // 上报点从 HandleRemoteKeyDown 前移至此：OnTestKeyDown 是透传的最早裁决点。
+        const int effVk = taishen::NormalizeKeypad(rawVk);
+        const bool shiftDown = shiftRaw || taishen::KeypadShiftEquivalent(rawVk);
+        taishen::ReportSurroundingPassthrough(m_editState, m_renderClient,
+                                              m_renderSessionId, effVk, rawVk,
+                                              shiftDown, ctrlDown, altDown);
+    }
     taishen::DebugLog("OnTestKeyDown vk=" + std::to_string(wParam) +
                       " eat=" + (eat ? "T" : "F"));
     if (pfEaten != nullptr) {
@@ -499,42 +508,6 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         }
     };
 
-    // B1/F5：透传事实上报——刚透传的按键字符成为光标前新事实。
-    // 仅中文标点态触发（英文态零多余 IPC），且仅非修饰键的数字/字母；
-    // server core::step 权威维护 punct.after_digit / 引号奇偶，DLL 按回包覆盖本地镜像。
-    // 触发条件：① 空缓冲 + 数字透传（3.14 场景）；② afterDigit 已置 + 字母透传（清 after_digit）。
-    auto reportSurroundingOnPassthrough = [&](int effVkIn, int rawVkIn,
-                                              bool shiftIn, bool ctrlIn, bool altIn) {
-        if (m_editState.IsAscii() || m_editState.IsAsciiPunct()) {
-            return;
-        }
-        if (ctrlIn || altIn || shiftIn) {
-            return;
-        }
-        const bool isEmptyBuffer = !m_editState.HasBuffer() && !m_editState.inCompose;
-        const bool isDigit = (effVkIn >= '0' && effVkIn <= '9') ||
-                             (rawVkIn >= VK_NUMPAD0 && rawVkIn <= VK_NUMPAD9);
-        if (!((isEmptyBuffer && isDigit) || m_editState.afterDigit)) {
-            return;
-        }
-        std::string before;
-        if (effVkIn >= '0' && effVkIn <= '9') {
-            before = std::string(1, static_cast<char>(effVkIn));
-        } else if (effVkIn >= 'A' && effVkIn <= 'Z') {
-            before = std::string(1, static_cast<char>(effVkIn + 32));
-        } else if (effVkIn >= 'a' && effVkIn <= 'z') {
-            before = std::string(1, static_cast<char>(effVkIn));
-        } else {
-            return;
-        }
-        taishen::ipc::CandidateListResponse syncResp;
-        if (m_renderClient.SendSurroundingSync(m_renderSessionId, before, "", syncResp)) {
-            m_editState.afterDigit = syncResp.afterDigit;
-            m_editState.doubleQuoteOpen = syncResp.doubleQuoteOpen;
-            m_editState.singleQuoteOpen = syncResp.singleQuoteOpen;
-        }
-    };
-
     // hard backoff 或服务端词库未就绪且无活跃输入时直接透传
     if ((m_renderClient.IsInHardBackoff() || !m_renderClient.IsServerDictReady()) &&
         !m_editState.HasBuffer() && !m_editState.inCompose) {
@@ -576,7 +549,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
 
     if (!routeToServer && !m_viewCache.candidates.empty()) {
         const bool plusMinus =
-            (effVk == VK_OEM_PLUS || effVk == VK_OEM_MINUS) &&
+            (effVk == VK_OEM_PLUS || effVk == VK_OEM_MINUS) && !shiftDown &&
             (keypad ? kb.pageNumpad : kb.pageMinusEqual);
         const bool commaPeriod =
             (effVk == VK_OEM_COMMA || effVk == VK_OEM_PERIOD) &&
@@ -624,7 +597,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
                 m_shiftTapArmed = false;
                 return finish(true);
             }
-            m_editState.afterDigit = false;
+            // B1/F5：字母入缓冲的 after_digit 清零由 core::step 权威维护，经回包覆盖镜像
             routeToServer = true;
             collapseMultiRow = true;
         } else if (effVk == VK_UP || effVk == VK_DOWN) {
@@ -662,23 +635,21 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             }
             // 统一交服务端引擎实时选词，确保右键置顶/降权/删词后与候选窗所见严格一致
             routeToServer = true;
-        } else if (!keypad && effVk >= '1' && effVk <= '9') {
+        } else if (!keypad && !shiftDown && effVk >= '1' && effVk <= '9') {
             if (m_viewCache.isSymbolPrefix ||
                 !m_viewCache.candidates.empty() ||
                 m_editState.HasBuffer() ||
                 m_editState.inCompose) {
                 routeToServer = true;
             } else {
-                // B1/F5：透传数字 → SurroundingSync 上报光标前事实（core 权威维护 after_digit）
-                reportSurroundingOnPassthrough(effVk, rawVk, shiftDown, ctrlDown, altDown);
+                // B1/F5：透传数字；光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报
                 return finish(false);
             }
-        } else if (effVk >= '0' && effVk <= '9') {
+        } else if (!shiftDown && effVk >= '0' && effVk <= '9') {
             if (m_editState.HasBuffer() || m_editState.inCompose) {
                 return finish(true);
             }
-            // B1/F5：透传数字 → SurroundingSync 上报光标前事实（core 权威维护 after_digit）
-            reportSurroundingOnPassthrough(effVk, rawVk, shiftDown, ctrlDown, altDown);
+            // B1/F5：透传数字；光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报
             return finish(false);
         } else if (effVk == VK_BACK) {
             if (m_editState.HasBuffer() || m_editState.inCompose) {
@@ -711,7 +682,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         } else {
             // B1/F5：标点键及其余未显式处理的键——ClassifyKey 权威裁决。
             // EatAndStep（标点/配对符等）→ 路由主链路（携 intent，server StepEvent 统一执行）；
-            // Pass → 透传，并经 SurroundingSync 上报光标前事实（core 权威维护 punct 状态）。
+            // Pass → 透传（光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报）。
             uint32_t elseMods = 0;
             uint32_t elseCaps = taishen::kInterpCapsLower;
             taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown, superDown,
@@ -723,15 +694,13 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
             if (elseVerdict == taishen::kKeyVerdictEatAndStep && !elseIntent.empty()) {
                 routeToServer = true;
             } else {
-                reportSurroundingOnPassthrough(effVk, rawVk, shiftDown, ctrlDown, altDown);
                 return finish(false);
             }
         }
     }
 
     if (!routeToServer) {
-        // B1/F5：兜底透传——同样经 SurroundingSync 上报光标前事实。
-        reportSurroundingOnPassthrough(effVk, rawVk, shiftDown, ctrlDown, altDown);
+        // B1/F5：兜底透传（光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报）。
         return finish(false);
     }
 
