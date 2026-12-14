@@ -29,12 +29,16 @@ pub fn dict_pinyin(pinyin: &str) -> Cow<'_, str> {
     }
 }
 
-/// 前缀候选排序：精确拼音匹配优先（`pinyin_len == key_len`），同组按词频降序。
+/// 前缀候选排序：精确拼音匹配优先（`pinyin_len == key_len`），同组按词频降序，
+/// 同频按词文本字典序全序决胜（跨进程确定性，不依赖输入顺序）。
 pub fn sort_by_exact_then_freq(entries: &mut [(String, u32, usize)], key_len: usize) {
     entries.sort_by(|a, b| {
         let a_exact = u8::from(a.2 == key_len);
         let b_exact = u8::from(b.2 == key_len);
-        b_exact.cmp(&a_exact).then(b.1.cmp(&a.1))
+        b_exact
+            .cmp(&a_exact)
+            .then(b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
     });
 }
 
@@ -461,11 +465,11 @@ impl SystemLexicon {
             entries.truncate(MAX_PREFIX_ENTRIES);
         }
         for entries in suffix_map.values_mut() {
-            entries.sort_by_key(|e| std::cmp::Reverse(e.2));
+            entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
             entries.truncate(MAX_PREFIX_ENTRIES);
         }
         for words in full_map.values_mut() {
-            words.sort_by_key(|w| std::cmp::Reverse(w.1));
+            words.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             words.truncate(MAX_PREFIX_ENTRIES);
         }
 
@@ -641,7 +645,7 @@ fn load_trad_map_from_conn_readonly(conn: &rusqlite::Connection) -> (TripleIndex
         n += 1;
     }
     for entries in map.values_mut() {
-        entries.sort_by_key(|e| std::cmp::Reverse(e.1));
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         entries.truncate(MAX_PREFIX_ENTRIES);
     }
     (map, n)
@@ -756,4 +760,76 @@ pub fn builtin_entries() -> Vec<BuiltinEntry> {
         entry("lianxi", "联系", 230),
         entry("huanying", "欢迎", 220),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 确定性伪随机置换（LCG + Fisher-Yates），用于排列不变性测试。
+    fn shuffled<T: Clone>(base: &[T], seed: &mut u32) -> Vec<T> {
+        let mut out = base.to_vec();
+        for i in (1..out.len()).rev() {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let j = (*seed >> 8) as usize % (i + 1);
+            out.swap(i, j);
+        }
+        out
+    }
+
+    /// A1 不变量：同频词条任意输入顺序下，`sort_by_exact_then_freq` 输出完全一致
+    /// （全序 tie-break = 词文本字典序，跨进程确定性）。
+    #[test]
+    fn sort_by_exact_then_freq_is_permutation_invariant() {
+        let base: Vec<(String, u32, usize)> = vec![
+            ("你".into(), 1000, 2),
+            ("泥".into(), 1000, 2),
+            ("尼".into(), 1000, 2),
+            ("拟".into(), 1000, 2),
+            ("妮".into(), 1000, 2),
+            ("逆".into(), 500, 3),
+            ("宜".into(), 3000, 3),
+        ];
+        let key_len = 2;
+        let mut expected = base.clone();
+        sort_by_exact_then_freq(&mut expected, key_len);
+
+        let mut seed = 0x1234_5678u32;
+        for round in 0..20 {
+            let mut actual = shuffled(&base, &mut seed);
+            sort_by_exact_then_freq(&mut actual, key_len);
+            assert_eq!(
+                actual, expected,
+                "round {round}: 排序输出必须与输入顺序无关"
+            );
+        }
+    }
+
+    /// A1 不变量：同频截断边界确定性——超过 MAX_PREFIX_ENTRIES 的同频词条，
+    /// 任意输入顺序下 truncate 保留的词条集合一致。
+    #[test]
+    fn prefix_truncate_is_permutation_invariant() {
+        // 构造 450 个同频同长词条（超过 MAX_PREFIX_ENTRIES=400），词文本唯一
+        let base: Vec<(String, u32, usize)> = (0..450)
+            .map(|i| {
+                let word = format!("词{:04}", i);
+                (word, 1000, 2)
+            })
+            .collect();
+        let key_len = 2;
+        let mut expected = base.clone();
+        sort_by_exact_then_freq(&mut expected, key_len);
+        expected.truncate(MAX_PREFIX_ENTRIES);
+
+        let mut seed = 0xDEAD_BEEFu32;
+        for round in 0..10 {
+            let mut actual = shuffled(&base, &mut seed);
+            sort_by_exact_then_freq(&mut actual, key_len);
+            actual.truncate(MAX_PREFIX_ENTRIES);
+            assert_eq!(
+                actual, expected,
+                "round {round}: 截断结果必须与输入顺序无关"
+            );
+        }
+    }
 }

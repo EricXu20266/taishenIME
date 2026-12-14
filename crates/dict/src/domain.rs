@@ -77,7 +77,7 @@ pub fn decode_domain_meta(bytes: &[u8]) -> Result<(Vec<String>, Vec<i64>), Strin
     Ok((names, heat))
 }
 
-/// 对领域前缀三张表执行确定性排序（词长升序；精确简拼表再按初始热度降序 + 字典序决胜）。
+/// 对领域前缀三张表执行确定性排序（词长升序 + 词文本字典序决胜；精确简拼表再按初始热度降序）。
 pub fn sort_domain_prefix_maps(
     dom_index: &mut HashMap<String, Vec<(String, u32, usize)>>,
     dom_short: &mut HashMap<String, Vec<(String, u32, usize)>>,
@@ -85,10 +85,22 @@ pub fn sort_domain_prefix_maps(
     heat: &[i64],
 ) {
     for v in dom_index.values_mut() {
-        v.sort_by_key(|a| a.0.chars().count());
+        v.sort_by(|a, b| {
+            a.0
+                .chars()
+                .count()
+                .cmp(&b.0.chars().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
     }
     for v in dom_short.values_mut() {
-        v.sort_by_key(|a| a.0.chars().count());
+        v.sort_by(|a, b| {
+            a.0
+                .chars()
+                .count()
+                .cmp(&b.0.chars().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
     }
     for v in dom_exact.values_mut() {
         v.sort_by(|a, b| {

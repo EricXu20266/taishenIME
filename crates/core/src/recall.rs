@@ -13,7 +13,6 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Reverse;
 
 use dict::{
     ComboMetaEntry, LM_Q_ONE, LexiconEntry, LexiconSnapshot, RangeAction, WordEntry, is_hot_domain,
@@ -237,7 +236,12 @@ pub fn query_with_split_meta(
                 is_act.then_some((e, score))
             })
             .collect();
-        active.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.freq.cmp(&a.0.freq)));
+        active.sort_by(|a, b| {
+            b.1
+                .cmp(&a.1)
+                .then_with(|| b.0.freq.cmp(&a.0.freq))
+                .then_with(|| a.0.word.cmp(&b.0.word))
+        });
         for (e, _) in active {
             if seen.insert(e.word.as_str()) {
                 result.push(WordEntry {
@@ -315,7 +319,12 @@ pub fn query_with_split_meta(
                 is_act.then_some((e, score))
             })
             .collect();
-        active.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.freq.cmp(&a.0.freq)));
+        active.sort_by(|a, b| {
+            b.1
+                .cmp(&a.1)
+                .then_with(|| b.0.freq.cmp(&a.0.freq))
+                .then_with(|| a.0.word.cmp(&b.0.word))
+        });
         for (e, _) in active {
             if seen.insert(e.word.as_str()) {
                 result.push(WordEntry {
@@ -750,6 +759,8 @@ pub fn completion_candidates_meta(
                 b.1.cmp(&a.1)
             }
         })
+        // 同层同频按词文本字典序决胜（跨进程确定性）
+        .then_with(|| a.2.cmp(&b.2))
     });
 
     let mut out: Vec<WordEntry> = Vec::new();
@@ -805,6 +816,7 @@ fn merged_user_short_entries(
             .1
             .cmp(&memory.user_decay_eval(a.1, a.2, now_secs).1)
             .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
     });
     merged.into_iter().map(|(w, f, _)| (w, f)).collect()
 }
@@ -824,7 +836,10 @@ pub fn query_short_meta(
     sys_raw.sort_by(|a, b| {
         let a_exact = a.word.chars().count() == key_len;
         let b_exact = b.word.chars().count() == key_len;
-        b_exact.cmp(&a_exact).then(b.freq.cmp(&a.freq))
+        b_exact
+            .cmp(&a_exact)
+            .then(b.freq.cmp(&a.freq))
+            .then_with(|| a.word.cmp(&b.word))
     });
 
     let mut sys_freq_map: BTreeMap<&str, u32> = BTreeMap::new();
@@ -2073,7 +2088,7 @@ fn compute_stage_a_picked(
                 }
                 true
             });
-            user_hits.sort_by_key(|e| Reverse(e.0));
+            user_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for (_, w) in user_hits {
                 if picked.len() >= take_n {
                     break;
@@ -2101,7 +2116,7 @@ fn compute_stage_a_picked(
                         true
                     },
                 );
-                common_hits.sort_by_key(|(rank, _)| *rank);
+                common_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
                 for (_, w) in common_hits {
                     if picked.len() >= take_n {
                         break;
@@ -2135,7 +2150,7 @@ fn compute_stage_a_picked(
                         true
                     },
                 );
-                sys_hits.sort_by_key(|e| Reverse(e.0));
+                sys_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 for (_, w) in sys_hits {
                     if picked.len() >= take_n {
                         break;
@@ -2188,10 +2203,12 @@ fn compute_stage_a_picked(
                 hits.sort_by(|a, b| {
                     let ca = dict.is_common_word(&a.1);
                     let cb = dict.is_common_word(&b.1);
-                    cb.cmp(&ca).then(b.0.cmp(&a.0))
+                    cb.cmp(&ca)
+                        .then(b.0.cmp(&a.0))
+                        .then_with(|| a.1.cmp(&b.1))
                 });
             } else {
-                hits.sort_by_key(|e| Reverse(e.0));
+                hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             }
             let consonant_only = seg.bytes().all(|b| b"bpmfdtnlgkhjqxzcsrwy".contains(&b));
             let a2_take = if at_start && consonant_only {
@@ -2324,7 +2341,7 @@ fn group_rec<'a>(
         if ranked.is_empty() {
             continue;
         }
-        ranked.sort_by_key(|e| Reverse(e.0));
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         for (add, w) in ranked {
             let next_common = common + usize::from(dict.is_common_word(w));
             segs.push(w.clone());
@@ -2503,11 +2520,14 @@ pub fn phrase_group_guess(
     }
 
     out.sort_by(|a, b| {
-        a.1.cmp(&b.1)
+        a.1
+            .cmp(&b.1)
             .then(a.2.cmp(&b.2))
             .then(b.4.cmp(&a.4))
             .then(b.3.cmp(&a.3))
             .then(b.0.chars().count().cmp(&a.0.chars().count()))
+            // 同分同长最终按词文本字典序决胜（跨进程确定性）
+            .then(a.0.cmp(&b.0))
     });
     if input.len() >= 8 {
         out.retain(|x| x.5);
@@ -2969,5 +2989,60 @@ mod tests {
             leading_common_word(&lex, &mem, "zhongguo", 2).as_deref(),
             Some("中国")
         );
+    }
+
+    /// A1 不变量：同频词条以不同顺序注册进词库，`query_with_split_meta` 输出完全一致。
+    /// 覆盖 exact 层（:277 直接迭代）与 prefix 层（:364 直接迭代）对索引顺序的依赖——
+    /// 索引顺序由构建期全序排序唯一确定，故召回结果对词条集合排列不变。
+    #[test]
+    fn query_with_split_meta_is_insertion_order_invariant() {
+        let words = ["你", "泥", "尼", "妮", "宜"];
+        let mut baseline: Option<Vec<(String, u32, u8)>> = None;
+        for order in 0..words.len() {
+            let mut lex = MockLexicon::new().with_full_dict_ready();
+            for i in 0..words.len() {
+                let w = words[(i + order) % words.len()];
+                lex.add_sys("ni", w, 1000);
+            }
+            lex.add_sys("ni", "逆", 500);
+            let mem = MockMemory::new();
+            let (entries, _) = query_with_split_meta(&lex, &mem, 1_700_000_100, "ni");
+            let sig: Vec<(String, u32, u8)> = entries
+                .iter()
+                .map(|e| (e.word.clone(), e.freq, e.layer))
+                .collect();
+            match &baseline {
+                None => baseline = Some(sig),
+                Some(b) => assert_eq!(
+                    &sig, b,
+                    "order {order}: 召回输出必须与词条注册顺序无关"
+                ),
+            }
+        }
+    }
+
+    /// A1 不变量：同频词条不同注册顺序下，`query_short_meta` 输出完全一致。
+    #[test]
+    fn query_short_meta_is_insertion_order_invariant() {
+        let words = ["中国", "中和", "中贺"];
+        let mut baseline: Option<Vec<(String, u32)>> = None;
+        for order in 0..words.len() {
+            let mut lex = MockLexicon::new().with_full_dict_ready();
+            for i in 0..words.len() {
+                let w = words[(i + order) % words.len()];
+                lex.add_sys("zhongguo", w, 1000);
+            }
+            let mem = MockMemory::new();
+            let entries = query_short_meta(&lex, &mem, 1_700_000_100, "zg");
+            let sig: Vec<(String, u32)> =
+                entries.iter().map(|e| (e.word.clone(), e.freq)).collect();
+            match &baseline {
+                None => baseline = Some(sig),
+                Some(b) => assert_eq!(
+                    &sig, b,
+                    "order {order}: 简拼召回输出必须与词条注册顺序无关"
+                ),
+            }
+        }
     }
 }

@@ -1166,9 +1166,12 @@ fn stage_corr_neighbor(
         })
         .collect();
     scored_corr.sort_by(|a, b| {
-        a.2.cmp(&b.2)
+        a.2
+            .cmp(&b.2)
             .then_with(|| b.3.cmp(&a.3))
             .then_with(|| b.4.cmp(&a.4))
+            // 同前缀同常用同频按词文本字典序决胜（take(3) 前跨进程确定性）
+            .then_with(|| a.0.cmp(&b.0))
     });
     for (w, py, is_prefix, _, exact_freq) in scored_corr.into_iter().take(3) {
         let py_len = py.len();
