@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::ini::{CANONICAL_LAYOUT, LayoutLine};
+use protocol::generated_settings::{SettingKey, SettingType};
 
 /// 键的值类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,94 +117,450 @@ impl KeyDef {
 }
 
 /// 全键表：顺序与 `crates/schema/settings.toml` 一致。
-pub const KEY_DEFS: &[KeyDef] = &[
-    // ── 基础与词库（13）──
-    KeyDef::int_range("candidate_count", 7, 1, 20),
-    KeyDef::int_range("sort_mode", 0, 0, 2),
-    KeyDef::flag("context_assoc", true),
-    KeyDef::flag("completion", true),
-    KeyDef::flag("correction", true),
-    KeyDef::flag("mix_mode", true),
-    KeyDef::flag("traditional", false),
-    KeyDef::flag("phrase", true),
-    KeyDef::text("phrase_path", ""),
-    KeyDef::flag("emoji", false),
-    KeyDef::text("dict_path", ""),
-    KeyDef::text("user_dict_path", ""),
-    KeyDef::text("domain_dicts", ""),
-    // ── 模糊音（10）──
-    KeyDef::flag("fuzzy", false),
-    KeyDef::flag("fuzzy_z_zh", false),
-    KeyDef::flag("fuzzy_c_ch", false),
-    KeyDef::flag("fuzzy_s_sh", false),
-    KeyDef::flag("fuzzy_an_ang", false),
-    KeyDef::flag("fuzzy_en_eng", false),
-    KeyDef::flag("fuzzy_in_ing", false),
-    KeyDef::flag("fuzzy_n_l", false),
-    KeyDef::flag("fuzzy_f_h", false),
-    KeyDef::flag("fuzzy_r_l", false),
-    // ── 双拼与标点（5）──
-    KeyDef::flag("shuangpin", false),
-    KeyDef::text("shuangpin_scheme", "mspy"),
-    KeyDef::flag("shuangpin_full_preedit", false),
-    KeyDef::flag("ascii_punct", false),
-    KeyDef::flag("pair_punct", true),
-    // ── 按键（6）──
-    KeyDef::flag("key_toggle_ascii_ctrl_space", true),
-    KeyDef::flag("key_toggle_ascii_shift", true),
-    KeyDef::int_range("key_toggle_fullwidth", 1, 0, 1),
-    KeyDef::int_range("key_toggle_punct", 1, 0, 1),
-    KeyDef::int_range("key_toggle_traditional", 70, 0, 90),
-    KeyDef::flag("page_comma_period", false),
-    KeyDef::flag("page_minus_equal", true),
-    KeyDef::flag("page_brackets", false),
-    KeyDef::flag("page_numpad", false),
-    // ── 外观（11）──
-    KeyDef::flag("inline_preedit", true),
-    KeyDef::flag("vertical_candidates", false),
-    KeyDef::flag("toolbar", true),
-    KeyDef::int_range("theme_mode", 0, 0, 2),
-    KeyDef::text("font_face", "Microsoft YaHei"),
-    KeyDef::int_range("font_size", 16, 12, 32),
-    KeyDef::text("label_format", "%d."),
-    KeyDef::int_range("corner_radius", 8, 1, 16),
-    KeyDef::int_range("hilite_corner_radius", 6, 1, 16),
-    KeyDef::int_range("padding", 10, 0, 20),
-    KeyDef::int_range("candidate_spacing", 12, 0, 40),
-    // ── 主题色（10）──
-    KeyDef::text("theme_bg", "#1E1E1E"),
-    KeyDef::text("theme_text", "#E8E8E8"),
-    KeyDef::text("theme_label", "#9A9A9A"),
-    KeyDef::text("theme_comment", "#808080"),
-    KeyDef::text("theme_border", "#333333"),
-    KeyDef::text("theme_highlight", "#4C8DFF"),
-    KeyDef::text("theme_highlight_text", "#FFFFFF"),
-    KeyDef::text("theme_highlight_label", "#FFFFFF"),
-    KeyDef::text("theme_dim", "#9A9A9A"),
-    KeyDef::text("theme_mark", "#3A3A3A"),
-    // ── 应用级规则（7）──
-    KeyDef::list("app_ascii"),
-    KeyDef::list("app_cn"),
-    KeyDef::list("app_inline"),
-    KeyDef::list("app_no_inline"),
-    KeyDef::list("app_vim"),
-    KeyDef::list("app_self_draw"),
-    KeyDef::list("app_no_self_draw"),
-    // ── 语音（9）──
-    KeyDef::flag("voice_enabled", false),
-    KeyDef::text("voice_engine", "whisper"),
-    KeyDef::text("voice_model_size", "large-v3-turbo"),
-    KeyDef::int_range("voice_server_port", 9080, 1024, 65535),
-    KeyDef::text("voice_language", "zh"),
-    KeyDef::text("voice_engine_flavor", "cpu"),
-    KeyDef::int_range("voice_vad_threshold", 20, 5, 200),
-    KeyDef::int_range("voice_vad_silence_timeout_ds", 18, 5, 50),
-    KeyDef::int_range("voice_vad_min_speech_ds", 8, 3, 20),
-    // ── 高级（3）──
-    KeyDef::flag("debug_log", false),
-    KeyDef::flag("event_log_enabled", true),
-    KeyDef::int_range("event_log_retention_days", 30, 7, 90),
-];
+///
+/// 单一真源：`protocol::generated_settings`（xtask 从 settings.toml 生成）。
+/// 键 / 类型 / 默认值 / 范围全部由生成物驱动，无手写副本；
+/// settings.toml 增删键时 codegen 更新 `SettingKey::ALL`，本表自动同步，
+/// 并由 [`ui_meta_of`] 的穷举 match 在编译期强制 UI 层显式处理新键。
+pub const KEY_DEFS: &[KeyDef] = &build_key_defs();
+
+const KEY_DEF_PLACEHOLDER: KeyDef = KeyDef {
+    key: "",
+    ty: Ty::Bool,
+    default_int: 0,
+    default_str: "",
+    range: None,
+};
+
+/// 单个 `SettingKey` → [`KeyDef`]：类型 / 默认值 / 范围取自生成元数据。
+const fn key_def_of(key: SettingKey) -> KeyDef {
+    let meta = key.meta();
+    KeyDef {
+        key: key.as_str(),
+        ty: match meta.ty {
+            SettingType::Bool => Ty::Bool,
+            SettingType::Int => Ty::Int,
+            SettingType::Str => Ty::Str,
+            SettingType::List => Ty::List,
+        },
+        default_int: meta.default_int,
+        default_str: meta.default_str,
+        range: key.int_range(),
+    }
+}
+
+const fn build_key_defs() -> [KeyDef; SettingKey::COUNT] {
+    let mut defs = [KEY_DEF_PLACEHOLDER; SettingKey::COUNT];
+    let mut i = 0;
+    while i < SettingKey::COUNT {
+        defs[i] = key_def_of(SettingKey::ALL[i]);
+        i += 1;
+    }
+    defs
+}
+
+/// UI 渲染元数据：页面归属 / 控件类型 / i18n 文案（UI 渲染层声明）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiMeta {
+    pub page: &'static str,
+    pub control: &'static str,
+    pub i18n: &'static str,
+}
+
+/// UI 元数据映射表：对每个 `SettingKey` 穷举声明 UI 层归属。
+///
+/// 编译期门禁（替代原运行时数量断言 `assert_eq!(KEY_DEFS.len(), 77)`）：
+/// `settings.toml` 增删任一键时，codegen 更新 `SettingKey`，本 match 因非穷举
+/// → `taishen_settings` 编译期直接报错，强制 UI 层显式处理新键。
+pub const fn ui_meta_of(key: SettingKey) -> UiMeta {
+    match key {
+        SettingKey::CandidateCount => UiMeta {
+            page: "basic",
+            control: "number",
+            i18n: "settings.candidate_count",
+        },
+        SettingKey::SortMode => UiMeta {
+            page: "basic",
+            control: "select",
+            i18n: "settings.sort_mode",
+        },
+        SettingKey::ContextAssoc => UiMeta {
+            page: "basic",
+            control: "toggle",
+            i18n: "settings.context_assoc",
+        },
+        SettingKey::Completion => UiMeta {
+            page: "basic",
+            control: "toggle",
+            i18n: "settings.completion",
+        },
+        SettingKey::Correction => UiMeta {
+            page: "basic",
+            control: "toggle",
+            i18n: "settings.correction",
+        },
+        SettingKey::MixMode => UiMeta {
+            page: "basic",
+            control: "toggle",
+            i18n: "settings.mix_mode",
+        },
+        SettingKey::Traditional => UiMeta {
+            page: "basic",
+            control: "select",
+            i18n: "settings.traditional",
+        },
+        SettingKey::Phrase => UiMeta {
+            page: "basic",
+            control: "toggle",
+            i18n: "settings.phrase",
+        },
+        SettingKey::PhrasePath => UiMeta {
+            page: "dict",
+            control: "path",
+            i18n: "settings.phrase_path",
+        },
+        SettingKey::Emoji => UiMeta {
+            page: "basic",
+            control: "toggle",
+            i18n: "settings.emoji",
+        },
+        SettingKey::DictPath => UiMeta {
+            page: "dict",
+            control: "path",
+            i18n: "settings.dict_path",
+        },
+        SettingKey::UserDictPath => UiMeta {
+            page: "dict",
+            control: "path",
+            i18n: "settings.user_dict_path",
+        },
+        SettingKey::DomainDicts => UiMeta {
+            page: "dict",
+            control: "path",
+            i18n: "settings.domain_dicts",
+        },
+        SettingKey::Fuzzy => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy",
+        },
+        SettingKey::FuzzyZZh => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy_z_zh",
+        },
+        SettingKey::FuzzyCCh => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy_c_ch",
+        },
+        SettingKey::FuzzySSh => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy_s_sh",
+        },
+        SettingKey::FuzzyAnAng => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy_an_ang",
+        },
+        SettingKey::FuzzyEnEng => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy_en_eng",
+        },
+        SettingKey::FuzzyInIng => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy_in_ing",
+        },
+        SettingKey::FuzzyNL => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy_n_l",
+        },
+        SettingKey::FuzzyFH => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy_f_h",
+        },
+        SettingKey::FuzzyRL => UiMeta {
+            page: "fuzzy",
+            control: "toggle",
+            i18n: "settings.fuzzy_r_l",
+        },
+        SettingKey::Shuangpin => UiMeta {
+            page: "input",
+            control: "toggle",
+            i18n: "settings.shuangpin",
+        },
+        SettingKey::ShuangpinScheme => UiMeta {
+            page: "input",
+            control: "select",
+            i18n: "settings.shuangpin_scheme",
+        },
+        SettingKey::ShuangpinFullPreedit => UiMeta {
+            page: "input",
+            control: "toggle",
+            i18n: "settings.shuangpin_full_preedit",
+        },
+        SettingKey::AsciiPunct => UiMeta {
+            page: "input",
+            control: "toggle",
+            i18n: "settings.ascii_punct",
+        },
+        SettingKey::PairPunct => UiMeta {
+            page: "input",
+            control: "toggle",
+            i18n: "settings.pair_punct",
+        },
+        SettingKey::KeyToggleAsciiCtrlSpace => UiMeta {
+            page: "keys",
+            control: "toggle",
+            i18n: "settings.key_toggle_ascii_ctrl_space",
+        },
+        SettingKey::KeyToggleAsciiShift => UiMeta {
+            page: "keys",
+            control: "toggle",
+            i18n: "settings.key_toggle_ascii_shift",
+        },
+        SettingKey::KeyToggleFullwidth => UiMeta {
+            page: "keys",
+            control: "select",
+            i18n: "settings.key_toggle_fullwidth",
+        },
+        SettingKey::KeyTogglePunct => UiMeta {
+            page: "keys",
+            control: "select",
+            i18n: "settings.key_toggle_punct",
+        },
+        SettingKey::KeyToggleTraditional => UiMeta {
+            page: "keys",
+            control: "select",
+            i18n: "settings.key_toggle_traditional",
+        },
+        SettingKey::PageCommaPeriod => UiMeta {
+            page: "keys",
+            control: "toggle",
+            i18n: "settings.page_comma_period",
+        },
+        SettingKey::PageMinusEqual => UiMeta {
+            page: "keys",
+            control: "toggle",
+            i18n: "settings.page_minus_equal",
+        },
+        SettingKey::PageBrackets => UiMeta {
+            page: "keys",
+            control: "toggle",
+            i18n: "settings.page_brackets",
+        },
+        SettingKey::PageNumpad => UiMeta {
+            page: "keys",
+            control: "toggle",
+            i18n: "settings.page_numpad",
+        },
+        SettingKey::InlinePreedit => UiMeta {
+            page: "appearance",
+            control: "toggle",
+            i18n: "settings.inline_preedit",
+        },
+        SettingKey::VerticalCandidates => UiMeta {
+            page: "appearance",
+            control: "select",
+            i18n: "settings.vertical_candidates",
+        },
+        SettingKey::Toolbar => UiMeta {
+            page: "appearance",
+            control: "toggle",
+            i18n: "settings.toolbar",
+        },
+        SettingKey::ThemeMode => UiMeta {
+            page: "appearance",
+            control: "select",
+            i18n: "settings.theme_mode",
+        },
+        SettingKey::FontFace => UiMeta {
+            page: "appearance",
+            control: "font",
+            i18n: "settings.font_face",
+        },
+        SettingKey::FontSize => UiMeta {
+            page: "appearance",
+            control: "number",
+            i18n: "settings.font_size",
+        },
+        SettingKey::LabelFormat => UiMeta {
+            page: "appearance",
+            control: "select",
+            i18n: "settings.label_format",
+        },
+        SettingKey::CornerRadius => UiMeta {
+            page: "appearance",
+            control: "number",
+            i18n: "settings.corner_radius",
+        },
+        SettingKey::HiliteCornerRadius => UiMeta {
+            page: "appearance",
+            control: "number",
+            i18n: "settings.hilite_corner_radius",
+        },
+        SettingKey::Padding => UiMeta {
+            page: "appearance",
+            control: "number",
+            i18n: "settings.padding",
+        },
+        SettingKey::CandidateSpacing => UiMeta {
+            page: "appearance",
+            control: "number",
+            i18n: "settings.candidate_spacing",
+        },
+        SettingKey::ThemeBg => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_bg",
+        },
+        SettingKey::ThemeText => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_text",
+        },
+        SettingKey::ThemeLabel => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_label",
+        },
+        SettingKey::ThemeComment => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_comment",
+        },
+        SettingKey::ThemeBorder => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_border",
+        },
+        SettingKey::ThemeHighlight => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_highlight",
+        },
+        SettingKey::ThemeHighlightText => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_highlight_text",
+        },
+        SettingKey::ThemeHighlightLabel => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_highlight_label",
+        },
+        SettingKey::ThemeDim => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_dim",
+        },
+        SettingKey::ThemeMark => UiMeta {
+            page: "theme",
+            control: "color",
+            i18n: "settings.theme_mark",
+        },
+        SettingKey::AppAscii => UiMeta {
+            page: "apps",
+            control: "list",
+            i18n: "settings.app_ascii",
+        },
+        SettingKey::AppCn => UiMeta {
+            page: "apps",
+            control: "list",
+            i18n: "settings.app_cn",
+        },
+        SettingKey::AppInline => UiMeta {
+            page: "apps",
+            control: "list",
+            i18n: "settings.app_inline",
+        },
+        SettingKey::AppNoInline => UiMeta {
+            page: "apps",
+            control: "list",
+            i18n: "settings.app_no_inline",
+        },
+        SettingKey::AppVim => UiMeta {
+            page: "apps",
+            control: "list",
+            i18n: "settings.app_vim",
+        },
+        SettingKey::AppSelfDraw => UiMeta {
+            page: "apps",
+            control: "list",
+            i18n: "settings.app_self_draw",
+        },
+        SettingKey::AppNoSelfDraw => UiMeta {
+            page: "apps",
+            control: "list",
+            i18n: "settings.app_no_self_draw",
+        },
+        SettingKey::VoiceEnabled => UiMeta {
+            page: "voice",
+            control: "toggle",
+            i18n: "settings.voice_enabled",
+        },
+        SettingKey::VoiceEngine => UiMeta {
+            page: "voice",
+            control: "select",
+            i18n: "settings.voice_engine",
+        },
+        SettingKey::VoiceModelSize => UiMeta {
+            page: "voice",
+            control: "select",
+            i18n: "settings.voice_model_size",
+        },
+        SettingKey::VoiceServerPort => UiMeta {
+            page: "voice",
+            control: "number",
+            i18n: "settings.voice_server_port",
+        },
+        SettingKey::VoiceLanguage => UiMeta {
+            page: "voice",
+            control: "select",
+            i18n: "settings.voice_language",
+        },
+        SettingKey::VoiceEngineFlavor => UiMeta {
+            page: "voice",
+            control: "select",
+            i18n: "settings.voice_engine_flavor",
+        },
+        SettingKey::VoiceVadThreshold => UiMeta {
+            page: "voice",
+            control: "number",
+            i18n: "settings.voice_vad_threshold",
+        },
+        SettingKey::VoiceVadSilenceTimeoutDs => UiMeta {
+            page: "voice",
+            control: "number",
+            i18n: "settings.voice_vad_silence_timeout_ds",
+        },
+        SettingKey::VoiceVadMinSpeechDs => UiMeta {
+            page: "voice",
+            control: "number",
+            i18n: "settings.voice_vad_min_speech_ds",
+        },
+        SettingKey::DebugLog => UiMeta {
+            page: "advanced",
+            control: "toggle",
+            i18n: "settings.debug_log",
+        },
+        SettingKey::EventLogEnabled => UiMeta {
+            page: "advanced",
+            control: "toggle",
+            i18n: "settings.event_log_enabled",
+        },
+        SettingKey::EventLogRetentionDays => UiMeta {
+            page: "advanced",
+            control: "number",
+            i18n: "settings.event_log_retention_days",
+        },
+    }
+}
 
 /// 主题色键（`config.ini` 写无 `#` 的 6 位 HEX，模型内统一带 `#`）。
 pub const THEME_KEYS: &[&str] = &[
@@ -946,11 +1303,38 @@ mod tests {
     }
 
     #[test]
-    fn key_table_matches_schema_count() {
-        assert_eq!(KEY_DEFS.len(), 77, "schema 项数");
+    fn key_table_covers_all_setting_keys() {
+        // 不再是硬编码数量断言：KEY_DEFS 由 SettingKey::ALL 构建，项数天然等于
+        // 生成的 COUNT；穷举性由 ui_meta_of 的 match 在编译期保证。
+        assert_eq!(KEY_DEFS.len(), SettingKey::COUNT);
         let mut seen = std::collections::BTreeSet::new();
         for def in KEY_DEFS {
             assert!(seen.insert(def.key), "重复键: {}", def.key);
+        }
+        // 每键定义与生成元数据一致（默认值 / 范围）。
+        for key in SettingKey::ALL {
+            let def = Settings::def_of(key.as_str()).expect("键存在");
+            let meta = key.meta();
+            assert_eq!(def.default_int, meta.default_int, "{} 默认值", key.as_str());
+            assert_eq!(
+                def.default_str,
+                meta.default_str,
+                "{} 默认字符串",
+                key.as_str()
+            );
+            assert_eq!(def.range, key.int_range(), "{} 范围", key.as_str());
+        }
+    }
+
+    #[test]
+    fn ui_meta_matches_generated_metadata() {
+        // 防漂移：ui_meta_of（UI 层声明）与 settings.toml 生成元数据一致。
+        for key in SettingKey::ALL {
+            let ui = ui_meta_of(*key);
+            let meta = key.meta();
+            assert_eq!(ui.page, meta.page, "{} 页面", key.as_str());
+            assert_eq!(ui.control, meta.control, "{} 控件", key.as_str());
+            assert_eq!(ui.i18n, meta.i18n, "{} i18n", key.as_str());
         }
     }
 

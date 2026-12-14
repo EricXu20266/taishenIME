@@ -13,6 +13,7 @@ name = "taishen_settings"
 path = "src/main.rs"
 
 [dependencies]
+protocol = { path = "../../../crates/protocol" }
 nsh-base = { git = "https://github.com/longbridge/nsh", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
 nsh-core = { git = "https://github.com/longbridge/nsh", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
 nsh-platform-windows = { git = "https://github.com/longbridge/nsh", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }

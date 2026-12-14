@@ -14,6 +14,8 @@ pub mod ini;
 pub mod keys;
 pub mod paths;
 
+mod generated_layout;
+
 use std::path::{Path, PathBuf};
 
 pub use ini::{Document, render_canonical, render_updated};
