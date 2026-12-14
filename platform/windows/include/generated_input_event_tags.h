@@ -14,7 +14,9 @@ constexpr uint32_t kTagSurroundingSync = 5;
 constexpr uint32_t kTagContextUpdate = 6;
 constexpr uint32_t kTagFocus = 7;
 constexpr uint32_t kTagTick = 8;
+constexpr uint32_t kTagGlobalCandidateSelect = 9;
+constexpr uint32_t kTagCommitWord = 10;
 
-constexpr uint32_t kInputEventCount = 9;
+constexpr uint32_t kInputEventCount = 11;
 
 } // namespace taishen::inputevent

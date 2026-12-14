@@ -779,6 +779,8 @@ cargo build -p platform-win-tsf -p platform-win-imm32
 | **N8** | 慢脑权重补丁、词库、`decode`、模型的升级都必须经过反事实门禁 | `GatedUpgrade` 只能由门禁构造函数产出；**用户操作和在线学词不受此约束** |
 | **N9** | Key 事件的 `step` 结果与时间和线程调度无关 | 时间只能通过 `Tick` 进入；memory 视图由 `memory_epoch` 钉住；属性测试注入随机调度 |
 | **N10** | 用户的显式操作（pin / demote / delete）永远优先于任何自动策略（D7 反射锁定、慢脑补丁） | 类型约束：自动策略的输出不得覆写用户标记 |
+
+> **N9 组合期钉住的唯一显式例外（F6 拍板口径）**：仅限 N10 用户主权显式操作——候选窗显式右键「置顶/降权/删词」与 `Ctrl+Delete` 删词。此类操作必须**立即**重钉 `memory_epoch` 并刷新当前候选窗（用户体验上点完必须立即有反应）。任何**非显式**记忆写入（在线学词、自动策略等）在组合期内绝不改变 `session.state.memory_epoch`（回归单测锁死）。实现见 `runtime/src/host.rs::apply_memory_op_and_refresh` 与 `step_event` 的 `had_delete_user_word` 分支。
 | **N11** | `secure` 字段不记录日志、不学习、不投机、不采集 trace | runtime 的单一入口检查 + 适配器本地纵深直通 + 属性测试 |
 | **N12** | 除本机回环和自身 IPC 外无任何网络出站（含语音转写等本地服务，v1.4.1） | runtime 唯一连接入口校验（只允许 `127.0.0.1` / `::1` / 回环 `localhost`）+ `core`/`dict`/`interp` 编译期 `no_std` 物理禁用网络 |
 

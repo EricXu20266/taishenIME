@@ -232,6 +232,19 @@ pub enum InputEvent {
     Tick {
         at_ms: u64,
     },
+    /// F6：跨页全局候选点击（`RuntimeHost::select_global_candidate` 纯事件转发）。
+    /// core 按 `index` 在完整候选列表（跨页）中定位并选中，取代 runtime 私改 `page_cursor` 的旁路。
+    GlobalCandidateSelect {
+        rev: u64,
+        index: u32,
+    },
+    /// F6：外部词条直接提交（`RuntimeHost::commit_word` 统一通道）。
+    /// core 内部拒绝组合中调用（`buffer` 非空或 `in_compose`），
+    /// 负责滚动上文/标点更新与学习增量（`MemoryDelta`）发射。
+    CommitWord {
+        pinyin: String,
+        word: String,
+    },
 }
 
 /// 光标矩形（只进渲染层，不进 step）
@@ -446,6 +459,13 @@ pub struct EditState {
     /// 派生字段，不进线格式；`core::step` 在 buffer 更新后维护，classify/图 VAR 从 buffer 派生。
     #[serde(skip)]
     pub symbol_prefix: bool,
+    /// F6 语音候选态：`buffer` 暂存 `InputEvent::LatticeInput` 展开的语音文本，
+    /// `lattice_active == true` 时候选来源为文本本身（`Source::Voice`）而非拼音解码。
+    /// 派生字段，不进线格式（14 字段 postcard 线格式不变）也不进 `edit_state_hash`
+    /// （serde(skip) 字段进哈希会破坏 SpecFrame 序列化自洽）；由 `core::step` 确定性维护。
+    /// 语音文本本身在 `buffer` 中，已被 `edit_state_hash`/EventLog 回放覆盖。
+    #[serde(skip)]
+    pub lattice_active: bool,
 }
 
 impl EditState {

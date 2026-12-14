@@ -12,7 +12,7 @@
 
 - 字节码指令只读 `EditState` 的 α 抽象字段与事件参数 `(code, keypad, mods, caps)`；
 - 禁止读平台全局按键状态、词库、墙钟；
-- α 清单之外的 `EditState` 字段（`compose_stack` / `rolling_cjk` / `page_cursor` / `memory_epoch` / `view_rev` / `last_ts_ms`）是**编排态**，不进吞键裁决，也不在 `alpha_fields` 登记。
+- α 清单之外的 `EditState` 字段（`compose_stack` / `rolling_cjk` / `page_cursor` / `memory_epoch` / `view_rev` / `last_ts_ms` / `lattice_active`）是**编排态**，不进吞键裁决，也不在 `alpha_fields` 登记。`lattice_active`（F6 语音候选态，`#[serde(skip)]`）只表示 `buffer` 暂存的是语音文本而非拼音；其存在期间 `special` 强制保持 `None`（避免文本首字符 `c`/`R`/`U` 误触发 classify 规则 9/10）。
 
 **判据**：一个 `EditState` 字段要进 `alpha_fields`，当且仅当它可能影响「吞不吞 / 吞了之后意图是什么」的裁决，或影响确定性状态转移（进 `edit_state_hash`）。
 

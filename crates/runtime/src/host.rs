@@ -19,8 +19,8 @@ use core_engine::{
 use dict::LexiconSnapshot;
 use dict::pinyin;
 use protocol::{
-    CandidateKind, CandidateOpKind, EditState, Hash128, InputEvent, KeyIntent, KeyVerdict,
-    MemoryDelta, ModeBits, PresentationModel, Provenance, StepOutput,
+    CandidateKind, CandidateOpKind, EditState, Hash128, InputEvent, InputLattice, KeyIntent,
+    KeyVerdict, LatticeArc, MemoryDelta, ModeBits, PresentationModel, Provenance, StepOutput,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
@@ -250,7 +250,6 @@ pub struct RuntimeSession {
     pub last_view: PresentationModel,
     pub last_provenance: Provenance,
     pub last_commit_ms: Option<u64>,
-    pub voice_candidate: Option<String>,
     pub(crate) event_recorder: EventStreamRecorder,
     /// S4-2c-1：投机帧控制器（只承担帧缓存 + `Consumed` 处理；权威态仍是 `Self::state`）。
     pub(crate) spec: SpeculativeController,
@@ -275,7 +274,6 @@ impl RuntimeSession {
             last_view: PresentationModel::default(),
             last_provenance: Provenance::default(),
             last_commit_ms: None,
-            voice_candidate: None,
             event_recorder: EventStreamRecorder::in_memory(),
             spec: SpeculativeController::new(
                 spec_initial_state,
@@ -1096,7 +1094,10 @@ impl RuntimeHost {
                 session.pinned_memory =
                     Some(CompositionEpochGuard::pin_on_start(mem, &mut session.state));
             }
-            let prev_input_for_learn = if session.opts.shuangpin_mode {
+            let prev_input_for_learn = if let InputEvent::CommitWord { pinyin, .. } = &event {
+                // F6：外部词条提交的学习拼音来自事件参数（与旧 commit_word(pinyin_str, word) 同口径）
+                pinyin.clone()
+            } else if session.opts.shuangpin_mode {
                 session
                     .last_meta
                     .as_ref()
@@ -1163,7 +1164,10 @@ impl RuntimeHost {
 
             // 应用长期记忆增量（N11 安全模式严格丢弃全部增量）
             if !is_secure && !out.memory.is_empty() {
-                let at_secs = if out.next_state.last_ts_ms > 0 {
+                let at_secs = if matches!(event, InputEvent::CommitWord { .. }) {
+                    // F6：外部词条提交零墙钟兜底——统一取 state.last_ts_ms / 1000（为 0 传 0）
+                    (out.next_state.last_ts_ms / 1000) as i64
+                } else if out.next_state.last_ts_ms > 0 {
                     (out.next_state.last_ts_ms / 1000) as i64
                 } else {
                     unix_now_secs()
@@ -1196,6 +1200,8 @@ impl RuntimeHost {
             // apply_memory_op_and_refresh），使回包候选列表不残留已删词。
             // Why 重钉：组合期 pinned_memory 钉住旧 epoch，DeleteUserWord 已推进到新 epoch，
             // 须重钉最新 epoch 再刷新，否则 refresh_session_locked 仍读到旧视图。
+            // N9 显式例外（唯一）：Ctrl+Delete 属 N10 用户主权显式操作，必须即时重钉刷新；
+            // 任何非显式记忆写入在组合期内绝不改变 memory_epoch。
             if !is_secure && had_delete_user_word {
                 session.pinned_memory = if session.state.buffer.is_empty() {
                     session.state.memory_epoch = mem.current_epoch();
@@ -1530,50 +1536,6 @@ impl RuntimeHost {
         let page_index = session.state.page_cursor;
         let offset = usize::from(page_index) * usize::from(page_size);
 
-        if let Some(ref vc) = session.voice_candidate {
-            let edit_state_bytes =
-                classify_builder::encode_edit_state(&session.state).unwrap_or_default();
-            return SessionSnapshot {
-                session_id: session.id,
-                pinyin: String::new(),
-                preedit: String::new(),
-                syllable_display: String::new(),
-                cursor: 0,
-                current_page: 0,
-                total_pages: 1,
-                total_candidates: 1,
-                page_size,
-                page_candidates: vec![CandidateSnapshotItem {
-                    text: vc.clone(),
-                    comment: None,
-                    source_name: "Voice".to_string(),
-                    kind: 0,
-                    tier: 0,
-                    match_level: None,
-                    form: 0,
-                    reasons: 0,
-                    score: None,
-                    word_source: 0,
-                }],
-                in_compose: false,
-                compose_prefix: String::new(),
-                compose_remaining: String::new(),
-                mode_bits: session.state.mode.0,
-                input_mode: 0,
-                is_symbol_prefix: false,
-                semicolon_active: false,
-                view_rev: session.state.view_rev,
-                memory_epoch: session.state.memory_epoch,
-                edit_state_bytes,
-                // F3：语音候选无数字槽位语义（不参与数字选词）。
-                digit_slot_start: 0,
-                digit_slot_end: 0,
-                after_digit: session.state.punct.after_digit,
-                double_quote_open: session.state.punct.double_quote_open,
-                single_quote_open: session.state.punct.single_quote_open,
-            };
-        }
-
         let (
             pinyin,
             preedit,
@@ -1724,84 +1686,9 @@ impl RuntimeHost {
         self.with_session_mut(session_id, |s| s.state.clone())
     }
 
-    /// 检查字符 `ch` 是否可作为 `process_key` 编辑缓冲字符（与原 `Engine::process_key` 同口径，
-    /// 标点/非法字符返回 `false` 且保持当前组合与候选不清空；标点直通提交请用 `step_event(KeyIntent::Char)`）。
-    fn can_insert_key(state: &EditState, opts: &DecodeOptions, ch: char) -> bool {
-        if state.mode.contains(ModeBits::ASCII) {
-            return false;
-        }
-        if ch == ';'
-            && (state.semicolon_active
-                || (opts.shuangpin_mode
-                    && !state.buffer.is_empty()
-                    && matches!(opts.shuangpin_scheme, 0 | 2 | 4 | 5)
-                    && state.special == protocol::SpecialMode::None))
-        {
-            return true;
-        }
-        if ch == '\''
-            && !opts.shuangpin_mode
-            && !state.in_compose
-            && state.special == protocol::SpecialMode::None
-            && state.cursor > 0
-            && state.buffer.get(usize::from(state.cursor - 1)).copied() != Some('\'')
-        {
-            return true;
-        }
-        if ch.is_ascii_alphabetic() {
-            return true;
-        }
-        if !state.buffer.is_empty()
-            && (state.buffer[0] == 'c' || state.buffer[0] == '=')
-            && (ch.is_ascii_digit() || "+-*/()%^.".contains(ch))
-        {
-            return true;
-        }
-        if !opts.shuangpin_mode
-            && state.buffer.len() == 1
-            && state.buffer[0].eq_ignore_ascii_case(&'v')
-            && ch.is_ascii_digit()
-        {
-            return true;
-        }
-        if !state.buffer.is_empty()
-            && state.buffer[0] == 'R'
-            && (ch.is_ascii_digit() || ch == '.')
-            && state.buffer[1..]
-                .iter()
-                .all(|c| c.is_ascii_digit() || *c == '.')
-        {
-            return true;
-        }
-        if !state.buffer.is_empty()
-            && state.buffer[0] == 'U'
-            && ch.is_ascii_hexdigit()
-            && state.buffer[1..].iter().all(|c| c.is_ascii_hexdigit())
-        {
-            return true;
-        }
-        false
-    }
-
+    /// 字符准入 100% 交由 `core::step` 唯一裁决（`should_insert_into_buffer`），
+    /// runtime 不再保留重复准入逻辑（F6）。
     pub fn process_key(&self, session_id: u64, ch: char) -> StepReply {
-        let accepted = self.with_session_mut(session_id, |s| {
-            let ok = Self::can_insert_key(&s.state, &s.opts, ch);
-            if ok {
-                s.voice_candidate = None;
-            }
-            ok
-        });
-        if !accepted {
-            return StepReply {
-                committed_text: None,
-                consumed: false,
-                snapshot: self.session_snapshot(session_id),
-                speculative: Vec::new(),
-                spec_epoch: 0,
-                state_hash: 0,
-                caret_delta: 0,
-            };
-        }
         self.step_event(
             session_id,
             InputEvent::Key {
@@ -1811,18 +1698,6 @@ impl RuntimeHost {
     }
 
     pub fn backspace(&self, session_id: u64) -> StepReply {
-        let had_voice = self.with_session_mut(session_id, |s| s.voice_candidate.take().is_some());
-        if had_voice {
-            return StepReply {
-                committed_text: None,
-                consumed: true,
-                snapshot: self.session_snapshot(session_id),
-                speculative: Vec::new(),
-                spec_epoch: 0,
-                state_hash: 0,
-                caret_delta: 0,
-            };
-        }
         self.step_event(
             session_id,
             InputEvent::Key {
@@ -1831,37 +1706,14 @@ impl RuntimeHost {
         )
     }
 
-    /// 按音节退格（`Ctrl+BackSpace`）：组词态撤销上段；否则退回上一音节边界。
+    /// 按音节退格（`Ctrl+BackSpace`）：转发 core 的 `KeyIntent::BackspaceSyllable`（F4c 已实现同口径）。
     pub fn backspace_syllable(&self, session_id: u64) -> StepReply {
-        let (in_compose, cursor, buf_len, target_boundary) =
-            self.with_session_mut(session_id, |s| {
-                let cursor = usize::from(s.state.cursor);
-                let buf_len = s.state.buffer.len();
-                let boundary = s
-                    .last_meta
-                    .as_ref()
-                    .and_then(|m| {
-                        m.syllable_boundaries
-                            .iter()
-                            .map(|&b| usize::from(b))
-                            .filter(|&b| b < cursor)
-                            .max()
-                    })
-                    .unwrap_or(0);
-                (s.state.in_compose, cursor, buf_len, boundary)
-            });
-        if in_compose || cursor == 0 {
-            return self.backspace(session_id);
-        }
-        if target_boundary == 0 && cursor == buf_len {
-            return self.reset(session_id);
-        }
-        let steps = cursor.saturating_sub(target_boundary).max(1);
-        let mut reply = self.backspace(session_id);
-        for _ in 1..steps {
-            reply = self.backspace(session_id);
-        }
-        reply
+        self.step_event(
+            session_id,
+            InputEvent::Key {
+                intent: KeyIntent::BackspaceSyllable,
+            },
+        )
     }
 
     /// 移动光标：`±1` 按音节、`±2` 按字符、`-3`/`+3` 跳至首/尾（对齐 `render_ipc.h::CursorDeltaForNavKey`）。
@@ -1891,39 +1743,18 @@ impl RuntimeHost {
                     intent: KeyIntent::MoveRight,
                 },
             ),
-            -1 | 1 => {
-                let (rev, target) = self.with_session_mut(session_id, |s| {
-                    let cur = usize::from(s.state.cursor);
-                    let len = s.state.buffer.len();
-                    let bounds = s
-                        .last_meta
-                        .as_ref()
-                        .map(|m| m.syllable_boundaries.as_slice())
-                        .unwrap_or(&[]);
-                    let next_pos = if delta < 0 {
-                        bounds
-                            .iter()
-                            .map(|&b| usize::from(b))
-                            .filter(|&b| b < cur)
-                            .max()
-                            .unwrap_or(0)
-                    } else {
-                        bounds
-                            .iter()
-                            .map(|&b| usize::from(b))
-                            .find(|&b| b > cur)
-                            .unwrap_or(len)
-                    };
-                    (s.state.view_rev, next_pos as u16)
-                });
-                self.step_event(
-                    session_id,
-                    InputEvent::PreeditTap {
-                        rev,
-                        grapheme_index: target,
-                    },
-                )
-            }
+            -1 => self.step_event(
+                session_id,
+                InputEvent::Key {
+                    intent: KeyIntent::MoveSyllableLeft,
+                },
+            ),
+            1 => self.step_event(
+                session_id,
+                InputEvent::Key {
+                    intent: KeyIntent::MoveSyllableRight,
+                },
+            ),
             _ => StepReply {
                 committed_text: None,
                 consumed: false,
@@ -1948,25 +1779,6 @@ impl RuntimeHost {
     }
 
     pub fn select_candidate(&self, session_id: u64, page_index: u8) -> StepReply {
-        let voice_commit = self.with_session_mut(session_id, |s| {
-            if page_index == 0 {
-                s.voice_candidate.take()
-            } else {
-                None
-            }
-        });
-        if let Some(text) = voice_commit {
-            let snap = self.commit_word(session_id, "", &text);
-            return StepReply {
-                committed_text: Some(text),
-                consumed: true,
-                snapshot: snap,
-                speculative: Vec::new(),
-                spec_epoch: 0,
-                state_hash: 0,
-                caret_delta: 0,
-            };
-        }
         let rev = self.with_session_mut(session_id, |s| s.state.view_rev);
         self.step_event(
             session_id,
@@ -1978,54 +1790,15 @@ impl RuntimeHost {
         )
     }
 
+    /// 全局（跨页）候选点击（macOS `engine_bridge::select` 调用约定，签名保持不变）。
+    /// F6：不再私改 `page_cursor`，纯转发 `InputEvent::GlobalCandidateSelect` 由 core 原生定位。
     pub fn select_global_candidate(&self, session_id: u64, global_index: usize) -> StepReply {
-        if global_index == 0 {
-            let voice_commit = self.with_session_mut(session_id, |s| s.voice_candidate.take());
-            if let Some(text) = voice_commit {
-                let snap = self.commit_word(session_id, "", &text);
-                return StepReply {
-                    committed_text: Some(text),
-                    consumed: true,
-                    snapshot: snap,
-                    speculative: Vec::new(),
-                    spec_epoch: 0,
-                    state_hash: 0,
-                    caret_delta: 0,
-                };
-            }
-        }
-        let page_size =
-            self.with_session_mut(session_id, |s| usize::from(s.opts.page_size.clamp(1, 9)));
-        let target_page = (global_index / page_size) as u16;
-        let slot = (global_index % page_size) as u16;
-        let rev = self.with_session_mut(session_id, |s| {
-            s.state.page_cursor = target_page;
-            s.state.view_rev
-        });
-        self.step_event(
-            session_id,
-            InputEvent::CandidateOp {
-                rev,
-                index: slot,
-                op: CandidateOpKind::Click,
-            },
-        )
+        let rev = self.with_session_mut(session_id, |s| s.state.view_rev);
+        let index = u32::try_from(global_index).unwrap_or(u32::MAX);
+        self.step_event(session_id, InputEvent::GlobalCandidateSelect { rev, index })
     }
 
     pub fn confirm(&self, session_id: u64) -> StepReply {
-        let voice_commit = self.with_session_mut(session_id, |s| s.voice_candidate.take());
-        if let Some(text) = voice_commit {
-            let snap = self.commit_word(session_id, "", &text);
-            return StepReply {
-                committed_text: Some(text),
-                consumed: true,
-                snapshot: snap,
-                speculative: Vec::new(),
-                spec_epoch: 0,
-                state_hash: 0,
-                caret_delta: 0,
-            };
-        }
         self.step_event(
             session_id,
             InputEvent::Key {
@@ -2045,18 +1818,24 @@ impl RuntimeHost {
     }
 
     /// 注入语音转写文本为当前会话的唯一候选（对齐原 `engine_voice_result(text)`）。
+    /// F6：走 `InputEvent::LatticeInput` 统一事件通道，候选来自 `core::step` 的
+    /// `PresentationModel.items`（不再有 runtime 私有 `voice_candidate` 旁路）。
     pub fn inject_voice_result(&self, session_id: u64, text: &str) -> (bool, SessionSnapshot) {
         if text.is_empty() {
             return (false, self.session_snapshot(session_id));
         }
         let _ = self.reset(session_id);
-        let snap = self.with_session_mut(session_id, |s| {
-            s.voice_candidate = Some(text.to_string());
-            s.state.page_len = 1;
-            s.state.view_rev = s.state.view_rev.saturating_add(1);
-            self.build_snapshot(s)
-        });
-        (true, snap)
+        let lattice = InputLattice {
+            arcs: vec![LatticeArc {
+                from: 0,
+                to: 1,
+                symbol: text.to_string(),
+                weight: 0,
+            }],
+        };
+        let reply = self.step_event(session_id, InputEvent::LatticeInput(lattice));
+        let ok = !reply.snapshot.page_candidates.is_empty();
+        (ok, reply.snapshot)
     }
 
     pub fn commit_raw(&self, session_id: u64) -> StepReply {
@@ -2085,9 +1864,6 @@ impl RuntimeHost {
     }
 
     pub fn reset(&self, session_id: u64) -> StepReply {
-        self.with_session_mut(session_id, |s| {
-            s.voice_candidate = None;
-        });
         self.step_event(
             session_id,
             InputEvent::Key {
@@ -2105,94 +1881,42 @@ impl RuntimeHost {
         })
     }
 
+    /// F6：标点通知归位 `core::step`——经 `SurroundingSync` 统一维护引号奇偶 / `after_digit` /
+    /// 句末清滚动（绝不发 `KeyIntent::Char`：macOS 调用方本地提交后调用，不得触发二次提交或清 buffer）。
     pub fn notify_punctuation(&self, session_id: u64, ch: char) -> SessionSnapshot {
-        self.with_session_mut(session_id, |s| {
-            match ch {
-                '“' => s.state.punct.double_quote_open = true,
-                '”' => s.state.punct.double_quote_open = false,
-                '‘' => s.state.punct.single_quote_open = true,
-                '’' => s.state.punct.single_quote_open = false,
-                _ => {}
-            }
-            s.state.punct.after_digit = ch.is_ascii_digit();
-            if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n' | '\r') {
-                s.state.rolling_cjk.clear();
-            }
-            self.build_snapshot(s)
-        })
+        self.step_event(
+            session_id,
+            InputEvent::SurroundingSync {
+                before: ch.to_string(),
+                after: String::new(),
+            },
+        )
+        .snapshot
     }
 
     /// 直接上屏词条并学习（供语音输入/外部直接提交路径调用，遵循 N11 安全边界）。
+    ///
+    /// F6：
+    /// - 组合外守卫：`buffer` 非空或 `in_compose` 时直接拒绝，返回当前快照（不写学习、不改状态、
+    ///   杜绝重复上屏）；
+    /// - 统一通道：`InputEvent::CommitWord` 由 `core::step` 维护滚动上文/标点更新，并以
+    ///   `MemoryDelta` 经统一 `apply_memory_deltas`（含 WAL）写回；时间取 `state.last_ts_ms / 1000`
+    ///   （为 0 传 0），零墙钟兜底。
     pub fn commit_word(&self, session_id: u64, pinyin_str: &str, word: &str) -> SessionSnapshot {
-        let lex = self.store.snapshot();
-        let mem = self.store.memory();
-        let t = tuning::tuning();
-
-        self.with_session_mut(session_id, |s| {
-            let secure = s.state.mode.contains(ModeBits::SECURE);
-            let ascii = s.state.mode.contains(ModeBits::ASCII);
-            if !secure && !ascii && !word.is_empty() {
-                let at_secs = if s.state.last_ts_ms > 0 {
-                    (s.state.last_ts_ms / 1000) as i64
-                } else {
-                    unix_now_secs()
-                };
-                let mut ops = Vec::new();
-                if let Some(resolved_py) = self.store.resolve_learn_pinyin(pinyin_str, word) {
-                    ops.push(MemoryOp::LearnWord {
-                        pinyin: resolved_py,
-                        word: word.to_string(),
-                        weight: 1,
-                        ts_secs: at_secs,
-                    });
-                }
-                if let Some(dom_id) = lex.word_domain(word)
-                    && let Ok(dom_u16) = u16::try_from(dom_id)
-                {
-                    ops.push(MemoryOp::RecordDomainHit {
-                        domain_id: dom_u16,
-                        word: word.to_string(),
-                    });
-                }
-                if !s.state.rolling_cjk.is_empty() {
-                    let take = s.state.rolling_cjk.len().min(2);
-                    let prev: String = s.state.rolling_cjk[s.state.rolling_cjk.len() - take..]
-                        .iter()
-                        .collect();
-                    if !prev.is_empty() && prev != word {
-                        ops.push(MemoryOp::LearnContextPair {
-                            prev,
-                            next: word.to_string(),
-                            weight_cap: t.context_weight_cap,
-                            per_prev_cap: t.learned_context_cap,
-                        });
-                    }
-                }
-                if !ops.is_empty() {
-                    mem.apply_ops(&ops);
-                }
-            }
-            for ch in word.chars() {
-                if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n' | '\r') {
-                    s.state.rolling_cjk.clear();
-                } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
-                    if s.state.rolling_cjk.len() >= protocol::ROLLING_CJK_CAPACITY {
-                        for i in 0..(s.state.rolling_cjk.len() - 1) {
-                            s.state.rolling_cjk[i] = s.state.rolling_cjk[i + 1];
-                        }
-                        let _ = s.state.rolling_cjk.pop();
-                    }
-                    let _ = s.state.rolling_cjk.push(ch);
-                }
-            }
-            s.state.punct.after_digit =
-                word.chars().next_back().is_some_and(|c| c.is_ascii_digit());
-            if s.state.buffer.is_empty() {
-                s.pinned_memory = None;
-                CompositionEpochGuard::advance_on_boundary(mem, &mut s.state);
-            }
-            self.build_snapshot(s)
-        })
+        let rejected = self.with_session_mut(session_id, |s| {
+            !s.state.buffer.is_empty() || s.state.in_compose
+        });
+        if rejected {
+            return self.session_snapshot(session_id);
+        }
+        self.step_event(
+            session_id,
+            InputEvent::CommitWord {
+                pinyin: pinyin_str.to_string(),
+                word: word.to_string(),
+            },
+        )
+        .snapshot
     }
 
     /// 批量设置会话选项与模式位（同步更新 `default_config` 使后续新会话继承）。
@@ -2234,7 +1958,8 @@ impl RuntimeHost {
         let mem = self.store.memory();
         mem.apply_op(op);
         self.with_session_mut(session_id, |s| {
-            // 用户显式置顶/降权/删词需在当前候选列表立即可见，重钉最新 epoch 并刷新视图
+            // N9 组合期钉住的唯一显式例外（仅限 N10 用户主权显式操作：候选窗右键置顶/降权/删词）：
+            // 用户显式操作必须即时重钉最新 epoch 并刷新当前候选窗；非显式记忆写入绝不重钉。
             s.pinned_memory = if s.state.buffer.is_empty() {
                 s.state.memory_epoch = mem.current_epoch();
                 None
@@ -2464,9 +2189,6 @@ impl RuntimeHost {
     /// 跨页全局索引查询候选显示文本（对齐 `engine_get_candidate_at`）。
     pub fn candidate_at(&self, session_id: u64, global_index: usize) -> Option<String> {
         self.with_session_mut(session_id, |s| {
-            if let Some(ref vc) = s.voice_candidate {
-                return (global_index == 0).then(|| vc.clone());
-            }
             let c = s.last_meta.as_ref()?.all_candidates.get(global_index)?;
             Some(match &c.comment {
                 Some(cmt) if !cmt.is_empty() => format!("{}\t{cmt}", c.text),
@@ -2975,6 +2697,221 @@ mod event_log_tests {
         assert!(!h_ok.is_event_log_active());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F6 回归①：组合中调用 `commit_word` 必须被拒绝——返回当前快照、不改状态、不写学习、
+    /// 不记事件，且后续 `confirm` 只上屏一次（杜绝重复上屏）。
+    #[test]
+    fn f6_commit_word_rejected_during_composition_no_double_commit() {
+        let host = RuntimeHost::new();
+        let sid = host.create_session();
+        for ch in "ni".chars() {
+            host.process_key(sid, ch);
+        }
+        let before_state = host.session_edit_state(sid);
+        let before_snap = host.session_snapshot(sid);
+        let before_epoch = host.store().memory().current_epoch();
+        let before_records = host.with_session_mut(sid, |s| s.event_recorder.records().len());
+
+        let rejected_snap = host.commit_word(sid, "ni", "你");
+        assert_eq!(
+            rejected_snap, before_snap,
+            "组合中 commit_word 必须直接返回当前快照"
+        );
+        assert_eq!(
+            host.session_edit_state(sid),
+            before_state,
+            "组合中 commit_word 不得修改状态"
+        );
+        assert_eq!(
+            host.store().memory().current_epoch(),
+            before_epoch,
+            "组合中 commit_word 不得写学习"
+        );
+        assert_eq!(
+            host.with_session_mut(sid, |s| s.event_recorder.records().len()),
+            before_records,
+            "被拒绝的 commit_word 不得产生事件记录"
+        );
+
+        // 只上屏一次
+        let confirm = host.confirm(sid);
+        assert!(confirm.committed_text.is_some(), "confirm 必须正常上屏");
+        assert!(
+            host.session_edit_state(sid).buffer.is_empty(),
+            "上屏后输入缓冲清空"
+        );
+        let second = host.confirm(sid);
+        assert!(second.committed_text.is_none(), "已上屏后不得重复上屏");
+    }
+
+    /// F6 回归②：EventLog 回放（含 notify_punctuation / commit_word /
+    /// select_global_candidate / inject_voice_result）后逐帧 state_hash 与实时一致。
+    #[test]
+    fn f6_event_log_replay_state_hash_matches_live_frame_by_frame() {
+        let dir = temp_dir("f6replay");
+        let _ = fs::remove_dir_all(&dir);
+        let provider = FixedKeyProvider::deterministic_for_test();
+        let host = RuntimeHost::new();
+        host.attach_event_log(dir.clone(), &provider, true, 30)
+            .expect("attach event log");
+        let sid = host.create_session();
+        let mut checkpoints: Vec<(usize, u64)> = Vec::new();
+        let mut mark = || {
+            let (n, h) = host.with_session_mut(sid, |s| {
+                (s.event_recorder.records().len(), edit_state_hash(&s.state))
+            });
+            checkpoints.push((n, h));
+        };
+
+        // 1. notify_punctuation（引号奇偶 + 句末清滚动）
+        host.notify_punctuation(sid, '“');
+        mark();
+        host.notify_punctuation(sid, '”');
+        mark();
+
+        // 2. commit_word（组合外，含学习拼音参数）
+        host.commit_word(sid, "nihao", "你好");
+        mark();
+
+        // 3. select_global_candidate（跨页全局槽位）
+        for ch in "nihao".chars() {
+            host.process_key(sid, ch);
+        }
+        let picked = host.select_global_candidate(sid, 0);
+        assert!(picked.committed_text.is_some(), "全局选词必须上屏");
+        mark();
+
+        // 4. inject_voice_result → 候选来自 view.items（Source::Voice）→ 确认提交
+        let (ok, v_snap) = host.inject_voice_result(sid, "语音测试结果");
+        assert!(ok);
+        assert_eq!(v_snap.page_candidates.len(), 1);
+        assert_eq!(v_snap.page_candidates[0].text, "语音测试结果");
+        assert_eq!(v_snap.page_candidates[0].source_name, "Voice");
+        mark();
+        let v_pick = host.select_global_candidate(sid, 0);
+        assert_eq!(v_pick.committed_text.as_deref(), Some("语音测试结果"));
+        mark();
+
+        let files = host.flush_event_log().expect("flush event log");
+        assert_eq!(files.len(), 1, "应落盘 1 个加密会话块");
+        let key = provider.load_or_create(EVENT_LOG_KEY_NAME).unwrap();
+        let records = load_encrypted_session(&files[0], &key).expect("load encrypted records");
+        assert!(!records.is_empty());
+        assert_eq!(
+            records.len(),
+            checkpoints.last().expect("checkpoints").0,
+            "checkpoint 计数应与录制记录数一致"
+        );
+
+        // 回放：全新 host 逐条重放 EventLog 事件，按 checkpoint 比对实时 state_hash
+        let replay = RuntimeHost::new();
+        let rsid = replay.create_session();
+        for (i, rec) in records.iter().enumerate() {
+            let _ = replay.step_event(rsid, rec.event.clone());
+            let n = i + 1;
+            if let Some(&(_, expected)) = checkpoints.iter().find(|(c, _)| *c == n) {
+                assert_eq!(
+                    edit_state_hash(&replay.session_edit_state(rsid)),
+                    expected,
+                    "EventLog 回放第 {n} 帧 state_hash 必须与实时一致"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F6 回归③：`inject_voice_result` 候选统一来自 `view.items`（Source::Voice）且不误触发
+    /// 特殊模式；组合期内任何非显式记忆写入绝不改变 `session.state.memory_epoch`（N9 钉住）。
+    #[test]
+    fn f6_voice_candidate_view_items_and_non_explicit_write_keeps_epoch_pinned() {
+        let host = RuntimeHost::new();
+        let sid = host.create_session();
+
+        // 语音文本以 c1 开头：若误用 special 标记会触发计算器规则 9；core 必须保持 None
+        let (ok, snap) = host.inject_voice_result(sid, "c1语音候选");
+        assert!(ok);
+        assert_eq!(snap.page_candidates.len(), 1);
+        assert_eq!(snap.page_candidates[0].text, "c1语音候选");
+        assert_eq!(snap.page_candidates[0].source_name, "Voice");
+        let all = host.session_all_candidates(sid);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].text, "c1语音候选");
+        assert_eq!(all[0].source_name, "Voice");
+        let state = host.session_edit_state(sid);
+        assert_eq!(
+            state.special,
+            protocol::SpecialMode::None,
+            "语音候选不得误触发特殊模式（classify 规则 9）"
+        );
+        assert_eq!(snap.pinyin, "", "语音候选不暴露为拼音组合串");
+        assert_eq!(snap.preedit, "");
+
+        // 组合期钉住 memory_epoch
+        let pinned = state.memory_epoch;
+        let mem = host.store().memory();
+        assert_eq!(pinned, mem.current_epoch());
+
+        // 非显式记忆写入（模拟自动学习/自动策略）推进记忆层 epoch
+        mem.apply_ops(&[crate::wal::MemoryOp::LearnWord {
+            pinyin: "nihao".to_string(),
+            word: "你好".to_string(),
+            weight: 1,
+            ts_secs: 123,
+        }]);
+        assert!(mem.current_epoch() > pinned, "非显式写入应推进记忆层 epoch");
+
+        // 组合期内继续步进（非显式写入后）不得漂移 state.memory_epoch
+        let reply = host.step_event(
+            sid,
+            InputEvent::Key {
+                intent: KeyIntent::PageNext,
+            },
+        );
+        assert_eq!(
+            host.session_edit_state(sid).memory_epoch,
+            pinned,
+            "非显式写入绝不改变组合期钉住的 memory_epoch"
+        );
+        assert_eq!(reply.snapshot.memory_epoch, pinned);
+
+        // 普通拼音组合同样受 N9 钉住保护
+        let host2 = RuntimeHost::new();
+        let sid2 = host2.create_session();
+        for ch in "ni".chars() {
+            host2.process_key(sid2, ch);
+        }
+        let pinned2 = host2.session_edit_state(sid2).memory_epoch;
+        host2
+            .store()
+            .memory()
+            .apply_ops(&[crate::wal::MemoryOp::LearnWord {
+                pinyin: "hao".to_string(),
+                word: "好".to_string(),
+                weight: 1,
+                ts_secs: 456,
+            }]);
+        let r2 = host2.step_event(
+            sid2,
+            InputEvent::Key {
+                intent: KeyIntent::PageNext,
+            },
+        );
+        assert_eq!(r2.snapshot.memory_epoch, pinned2);
+        assert_eq!(host2.session_edit_state(sid2).memory_epoch, pinned2);
+
+        // 对照：N10 用户显式操作（pin_word）必须立即重钉 epoch 刷新候选窗
+        let before_pin_epoch = host2.session_edit_state(sid2).memory_epoch;
+        let (_, pin_snap) = host2.pin_word_scoped(sid2, "", "你好");
+        assert_ne!(
+            pin_snap.memory_epoch, before_pin_epoch,
+            "N10 显式操作必须即时重钉最新 epoch"
+        );
+        assert_eq!(
+            pin_snap.memory_epoch,
+            host2.store().memory().current_epoch()
+        );
     }
 }
 

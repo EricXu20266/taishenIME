@@ -1912,7 +1912,9 @@ impl LexiconStore {
 
     /// 为一次选词解析应写入用户词库的规范学习键。
     pub fn resolve_learn_pinyin(&self, input_pinyin: &str, word: &str) -> Option<String> {
-        if input_pinyin.is_empty() || word.is_empty() {
+        // 学习键只接受 ASCII 拼音串：语音/外部词条提交时 buffer 可能是中文文本，
+        // 下游 pinyin 切分按 ASCII 假设按字节推进会在非 char 边界 panic。
+        if input_pinyin.is_empty() || word.is_empty() || !input_pinyin.is_ascii() {
             return None;
         }
         let (stripped, _) = pinyin::parse_delimited(input_pinyin);

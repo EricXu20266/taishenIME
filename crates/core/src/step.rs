@@ -171,10 +171,8 @@ pub fn step(
                 // N11：安全输入框严禁保留周围文本
                 bump_view_rev = false;
             } else {
-                next.punct.after_digit = before
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_digit());
+                // F6：标点/引号奇偶/after_digit 与句末清滚动全部收敛到 core 统一维护
+                update_punct_from_text(&mut next.punct, &before);
                 sync_rolling_cjk_from_surrounding(&mut next, &before);
             }
         }
@@ -233,30 +231,82 @@ pub fn step(
                 }
             }
         }
+        InputEvent::GlobalCandidateSelect { rev, index } => {
+            if rev != state.view_rev || is_secure {
+                bump_view_rev = false;
+            } else {
+                // F6：跨页全局槽位由 core 原生定位（不依赖 page_cursor 预改写）
+                let cands = query_candidates(dict, memory, &next, &opts);
+                if let Ok(abs_idx) = usize::try_from(index)
+                    && let Some(cand) = cands.get(abs_idx)
+                {
+                    apply_candidate_selection(
+                        dict,
+                        memory,
+                        &mut next,
+                        &opts,
+                        cand,
+                        &mut host_tx,
+                        &mut memory_deltas,
+                        &mut composition_boundary,
+                    );
+                }
+            }
+        }
+        InputEvent::CommitWord { pinyin: _, word } => {
+            if is_secure {
+                bump_view_rev = false;
+            } else if !next.buffer.is_empty() || next.in_compose {
+                // F6：组合中调用直接拒绝（不改状态、不学习、不上屏）
+                bump_view_rev = false;
+            } else if word.is_empty() {
+                next.punct.after_digit = false;
+            } else {
+                // F6：滚动上文/标点更新与学习增量全部由 core 统一维护（与 SurroundingSync 同源）
+                let prev = trailing_cjk_context_word(&next.rolling_cjk);
+                append_rolling_cjk(&mut next, &word);
+                update_punct_from_text(&mut next.punct, &word);
+                if !next.mode.contains(ModeBits::ASCII) {
+                    memory_deltas.push(MemoryDelta::LearnWord {
+                        word: word.clone(),
+                        weight: 1,
+                    });
+                    if let Some(dom_id) = dict.word_domain(&word)
+                        && let Ok(domain) = u8::try_from(dom_id)
+                    {
+                        memory_deltas.push(MemoryDelta::RecordDomainHit {
+                            domain,
+                            word: word.clone(),
+                        });
+                    }
+                    if !prev.is_empty() && prev != word {
+                        memory_deltas.push(MemoryDelta::LearnContextPair {
+                            prev,
+                            next: word.clone(),
+                        });
+                    }
+                }
+            }
+        }
         InputEvent::LatticeInput(lattice) => {
             if is_secure {
                 bump_view_rev = false;
             } else {
                 let text = flatten_lattice(&lattice);
                 if !text.is_empty() {
-                    let had_buf = !next.buffer.is_empty();
+                    // F6：语音/格输入注入为待确认候选（不直接上屏）。文本落在 buffer
+                    // （进 edit_state_hash 与 EventLog 回放），候选由 query_candidates 以
+                    // Source::Voice 单条产出，统一走 view.items。
                     clear_transient_buffer(&mut next);
-                    append_rolling_cjk(&mut next, &text);
-                    update_punct_from_text(&mut next.punct, &text);
-                    composition_boundary = true;
-                    host_tx = Some(HostTransaction {
-                        delete_before_caret: 0,
-                        commit_text: Some(text),
-                        preedit: if had_buf {
-                            Some(Preedit {
-                                text: String::new(),
-                                caret_grapheme: 0,
-                            })
-                        } else {
-                            None
-                        },
-                        caret_delta: 0,
-                    });
+                    for ch in text.chars() {
+                        if next.buffer.len() >= BUFFER_CAPACITY {
+                            break;
+                        }
+                        let _ = next.buffer.push(ch);
+                    }
+                    next.cursor = next.buffer.len() as u8;
+                    next.lattice_active = true;
+                    next.in_compose = false;
                 }
             }
         }
@@ -281,6 +331,13 @@ pub fn step(
                         caret_delta: 0,
                     });
                 }
+            } else if matches!(intent, KeyIntent::Char(';'))
+                && opts.shuangpin_mode
+                && !next.semicolon_active
+            {
+                // F6：双拼模式下不可插入的半角分号保持旧 `can_insert_key` 忽略口径
+                // （真实分类路径的分号由 semicolon_active → Char(';') 或全角 '；' 表达）
+                bump_view_rev = false;
             } else {
                 handle_key_intent(
                     dict,
@@ -301,14 +358,22 @@ pub fn step(
     }
 
     // 重算特殊模式标志、双拼分号位并更新组合边界 epoch（N9）
-    next.special = detect_special_mode(&next.buffer);
+    // F6：语音候选态（buffer 暂存中文文本）必须保持 SpecialMode::None，
+    // 否则以 c/R/U 开头的文本会误触发 classify 规则 9 的计算器/数字模式。
+    next.special = if next.lattice_active {
+        SpecialMode::None
+    } else {
+        detect_special_mode(&next.buffer)
+    };
     // F1：符号前缀态派生（buffer 首字符为 v，大小写不敏感）。存储字段供权威会话态使用；
     // classify_ref 的 AlphaView 与图 VAR 0x20 均从 buffer 独立派生（不读此字段，保 ClassifySync 解码态权威）。
-    next.symbol_prefix = next
-        .buffer
-        .first()
-        .is_some_and(|ch| ch.eq_ignore_ascii_case(&'v'));
+    next.symbol_prefix = !next.lattice_active
+        && next
+            .buffer
+            .first()
+            .is_some_and(|ch| ch.eq_ignore_ascii_case(&'v'));
     if next.buffer.is_empty() {
+        next.lattice_active = false;
         next.in_compose = false;
         next.compose_stack.clear();
         next.semicolon_active = false;
@@ -319,7 +384,8 @@ pub fn step(
         }
     } else {
         let scheme = shuangpin::scheme_by_index(opts.shuangpin_scheme);
-        next.semicolon_active = opts.shuangpin_mode
+        next.semicolon_active = !next.lattice_active
+            && opts.shuangpin_mode
             && !next.mode.contains(ModeBits::ASCII)
             && scheme.uses_semicolon()
             && next.special == SpecialMode::None;
@@ -456,6 +522,31 @@ fn handle_key_intent(
     composition_boundary: &mut bool,
 ) {
     let page_size = effective_page_size(opts);
+    if state.lattice_active {
+        // F6：语音候选态下退格/删除整条候选取代逐字删；字符键先退出语音态再按正常输入处理
+        match intent {
+            KeyIntent::Backspace | KeyIntent::BackspaceSyllable | KeyIntent::Delete => {
+                let had_buf = !state.buffer.is_empty();
+                clear_transient_buffer(state);
+                if had_buf {
+                    *host_tx = Some(HostTransaction {
+                        delete_before_caret: 0,
+                        commit_text: None,
+                        preedit: Some(Preedit {
+                            text: String::new(),
+                            caret_grapheme: 0,
+                        }),
+                        caret_delta: 0,
+                    });
+                }
+                return;
+            }
+            KeyIntent::Char(_) => {
+                clear_transient_buffer(state);
+            }
+            _ => {}
+        }
+    }
     match intent {
         KeyIntent::Char(ch) => {
             handle_char_key(
@@ -851,6 +942,11 @@ fn handle_char_key(
     // 非缓冲字符（如中文标点/数字）：
     // - 缓冲为空：直接上屏该字符并维护标点 Mealy 子状态；
     // - 缓冲非空：原子提交首位候选（无候选则原串）+ 该字符，清空缓冲。
+    // F6：只有 classify 在该状态下可能产出的字符才作为语义标点提交；原始 `process_key`
+    // 传入的不可插入字符（如 ASCII `,`、非 ASCII 字母 `ü`）保持旧口径忽略（不误清缓冲）。
+    if !is_semantic_non_buffer_char(state.special, ch) {
+        return;
+    }
     let mut committed = String::new();
     let had_buf = !state.buffer.is_empty();
     if had_buf {
@@ -1424,7 +1520,7 @@ fn build_current_preedit(
     state: &EditState,
     opts: &DecodeOptions,
 ) -> Option<Preedit> {
-    if state.buffer.is_empty() {
+    if state.buffer.is_empty() || state.lattice_active {
         return None;
     }
     if state.in_compose {
@@ -1660,6 +1756,25 @@ fn query_candidates(
     if state.buffer.is_empty() || state.mode.contains(ModeBits::SECURE) {
         return Vec::new();
     }
+    if state.lattice_active {
+        // F6：语音候选统一来自 query_candidates → view.items（Source::Voice 单条）
+        let text: String = state.buffer.iter().collect();
+        return vec![PipelineCandidate {
+            raw_word: text.clone(),
+            text,
+            comment: None,
+            kind: CandidateKind::Normal,
+            source: Source::Voice,
+            tier: meta_tier_for_source(Source::Voice),
+            match_level: None,
+            form: Form::Text.rank(),
+            score: None,
+            learnable: true,
+            consumed_syllables: 0,
+            reasons: 0,
+            score_trace: crate::pipeline::record::ScoreTrace::default(),
+        }];
+    }
     let frozen_chars = compose_frozen_chars(state);
     let active_slice = &state.buffer[frozen_chars..];
     if active_slice.is_empty() {
@@ -1825,7 +1940,11 @@ fn build_step_metadata(
     all_cands: Vec<PipelineCandidate>,
     total_pages: usize,
 ) -> StepMetadata {
-    let pinyin: String = state.buffer.iter().collect();
+    let pinyin: String = if state.lattice_active {
+        String::new()
+    } else {
+        state.buffer.iter().collect()
+    };
     let preedit_str = preedit.map(|p| p.text.clone()).unwrap_or_default();
 
     let (compose_prefix, compose_remaining) = if state.in_compose {
@@ -1845,30 +1964,38 @@ fn build_step_metadata(
         (String::new(), String::new())
     };
 
-    let (syllable_display, syllable_boundaries) =
-        compute_syllable_display_and_boundaries(dict, memory, state, opts);
+    let (syllable_display, syllable_boundaries) = if state.lattice_active {
+        (String::new(), Vec::new())
+    } else {
+        compute_syllable_display_and_boundaries(dict, memory, state, opts)
+    };
 
-    let input_mode = match state.special {
-        SpecialMode::Calculator => 1,
-        SpecialMode::NumberUpper => 2,
-        SpecialMode::Unicode => 3,
-        SpecialMode::None => {
-            if !opts.shuangpin_mode && state.buffer.len() > 1 {
-                if state.buffer[0].eq_ignore_ascii_case(&'v') {
-                    4
-                } else if state.buffer[0] == 'u'
-                    && state.buffer[1..].iter().all(|c| c.is_ascii_alphabetic())
-                {
-                    5
+    let input_mode = if state.lattice_active {
+        0
+    } else {
+        match state.special {
+            SpecialMode::Calculator => 1,
+            SpecialMode::NumberUpper => 2,
+            SpecialMode::Unicode => 3,
+            SpecialMode::None => {
+                if !opts.shuangpin_mode && state.buffer.len() > 1 {
+                    if state.buffer[0].eq_ignore_ascii_case(&'v') {
+                        4
+                    } else if state.buffer[0] == 'u'
+                        && state.buffer[1..].iter().all(|c| c.is_ascii_alphabetic())
+                    {
+                        5
+                    } else {
+                        0
+                    }
                 } else {
                     0
                 }
-            } else {
-                0
             }
         }
     };
-    let symbol_prefix = !opts.shuangpin_mode
+    let symbol_prefix = !state.lattice_active
+        && !opts.shuangpin_mode
         && state.buffer.len() == 1
         && state.buffer[0].eq_ignore_ascii_case(&'v');
 
@@ -2007,17 +2134,57 @@ pub(crate) fn detect_special_mode(buf: &[char]) -> SpecialMode {
 }
 
 fn is_calc_continuation(buf: &[char], ch: char) -> bool {
-    buf.first().copied() == Some('c')
+    matches!(buf.first().copied(), Some('c' | '='))
         && (ch.is_ascii_digit()
             || matches!(ch, '+' | '-' | '*' | '/' | '(' | ')' | '%' | '^' | '.'))
 }
 
 fn is_number_continuation(buf: &[char], ch: char) -> bool {
-    buf.first().copied() == Some('R') && (ch.is_ascii_digit() || ch == '.')
+    buf.first().copied() == Some('R')
+        && (ch.is_ascii_digit() || ch == '.')
+        && buf[1..].iter().all(|c| c.is_ascii_digit() || *c == '.')
 }
 
 fn is_unicode_continuation(buf: &[char], ch: char) -> bool {
-    buf.first().copied() == Some('U') && ch.is_ascii_hexdigit()
+    buf.first().copied() == Some('U')
+        && ch.is_ascii_hexdigit()
+        && buf[1..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+/// F6：判断非缓冲字符 `ch` 是否为当前状态下 classify 可产出的语义标点/字符。
+///
+/// - 非 ASCII：仅标点类符号（`!is_alphanumeric()`；汉字与 `ü` 等字母保持旧口径忽略）；
+/// - ASCII：特殊模式（计算器/大写/Unicode）下放行全部；
+///   否则仅放行 classify 中文标点/符号规则可能产出的 ASCII 符号（不含 `,`/`;`——
+///   中文逗号由 `，` 表达，分号由 `semicolon_active` 或 `；` 表达）。
+fn is_semantic_non_buffer_char(special: SpecialMode, ch: char) -> bool {
+    if !ch.is_ascii() {
+        return !ch.is_alphanumeric();
+    }
+    if special != SpecialMode::None {
+        return true;
+    }
+    matches!(
+        ch,
+        '0'..='9'
+            | '.'
+            | '/'
+            | '-'
+            | '+'
+            | '='
+            | '*'
+            | '('
+            | ')'
+            | '^'
+            | '%'
+            | '@'
+            | '#'
+            | '&'
+            | '!'
+            | '\''
+            | '|'
+            | '~'
+    )
 }
 
 fn normalize_query_slice(slice: &[char]) -> String {
@@ -2428,6 +2595,7 @@ fn clear_transient_buffer(state: &mut EditState) {
     state.cursor = 0;
     state.compose_stack.clear();
     state.in_compose = false;
+    state.lattice_active = false;
     state.special = SpecialMode::None;
     state.semicolon_active = false;
     state.page_cursor = 0;
@@ -3602,5 +3770,167 @@ mod tests {
             assert_eq!(out.next_state.punct.single_quote_open, expect_open);
             st = out.next_state;
         }
+    }
+
+    /// F6：SurroundingSync 统一维护引号奇偶 + after_digit + 句末清滚动。
+    #[test]
+    fn f6_surrounding_sync_punct_quotes_after_digit_and_sentence_end() {
+        let (lex, mem) = step_fixture();
+        let mut st = EditState::default();
+
+        let out = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::SurroundingSync {
+                before: "“".to_string(),
+                after: String::new(),
+            },
+        );
+        assert!(out.next_state.punct.double_quote_open);
+        st = out.next_state;
+
+        let out = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::SurroundingSync {
+                before: "”".to_string(),
+                after: String::new(),
+            },
+        );
+        assert!(!out.next_state.punct.double_quote_open);
+        st = out.next_state;
+
+        let out = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::SurroundingSync {
+                before: "3".to_string(),
+                after: String::new(),
+            },
+        );
+        assert!(out.next_state.punct.after_digit);
+        st = out.next_state;
+
+        st.rolling_cjk.clear();
+        let _ = st.rolling_cjk.push('你');
+        let out = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::SurroundingSync {
+                before: "。".to_string(),
+                after: String::new(),
+            },
+        );
+        assert!(!out.next_state.punct.after_digit);
+        assert!(
+            out.next_state.rolling_cjk.is_empty(),
+            "句末标点必须清空滚动上文"
+        );
+    }
+
+    /// F6：LatticeInput 注入语音候选（来自 view.items，Source::Voice），不误触发特殊模式，
+    /// Confirm 统一提交文本。
+    #[test]
+    fn f6_lattice_voice_candidate_from_view_items_and_confirm() {
+        let (lex, mem) = step_fixture();
+        let lattice = InputLattice {
+            arcs: vec![protocol::LatticeArc {
+                from: 0,
+                to: 1,
+                symbol: "c1语音候选".to_string(),
+                weight: 0,
+            }],
+        };
+        let out = step(
+            &lex,
+            &mem,
+            &EditState::default(),
+            InputEvent::LatticeInput(lattice),
+        );
+        assert_eq!(out.view.items.len(), 1);
+        assert_eq!(out.view.items[0].text, "c1语音候选");
+        assert!(out.host_tx.is_none(), "注入只展示候选，不直接上屏");
+        assert_eq!(
+            out.next_state.special,
+            SpecialMode::None,
+            "语音文本首字符 c1 不得误触发计算器模式"
+        );
+
+        let picked = step(
+            &lex,
+            &mem,
+            &out.next_state,
+            InputEvent::Key {
+                intent: KeyIntent::Confirm,
+            },
+        );
+        assert_eq!(
+            picked
+                .host_tx
+                .as_ref()
+                .and_then(|t| t.commit_text.as_deref()),
+            Some("c1语音候选")
+        );
+        assert!(picked.next_state.buffer.is_empty());
+    }
+
+    /// F6：CommitWord 组合中拒绝（不改状态/不上屏/不发增量），组合外更新滚动/标点并发射学习增量。
+    #[test]
+    fn f6_commit_word_guard_and_memory_deltas() {
+        let (lex, mem) = step_fixture();
+
+        let mut composing = EditState::default();
+        for ch in "ni".chars() {
+            composing = step(
+                &lex,
+                &mem,
+                &composing,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            )
+            .next_state;
+        }
+        let rejected = step(
+            &lex,
+            &mem,
+            &composing,
+            InputEvent::CommitWord {
+                pinyin: "ni".to_string(),
+                word: "你".to_string(),
+            },
+        );
+        assert_eq!(rejected.next_state, composing, "组合中不得改动状态");
+        assert!(rejected.memory.is_empty(), "组合中不得学习");
+        assert!(rejected.host_tx.is_none(), "组合中不得上屏");
+        assert_eq!(
+            rejected.view.revision, composing.view_rev,
+            "拒绝时不推进修订号"
+        );
+
+        let out = step(
+            &lex,
+            &mem,
+            &EditState::default(),
+            InputEvent::CommitWord {
+                pinyin: "nihao".to_string(),
+                word: "你好".to_string(),
+            },
+        );
+        assert!(out.host_tx.is_none());
+        assert_eq!(
+            out.next_state.rolling_cjk.iter().collect::<String>(),
+            "你好"
+        );
+        assert!(
+            out.memory
+                .iter()
+                .any(|d| matches!(d, MemoryDelta::LearnWord { word, .. } if word == "你好")),
+            "组合外应发射 LearnWord 增量"
+        );
     }
 }
