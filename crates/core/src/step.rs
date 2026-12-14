@@ -51,46 +51,12 @@ fn effective_page_size(opts: &DecodeOptions) -> usize {
 }
 
 /// 计算 `EditState` 的确定性 64 位状态哈希（域分离 SHA-256 截断前 8 字节，零 `RandomState`）。
+///
+/// 字段喂入序唯一真源为 `protocol::EditState::feed_hash`（C3：消除 core/runtime 双副本漂移源），
+/// 本函数仅为 4 行薄封装；对照单测锁死与 feed_hash 单源逐字节一致。
 pub fn edit_state_hash(state: &EditState) -> u64 {
     let mut h = Sha256::new();
-    h.update(b"taishen.edit_state.v1");
-    h.update(&(state.buffer.len() as u32).to_le_bytes());
-    for &ch in &state.buffer {
-        h.update(&(ch as u32).to_le_bytes());
-    }
-    h.update(&[state.cursor]);
-    h.update(&(state.compose_stack.len() as u32).to_le_bytes());
-    h.update(&state.compose_stack);
-    h.update(&state.mode.0.to_le_bytes());
-    let special_byte = match state.special {
-        SpecialMode::None => 0u8,
-        SpecialMode::Calculator => 1u8,
-        SpecialMode::NumberUpper => 2u8,
-        SpecialMode::Unicode => 3u8,
-    };
-    h.update(&[
-        special_byte,
-        u8::from(state.semicolon_active),
-        u8::from(state.in_compose),
-        state.page_len,
-        u8::from(state.punct.double_quote_open),
-        u8::from(state.punct.single_quote_open),
-        u8::from(state.punct.after_digit),
-    ]);
-    h.update(&(state.rolling_cjk.len() as u32).to_le_bytes());
-    for &ch in &state.rolling_cjk {
-        h.update(&(ch as u32).to_le_bytes());
-    }
-    h.update(&state.page_cursor.to_le_bytes());
-    // Why: page_advances 是 serde(skip) 跟踪态（不进 postcard 线格式，保旧 DLL 混跑），
-    // 故**不进** edit_state_hash——serde(skip) 字段进哈希会让哈希非序列化稳定：SpecFrame.next_state
-    // 序列化丢该字段后，next_hash（真实态算）≠ hash(解码态)，帧自洽性破裂（BUG-2026-12-13 实测）。
-    // page_advances 由 core::step 确定性维护（EventLog 回放可复现），无需进哈希锚定。
-    // 它同样不影响任何可观测输出（只写不读），不变量由 tests::page_advances_is_unobservable_and_not_hashed 锁死。
-    h.update(&state.memory_epoch.to_le_bytes());
-    h.update(&state.view_rev.to_le_bytes());
-    h.update(&state.last_ts_ms.to_le_bytes());
-
+    state.feed_hash(|b| h.update(b));
     let digest = h.finalize();
     u64::from_le_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
@@ -137,21 +103,6 @@ pub fn step(
     let initial_buf_len = next.buffer.len() as u8;
     if next.cursor > initial_buf_len {
         next.cursor = initial_buf_len;
-    }
-
-    // F2（BUG-2026-12-12 验收判据 #2）：page_advances 计连续「下一页」次数，任何非 PageNext
-    // 事件清零（修复旧 host.rs 把 PagePrev 也豁免清零、致 Next,Prev,Next,Next 误累计的 bug）。
-    // 产品决策：废除「翻页计数进组词」启发式——3 次翻页 in_compose 保持 false；组词入口保留
-    // core::step 的部分选词增量组词（apply_candidate_selection）。page_advances 仅作回放一致的
-    // 跟踪态：**不进** edit_state_hash（理由见本文件 edit_state_hash 注释），不触发任何状态转移，
-    // 也不影响任何可观测输出——只写不读，不得再次作为判据消费。
-    if !matches!(
-        event,
-        InputEvent::Key {
-            intent: KeyIntent::PageNext
-        }
-    ) {
-        next.page_advances = 0;
     }
 
     let mut host_tx: Option<HostTransaction> = None;
@@ -600,8 +551,6 @@ fn handle_key_intent(
         }
         KeyIntent::PageNext => {
             state.page_cursor = state.page_cursor.saturating_add(1);
-            // F2：连续「下一页」计数（非 PageNext 事件在 step() 顶部清零）。
-            state.page_advances = state.page_advances.saturating_add(1);
         }
         KeyIntent::CandidatePrev => {
             state.page_cursor = state.page_cursor.saturating_sub(1);
@@ -2865,80 +2814,45 @@ mod tests {
         assert_eq!(out_page.view.grid.page_index, 1);
     }
 
-    /// 阻塞项2 收口：`page_advances` 是「只写不读」的跟踪态。
+    /// C3：core 侧 `edit_state_hash` 薄封装必须与 `protocol::EditState::feed_hash` 单源逐字节一致。
     ///
-    /// 两条不变量：
-    /// 1. 仅 `page_advances` 不同的两个状态，`edit_state_hash` 必须相等（`serde(skip)` 字段进哈希
-    ///    会破坏 `SpecFrame` 序列化自洽，见 `edit_state_hash` 注释）。
-    /// 2. 从这两个状态出发执行同一事件序列，每一帧的可观测输出（`host_tx` / `view` /
-    ///    `memory` / `state_hash` / `provenance`）与除 `page_advances` 外的 `next_state` 必须逐位相等。
-    ///
-    /// 若将来有人恢复「翻页计数进组词」或把它接进任何判据，断言 2 会在首个分歧帧失败。
+    /// 构造覆盖全部哈希字段的丰富状态，与手动 feed_hash 计算对照；
+    /// 与 runtime 侧对照测试（host.rs）共同锁死两份 `edit_state_hash` 输出逐字节一致。
     #[test]
-    fn page_advances_is_unobservable_and_not_hashed() {
-        let (lex, mem) = step_fixture();
-        let base = EditState::default();
-
-        let mut low = base.clone();
-        low.page_advances = 0;
-        let mut high = base.clone();
-        high.page_advances = 3;
-        assert_eq!(
-            edit_state_hash(&low),
-            edit_state_hash(&high),
-            "page_advances 不得进入 edit_state_hash"
-        );
-
-        // 前四帧连按 PageNext，让两态的计数在整个序列里持续不同（low 1..4，high 4..7）。
-        let seq = [
-            KeyIntent::PageNext,
-            KeyIntent::PageNext,
-            KeyIntent::PageNext,
-            KeyIntent::PageNext,
-            KeyIntent::Char('n'),
-            KeyIntent::Char('i'),
-            KeyIntent::PageNext,
-            KeyIntent::PageNext,
-            KeyIntent::PagePrev,
-            KeyIntent::Confirm,
-            KeyIntent::Cancel,
-            KeyIntent::Backspace,
-            KeyIntent::PageNext,
-        ];
-
-        let mut st_low = low;
-        let mut st_high = high;
-        for (i, intent) in seq.iter().enumerate() {
-            let out_low = step(&lex, &mem, &st_low, InputEvent::Key { intent: *intent });
-            let out_high = step(&lex, &mem, &st_high, InputEvent::Key { intent: *intent });
-            assert_eq!(out_low.host_tx, out_high.host_tx, "帧 {i} host_tx 分歧");
-            assert_eq!(out_low.view, out_high.view, "帧 {i} view 分歧");
-            assert_eq!(out_low.memory, out_high.memory, "帧 {i} memory 分歧");
-            assert_eq!(
-                out_low.state_hash, out_high.state_hash,
-                "帧 {i} state_hash 分歧：page_advances 不得影响哈希"
-            );
-            assert_eq!(
-                out_low.provenance, out_high.provenance,
-                "帧 {i} provenance 分歧"
-            );
-
-            let mut nl = out_low.next_state.clone();
-            let mut nh = out_high.next_state.clone();
-            nl.page_advances = 0;
-            nh.page_advances = 0;
-            assert_eq!(nl, nh, "帧 {i} next_state（除 page_advances）分歧");
-
-            st_low = out_low.next_state;
-            st_high = out_high.next_state;
-            if i < 4 {
-                // 前四帧都是 PageNext，两态计数必须保持不同，否则用例本身失效。
-                assert_ne!(
-                    st_low.page_advances, st_high.page_advances,
-                    "帧 {i} 用例失效：两态计数应持续不同"
-                );
-            }
+    fn edit_state_hash_matches_protocol_feed_hash_single_source() {
+        let mut st = EditState::default();
+        for ch in ['n', 'i', 'h', 'a', 'o'] {
+            let _ = st.buffer.push(ch);
         }
+        st.cursor = 3;
+        let _ = st.compose_stack.push(2);
+        let _ = st.compose_stack.push(3);
+        st.mode.set(ModeBits::ASCII_PUNCT, true);
+        st.special = SpecialMode::Calculator;
+        st.semicolon_active = true;
+        st.in_compose = true;
+        st.page_len = 5;
+        st.punct.double_quote_open = true;
+        st.punct.after_digit = true;
+        for ch in ['你', '好'] {
+            let _ = st.rolling_cjk.push(ch);
+        }
+        st.page_cursor = 2;
+        st.memory_epoch = 7;
+        st.view_rev = 9;
+        st.last_ts_ms = 123_456;
+
+        let mut h = Sha256::new();
+        st.feed_hash(|b| h.update(b));
+        let digest = h.finalize();
+        let manual = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        assert_eq!(
+            edit_state_hash(&st),
+            manual,
+            "core edit_state_hash 必须与 feed_hash 单源逐字节一致"
+        );
     }
 
     #[test]

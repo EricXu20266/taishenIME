@@ -24,20 +24,19 @@
 
 | 表示 | 位置 | 当前项数 | 角色 |
 |---|---|---|---|
-| `alpha_fields` | `crates/schema/classify.toml` | 17 | **权威清单**：平台可见状态全集 |
+| `alpha_fields` | `crates/schema/classify.toml` | 16 | **权威清单**：平台可见状态全集 |
 | ISA 状态变量表 | `docs/modules/interp/ISA-v1.md` §三 / `crates/interp/src/format.rs` | 15（0x00–0x0E）+ 扩展位 | **图可读子集**：`classify.bin` DAG 能读的字段 |
 | `AlphaView` | `crates/core/src/classify.rs` | 15 | **classify_ref 投影**：参考实现读的字段 |
 
 关系：
 
 - `alpha_fields` ⊇ ISA 状态变量表 ⊇ 实际被规则消费的字段。
-- `page_advances` 是 α 状态但**永不进 ISA VAR**（无规则读它，只有 `core::step` 的翻页进组词逻辑消费）。
 - `symbol_prefix` 是 α 状态，F1 给它分配扩展 VAR `0x20`（ISA 预留区 0x20–0xFF），使图能读。
 - `buffer_empty` / `cursor_at_end` 是 `buffer` / `cursor` 的**派生投影**，不是独立存储字段。
 
 ---
 
-## 三、权威清单（17 项）
+## 三、权威清单（16 项）
 
 | α 字段 | EditState 定义 | ISA VAR | 线格式 | 消费方 |
 |---|---|---|---|---|
@@ -57,31 +56,28 @@
 | `punct.single_quote_open` | `punct` | 0x0D | 在 | Mealy 机 |
 | `punct.after_digit` | `punct` | 0x0E | 在 | Mealy 机；TSF/IMM32 探测 |
 | `symbol_prefix` | `symbol_prefix`（§零 新增，`#[serde(skip)]`） | 0x20（F1 分配） | **不在** | F1 规则 20；从 `buffer` 派生 |
-| `page_advances` | `page_advances`（§零 新增，`#[serde(skip)]`） | 无 | **不在** | F2 `core::step` 跟踪态：PageNext 累加 / 非 PageNext 清零；**不进 `edit_state_hash`**（serde(skip) 字段进哈希会令哈希非序列化稳定、破 SpecFrame 自洽）；「翻页计数进组词」触发已按产品决策废除（BUG-2026-12-12 判据 #2），组词新入口待决策 |
 
-### 线格式说明（为什么两个新字段 `#[serde(skip)]`）
+### 线格式说明（为什么新字段 `#[serde(skip)]`）
 
 `EditState` 的 postcard 线格式由 `platform/windows/include/interp_host.h::EncodeEditStatePostcard` **手写镜像**（14 个线字段）。若新增线字段：
 
 - 旧 DLL(v5) 的 14 字段编码器 → 新 server 的 16 字段解码器 → ClassifySync 解码失败 → 旧 DLL 混跑即破，违反「旧 DLL 混跑不破」原则。
 
-因此两个新字段都不进线格式：
+因此新字段不进线格式：
 
-- `symbol_prefix` 由 `buffer` 派生（`buffer` 在线上），图 VAR 与 `classify_ref` 都从 `buffer` 首字符派生，不读线值；
-- `page_advances` 仅 server 权威态维护（`core::step`），进 `edit_state_hash`，平台侧不需要。
+- `symbol_prefix` 由 `buffer` 派生（`buffer` 在线上），图 VAR 与 `classify_ref` 都从 `buffer` 首字符派生，不读线值。
 
 ---
 
 ## 四、state-only 允许清单（`check_alpha.py::STATE_ONLY_ALLOWLIST`）
 
-门禁「覆盖」检查要求：每个 `alpha_fields` 项要么被某条规则 `when` 引用，要么在允许清单。允许清单分四类（每类都是合法的「非规则输入」α 状态）：
+门禁「覆盖」检查要求：每个 `alpha_fields` 项要么被某条规则 `when` 引用，要么在允许清单。允许清单分三类（每类都是合法的「非规则输入」α 状态）：
 
 | 类别 | 字段 | 理由 |
 |---|---|---|
 | 模式位（平台输入） | `mode.full_width` / `mode.traditional` | 平台呈现与决策输入，当前吞键规则不消费 |
 | 光标投影 | `cursor_at_end` | 当前规则不消费 |
 | Mealy 机输入 | `punct.double_quote_open` / `punct.single_quote_open` / `punct.after_digit` | 由 `punct_fst` Mealy 机消费，不在 classify `when` 里 |
-| state-only（step 消费） | `page_advances` | F2 翻页进组词，`core::step` 消费，非规则输入 |
 
 > `symbol_prefix` 曾以「待接线」身份登记，F1 规则 20 收窄后已被 `when` 引用，已从允许清单移出（门禁覆盖检查改走「被规则引用」路径）。
 
@@ -125,3 +121,4 @@ pwsh -NoProfile -File tools/check-structure.ps1
 | 2026-12-13 | 建立清单；新增 `symbol_prefix` / `page_advances`；落地 `check_alpha.py` | FIX-PLAN-OMNIPLATFORM §零 |
 | （F1） | `symbol_prefix` 分配 VAR 0x20，规则 20 收窄引用，移出允许清单 | 数字选词意图修正 |
 | （F2） | `page_advances` 由 `core::step` 维护（PageNext 累加/非 PageNext 清零，修 PagePrev 豁免 bug）；**不进 `edit_state_hash`**（serde(skip) 进哈希会破 SpecFrame 序列化自洽）；「翻页计数进组词」触发按产品决策废除（测试为准，BUG 判据 #2），组词入口保留部分选词增量组词 | 翻页进组词归位 |
+| （C3） | `page_advances` 僵尸字段清理：F2 启发式已废除、字段只写不读，从 `alpha_fields` / `EditState` / 允许清单移除（17→16 项）；`edit_state_hash` 收敛至 `protocol::EditState::feed_hash` 单源 | 任务单 C3 结构整洁化 |

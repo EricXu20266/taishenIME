@@ -4,7 +4,7 @@
 //!
 //! F2 修复（产品决策「测试为准」· 验收判据 #2）：废除「3 次翻页进组词」启发式，
 //! `host.page()` 只发 PageNext/PagePrev；进组词交由 core::step 的部分选词增量组词。
-//! `page_advances` 由 core::step 维护（非 PageNext 事件清零，含 PagePrev）并进 edit_state_hash。
+//! C3 清理：`page_advances` 跟踪字段随启发式废除一并移除，本文件只保留行为回归断言。
 //! 本测试已去 `#[ignore]`，并入常规回归集。
 
 use std::path::Path;
@@ -71,10 +71,10 @@ fn three_consecutive_page_next_must_not_enter_compose_or_reset_cursor() {
     );
 }
 
-/// F2 回归：PagePrev 必须清零 page_advances（修复旧逻辑把 Prev 也豁免清零、
-/// 致 Next,Prev,Next,Next 误累计到 3 的 bug）。Next,Prev,Next,Next → page_advances==2 且不进组词。
+/// F2 回归：Next,Prev,Next,Next 序列不得进入组词态（F2 已废除翻页计数进组词）。
+/// C3 清理：`page_advances` 字段已移除，仅保留行为断言。
 #[test]
-fn next_prev_next_next_resets_page_advances_and_not_compose() {
+fn next_prev_next_next_does_not_enter_compose() {
     let host = host_with_dict();
     if !host.store().is_ready() {
         eprintln!("system_dict.db 不可用，跳过（本测试依赖真实词库）");
@@ -88,18 +88,14 @@ fn next_prev_next_next_resets_page_advances_and_not_compose() {
     let total = host.session_all_candidates(sid).len();
     assert!(total > 9, "候选数不足以翻页，用例前提不成立: total={total}");
 
-    host.page(sid, 1); // PageNext → page_advances=1
-    host.page(sid, -1); // PagePrev → 清零 page_advances=0（旧 bug：豁免不清）
-    host.page(sid, 1); // PageNext → page_advances=1
-    host.page(sid, 1); // PageNext → page_advances=2
+    host.page(sid, 1);
+    host.page(sid, -1);
+    host.page(sid, 1);
+    host.page(sid, 1);
 
     let st = host.session_edit_state(sid);
     assert!(
         !st.in_compose,
         "Next,Prev,Next,Next 不应进入组词态（F2 已废除翻页计数进组词）"
-    );
-    assert_eq!(
-        st.page_advances, 2,
-        "PagePrev 应清零 page_advances：Next,Prev,Next,Next → 2（旧 bug 豁免 Prev 会累计到 3）"
     );
 }

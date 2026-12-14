@@ -603,42 +603,12 @@ impl MemoryView for SessionMemoryView<'_> {
 }
 
 /// 权威 `EditState` 64 位确定性内容哈希（与 `StepOutput::state_hash` 域分离 SHA-256 前 8 字节完全一致，供事件流录制与溯源使用）。
+///
+/// 字段喂入序唯一真源为 `protocol::EditState::feed_hash`（C3：消除 core/runtime 双副本漂移源），
+/// 本函数仅为 4 行薄封装；对照单测锁死与 core::step 输出逐字节一致。
 pub fn edit_state_hash(state: &EditState) -> u64 {
     let mut h = dict::Sha256::new();
-    h.update(b"taishen.edit_state.v1");
-    h.update(&(state.buffer.len() as u32).to_le_bytes());
-    for &ch in &state.buffer {
-        h.update(&(ch as u32).to_le_bytes());
-    }
-    h.update(&[state.cursor]);
-    h.update(&(state.compose_stack.len() as u32).to_le_bytes());
-    h.update(&state.compose_stack);
-    h.update(&state.mode.0.to_le_bytes());
-    let special_byte = match state.special {
-        protocol::SpecialMode::None => 0u8,
-        protocol::SpecialMode::Calculator => 1u8,
-        protocol::SpecialMode::NumberUpper => 2u8,
-        protocol::SpecialMode::Unicode => 3u8,
-    };
-    h.update(&[
-        special_byte,
-        u8::from(state.semicolon_active),
-        u8::from(state.in_compose),
-        state.page_len,
-        u8::from(state.punct.double_quote_open),
-        u8::from(state.punct.single_quote_open),
-        u8::from(state.punct.after_digit),
-    ]);
-    h.update(&(state.rolling_cjk.len() as u32).to_le_bytes());
-    for &ch in &state.rolling_cjk {
-        h.update(&(ch as u32).to_le_bytes());
-    }
-    h.update(&state.page_cursor.to_le_bytes());
-    // F2：page_advances 是 serde(skip) 跟踪态，不进哈希（与 core::step::edit_state_hash 一致，
-    // 保 SpecFrame 序列化自洽——serde(skip) 字段进哈希会致 next_hash ≠ hash(解码态)）。
-    h.update(&state.memory_epoch.to_le_bytes());
-    h.update(&state.view_rev.to_le_bytes());
-    h.update(&state.last_ts_ms.to_le_bytes());
+    state.feed_hash(|b| h.update(b));
     let digest = h.finalize();
     u64::from_le_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
@@ -1214,8 +1184,6 @@ impl RuntimeHost {
             session.last_view = out.view;
             session.last_meta = meta;
             session.last_provenance = out.provenance;
-            // F2：page_advances 清零已移入 core::step（EditState 维护，非 PageNext 事件清零，
-            // 含 PagePrev——修复旧逻辑豁免 PagePrev 的 bug）；runtime 侧不再维护会话级计数。
 
             let consumed = out.host_tx.is_some()
                 || !session.state.buffer.is_empty()
@@ -1392,7 +1360,6 @@ impl RuntimeHost {
             session.last_meta = side.and_then(|s| s.meta);
             session.last_view = out.view;
             session.last_provenance = out.provenance;
-            // F2：page_advances 清零已移入 core::step（见 step_event 主路径注释）。
 
             // 用 host 预测器再生成下一批投机帧（meta 入侧表，保证二轮 `Consumed` 快照一致）。
             let state_hash = edit_state_hash(&session.state);
@@ -1951,7 +1918,6 @@ impl RuntimeHost {
     pub fn page(&self, session_id: u64, delta: i32) -> StepReply {
         // F2（BUG-2026-12-12 验收判据 #2 · 产品决策「测试为准」）：废除「3 次翻页进组词」启发式。
         // 翻页只发 PageNext/PagePrev；进组词交由 core::step 的部分选词增量组词（apply_candidate_selection）。
-        // page_advances 由 core::step 在 EditState 内维护（非 PageNext 清零），runtime 侧不再改 in_compose。
         let intent = if delta > 0 {
             KeyIntent::PageNext
         } else {
@@ -2732,6 +2698,56 @@ mod event_log_tests {
             "taishen_host_eventlog_{tag}_{}_{seq}",
             std::process::id()
         ))
+    }
+
+    /// C3：runtime 侧 `edit_state_hash` 薄封装必须与 `protocol::EditState::feed_hash` 单源逐字节一致；
+    /// 且与 `core::step` 计算的 `StepOutput::state_hash` 逐字节一致（锁死两份输出一致）。
+    #[test]
+    fn edit_state_hash_matches_core_step_and_feed_hash_single_source() {
+        use core_engine::EmptyMemoryView;
+        use protocol::SpecialMode;
+
+        // 1. feed_hash 单源手动计算 vs runtime 封装
+        let mut st = EditState::default();
+        for ch in ['n', 'i', 'h', 'a', 'o'] {
+            let _ = st.buffer.push(ch);
+        }
+        st.cursor = 3;
+        st.page_len = 5;
+        st.mode.set(ModeBits::ASCII_PUNCT, true);
+        st.special = SpecialMode::Calculator;
+        st.punct.after_digit = true;
+        st.page_cursor = 2;
+        st.memory_epoch = 7;
+        st.view_rev = 9;
+        st.last_ts_ms = 123_456;
+
+        let mut h = dict::Sha256::new();
+        st.feed_hash(|b| h.update(b));
+        let digest = h.finalize();
+        let manual = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        assert_eq!(
+            edit_state_hash(&st),
+            manual,
+            "runtime edit_state_hash 必须与 feed_hash 单源逐字节一致"
+        );
+
+        // 2. 两份输出逐字节一致：core::step 的 state_hash vs runtime 封装
+        let out = step(
+            &dict::EmptyLexicon,
+            &EmptyMemoryView,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::PageNext,
+            },
+        );
+        assert_eq!(
+            out.state_hash,
+            edit_state_hash(&out.next_state),
+            "core::step 的 state_hash 必须与 runtime edit_state_hash 逐字节一致"
+        );
     }
 
     #[test]

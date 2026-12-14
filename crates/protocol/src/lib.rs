@@ -415,11 +415,11 @@ pub struct PunctState {
 
 /// 会话级极薄瞬时态（§3.10，N4 强约束 ≤ 2KB）
 ///
-/// α 完备性清单真源见 `docs/modules/classify/ALPHA.md`；`symbol_prefix` / `page_advances`
+/// α 完备性清单真源见 `docs/modules/classify/ALPHA.md`；`symbol_prefix`
 /// 为 FIX-PLAN-OMNIPLATFORM §零 新增 α 字段，`#[serde(skip)]` 不进 postcard 线格式
 /// （线格式由 `platform/windows/include/interp_host.h::EncodeEditStatePostcard` 手写镜像，
 /// 加线字段会破坏旧 DLL(v5) → 新 server 的 ClassifySync 解码，违反「旧 DLL 混跑不破」）。
-/// 二者均由 `buffer` 派生或由 `core::step` 维护，消费侧从 buffer 派生而非读线值。
+/// 由 `buffer` 派生，消费侧从 buffer 派生而非读线值。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditState {
     pub buffer: heapless::Vec<char, BUFFER_CAPACITY>,
@@ -440,11 +440,51 @@ pub struct EditState {
     /// 派生字段，不进线格式；`core::step` 在 buffer 更新后维护，classify/图 VAR 从 buffer 派生。
     #[serde(skip)]
     pub symbol_prefix: bool,
-    /// 连续翻页计数（F2）：`PageNext` 累加，任何非 `PageNext` 事件清零。
-    /// 只写不读——「达 3 进组词」启发式已废除，也不进 `edit_state_hash`（`serde(skip)` 字段
-    /// 进哈希会破坏 `SpecFrame` 序列化自洽）；故它不影响任何可观测输出，不得作为判据消费。
-    #[serde(skip)]
-    pub page_advances: u8,
+}
+
+impl EditState {
+    /// 确定性状态哈希的字段喂入序唯一真源（域分离 SHA-256，消费侧截前 8 字节为 u64）。
+    ///
+    /// Why: 历史上 `edit_state_hash` 存在 core::step 与 runtime::host 两份副本，二者漂移会令
+    /// `StepOutput::state_hash` 与 runtime 权威哈希逐字节不一致（C3 任务单消除的双副本漂移源）。
+    /// 本方法统一维护域标签 `b"taishen.edit_state.v1"` 与全部字段喂入序，两处调用点仅为
+    /// 4 行薄封装；对照单测锁死两侧输出逐字节一致。
+    /// 注意：`serde(skip)` 字段（`symbol_prefix`）不进哈希——进哈希会破坏 `SpecFrame`
+    /// 序列化自洽（序列化丢字段后 `next_hash` ≠ `hash(解码态)`，BUG-2026-12-13 实测）。
+    pub fn feed_hash(&self, mut feed: impl FnMut(&[u8])) {
+        feed(b"taishen.edit_state.v1");
+        feed(&(self.buffer.len() as u32).to_le_bytes());
+        for &ch in &self.buffer {
+            feed(&(ch as u32).to_le_bytes());
+        }
+        feed(&[self.cursor]);
+        feed(&(self.compose_stack.len() as u32).to_le_bytes());
+        feed(&self.compose_stack);
+        feed(&self.mode.0.to_le_bytes());
+        let special_byte = match self.special {
+            SpecialMode::None => 0u8,
+            SpecialMode::Calculator => 1u8,
+            SpecialMode::NumberUpper => 2u8,
+            SpecialMode::Unicode => 3u8,
+        };
+        feed(&[
+            special_byte,
+            u8::from(self.semicolon_active),
+            u8::from(self.in_compose),
+            self.page_len,
+            u8::from(self.punct.double_quote_open),
+            u8::from(self.punct.single_quote_open),
+            u8::from(self.punct.after_digit),
+        ]);
+        feed(&(self.rolling_cjk.len() as u32).to_le_bytes());
+        for &ch in &self.rolling_cjk {
+            feed(&(ch as u32).to_le_bytes());
+        }
+        feed(&self.page_cursor.to_le_bytes());
+        feed(&self.memory_epoch.to_le_bytes());
+        feed(&self.view_rev.to_le_bytes());
+        feed(&self.last_ts_ms.to_le_bytes());
+    }
 }
 
 // N4 编译期硬断言：EditState 内存大小严格 <= EDIT_STATE_MAX_BYTES (2048 字节)
