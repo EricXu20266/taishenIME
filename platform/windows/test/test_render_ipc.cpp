@@ -1211,7 +1211,10 @@ int main()
     client.Disconnect();
     killTestServer(spawnedProc);
     DeleteFileW(testCfgPath.c_str());
-    RemoveDirectoryW(testCfgDir.c_str());
+    // Why: testCfgDir 被后续 S6(1578/1625) 与 F4c(1961) 段复用为父目录。此处若删除，
+    // F4c 的 CreateDirectoryW(diff_b) 会因父目录不存在而失败，writeDiffCfg 写不出
+    // config.ini，server 读不到 user_dict_path 便回落共享 APPDATA 用户库（含 逆向/你妈
+    // 等墙钟衰减用户词），引入跨进程候选非确定性（A1-bis 根因）。故只删 config.ini，保留目录。
 
     // 4. 客户端协议失配持久化标记、30s 限频重连与成功自清验证（独立模拟管道）
     {
@@ -1973,6 +1976,13 @@ int main()
         };
         writeDiffCfg(diffDirA);
         writeDiffCfg(diffDirB);
+        // A1-bis 锁死：隔离配置必须真实落在 testCfgDir 下；目录缺失时 ofstream 静默失败，
+        // server 回落共享 APPDATA 用户库，墙钟衰减会导致跨进程候选序翻转。
+        Check(GetFileAttributesW((diffDirA + L"\\config.ini").c_str()) !=
+                      INVALID_FILE_ATTRIBUTES &&
+                  GetFileAttributesW((diffDirB + L"\\config.ini").c_str()) !=
+                      INVALID_FILE_ATTRIBUTES,
+              "F4c diff: isolated config.ini written under testCfgDir");
 
         const std::wstring pipeA =
             L"\\\\.\\pipe\\taishen-ime-test-diff-a-" + std::to_wstring(pid);
