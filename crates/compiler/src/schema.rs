@@ -7,7 +7,9 @@
 //! - `settings.toml`（核对 `ClassifyConfig::default()` 与 `affects_classify` 默认值一致）
 
 use core_engine::ClassifyConfig;
-use protocol::{ISA_VERSION, KeyIntent, Mods};
+use protocol::ISA_VERSION;
+
+pub use classify_dag::mealy::{ParsedPunctGuard, parse_keymap_intent, parse_punct_guard};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -149,15 +151,6 @@ struct SettingDef {
     affects_classify: bool,
 }
 
-/// 解析后的 `punct_fst.toml` 守卫条件。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ParsedPunctGuard {
-    pub pair_punct: Option<bool>,
-    pub double_quote_open: Option<bool>,
-    pub single_quote_open: Option<bool>,
-    pub after_digit: Option<bool>,
-}
-
 /// 已加载并通过静态结构校验的全套 schema 集合。
 #[derive(Debug)]
 pub struct SchemaBundle {
@@ -262,33 +255,6 @@ fn validate_classify(classify: &ClassifySchema) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// 解析 `punct_fst.toml` 中的 `guard` 表达式（支持 `&&` 连接的布尔等式）。
-pub fn parse_punct_guard(raw: Option<&str>) -> Result<ParsedPunctGuard, String> {
-    let mut g = ParsedPunctGuard::default();
-    let Some(expr) = raw else {
-        return Ok(g);
-    };
-    for part in expr.split("&&") {
-        let term = part.trim();
-        let (lhs, rhs) = term
-            .split_once("==")
-            .ok_or_else(|| format!("punct_fst guard 语法不支持: `{term}`"))?;
-        let val = match rhs.trim() {
-            "true" => true,
-            "false" => false,
-            other => return Err(format!("punct_fst guard 非法布尔值: `{other}`")),
-        };
-        match lhs.trim() {
-            "pair_punct" => g.pair_punct = Some(val),
-            "double_quote_open" => g.double_quote_open = Some(val),
-            "single_quote_open" => g.single_quote_open = Some(val),
-            "after_digit" => g.after_digit = Some(val),
-            other => return Err(format!("punct_fst guard 未知变量: `{other}`")),
-        }
-    }
-    Ok(g)
 }
 
 /// 标点 Mealy 状态机 16 态状态空间中的一个状态点：
@@ -569,46 +535,10 @@ pub fn validate_punct_fst(punct: &PunctFstSchema) -> Result<(), String> {
 }
 
 /// 将 `keymaps/*.toml` 的 `mods` 字符串数组解析为 `Mods` 位图（不含 KEYPAD）。
+/// 解析逻辑单源于 `classify_dag::mealy::parse_keymap_mods`（C3）。
 pub fn parse_keymap_mods(mods: &[String]) -> Result<u16, String> {
-    let mut bits = 0u16;
-    for m in mods {
-        match m.as_str() {
-            "shift" => bits |= Mods::SHIFT,
-            "ctrl" => bits |= Mods::CTRL,
-            "alt" => bits |= Mods::ALT,
-            "super" => bits |= Mods::SUPER,
-            other => return Err(format!("keymap 含未知修饰键: `{other}`")),
-        }
-    }
-    Ok(bits)
-}
-
-/// 将 `keymaps/*.toml` 的 `intent` 名称解析为 `protocol::KeyIntent`。
-pub fn parse_keymap_intent(name: &str) -> Result<KeyIntent, String> {
-    match name {
-        "Backspace" => Ok(KeyIntent::Backspace),
-        "Delete" => Ok(KeyIntent::Delete),
-        "DeleteCandidate" => Ok(KeyIntent::DeleteCandidate),
-        "MoveLeft" => Ok(KeyIntent::MoveLeft),
-        "MoveRight" => Ok(KeyIntent::MoveRight),
-        "MoveHome" => Ok(KeyIntent::MoveHome),
-        "MoveEnd" => Ok(KeyIntent::MoveEnd),
-        "PagePrev" => Ok(KeyIntent::PagePrev),
-        "PageNext" => Ok(KeyIntent::PageNext),
-        "CandidatePrev" => Ok(KeyIntent::CandidatePrev),
-        "CandidateNext" => Ok(KeyIntent::CandidateNext),
-        "SelectEdgeLeft" => Ok(KeyIntent::SelectEdgeLeft),
-        "SelectEdgeRight" => Ok(KeyIntent::SelectEdgeRight),
-        "Confirm" => Ok(KeyIntent::Confirm),
-        "ToggleAscii" => Ok(KeyIntent::ToggleAscii),
-        "ToggleTraditional" => Ok(KeyIntent::ToggleTraditional),
-        "ToggleFullWidth" => Ok(KeyIntent::ToggleFullWidth),
-        "TogglePunct" => Ok(KeyIntent::TogglePunct),
-        "CommitRaw" => Ok(KeyIntent::CommitRaw),
-        "Cancel" => Ok(KeyIntent::Cancel),
-        "VimEscape" => Ok(KeyIntent::VimEscape),
-        other => Err(format!("keymap 含未知 intent: `{other}`")),
-    }
+    let refs: Vec<&str> = mods.iter().map(String::as_str).collect();
+    classify_dag::mealy::parse_keymap_mods(&refs)
 }
 
 fn validate_keymap(km: &KeymapSchema, expected_platform: &str) -> Result<(), String> {

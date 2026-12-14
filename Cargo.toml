@@ -6,6 +6,7 @@ members = [
     "crates/rescore",
     "crates/core",
     "crates/interp",
+    "crates/classify_dag",
     "crates/compiler",
     "crates/runtime",
     "crates/trace",

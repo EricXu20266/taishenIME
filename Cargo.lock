@@ -98,6 +98,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "classify_dag"
+version = "0.1.0"
+dependencies = [
+ "core_engine",
+ "protocol",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -110,6 +118,7 @@ dependencies = [
 name = "compiler"
 version = "0.1.0"
 dependencies = [
+ "classify_dag",
  "core_engine",
  "dict",
  "interp",
@@ -508,6 +517,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "classify_dag",
  "core_engine",
  "dict",
  "getrandom",

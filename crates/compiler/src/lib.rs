@@ -6,7 +6,7 @@ pub mod codegen;
 pub mod decode;
 pub mod platform;
 pub mod schema;
-pub mod tscg;
+pub use classify_dag::tscg;
 pub mod verify;
 
 pub use codegen::{CompileStats, CompiledClassify, RuleTrace, compile_classify};

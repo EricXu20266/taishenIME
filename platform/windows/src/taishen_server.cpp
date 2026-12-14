@@ -612,7 +612,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         std::wstring pipeName;
         std::wstring configDir;
         uint16_t serverMaxIsa = 2;
-        bool noV1Fallback = false;
         bool corruptGraph = false;
         bool noGraph = false;
         DWORD classifyDelayMs = 0;
@@ -635,8 +634,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
                     if (v >= 1 && v <= 65535) {
                         testOpts.serverMaxIsa = static_cast<uint16_t>(v);
                     }
-                } else if (arg == L"--test-no-v1-fallback") {
-                    testOpts.noV1Fallback = true;
                 } else if (arg == L"--test-corrupt-graph") {
                     testOpts.corruptGraph = true;
                 } else if (arg == L"--test-no-graph") {
@@ -699,7 +696,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         state.testIsolatedMode = true;
         state.pipeName = testOpts.pipeName;
         state.serverMaxIsa = testOpts.serverMaxIsa;
-        state.testNoV1Fallback = testOpts.noV1Fallback;
         state.testCorruptGraph = testOpts.corruptGraph;
         state.testNoGraph = testOpts.noGraph;
         state.testClassifyDelayMs = testOpts.classifyDelayMs;

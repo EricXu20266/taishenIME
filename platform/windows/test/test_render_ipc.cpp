@@ -1614,7 +1614,8 @@ int main()
             killTestServer(proc);
         }
 
-        // 6a. ISA v2 服务端 + N-1 降级：自动协商并下发 ISA v1 图，宿主零 IPC 本地判定
+        // 6a. ISA v2 服务端 + ISA v1 宿主：服务端只下发当前 ISA 图（高 ISA 头），宿主检出失配退化为同步 IPC classify
+        // （C3：N-1 双图降级已退役，不养残缺 v1 图；失配/同步回退行为维持）
         {
             const std::wstring pipe6a =
                 L"\\\\.\\pipe\\taishen-ime-test-isa2-downgrade-" + std::to_wstring(pid);
@@ -1622,14 +1623,16 @@ int main()
             taishen::CRenderIpcClient c(pipe6a);
             c.SetInterpIsaOverride(1); // F4c：模拟只支持 ISA v1 的旧 DLL
             const bool ready = waitServerReady(c);
+            std::vector<uint8_t> syncIntent;
             Check(ready &&
                   c.LastPongInfo().serverIsa == 2 &&
-                  c.ClassifyGraphIsa() == 1 &&
-                  c.HasClassifyGraph() &&
-                  !c.NeedsSyncClassifyFallback() &&
-                  c.ClassifyKey(cnState, 'A', 0, 0) == taishen::kKeyVerdictEatAndStep &&
-                  c.ClassifyKey(enState, 'A', 0, 0) == taishen::kKeyVerdictPass,
-                  "S0.5-6 / §7 (6a): ISA v2 server N-1 downgrades to ISA v1 local graph");
+                  c.NeedsSyncClassifyFallback() &&
+                  c.ClassifyKey(cnState, 'A', 0, 0, 100, &syncIntent, 50) ==
+                      taishen::kKeyVerdictEatAndStep &&
+                  !syncIntent.empty() &&
+                  c.ClassifyKey(enState, 'A', 0, 0, 100, nullptr, 50) ==
+                      taishen::kKeyVerdictPass,
+                  "S0.5-6 / §7 (6a): ISA v2 server with ISA v1 host falls back to sync IPC classify (N-1 graph retired)");
             c.Disconnect();
             killTestServer(proc);
         }
@@ -1638,7 +1641,7 @@ int main()
         {
             const std::wstring pipe6b =
                 L"\\\\.\\pipe\\taishen-ime-test-isa2-sync-" + std::to_wstring(pid);
-            HANDLE proc = spawnTestServer(pipe6b, L"--test-isa 2 --test-no-v1-fallback");
+            HANDLE proc = spawnTestServer(pipe6b, L"--test-isa 2");
             taishen::CRenderIpcClient c(pipe6b);
             c.SetInterpIsaOverride(1); // F4c：模拟只支持 ISA v1 的旧 DLL
             const bool ready = waitServerReady(c);
@@ -1663,7 +1666,7 @@ int main()
             const std::wstring pipe6c =
                 L"\\\\.\\pipe\\taishen-ime-test-isa2-timeout-" + std::to_wstring(pid);
             HANDLE proc = spawnTestServer(
-                pipe6c, L"--test-isa 2 --test-no-v1-fallback --test-classify-delay-ms 200");
+                pipe6c, L"--test-isa 2 --test-classify-delay-ms 200");
             taishen::CRenderIpcClient c(pipe6c);
             c.SetInterpIsaOverride(1); // F4c：模拟只支持 ISA v1 的旧 DLL
             const bool ready = waitServerReady(c);

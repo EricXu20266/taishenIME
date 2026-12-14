@@ -364,27 +364,17 @@ taishen::rt::ClassifyConfigWire BuildServerClassifyConfig(const taishen::ImeConf
 void RebuildServerClassifyGraph(ServerState& st, const taishen::ImeConfig& cfg)
 {
     const auto nextCfg = BuildServerClassifyConfig(cfg);
-    // v2 主图（当前 ISA，完整规则）
+    // 当前 ISA 单一真源图（C3：N-1 双图降级已退役，server 只编译并下发当前 ISA 图）
     std::vector<uint8_t> rawBytes;
     if (!taishen::rt::BuildClassifyGraph(nextCfg, taishen::kSupportedInterpIsa, rawBytes) ||
         rawBytes.size() < 0x3C) {
         taishen::ForceLog("taishen_server: failed to compile classify.bin via taishen_step");
         return;
     }
-    // N-1 降级图（旧 DLL 快路径，规则 20 退化为仅 special）；kSupportedInterpIsa<2 时无 N-1
-    std::vector<uint8_t> n1Bytes;
-    const uint16_t n1Isa =
-        taishen::kSupportedInterpIsa >= 2 ? static_cast<uint16_t>(taishen::kSupportedInterpIsa - 1) : 0;
-    const bool haveN1 =
-        n1Isa >= 1 && taishen::rt::BuildClassifyGraph(nextCfg, n1Isa, n1Bytes) &&
-        n1Bytes.size() >= 0x3C;
 
     // TSCG 头部 0x0C..0x1C 为 16 字节 content_hash（docs/modules/interp/ISA-v1.md §二）
     const std::string newHash = taishen::HexEncode16(rawBytes.data() + 0x0C);
     const std::string newB64 = taishen::Base64Encode(rawBytes.data(), rawBytes.size());
-    const std::string n1Hash =
-        haveN1 ? taishen::HexEncode16(n1Bytes.data() + 0x0C) : std::string();
-    const std::string n1B64 = haveN1 ? taishen::Base64Encode(n1Bytes.data(), n1Bytes.size()) : std::string();
     const size_t len = rawBytes.size();
 
     uint64_t newGen = 0;
@@ -400,19 +390,6 @@ void RebuildServerClassifyGraph(ServerState& st, const taishen::ImeConfig& cfg)
             st.classifyGraphRaw = std::move(rawBytes);
             changed = true;
         }
-        if (haveN1) {
-            if (st.classifyGraphN1Gen == 0 || st.classifyGraphN1Hash != n1Hash) {
-                ++st.classifyGraphN1Gen;
-                st.classifyGraphN1Hash = n1Hash;
-                st.classifyGraphN1B64 = n1B64;
-                st.classifyGraphN1Raw = std::move(n1Bytes);
-            }
-        } else {
-            st.classifyGraphN1Gen = 0;
-            st.classifyGraphN1Hash.clear();
-            st.classifyGraphN1B64.clear();
-            st.classifyGraphN1Raw.clear();
-        }
         newGen = st.classifyGraphGen;
     }
 
@@ -420,7 +397,7 @@ void RebuildServerClassifyGraph(ServerState& st, const taishen::ImeConfig& cfg)
         taishen::ForceLog("taishen_server: compiled classify.bin isa=" +
                           std::to_string(taishen::kSupportedInterpIsa) + " gen=" +
                           std::to_string(newGen) + " bytes=" + std::to_string(len) +
-                          " hash=" + newHash + (haveN1 ? " +N1" : "") +
+                          " hash=" + newHash +
                           " minusEqual=" + (nextCfg.pageMinusEqual ? "1" : "0") +
                           " numpad=" + (nextCfg.pageNumpad ? "1" : "0") +
                           " trad=" + std::to_string(nextCfg.keyToggleTraditional));
@@ -463,18 +440,9 @@ void SelectGraphForClient(ServerState& st,
         return;
     }
 
-    // ISA 协商：若服务端主 ISA 高于宿主支持版本
+    // ISA 协商：若服务端主 ISA 高于宿主支持版本，下发高 ISA 版本头，
+    // 驱动宿主检出失配并退化为 50ms 同步 IPC classify（C3：N-1 双图降级已退役，不养残缺 v1 图）
     if (st.serverMaxIsa > clientIsa) {
-        // N-1 降级：服务端具备 N-1 图且未关闭降级时，下发 N-1 图（旧 DLL 快路径，规则 20 仅 special）
-        const bool haveN1 = !st.classifyGraphN1Raw.empty() && st.classifyGraphN1Gen > 0;
-        if (!(st.testIsolatedMode && st.testNoV1Fallback) && haveN1) {
-            outGraphIsa = static_cast<uint16_t>(taishen::kSupportedInterpIsa - 1);
-            outGraphGen = st.classifyGraphN1Gen;
-            outGraphHash = st.classifyGraphN1Hash;
-            outGraphB64 = st.classifyGraphN1B64;
-            return;
-        }
-        // 无 N-1 图（或测试关闭 N-1 降级）：下发高 ISA 版本头，驱动宿主退化为 50ms 同步 IPC classify
         std::vector<uint8_t> higherIsa = st.classifyGraphRaw;
         if (higherIsa.size() >= 6) {
             higherIsa[4] = static_cast<uint8_t>(st.serverMaxIsa & 0xFFu);

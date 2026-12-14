@@ -28,8 +28,9 @@ ALLOWED_INTERNAL_DEPS = {
     "rescore": {"protocol"},
     "core_engine": {"protocol", "dict", "rescore"},
     "interp": {"protocol"},
-    "compiler": {"protocol", "core_engine", "interp", "dict", "rescore"},
-    "runtime": {"protocol", "core_engine", "dict", "interp", "rescore"},
+    "classify_dag": {"protocol", "core_engine"},
+    "compiler": {"protocol", "core_engine", "interp", "dict", "rescore", "classify_dag"},
+    "runtime": {"protocol", "core_engine", "dict", "interp", "rescore", "classify_dag"},
     "trace": {"protocol"},
     "objective": set(),
     "xtask": {"objective"},
@@ -40,8 +41,8 @@ ALLOWED_INTERNAL_DEPS = {
 # N2: protocol 源码禁用平台键码标识符
 N2_BANNED = re.compile(r"\b(vk_[a-z0-9_]+|scan_code|keycode|win32|hwnd|hkl|cmd_key)\b", re.I)
 
-# N12: core / dict / interp / protocol / rescore 禁止任何网络 crate（含传递依赖）与网络标准库调用
-N12_NO_NET_CRATES = {"protocol", "dict", "rescore", "core_engine", "interp"}
+# N12: core / dict / interp / protocol / rescore / classify_dag 禁止任何网络 crate（含传递依赖）与网络标准库调用
+N12_NO_NET_CRATES = {"protocol", "dict", "rescore", "core_engine", "interp", "classify_dag"}
 N12_NET_CRATES = {
     "reqwest",
     "hyper",

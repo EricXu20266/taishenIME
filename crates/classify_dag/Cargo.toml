@@ -1,0 +1,9 @@
+[package]
+name = "classify_dag"
+version = "0.1.0"
+edition = "2024"
+description = "classify.bin 共享 DAG/Mealy/TSCG 二进制编码（compiler 与 runtime 单源，零网络依赖）"
+
+[dependencies]
+protocol = { path = "../protocol" }
+core_engine = { path = "../core" }
