@@ -1144,52 +1144,6 @@ fn compile_platform_classify_bin(
     let pass = dag.ret_pass();
     let mut cur = pass;
 
-    if cfg.page_brackets {
-        let edge_l = dag.ret_eat_step(Some(KeyIntent::SelectEdgeLeft));
-        let edge_r = dag.ret_eat_step(Some(KeyIntent::SelectEdgeRight));
-        let body = dispatch_logical_keys(
-            &mut dag,
-            keys,
-            &[
-                (LogicalKey::LeftBracket, edge_l),
-                (LogicalKey::RightBracket, edge_r),
-            ],
-            cur,
-        );
-        cur = dag.gt(VAR_PAGE_LEN, 0, body, cur);
-    }
-
-    if cfg.page_minus_equal || cfg.page_numpad {
-        let page_prev = dag.ret_eat_step(Some(KeyIntent::PagePrev));
-        let page_next = dag.ret_eat_step(Some(KeyIntent::PageNext));
-        let mut body = cur;
-        if cfg.page_numpad {
-            let np = dispatch_logical_keys(
-                &mut dag,
-                keys,
-                &[
-                    (LogicalKey::KeypadSubtract, page_prev),
-                    (LogicalKey::KeypadAdd, page_next),
-                ],
-                body,
-            );
-            body = dag.eq(VAR_KEYPAD, 1, np, body);
-        }
-        if cfg.page_minus_equal {
-            let main_pm = dispatch_logical_keys(
-                &mut dag,
-                keys,
-                &[
-                    (LogicalKey::Minus, page_prev),
-                    (LogicalKey::Equal, page_next),
-                ],
-                body,
-            );
-            body = dag.eq(VAR_KEYPAD, 0, main_pm, body);
-        }
-        cur = dag.gt(VAR_PAGE_LEN, 0, body, cur);
-    }
-
     let esc_codes = codes_for(keys, LogicalKey::Escape);
     cur = dag.match_codes(&esc_codes, pass, cur);
 
@@ -1340,9 +1294,56 @@ fn compile_platform_classify_bin(
         let punct_dispatch =
             dispatch_logical_keys(&mut dag, keys, &always_punct_arms, after_always_punct);
         let check_ascii_punct = dag.eq(VAR_MODE_ASCII_PUNCT, 0, punct_dispatch, cur);
-        let check_ascii = dag.eq(VAR_MODE_ASCII, 0, check_ascii_punct, cur);
-        // 有候选时标点让位（page_len > 0 回退到 cur，继续翻页/以词定字/逗号翻页规则）
-        cur = dag.eq(VAR_PAGE_LEN, 0, check_ascii, cur);
+        cur = dag.eq(VAR_MODE_ASCII, 0, check_ascii_punct, cur);
+    }
+
+    // A2：-/=/[/] 翻页/以词定字前移至标点规则之后编译（求值序先于标点）；!shift 守卫。
+    if cfg.page_brackets {
+        let edge_l = dag.ret_eat_step(Some(KeyIntent::SelectEdgeLeft));
+        let edge_r = dag.ret_eat_step(Some(KeyIntent::SelectEdgeRight));
+        let body = dispatch_logical_keys(
+            &mut dag,
+            keys,
+            &[
+                (LogicalKey::LeftBracket, edge_l),
+                (LogicalKey::RightBracket, edge_r),
+            ],
+            cur,
+        );
+        let no_shift = dag.bit_none(VAR_MODS, u32::from(Mods::SHIFT), body, cur);
+        cur = dag.gt(VAR_PAGE_LEN, 0, no_shift, cur);
+    }
+
+    if cfg.page_minus_equal || cfg.page_numpad {
+        let page_prev = dag.ret_eat_step(Some(KeyIntent::PagePrev));
+        let page_next = dag.ret_eat_step(Some(KeyIntent::PageNext));
+        let mut body = cur;
+        if cfg.page_numpad {
+            let np = dispatch_logical_keys(
+                &mut dag,
+                keys,
+                &[
+                    (LogicalKey::KeypadSubtract, page_prev),
+                    (LogicalKey::KeypadAdd, page_next),
+                ],
+                body,
+            );
+            body = dag.eq(VAR_KEYPAD, 1, np, body);
+        }
+        if cfg.page_minus_equal {
+            let main_pm = dispatch_logical_keys(
+                &mut dag,
+                keys,
+                &[
+                    (LogicalKey::Minus, page_prev),
+                    (LogicalKey::Equal, page_next),
+                ],
+                body,
+            );
+            body = dag.eq(VAR_KEYPAD, 0, main_pm, body);
+        }
+        let no_shift = dag.bit_none(VAR_MODS, u32::from(Mods::SHIFT), body, cur);
+        cur = dag.gt(VAR_PAGE_LEN, 0, no_shift, cur);
     }
 
     {

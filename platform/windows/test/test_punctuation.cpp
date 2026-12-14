@@ -406,6 +406,52 @@ int main()
         printf("STEP6 OK wire QueryProtocolVersion & unknown KeyIntent tag explicit failure\n");
     }
 
+    // 7) A2 回归：ni 有候选（pageLen=5）时 ,/./?/! 仍须全角吞键（d698029 全局守卫曾判 Pass 穿透），
+    //    -/= 按 pageMinusEqual（默认 true）翻页，Shift+- 输出 —— 不被翻页抢走。
+    {
+        // STEP4 装载过 pair=false 图，interp 单活跃槽位已切到 gSingle，gPair 句柄过期；
+        // taishen_interp_key 对过期句柄 fail-safe 返回 Pass，故此处重载 pair 图恢复活跃槽位。
+        const TaishenClassifyGraph* gPairActive =
+            taishen_interp_load(binPair.data(), binPair.size());
+        if (gPairActive == nullptr) {
+            printf("FAIL: STEP7 reload pair graph failed\n");
+            return 1;
+        }
+        taishen::EditStateCache st;
+        st.bufferUtf8 = "ni";
+        st.cursor = 2;
+        st.pageLen = 5;
+        if (!ExpectPunct(gPairActive, cfgPair, st, VK_OEM_COMMA, false, false, "\xEF\xBC\x8C", -1, "page ,") ||
+            !ExpectPunct(gPairActive, cfgPair, st, VK_OEM_PERIOD, false, false, "\xE3\x80\x82", -1, "page .") ||
+            !ExpectPunct(gPairActive, cfgPair, st, VK_OEM_2, true, false, "\xEF\xBC\x9F", -1, "page ?") ||
+            !ExpectPunct(gPairActive, cfgPair, st, '1', true, false, "\xEF\xBC\x81", -1, "page !") ||
+            !ExpectPunct(gPairActive, cfgPair, st, VK_OEM_MINUS, true, false, "\xE2\x80\x94\xE2\x80\x94", -1,
+                         "page Shift+- ——")) {
+            return 1;
+        }
+        uint8_t vMinus = 0;
+        taishen::DecodedKeyIntent decMinus;
+        if (!EvalGraphAndSync(gPairActive, cfgPair, st, VK_OEM_MINUS, false, false, false, vMinus, decMinus) ||
+            vMinus != taishen::kKeyVerdictEatAndStep ||
+            decMinus.kind != taishen::DecodedKeyIntent::Kind::Other ||
+            decMinus.variant != taishen::keyintent::kTagPagePrev) {
+            printf("FAIL: '-' with candidates expected PagePrev(8), got v=%u kind=%u var=%u\n",
+                   vMinus, static_cast<unsigned>(decMinus.kind), decMinus.variant);
+            return 1;
+        }
+        uint8_t vEqual = 0;
+        taishen::DecodedKeyIntent decEqual;
+        if (!EvalGraphAndSync(gPairActive, cfgPair, st, VK_OEM_PLUS, false, false, false, vEqual, decEqual) ||
+            vEqual != taishen::kKeyVerdictEatAndStep ||
+            decEqual.kind != taishen::DecodedKeyIntent::Kind::Other ||
+            decEqual.variant != taishen::keyintent::kTagPageNext) {
+            printf("FAIL: '=' with candidates expected PageNext(9), got v=%u kind=%u var=%u\n",
+                   vEqual, static_cast<unsigned>(decEqual.kind), decEqual.variant);
+            return 1;
+        }
+        printf("STEP7 OK page candidates: ,/./?/! fullwidth & -/= page & Shift+- dash\n");
+    }
+
     printf("ALL PUNCTUATION TESTS PASSED\n");
     return 0;
 }

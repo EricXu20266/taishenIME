@@ -290,7 +290,7 @@ pub(crate) fn classify_ref_impl(
 ) -> (KeyVerdict, Option<KeyIntent>) {
     let a = AlphaView::from_state(state);
     // 显式读入未被规则消费的 α 字段，提醒未来维护者保持与 ISA-v1.md §三 状态变量表一致
-    // （symbol_prefix 自 F1 起被规则 20 消费，不在此列）
+    // （symbol_prefix 自 F1 起被规则 22 消费，不在此列）
     let _ = (a.full_width, a.traditional, a.cursor_at_end);
 
     let key = event.key;
@@ -412,100 +412,10 @@ pub(crate) fn classify_ref_impl(
         return (KeyVerdict::EatAndStep, Some(KeyIntent::Char('\'')));
     }
 
-    // 14. chinese_fullwidth_punct (tsf_keyevent.cpp:336 + punct_fst.toml Mealy 机)
-    // Why: 有候选（page_len > 0）时必须让位给后续翻页/以词定字/逗号翻页规则——
-    // 与 server_keyinput「翻页优先于标点语义」一致。缺此守卫会让 '-' ',' '.' ';' '[' ']'
-    // 被中文标点 Mealy 抢走，吞键从「翻页」漂移成「插标点」（F4c 差分类 1/2/3 根因）。
-    if !a.ascii
-        && !a.ascii_punct
-        && a.page_len == 0
-        && let Some(res) = eval_chinese_punct(cfg, &a, key, shift)
-    {
-        return res;
-    }
-
-    // 15. ascii_mode_letter_pass (tsf_keyevent.cpp:344)
-    if a.ascii && matches!(key, LogicalKey::Alpha(b'A'..=b'Z')) {
-        return (KeyVerdict::Pass, None);
-    }
-
-    // 16. chinese_letter_eat (tsf_keyevent.cpp:351)
-    if let LogicalKey::Alpha(ch @ b'A'..=b'Z') = key {
-        if !ctrl && !alt {
-            let out_ch = match event.caps {
-                CapsMode::Lower => ch.to_ascii_lowercase() as char,
-                CapsMode::ShiftUpper | CapsMode::CapsLock => ch as char,
-            };
-            return (KeyVerdict::EatAndStep, Some(KeyIntent::Char(out_ch)));
-        }
-        return (KeyVerdict::Pass, None);
-    }
-
-    // 17. edit_keys_with_buffer (tsf_keyevent.cpp:360-373)
-    if !a.buffer_empty {
-        match key {
-            // Ctrl+Backspace 是「删音节」，KeyIntent 缺该变体（S0.5-2 §五登记缺口）：
-            // 按 Tab / 删词的既有约定返回 None，由 server 16 路由执行 BackspaceSyllable。
-            LogicalKey::Backspace if ctrl => return (KeyVerdict::EatAndStep, None),
-            LogicalKey::Backspace => return (KeyVerdict::EatAndStep, Some(KeyIntent::Backspace)),
-            LogicalKey::Return => return (KeyVerdict::EatAndStep, Some(KeyIntent::CommitRaw)),
-            // Tab 缺专用变体（S0.5-2 审计 §五登记缺口），按约定返回 None
-            LogicalKey::Tab => return (KeyVerdict::EatAndStep, None),
-            LogicalKey::Left if !alt => return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveLeft)),
-            LogicalKey::Right if !alt => {
-                return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveRight));
-            }
-            LogicalKey::Home if !alt => return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveHome)),
-            LogicalKey::End if !alt => return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveEnd)),
-            _ => {}
-        }
-    }
-
-    // 18. ctrl_delete_candidate (tsf_keyevent.cpp:374)
-    if key == LogicalKey::Delete && ctrl && a.page_len > 0 {
-        return (KeyVerdict::EatAndStep, Some(KeyIntent::DeleteCandidate));
-    }
-
-    // 19. space_commit_first (tsf_keyevent.cpp:377)
-    if key == LogicalKey::Space && a.page_len > 0 {
-        return (KeyVerdict::EatAndStep, Some(KeyIntent::Confirm));
-    }
-
-    // 20. digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态的数字键按字符吞键。
-    //     旧条件 `in_compose || !buffer_empty` 会把正常拼音输入中的数字选词误判为字符输入（审计 P0-2）。
-    if let LogicalKey::Digit(d @ 0..=9) | LogicalKey::NumpadDigit(d @ 0..=9) = key
-        && (a.special != SpecialMode::None || a.symbol_prefix)
-    {
-        return (
-            KeyVerdict::EatAndStep,
-            Some(KeyIntent::Char((b'0' + d) as char)),
-        );
-    }
-
-    // 21. digit_select_candidate → F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit。
-    //     `0` 键映射槽 9 恒越界 → core select_page_candidate 直接 return（吞键无操作）。
-    if !keypad && let LogicalKey::Digit(d @ 0..=9) = key && a.page_len > 0 {
-        return (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(d)));
-    }
-
-    // 22. page_nav_keys (tsf_keyevent.cpp:386-391)
-    if a.page_len > 0 {
-        match key {
-            LogicalKey::PageUp => return (KeyVerdict::EatAndStep, Some(KeyIntent::PagePrev)),
-            LogicalKey::PageDown => return (KeyVerdict::EatAndStep, Some(KeyIntent::PageNext)),
-            LogicalKey::Up => return (KeyVerdict::EatAndStep, Some(KeyIntent::CandidatePrev)),
-            LogicalKey::Down => return (KeyVerdict::EatAndStep, Some(KeyIntent::CandidateNext)),
-            _ => {}
-        }
-    }
-
-    // 23. escape_pass_when_idle (tsf_keyevent.cpp:392)
-    if key == LogicalKey::Escape {
-        return (KeyVerdict::Pass, None);
-    }
-
-    // 24. page_minus_equal_or_numpad (tsf_keyevent.cpp:395)
-    if a.page_len > 0 {
+    // 14. page_minus_equal_or_numpad (tsf_keyevent.cpp:395)
+    // A2: 前移至标点规则之前（与规则 11 page_comma_period 同层）——有候选时 -/= 按配置翻页。
+    // !shift 守卫保证 Shift+- → ——、Shift+= → + 不被翻页抢走（对齐 tsf_keyevent.cpp:363 以词定字）。
+    if a.page_len > 0 && !shift {
         if cfg.page_minus_equal && !keypad {
             match key {
                 LogicalKey::Minus => return (KeyVerdict::EatAndStep, Some(KeyIntent::PagePrev)),
@@ -526,8 +436,9 @@ pub(crate) fn classify_ref_impl(
         }
     }
 
-    // 25. page_brackets (tsf_keyevent.cpp:399)
-    if cfg.page_brackets && a.page_len > 0 {
+    // 15. page_brackets (tsf_keyevent.cpp:399)
+    // A2: 前移至标点规则之前；!shift 与 C++ 以词定字分支（tsf_keyevent.cpp:363）一致。
+    if cfg.page_brackets && a.page_len > 0 && !shift {
         match key {
             LogicalKey::LeftBracket => {
                 return (KeyVerdict::EatAndStep, Some(KeyIntent::SelectEdgeLeft));
@@ -537,6 +448,97 @@ pub(crate) fn classify_ref_impl(
             }
             _ => {}
         }
+    }
+
+    // 16. chinese_fullwidth_punct (tsf_keyevent.cpp:336 + punct_fst.toml Mealy 机)
+    // A2: 撤销 d698029 的全局 page_len == 0 守卫——有候选时 ,/./?/!/( 等仍须全角化，
+    // 守卫曾令这些键在出候选时被判 Pass 直接穿透（线上回归）。翻页/以词定字的让位
+    // 由前移的规则 14/15 承担（先于本规则求值），不再需要全局守卫。
+    if !a.ascii
+        && !a.ascii_punct
+        && let Some(res) = eval_chinese_punct(cfg, &a, key, shift)
+    {
+        return res;
+    }
+
+    // 17. ascii_mode_letter_pass (tsf_keyevent.cpp:344)
+    if a.ascii && matches!(key, LogicalKey::Alpha(b'A'..=b'Z')) {
+        return (KeyVerdict::Pass, None);
+    }
+
+    // 18. chinese_letter_eat (tsf_keyevent.cpp:351)
+    if let LogicalKey::Alpha(ch @ b'A'..=b'Z') = key {
+        if !ctrl && !alt {
+            let out_ch = match event.caps {
+                CapsMode::Lower => ch.to_ascii_lowercase() as char,
+                CapsMode::ShiftUpper | CapsMode::CapsLock => ch as char,
+            };
+            return (KeyVerdict::EatAndStep, Some(KeyIntent::Char(out_ch)));
+        }
+        return (KeyVerdict::Pass, None);
+    }
+
+    // 19. edit_keys_with_buffer (tsf_keyevent.cpp:360-373)
+    if !a.buffer_empty {
+        match key {
+            // Ctrl+Backspace 是「删音节」，KeyIntent 缺该变体（S0.5-2 §五登记缺口）：
+            // 按 Tab / 删词的既有约定返回 None，由 server 16 路由执行 BackspaceSyllable。
+            LogicalKey::Backspace if ctrl => return (KeyVerdict::EatAndStep, None),
+            LogicalKey::Backspace => return (KeyVerdict::EatAndStep, Some(KeyIntent::Backspace)),
+            LogicalKey::Return => return (KeyVerdict::EatAndStep, Some(KeyIntent::CommitRaw)),
+            // Tab 缺专用变体（S0.5-2 审计 §五登记缺口），按约定返回 None
+            LogicalKey::Tab => return (KeyVerdict::EatAndStep, None),
+            LogicalKey::Left if !alt => return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveLeft)),
+            LogicalKey::Right if !alt => {
+                return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveRight));
+            }
+            LogicalKey::Home if !alt => return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveHome)),
+            LogicalKey::End if !alt => return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveEnd)),
+            _ => {}
+        }
+    }
+
+    // 20. ctrl_delete_candidate (tsf_keyevent.cpp:374)
+    if key == LogicalKey::Delete && ctrl && a.page_len > 0 {
+        return (KeyVerdict::EatAndStep, Some(KeyIntent::DeleteCandidate));
+    }
+
+    // 21. space_commit_first (tsf_keyevent.cpp:377)
+    if key == LogicalKey::Space && a.page_len > 0 {
+        return (KeyVerdict::EatAndStep, Some(KeyIntent::Confirm));
+    }
+
+    // 22. digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态的数字键按字符吞键。
+    //     旧条件 `in_compose || !buffer_empty` 会把正常拼音输入中的数字选词误判为字符输入（审计 P0-2）。
+    if let LogicalKey::Digit(d @ 0..=9) | LogicalKey::NumpadDigit(d @ 0..=9) = key
+        && (a.special != SpecialMode::None || a.symbol_prefix)
+    {
+        return (
+            KeyVerdict::EatAndStep,
+            Some(KeyIntent::Char((b'0' + d) as char)),
+        );
+    }
+
+    // 23. digit_select_candidate → F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit。
+    //     `0` 键映射槽 9 恒越界 → core select_page_candidate 直接 return（吞键无操作）。
+    if !keypad && let LogicalKey::Digit(d @ 0..=9) = key && a.page_len > 0 {
+        return (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(d)));
+    }
+
+    // 24. page_nav_keys (tsf_keyevent.cpp:386-391)
+    if a.page_len > 0 {
+        match key {
+            LogicalKey::PageUp => return (KeyVerdict::EatAndStep, Some(KeyIntent::PagePrev)),
+            LogicalKey::PageDown => return (KeyVerdict::EatAndStep, Some(KeyIntent::PageNext)),
+            LogicalKey::Up => return (KeyVerdict::EatAndStep, Some(KeyIntent::CandidatePrev)),
+            LogicalKey::Down => return (KeyVerdict::EatAndStep, Some(KeyIntent::CandidateNext)),
+            _ => {}
+        }
+    }
+
+    // 25. escape_pass_when_idle (tsf_keyevent.cpp:392)
+    if key == LogicalKey::Escape {
+        return (KeyVerdict::Pass, None);
     }
 
     // 26. default_pass (tsf_keyevent.cpp:402)
@@ -559,10 +561,12 @@ mod tests {
         }
     }
 
-    /// F4c 差分类 1/2/3：有候选时中文标点必须让位给翻页/以词定字。
+    /// A2（d698029 回归修复）：有候选（page_len > 0）时，翻页/以词定字键按配置让位，
+    /// 其余标点仍须全角化——不得被判 Pass 穿透。
     ///
-    /// 依据：`server_keyinput`「翻页优先于标点语义」。缺此守卫时 `-`/`,`/`.`/`;`/`[`/`]`
-    /// 会被 punct Mealy 抢走，吞键从「翻页」漂移成「插标点」。
+    /// 正确结构：规则 14/15（-/=/[/] 翻页/以词定字）前移至规则 16（中文标点）之前，
+    /// 且带 !shift 守卫；chinese_fullwidth_punct 不再有全局 page_len == 0 守卫。
+    /// d698029 的全局守卫曾令 ,/./?/!/( 在出候选时被判 Pass 直接穿透（线上回归）。
     #[test]
     fn page_len_positive_yields_page_keys_not_chinese_punct() {
         let cfg = ClassifyConfig::default();
@@ -572,6 +576,7 @@ mod tests {
         st.cursor = 2;
         st.page_len = 5;
 
+        // 默认配置 page_minus_equal=true：-/= 翻页。
         assert_eq!(
             classify_ref(&cfg, &st, ev(LogicalKey::Minus, false)),
             (KeyVerdict::EatAndStep, Some(KeyIntent::PagePrev)),
@@ -583,24 +588,119 @@ mod tests {
             "有候选时 '=' 必须翻页"
         );
 
-        for key in [
-            LogicalKey::Comma,
-            LogicalKey::Period,
-            LogicalKey::Semicolon,
-            LogicalKey::LeftBracket,
-            LogicalKey::RightBracket,
-        ] {
-            let (verdict, intent) = classify_ref(&cfg, &st, ev(key, false));
-            let stole_punct = matches!(
-                intent,
-                Some(KeyIntent::Char('，' | '。' | '；' | '【' | '】'))
-                    | Some(KeyIntent::PunctPair { .. })
-            );
-            assert!(
-                !(verdict == KeyVerdict::EatAndStep && stole_punct),
-                "有候选时 {key:?} 不得被中文标点规则吞掉：verdict={verdict:?} intent={intent:?}"
-            );
-        }
+        // 默认配置 page_comma_period=false / page_brackets=false：
+        // ,/./?/!/( 等仍须 EatAndStep + 中文标点意图（回归核心断言）。
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Comma, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('，'))),
+            "有候选时 ',' 必须全角化（不让位、不穿透）"
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Period, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。'))),
+            "有候选时 '.' 必须全角化"
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Slash, true)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('？'))),
+            "有候选时 '?' 必须全角化"
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Digit(1), true)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('！'))),
+            "有候选时 '!' 必须全角化"
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Digit(9), true)),
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '（',
+                    close: '）',
+                    caret_delta: -1
+                })
+            ),
+            "有候选时 '(' 必须全角配对"
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Semicolon, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('；'))),
+            "有候选时 ';' 必须全角化"
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::LeftBracket, false)),
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '【',
+                    close: '】',
+                    caret_delta: -1
+                })
+            ),
+            "page_brackets 关闭时有候选时 '[' 必须全角化（不让位以词定字）"
+        );
+
+        // !shift 守卫：Shift+- → ——、Shift+= → + 不被翻页抢走。
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Minus, true)),
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '—',
+                    close: '—',
+                    caret_delta: 0
+                })
+            ),
+            "Shift+- 必须输出 ——（不被翻页抢走）"
+        );
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Equal, true)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('+'))),
+            "Shift+= 必须输出 +（不被翻页抢走）"
+        );
+
+        // 仅当对应配置开启时 ,/./[/] 才让位给翻页/以词定字。
+        let cfg_comma = ClassifyConfig {
+            page_comma_period: true,
+            ..ClassifyConfig::default()
+        };
+        assert_eq!(
+            classify_ref(&cfg_comma, &st, ev(LogicalKey::Comma, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::PagePrev)),
+            "page_comma_period 开启时 ',' 让位翻页"
+        );
+        assert_eq!(
+            classify_ref(&cfg_comma, &st, ev(LogicalKey::Period, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::PageNext)),
+            "page_comma_period 开启时 '.' 让位翻页"
+        );
+        let cfg_brackets = ClassifyConfig {
+            page_brackets: true,
+            ..ClassifyConfig::default()
+        };
+        assert_eq!(
+            classify_ref(&cfg_brackets, &st, ev(LogicalKey::LeftBracket, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::SelectEdgeLeft)),
+            "page_brackets 开启时 '[' 让位以词定字"
+        );
+        assert_eq!(
+            classify_ref(&cfg_brackets, &st, ev(LogicalKey::RightBracket, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::SelectEdgeRight)),
+            "page_brackets 开启时 ']' 让位以词定字"
+        );
+        // 以词定字开启时 Shift+[ 仍不被抢走。
+        assert_eq!(
+            classify_ref(&cfg_brackets, &st, ev(LogicalKey::LeftBracket, true)),
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '｛',
+                    close: '｝',
+                    caret_delta: -1
+                })
+            ),
+            "page_brackets 开启时 Shift+[ 仍须输出 ｛｝"
+        );
 
         // 无候选：标点规则必须原样生效（回归保护）。
         st.page_len = 0;
@@ -1095,7 +1195,7 @@ mod tests {
         assert!(out_pair.next_state.punct.single_quote_open);
         assert!(!out_pair.next_state.punct.after_digit);
 
-        // 3. classify.toml Rule 6 (pre_toggle_punct: Ctrl+.) 与 Rule 14 衔接
+        // 3. classify.toml Rule 6 (pre_toggle_punct: Ctrl+.) 与 Rule 16 衔接
         let st_cn = EditState::default();
         let (v_toggle, i_toggle) = classify_ref(
             &cfg_pair,
@@ -1120,7 +1220,7 @@ mod tests {
         )
         .next_state;
         assert!(st_ascii_punct.mode.contains(ModeBits::ASCII_PUNCT));
-        // 切到英文标点后，Rule 14 不命中，标点放行给宿主
+        // 切到英文标点后，Rule 16 不命中，标点放行给宿主
         assert_eq!(
             classify_ref(&cfg_pair, &st_ascii_punct, ev(LogicalKey::Period, false)),
             (KeyVerdict::Pass, None)

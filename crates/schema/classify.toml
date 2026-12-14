@@ -106,10 +106,26 @@ desc = "tsf_keyevent.cpp:326 全拼显式隔音符"
 when = "key == Apostrophe && !mods.shift && !mods.ctrl && !mods.alt && !mode.ascii && !in_compose && special == None && !buffer_empty"
 verdict = "EatAndStep"
 
+# A2（d698029 回归修复）：-/=/[/] 翻页/以词定字规则前移至标点规则之前，
+# 与 page_comma_period 同层——有候选时这些键按配置让位给翻页/以词定字，
+# 其余标点（, . ? ! ( 等）仍走 chinese_fullwidth_punct 全角化，不再被全局 page_len 守卫放行穿透。
+# !mods.shift 守卫保证 Shift+- → ——、Shift+= → +、Shift+[ → ｛ 不被翻页抢走。
+[[rule]]
+id = "page_minus_equal_or_numpad"
+desc = "tsf_keyevent.cpp:395 主键盘/小键盘 +/- 翻页"
+when = "key in [Minus, Equal] && !mods.shift && page_len > 0 && ((keypad && setting.page_numpad) || (!keypad && setting.page_minus_equal))"
+verdict = "EatAndStep"
+
+[[rule]]
+id = "page_brackets"
+desc = "tsf_keyevent.cpp:399 方括号翻页/以词定字"
+when = "key in [LeftBracket, RightBracket] && !mods.shift && page_len > 0 && setting.page_brackets"
+verdict = "EatAndStep"
+
 [[rule]]
 id = "chinese_fullwidth_punct"
 desc = "tsf_keyevent.cpp:336 中文模式标点全角化（交由 punct_fst Mealy 机）"
-when = "!mode.ascii && !mode.ascii_punct && page_len == 0 && key in PunctSet"
+when = "!mode.ascii && !mode.ascii_punct && key in PunctSet"
 verdict = "EatAndStep"
 
 [[rule]]
@@ -165,18 +181,6 @@ id = "escape_pass_when_idle"
 desc = "tsf_keyevent.cpp:392 Escape 交由状态机（空闲态透传）"
 when = "key == Escape && buffer_empty && page_len == 0"
 verdict = "Pass"
-
-[[rule]]
-id = "page_minus_equal_or_numpad"
-desc = "tsf_keyevent.cpp:395 主键盘/小键盘 +/- 翻页"
-when = "key in [Minus, Equal] && page_len > 0 && ((keypad && setting.page_numpad) || (!keypad && setting.page_minus_equal))"
-verdict = "EatAndStep"
-
-[[rule]]
-id = "page_brackets"
-desc = "tsf_keyevent.cpp:399 方括号翻页/以词定字"
-when = "key in [LeftBracket, RightBracket] && page_len > 0 && setting.page_brackets"
-verdict = "EatAndStep"
 
 [[rule]]
 id = "default_pass"

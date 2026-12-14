@@ -290,59 +290,11 @@ fn compile_dag(
     // ── Rule 26: default_pass (tsf_keyevent.cpp:402) ──
     let mut cur = pass;
 
-    // ── Rule 25: page_brackets (tsf_keyevent.cpp:399-401) ──
-    if cfg.page_brackets {
-        let edge_l = dag.ret_eat_step(Some(KeyIntent::SelectEdgeLeft));
-        let edge_r = dag.ret_eat_step(Some(KeyIntent::SelectEdgeRight));
-        let body = dispatch_logical_keys(
-            &mut dag,
-            keys,
-            &[
-                (LogicalKey::LeftBracket, edge_l),
-                (LogicalKey::RightBracket, edge_r),
-            ],
-            cur,
-        );
-        cur = dag.gt(VAR_PAGE_LEN, 0, body, cur);
-    }
-
-    // ── Rule 24: page_minus_equal_or_numpad (tsf_keyevent.cpp:395-398) ──
-    if cfg.page_minus_equal || cfg.page_numpad {
-        let page_prev = dag.ret_eat_step(Some(KeyIntent::PagePrev));
-        let page_next = dag.ret_eat_step(Some(KeyIntent::PageNext));
-        let mut body = cur;
-        if cfg.page_numpad {
-            let np = dispatch_logical_keys(
-                &mut dag,
-                keys,
-                &[
-                    (LogicalKey::KeypadSubtract, page_prev),
-                    (LogicalKey::KeypadAdd, page_next),
-                ],
-                body,
-            );
-            body = dag.eq(VAR_KEYPAD, 1, np, body);
-        }
-        if cfg.page_minus_equal {
-            let main_pm = dispatch_logical_keys(
-                &mut dag,
-                keys,
-                &[
-                    (LogicalKey::Minus, page_prev),
-                    (LogicalKey::Equal, page_next),
-                ],
-                body,
-            );
-            body = dag.eq(VAR_KEYPAD, 0, main_pm, body);
-        }
-        cur = dag.gt(VAR_PAGE_LEN, 0, body, cur);
-    }
-
-    // ── Rule 23: escape_pass_when_idle (tsf_keyevent.cpp:392-394) ──
+    // ── Rule 25: escape_pass_when_idle (tsf_keyevent.cpp:392-394) ──
     let esc_codes = codes_for(keys, LogicalKey::Escape);
     cur = dag.match_codes(&esc_codes, pass, cur);
 
-    // ── Rule 22: page_nav_keys (tsf_keyevent.cpp:386-391) ──
+    // ── Rule 24: page_nav_keys (tsf_keyevent.cpp:386-391) ──
     {
         let page_prev = dag.ret_eat_step(Some(KeyIntent::PagePrev));
         let page_next = dag.ret_eat_step(Some(KeyIntent::PageNext));
@@ -362,7 +314,7 @@ fn compile_dag(
         cur = dag.gt(VAR_PAGE_LEN, 0, body, cur);
     }
 
-    // ── Rule 21: digit_select_candidate → F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit ──
+    // ── Rule 23: digit_select_candidate → F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit ──
     //     `0` 键映射槽 9 恒越界，由 core select_page_candidate 吞键无操作（已定决策 2）。
     {
         let mut digit_chain = cur;
@@ -375,7 +327,7 @@ fn compile_dag(
         cur = dag.eq(VAR_KEYPAD, 0, gate_len, cur);
     }
 
-    // ── Rule 20: digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态数字按字符吞键 ──
+    // ── Rule 22: digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态数字按字符吞键 ──
     //     旧条件 `in_compose || !buffer_empty` 会把正常拼音的数字选词误判为字符（审计 P0-2）。
     //     N-1 图（isa_version < 2）不读 VAR_SYMBOL_PREFIX，退化为仅 special 态吞数字（决策 A2）。
     {
@@ -388,7 +340,7 @@ fn compile_dag(
         }
     }
 
-    // ── Rule 19: space_commit_first (tsf_keyevent.cpp:377-379) ──
+    // ── Rule 21: space_commit_first (tsf_keyevent.cpp:377-379) ──
     {
         let confirm = dag.ret_eat_step(Some(KeyIntent::Confirm));
         let check_len = dag.gt(VAR_PAGE_LEN, 0, confirm, cur);
@@ -396,7 +348,7 @@ fn compile_dag(
         cur = dag.match_codes(&space_codes, check_len, cur);
     }
 
-    // ── Rule 18: ctrl_delete_candidate (tsf_keyevent.cpp:374-376) ──
+    // ── Rule 20: ctrl_delete_candidate (tsf_keyevent.cpp:374-376) ──
     {
         let del_cand = dag.ret_eat_step(Some(KeyIntent::DeleteCandidate));
         let check_len = dag.gt(VAR_PAGE_LEN, 0, del_cand, cur);
@@ -405,7 +357,7 @@ fn compile_dag(
         cur = dag.match_codes(&del_codes, check_ctrl, cur);
     }
 
-    // ── Rule 17: edit_keys_with_buffer (tsf_keyevent.cpp:360-373) ──
+    // ── Rule 19: edit_keys_with_buffer (tsf_keyevent.cpp:360-373) ──
     {
         let bs = dag.ret_eat_step(Some(KeyIntent::Backspace));
         let ret = dag.ret_eat_step(Some(KeyIntent::CommitRaw));
@@ -439,7 +391,7 @@ fn compile_dag(
         cur = dag.eq(VAR_BUFFER_EMPTY, 0, body, cur);
     }
 
-    // ── Rules 15 & 16: ascii_mode_letter_pass + chinese_letter_eat (tsf_keyevent.cpp:344-358) ──
+    // ── Rules 17 & 18: ascii_mode_letter_pass + chinese_letter_eat (tsf_keyevent.cpp:344-358) ──
     {
         let mut lower_dispatch = pass;
         let mut upper_dispatch = pass;
@@ -458,7 +410,8 @@ fn compile_dag(
         cur = dag.match_codes(&all_alpha_codes, alpha_body, cur);
     }
 
-    // ── Rule 14: chinese_fullwidth_punct (tsf_keyevent.cpp:196-220, 336 + punct_fst.toml) ──
+    // ── Rule 16: chinese_fullwidth_punct (tsf_keyevent.cpp:196-220, 336 + punct_fst.toml) ──
+    // A2：撤销 d698029 的全局 page_len == 0 守卫——翻页/以词定字的让位由前移的规则 14/15 承担。
     {
         // 带 Shift 的主键盘/小键盘数字键 0..9 -> EXEC_MEALY
         let mut shift_digits = cur;
@@ -498,9 +451,59 @@ fn compile_dag(
         let punct_dispatch =
             dispatch_logical_keys(&mut dag, keys, &always_punct_arms, after_always_punct);
         let check_ascii_punct = dag.eq(VAR_MODE_ASCII_PUNCT, 0, punct_dispatch, cur);
-        let check_ascii = dag.eq(VAR_MODE_ASCII, 0, check_ascii_punct, cur);
-        // 有候选时标点让位（page_len > 0 回退到 cur，继续翻页/以词定字/逗号翻页规则）
-        cur = dag.eq(VAR_PAGE_LEN, 0, check_ascii, cur);
+        cur = dag.eq(VAR_MODE_ASCII, 0, check_ascii_punct, cur);
+    }
+
+    // ── Rule 15: page_brackets (tsf_keyevent.cpp:399-401) ──
+    // A2：前移至标点规则之前（求值序 Rule 14 → 15 → 16）；!shift 对齐 C++ 以词定字（tsf_keyevent.cpp:363）。
+    if cfg.page_brackets {
+        let edge_l = dag.ret_eat_step(Some(KeyIntent::SelectEdgeLeft));
+        let edge_r = dag.ret_eat_step(Some(KeyIntent::SelectEdgeRight));
+        let body = dispatch_logical_keys(
+            &mut dag,
+            keys,
+            &[
+                (LogicalKey::LeftBracket, edge_l),
+                (LogicalKey::RightBracket, edge_r),
+            ],
+            cur,
+        );
+        let no_shift = dag.bit_none(VAR_MODS, u32::from(Mods::SHIFT), body, cur);
+        cur = dag.gt(VAR_PAGE_LEN, 0, no_shift, cur);
+    }
+
+    // ── Rule 14: page_minus_equal_or_numpad (tsf_keyevent.cpp:395-398) ──
+    // A2：前移至标点规则之前；!shift 保证 Shift+- → ——、Shift+= → + 不被翻页抢走。
+    if cfg.page_minus_equal || cfg.page_numpad {
+        let page_prev = dag.ret_eat_step(Some(KeyIntent::PagePrev));
+        let page_next = dag.ret_eat_step(Some(KeyIntent::PageNext));
+        let mut body = cur;
+        if cfg.page_numpad {
+            let np = dispatch_logical_keys(
+                &mut dag,
+                keys,
+                &[
+                    (LogicalKey::KeypadSubtract, page_prev),
+                    (LogicalKey::KeypadAdd, page_next),
+                ],
+                body,
+            );
+            body = dag.eq(VAR_KEYPAD, 1, np, body);
+        }
+        if cfg.page_minus_equal {
+            let main_pm = dispatch_logical_keys(
+                &mut dag,
+                keys,
+                &[
+                    (LogicalKey::Minus, page_prev),
+                    (LogicalKey::Equal, page_next),
+                ],
+                body,
+            );
+            body = dag.eq(VAR_KEYPAD, 0, main_pm, body);
+        }
+        let no_shift = dag.bit_none(VAR_MODS, u32::from(Mods::SHIFT), body, cur);
+        cur = dag.gt(VAR_PAGE_LEN, 0, no_shift, cur);
     }
 
     // ── Rule 13: pinyin_apostrophe_separator (tsf_keyevent.cpp:326-333) ──

@@ -976,6 +976,33 @@ int main()
                       taishen::kKeyVerdictPass,
                   "S0.5-5: Vim app passes Esc & Ctrl+C");
 
+            // A2 回归：ni 有候选时 ,/./?/! 必须 EatAndStep（d698029 全局 page_len 守卫曾判 Pass 穿透）
+            taishen::EditStateCache punctSt;
+            punctSt.bufferUtf8 = "ni";
+            punctSt.cursor = 2;
+            punctSt.pageLen = 5;
+            std::vector<uint8_t> punctIntent;
+            Check(client.ClassifyKey(punctSt, VK_OEM_COMMA, 0, taishen::kInterpCapsLower, sid,
+                                     &punctIntent) == taishen::kKeyVerdictEatAndStep,
+                  "A2: ',' with candidates must eat");
+            taishen::DecodedKeyIntent punctDec;
+            Check(!punctIntent.empty() &&
+                      taishen::DecodeKeyIntentPostcard(punctIntent.data(), punctIntent.size(),
+                                                       punctDec) &&
+                      punctDec.TextUtf8() == "\xEF\xBC\x8C",
+                  "A2: ',' with candidates outputs fullwidth comma");
+            Check(client.ClassifyKey(punctSt, VK_OEM_PERIOD, 0, taishen::kInterpCapsLower, sid) ==
+                      taishen::kKeyVerdictEatAndStep,
+                  "A2: '.' with candidates must eat");
+            Check(client.ClassifyKey(punctSt, VK_OEM_2, taishen::kInterpModShift,
+                                     taishen::kInterpCapsLower, sid) ==
+                      taishen::kKeyVerdictEatAndStep,
+                  "A2: '?' with candidates must eat");
+            Check(client.ClassifyKey(punctSt, '1', taishen::kInterpModShift,
+                                     taishen::kInterpCapsLower, sid) ==
+                      taishen::kKeyVerdictEatAndStep,
+                  "A2: '!' with candidates must eat");
+
             // 修改临时 config.ini 开启 page_comma_period=1，校验 reload 推新图且行为立即切换
             const uint64_t genBefore = client.ClassifyGraphGen();
             const std::string hashBefore = client.ClassifyGraphHash();
@@ -1849,14 +1876,17 @@ int main()
             const char* goldenPath = std::getenv("F4C_GOLDEN");
             const bool goldenOnly = goldenPath != nullptr && *goldenPath != '\0';
             auto serializeFrame = [](const char* seqName, size_t idx, const Frame& f) {
-                // 候选只保留数量：排序 tie-break 跨进程不稳定是独立缺陷（另批修，会改变
-                // 候选集合的尾部入选者），不进入「删除路由是否改变语义」的判据。
+                // 候选文本全量进入 golden 判据：排序 tie-break 已补全序（词文本字典序决胜），
+                // 跨进程候选文本+顺序必须逐项一致（任务单 A1）。
                 std::string s = std::string(seqName) + "\t" + std::to_string(idx) + "\t" +
                                 (f.sent ? "1" : "0") + (f.eaten ? "1" : "0") + "\t" + f.pinyin +
                                 "\t" + f.preedit + "\t" + f.committed + "\t" +
                                 std::to_string(f.page) + "\t" + std::to_string(f.totalCands) + "\t" +
                                 std::to_string(f.cursor) + "\t" + (f.inCompose ? "1" : "0") + "\t" +
                                 std::to_string(f.cands.size());
+                for (const auto& c : f.cands) {
+                    s += "\t" + c;
+                }
                 return s;
             };
             std::vector<std::string> goldenFrames;

@@ -28,6 +28,8 @@ pub const CLASSIFY_RULE_SPEC: &[(&str, &str)] = &[
     ("page_comma_period", "tsf_keyevent.cpp:315-318"),
     ("shuangpin_semicolon", "tsf_keyevent.cpp:321-323"),
     ("pinyin_apostrophe_separator", "tsf_keyevent.cpp:326-333"),
+    ("page_minus_equal_or_numpad", "tsf_keyevent.cpp:395-398"),
+    ("page_brackets", "tsf_keyevent.cpp:399-401"),
     (
         "chinese_fullwidth_punct",
         "tsf_keyevent.cpp:196-220,336-341 + punct_fst.toml",
@@ -41,8 +43,6 @@ pub const CLASSIFY_RULE_SPEC: &[(&str, &str)] = &[
     ("digit_select_candidate", "tsf_keyevent.cpp:383-385"),
     ("page_nav_keys", "tsf_keyevent.cpp:386-391"),
     ("escape_pass_when_idle", "tsf_keyevent.cpp:392-394"),
-    ("page_minus_equal_or_numpad", "tsf_keyevent.cpp:395-398"),
-    ("page_brackets", "tsf_keyevent.cpp:399-401"),
     ("default_pass", "tsf_keyevent.cpp:402"),
 ];
 
