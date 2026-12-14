@@ -179,6 +179,15 @@ pub struct SessionSnapshot {
     /// 页上限 9（F1），u8 足够。
     pub digit_slot_start: u8,
     pub digit_slot_end: u8,
+    /// B1/F5：权威 `EditState.punct.after_digit`（光标前是否 ASCII 数字）。
+    /// server 据此写入 `stateB64`，DLL 侧据此覆盖本地镜像——标点语义决策权唯一在 core。
+    /// 位于线格式末尾：旧 runtime 缺字段时 C++ 解码保持默认 false。
+    pub after_digit: bool,
+    /// B1/F5：权威 `EditState.punct.double_quote_open`（双引号奇偶）。
+    /// 与 after_digit 同链路写入 `stateB64`，DLL 侧覆盖本地镜像。
+    pub double_quote_open: bool,
+    /// B1/F5：权威 `EditState.punct.single_quote_open`（单引号奇偶）。
+    pub single_quote_open: bool,
 }
 
 /// 一次步进动作的完整回复（含上屏文本与最新会话呈现快照）。
@@ -194,6 +203,10 @@ pub struct StepReply {
     pub spec_epoch: u32,
     /// 权威 `EditState` 哈希（DLL 调 `taishen_interp_spec_match` 需要）。
     pub state_hash: u64,
+    /// B1/F5：宿主提交事务的光标相对偏移（字素簇）。配对符 `-1` = 上屏后左移 1 字，
+    /// 普通/双字符标点 `0` = 留在末尾。位于线格式末尾：旧 runtime 缺字段时
+    /// C++ 解码保持默认 0（不移动光标），兼容前序字段。
+    pub caret_delta: i16,
 }
 
 /// 会话全量配置快照（便于宿主双向同步设置面板）。
@@ -1183,6 +1196,8 @@ impl RuntimeHost {
 
             // 检查组合边界：空缓冲 → 释放钉住并推进 `memory_epoch`；非空缓冲 → 确保已钉住
             let committed_text = out.host_tx.as_ref().and_then(|tx| tx.commit_text.clone());
+            // B1/F5：透传 core 宿主事务的光标相对偏移（配对符 -1 / 普通 0）
+            let caret_delta = out.host_tx.as_ref().map_or(0, |tx| tx.caret_delta);
             let now_empty = out.next_state.buffer.is_empty();
             session.state = out.next_state;
             if now_empty {
@@ -1257,6 +1272,7 @@ impl RuntimeHost {
                 speculative,
                 spec_epoch,
                 state_hash,
+                caret_delta,
             }
         })
     }
@@ -1315,6 +1331,7 @@ impl RuntimeHost {
                     speculative: Vec::new(),
                     spec_epoch: session.spec.epoch(),
                     state_hash: edit_state_hash(&session.state),
+                    caret_delta: 0,
                 };
             };
 
@@ -1357,6 +1374,8 @@ impl RuntimeHost {
 
             // 组合边界钉住管理（与 `step_event` 逐位一致）。
             let committed_text = out.host_tx.as_ref().and_then(|tx| tx.commit_text.clone());
+            // B1/F5：透传 core 宿主事务的光标相对偏移（配对符 -1 / 普通 0）
+            let caret_delta = out.host_tx.as_ref().map_or(0, |tx| tx.caret_delta);
             let now_empty = out.next_state.buffer.is_empty();
             session.state = out.next_state;
             if now_empty {
@@ -1417,6 +1436,7 @@ impl RuntimeHost {
                 speculative: session.spec.encode_spec_frames(),
                 spec_epoch: session.spec.epoch(),
                 state_hash,
+                caret_delta,
             }
         })
     }
@@ -1560,6 +1580,9 @@ impl RuntimeHost {
                 // F3：语音候选无数字槽位语义（不参与数字选词）。
                 digit_slot_start: 0,
                 digit_slot_end: 0,
+                after_digit: session.state.punct.after_digit,
+                double_quote_open: session.state.punct.double_quote_open,
+                single_quote_open: session.state.punct.single_quote_open,
             };
         }
 
@@ -1680,6 +1703,9 @@ impl RuntimeHost {
             edit_state_bytes,
             digit_slot_start,
             digit_slot_end,
+            after_digit: session.state.punct.after_digit,
+            double_quote_open: session.state.punct.double_quote_open,
+            single_quote_open: session.state.punct.single_quote_open,
         }
     }
 
@@ -1785,6 +1811,7 @@ impl RuntimeHost {
                 speculative: Vec::new(),
                 spec_epoch: 0,
                 state_hash: 0,
+                caret_delta: 0,
             };
         }
         self.step_event(
@@ -1805,6 +1832,7 @@ impl RuntimeHost {
                 speculative: Vec::new(),
                 spec_epoch: 0,
                 state_hash: 0,
+                caret_delta: 0,
             };
         }
         self.step_event(
@@ -1915,6 +1943,7 @@ impl RuntimeHost {
                 speculative: Vec::new(),
                 spec_epoch: 0,
                 state_hash: 0,
+                caret_delta: 0,
             },
         }
     }
@@ -1948,6 +1977,7 @@ impl RuntimeHost {
                 speculative: Vec::new(),
                 spec_epoch: 0,
                 state_hash: 0,
+                caret_delta: 0,
             };
         }
         let rev = self.with_session_mut(session_id, |s| s.state.view_rev);
@@ -1973,6 +2003,7 @@ impl RuntimeHost {
                     speculative: Vec::new(),
                     spec_epoch: 0,
                     state_hash: 0,
+                    caret_delta: 0,
                 };
             }
         }
@@ -2005,6 +2036,7 @@ impl RuntimeHost {
                 speculative: Vec::new(),
                 spec_epoch: 0,
                 state_hash: 0,
+                caret_delta: 0,
             };
         }
         self.step_event(
@@ -2059,6 +2091,7 @@ impl RuntimeHost {
                 speculative: Vec::new(),
                 spec_epoch: 0,
                 state_hash: 0,
+                caret_delta: 0,
             };
         }
         self.backspace(session_id)

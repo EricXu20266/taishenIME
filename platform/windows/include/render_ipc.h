@@ -189,6 +189,15 @@ struct CandidateListResponse {
     uint32_t specEpoch = 0;
     /// IPC v5：权威 EditState 哈希（同上）
     uint64_t stateHash = 0;
+    /// B1/F5：宿主提交事务的光标相对偏移（字素簇）。配对符 `-1` = 上屏后左移 1 字，
+    /// 普通/双字符标点 `0` = 留在末尾。编码时 0 省略；旧 server 缺字段保持默认 0。
+    int32_t caretDelta = 0;
+    /// B1/F5：权威 punct 状态（server 从 core 快照透传）。DLL 侧 ApplyRemoteResponse
+    /// 据此覆盖本地 EditStateCache 镜像——标点语义决策权唯一在 core。
+    /// 编码时仅 true 才输出（false 省略 = 默认），旧 server 缺字段保持默认 false。
+    bool afterDigit = false;
+    bool doubleQuoteOpen = false;
+    bool singleQuoteOpen = false;
 };
 
 struct CommitRequest {
@@ -198,6 +207,18 @@ struct CommitRequest {
     std::string pinyin;
     std::string word;
     int32_t index = -1;
+};
+
+/// B1/F5：宿主光标周围文本反向同步（透传事实 → core 更新 punct.after_digit / 引号奇偶）。
+/// server 回 `CandidateListResponse`（eaten=false，携权威 stateB64），DLL 据此覆盖本地镜像。
+struct SurroundingSyncRequest {
+    uint32_t version = kRenderIpcVersion;
+    uint64_t sessionId = 0;
+    uint32_t hostPid = 0;
+    /// 光标前文本（core 取末字符判定 after_digit / rolling_cjk）
+    std::string before;
+    /// 光标后文本（当前 core 忽略，预留）
+    std::string after;
 };
 
 struct PongInfo {
@@ -728,6 +749,22 @@ inline std::string EncodeCandidateList(const CandidateListResponse& resp,
         j += ",\"stateHash\":";
         j += std::to_string(resp.stateHash);
     }
+    // B1/F5：光标相对偏移——0 省略（绝大多数键），非 0 才发（配对符 -1）。
+    // 旧 DLL 的 DecodeCandidateList 对此未知键走 SkipValue，无损兼容。
+    if (resp.caretDelta != 0) {
+        j += ",\"caretDelta\":";
+        j += std::to_string(resp.caretDelta);
+    }
+    // B1/F5：权威 punct 状态——仅 true 才输出（false 省略 = 默认），节省字节且兼容旧 DLL。
+    if (resp.afterDigit) {
+        j += ",\"afterDigit\":1";
+    }
+    if (resp.doubleQuoteOpen) {
+        j += ",\"doubleQuoteOpen\":1";
+    }
+    if (resp.singleQuoteOpen) {
+        j += ",\"singleQuoteOpen\":1";
+    }
     j += "}";
     return j;
 }
@@ -748,6 +785,25 @@ inline std::string EncodeCommit(const CommitRequest& req)
     AppendJsonEscaped(j, req.word);
     j += ",\"index\":";
     j += std::to_string(req.index);
+    j += "}";
+    return j;
+}
+
+/// B1/F5：光标周围文本反向同步请求（透传事实 → core 更新 punct 状态）。
+inline std::string EncodeSurroundingSync(const SurroundingSyncRequest& req)
+{
+    std::string j;
+    j.reserve(160 + req.before.size() + req.after.size());
+    j += "{\"v\":";
+    j += std::to_string(kRenderIpcVersion);
+    j += ",\"op\":\"surrounding_sync\",\"sid\":";
+    j += std::to_string(req.sessionId);
+    j += ",\"pid\":";
+    j += std::to_string(req.hostPid);
+    j += ",\"before\":";
+    AppendJsonEscaped(j, req.before);
+    j += ",\"after\":";
+    AppendJsonEscaped(j, req.after);
     j += "}";
     return j;
 }
@@ -1461,6 +1517,12 @@ inline bool DecodeCandidateList(const std::string& json, CandidateListResponse& 
         if (key == "specFramesB64") return detail::ParseString(json, p, out.specFramesB64);
         if (key == "specEpoch") return detail::ParseUint32(json, p, out.specEpoch);
         if (key == "stateHash") return detail::ParseUint64(json, p, out.stateHash);
+        // B1/F5：光标相对偏移——旧 server 缺字段保持默认 0（不移动光标）
+        if (key == "caretDelta") return detail::ParseInt32(json, p, out.caretDelta);
+        // B1/F5：权威 punct 状态——旧 server 缺字段保持默认 false
+        if (key == "afterDigit") return detail::ParseBoolOrInt(json, p, out.afterDigit);
+        if (key == "doubleQuoteOpen") return detail::ParseBoolOrInt(json, p, out.doubleQuoteOpen);
+        if (key == "singleQuoteOpen") return detail::ParseBoolOrInt(json, p, out.singleQuoteOpen);
         return detail::SkipValue(json, p);
     });
     return parsed && IsSupportedIpcVersion(out.version) && op == "candidate_list";
@@ -1541,6 +1603,27 @@ inline bool DecodeCommit(const std::string& json, CommitRequest& out)
         return detail::SkipValue(json, p);
     });
     return parsed && IsSupportedIpcVersion(out.version) && op == "commit";
+}
+
+/// B1/F5：光标周围文本反向同步请求解码。
+inline bool DecodeSurroundingSync(const std::string& json, SurroundingSyncRequest& out)
+{
+    out = SurroundingSyncRequest{};
+    out.version = 0;
+    std::string op;
+    size_t pos = 0;
+    const bool parsed = detail::ParseJsonObject(json, pos, [&](const std::string& key, size_t& p) {
+        if (key == "v") {
+            return detail::ParseUint32(json, p, out.version);
+        }
+        if (key == "op") return detail::ParseString(json, p, op);
+        if (key == "sid") return detail::ParseUint64(json, p, out.sessionId);
+        if (key == "pid") return detail::ParseUint32(json, p, out.hostPid);
+        if (key == "before") return detail::ParseString(json, p, out.before);
+        if (key == "after") return detail::ParseString(json, p, out.after);
+        return detail::SkipValue(json, p);
+    });
+    return parsed && IsSupportedIpcVersion(out.version) && op == "surrounding_sync";
 }
 
 inline std::string EncodeReconvertRequest(const ReconvertRequest& req)

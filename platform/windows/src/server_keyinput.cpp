@@ -103,11 +103,14 @@ void ProcessServerKeyInputLocked(ServerState& st,
     std::vector<uint8_t> specBytes;
     uint32_t specEpoch = 0;
     uint64_t specStateHash = 0;
+    // B1/F5：光标相对偏移——与 specBytes 同源（最后一个 StepReply），配对符 -1 / 普通 0。
+    int32_t caretDelta = 0;
     auto captureStep = [&](const taishen::rt::StepReply& reply) {
         snap = reply.snapshot;
         specBytes = reply.speculative;
         specEpoch = reply.specEpoch;
         specStateHash = reply.stateHash;
+        caretDelta = reply.caretDelta;
     };
 
     // 切换活跃会话或客户端无未完成拼音时重置，杜绝跨会话拼音串串扰；
@@ -308,6 +311,12 @@ void ProcessServerKeyInputLocked(ServerState& st,
     // #7 Ctrl+Backspace、#8 Tab、#9 Ctrl+Delete —— 后六项缺 KeyIntent 变体，随 F5 下沉后第二刀删除。
 
     resp.eaten = eaten;
+    // B1/F5：透传 core 宿主事务的光标相对偏移（配对符 -1 / 普通 0）。
+    resp.caretDelta = caretDelta;
+    // B1/F5：权威 punct 状态透传——DLL 侧据此覆盖本地镜像。
+    resp.afterDigit = snap.afterDigit;
+    resp.doubleQuoteOpen = snap.doubleQuoteOpen;
+    resp.singleQuoteOpen = snap.singleQuoteOpen;
     if (intentConsumed) {
         st.intentPathCount.fetch_add(1, std::memory_order_relaxed);
     } else if (handled) {
@@ -323,7 +332,10 @@ void ProcessServerKeyInputLocked(ServerState& st,
         resp.semicolonActive,
         resp.inCompose,
         resp.candidates.size(),
-        resp.page);
+        resp.page,
+        snap.afterDigit,
+        snap.doubleQuoteOpen,
+        snap.singleQuoteOpen);
     // S4-2c-2a：投机帧透传——空字节 = 无投机，specFramesB64 保持空串
     // （DLL 侧以空串判定「无投机」；禁止编码成 "AA==" 之类非空占位）。
     if (!specBytes.empty()) {
@@ -498,7 +510,10 @@ std::string BuildServerEditStateB64Locked(ServerState& st,
                                           bool semicolonActive,
                                           bool inCompose,
                                           size_t pageLen,
-                                          int32_t page)
+                                          int32_t page,
+                                          bool afterDigit,
+                                          bool doubleQuoteOpen,
+                                          bool singleQuoteOpen)
 {
     taishen::rt::ExplicitEditStateWire wire{};
     wire.bufferUtf8 = rawPinyin;
@@ -527,6 +542,11 @@ std::string BuildServerEditStateB64Locked(ServerState& st,
     wire.pageCursor = (page > 0) ? static_cast<uint16_t>((std::min)(page, 65535)) : 0u;
     wire.viewRev = st.stateViewRev.fetch_add(1) + 1;
     wire.lastTsMs = static_cast<uint64_t>(GetTickCount64());
+    // B1/F5：权威 punct 状态写入 stateB64——DLL 侧据此覆盖本地镜像，
+    // 标点语义（after_digit / 引号奇偶）决策权唯一在 core::step。
+    wire.afterDigit = afterDigit;
+    wire.doubleQuoteOpen = doubleQuoteOpen;
+    wire.singleQuoteOpen = singleQuoteOpen;
     return EncodeExplicitEditStateB64(wire);
 }
 
@@ -608,6 +628,47 @@ void HandleServerCommit(ServerState& st, const taishen::ipc::CommitRequest& req)
     taishen::rt::CommitWord(req.pinyin, req.word);
 }
 
+/// B1/F5：宿主光标周围文本反向同步——把透传事实包成 `InputEvent::SurroundingSync`
+/// 交 `core::step` 更新 `punct.after_digit` / 引号奇偶，回权威 `stateB64` 供 DLL 覆盖本地镜像。
+/// 调用方须持有 `st.engineMutex`（与 `ProcessServerKeyInputLocked` 同约定）。
+void HandleServerSurroundingSync(ServerState& st,
+                                 const taishen::ipc::SurroundingSyncRequest& req,
+                                 taishen::ipc::CandidateListResponse& resp)
+{
+    resp = taishen::ipc::CandidateListResponse{};
+    resp.sessionId = req.sessionId;
+    resp.eaten = false;
+
+    // postcard 线格式：变体判别值 5 + before:String + after:String（字段序严格对齐 protocol）。
+    std::vector<uint8_t> eventBytes;
+    {
+        taishen::postcard::Encoder enc(16 + req.before.size() + req.after.size());
+        enc.WriteVariant(taishen::inputevent::kTagSurroundingSync);
+        enc.WriteString(req.before);
+        enc.WriteString(req.after);
+        eventBytes = enc.Bytes();
+    }
+    const taishen::rt::StepReply reply = taishen::rt::StepEvent(eventBytes);
+    resp.caretDelta = reply.caretDelta;
+    resp.afterDigit = reply.snapshot.afterDigit;
+    resp.doubleQuoteOpen = reply.snapshot.doubleQuoteOpen;
+    resp.singleQuoteOpen = reply.snapshot.singleQuoteOpen;
+    PopulateCandidateResponse(st, reply.snapshot, resp);
+    resp.stateB64 = BuildServerEditStateB64Locked(
+        st,
+        reply.snapshot.IsAscii(),
+        resp.pinyin,
+        resp.cursor,
+        resp.inputMode,
+        resp.semicolonActive,
+        resp.inCompose,
+        resp.candidates.size(),
+        resp.page,
+        reply.snapshot.afterDigit,
+        reply.snapshot.doubleQuoteOpen,
+        reply.snapshot.singleQuoteOpen);
+}
+
 void HandleServerHostConsumed(ServerState& st,
                               const taishen::ipc::HostConsumedRequest& req,
                               taishen::ipc::CandidateListResponse& resp)
@@ -635,6 +696,11 @@ void HandleServerHostConsumed(ServerState& st,
     // 静默吞掉等于丢键（cf. commit 的 fire-and-forget，后者宿主自带词面）。
     const taishen::rt::StepReply reply = taishen::rt::ReportConsumed(req.baseHash, intentBytes);
     resp.eaten = reply.consumed;
+    // B1/F5：投机命中同样透传光标相对偏移与权威 punct 状态。
+    resp.caretDelta = reply.caretDelta;
+    resp.afterDigit = reply.snapshot.afterDigit;
+    resp.doubleQuoteOpen = reply.snapshot.doubleQuoteOpen;
+    resp.singleQuoteOpen = reply.snapshot.singleQuoteOpen;
     if (reply.hasCommitted) {
         resp.committed = reply.committedText;
     }
@@ -653,7 +719,10 @@ void HandleServerHostConsumed(ServerState& st,
         resp.semicolonActive,
         resp.inCompose,
         resp.candidates.size(),
-        resp.page);
+        resp.page,
+        reply.snapshot.afterDigit,
+        reply.snapshot.doubleQuoteOpen,
+        reply.snapshot.singleQuoteOpen);
 }
 
 } // namespace server

@@ -168,6 +168,42 @@ public:
     /// 最近一次回包的权威 EditState 哈希（HostConsumed 的 baseHash；0 = 无权威态）。
     uint64_t LastStateHash() const { return m_lastStateHash; }
 
+    /// B1/F5：同步发送光标周围文本反向同步并取回回包（server 回 CandidateListResponse，
+    /// 携权威 punct 状态与 stateB64）。失败返回 false 且断管——避免「已写请求未读回包」
+    /// 导致下一次 KeyInput 读到错位回包；调用方按同步失败处理（标点语义回落本地镜像，不改写）。
+    /// Why 内联在头：ipc_render_client.cpp 受 1200 行硬门禁，与 SendHostConsumed 同因。
+    bool SendSurroundingSync(uint64_t sessionId,
+                             const std::string& before,
+                             const std::string& after,
+                             ipc::CandidateListResponse& outResp,
+                             DWORD budgetMs = 50)
+    {
+        if (m_pipe == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        ipc::SurroundingSyncRequest req;
+        req.sessionId = sessionId;
+        req.hostPid = GetCurrentProcessId();
+        req.before = before;
+        req.after = after;
+        const ULONGLONG deadline = GetTickCount64() + budgetMs;
+        const DWORD remMs = ipc::RemainingBudgetMs(deadline);
+        // 单帧写上限 20ms，与 SendKeyInput / SendHostConsumed 口径一致
+        const DWORD writeBudget = (remMs > 20) ? 20 : remMs;
+        std::string reply;
+        const bool sent = writeBudget != 0 &&
+            ipc::WritePipeFrameTimed(m_pipe, ipc::EncodeSurroundingSync(req), writeBudget);
+        const DWORD readBudget = sent ? ipc::RemainingBudgetMs(deadline) : 0;
+        if (!sent || readBudget == 0 ||
+            !ipc::ReadPipeFrameTimed(m_pipe, reply, readBudget) ||
+            !ipc::DecodeCandidateList(reply, outResp)) {
+            Disconnect();
+            return false;
+        }
+        ApplyServerStateB64(outResp.stateB64);
+        return true;
+    }
+
     /// 本地冻结解释器是否已持有有效 `classify.bin` 图句柄
     bool HasClassifyGraph() const { return m_classifyGraph != nullptr; }
 

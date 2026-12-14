@@ -86,20 +86,27 @@ bool DecodeSnapshot(postcard::Decoder& dec, SessionSnapshot& out)
     // 保持默认 (0,0)，候选窗回退自算（v5 兼容，不影响前面字段）。
     if (!dec.ReadU8(out.digitSlotStart)) out.digitSlotStart = 0;
     if (!dec.ReadU8(out.digitSlotEnd)) out.digitSlotEnd = 0;
+    // B1/F5：权威 punct 状态——旧 runtime 未写入时 ReadBool 失败，保持默认 false。
+    if (!dec.ReadBool(out.afterDigit)) out.afterDigit = false;
+    if (!dec.ReadBool(out.doubleQuoteOpen)) out.doubleQuoteOpen = false;
+    if (!dec.ReadBool(out.singleQuoteOpen)) out.singleQuoteOpen = false;
     return true;
 }
 
 bool DecodeStepReply(postcard::Decoder& dec, StepReply& out)
 {
     // 字段序严格对齐 Rust `StepReply`：committed_text / consumed / snapshot /
-    // speculative / spec_epoch / state_hash。旧 runtime 回包缺后三字段时
-    // ReadBytes 在缓冲末尾失败，投机三元组保持默认（空/0），不影响前三字段。
-    return dec.ReadOptString(out.committedText, out.hasCommitted) &&
+    // speculative / spec_epoch / state_hash / caret_delta。旧 runtime 回包缺后四字段时
+    // ReadBytes 在缓冲末尾失败，投机三元组与 caret_delta 保持默认（空/0/0），不影响前三字段。
+    const bool ok = dec.ReadOptString(out.committedText, out.hasCommitted) &&
            dec.ReadBool(out.consumed) &&
            DecodeSnapshot(dec, out.snapshot) &&
            dec.ReadBytes(out.speculative) &&
            dec.ReadU32(out.specEpoch) &&
            dec.ReadU64(out.stateHash);
+    // B1/F5：线格式末尾 caret_delta——旧 runtime 未写入时 ReadI16 失败，保持默认 0（不移动光标）。
+    if (!dec.ReadI16(out.caretDelta)) out.caretDelta = 0;
+    return ok;
 }
 
 bool DecodeSettings(postcard::Decoder& dec, SessionSettings& out)

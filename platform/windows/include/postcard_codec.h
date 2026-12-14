@@ -54,6 +54,14 @@ public:
     void WriteU64(uint64_t v) { WriteVarU64(v); }
     void WriteVariant(uint32_t idx) { WriteVarU64(idx); }
 
+    void WriteI16(int16_t v)
+    {
+        const uint32_t zz = (v >= 0)
+            ? (static_cast<uint32_t>(v) << 1u)
+            : ((static_cast<uint32_t>(-(v + 1)) << 1u) | 1u);
+        WriteVarU64(zz);
+    }
+
     void WriteI32(int32_t v)
     {
         const uint32_t zz = (v >= 0)
@@ -253,6 +261,17 @@ public:
 
     bool ReadU64(uint64_t& out) { return ReadVarU64(out); }
     bool ReadVariant(uint32_t& out) { return ReadU32(out); }
+
+    bool ReadI16(int16_t& out)
+    {
+        uint64_t v = 0;
+        if (!ReadVarU64(v) || v > 0xFFFFu) {
+            return false;
+        }
+        const uint32_t zz = static_cast<uint32_t>(v);
+        out = static_cast<int16_t>((zz >> 1u) ^ (0u - (zz & 1u)));
+        return true;
+    }
 
     bool ReadI32(int32_t& out)
     {

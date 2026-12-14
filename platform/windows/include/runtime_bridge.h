@@ -136,6 +136,13 @@ struct SessionSnapshot {
     /// 候选窗据此判定编号；旧 runtime 缺字段时保持 (0,0) → 回退自算。
     uint8_t digitSlotStart = 0;
     uint8_t digitSlotEnd = 0;
+    /// B1/F5：权威 `EditState.punct.after_digit`（光标前是否 ASCII 数字）。
+    /// 旧 runtime 缺字段时保持默认 false。
+    bool afterDigit = false;
+    /// B1/F5：权威 `EditState.punct.double_quote_open` / `single_quote_open`（引号奇偶）。
+    /// 旧 runtime 缺字段时保持默认 false。
+    bool doubleQuoteOpen = false;
+    bool singleQuoteOpen = false;
 
     bool IsAscii() const { return (modeBits & kModeAscii) != 0; }
     bool IsAsciiPunct() const { return (modeBits & kModeAsciiPunct) != 0; }
@@ -155,6 +162,9 @@ struct StepReply {
     uint32_t specEpoch = 0;
     /// S4-2c-2a：权威 `EditState` 哈希（同上）
     uint64_t stateHash = 0;
+    /// B1/F5：宿主提交事务的光标相对偏移（字素簇）。配对符 `-1` = 上屏后左移 1 字，
+    /// 普通/双字符标点 `0` = 留在末尾。旧 runtime 缺字段时保持默认 0（不移动光标）。
+    int16_t caretDelta = 0;
 };
 
 struct SessionSettings {

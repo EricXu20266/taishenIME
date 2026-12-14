@@ -800,6 +800,9 @@ fn handle_char_key(
         insert_buffer_char(state, insert_pos, ch);
         state.cursor = (insert_pos + 1) as u8;
         state.page_cursor = 0;
+        // B1/F5：缓冲末字符成为光标前事实——字母入缓冲即清 after_digit，
+        // 防止透传数字（如 "1"）污染后续拼音的句号判定（1+ni+. 须输出 你。）。
+        state.punct.after_digit = ch.is_ascii_digit();
 
         *host_tx = Some(HostTransaction {
             delete_before_caret: 0,
@@ -3330,6 +3333,148 @@ mod tests {
                 Some(view.items[slot].text.as_str()),
                 "digit {d} 映射槽 {slot} 在 digit_slots 内，应上屏对应候选"
             );
+        }
+    }
+
+    /// B1/F5：after_digit 权威决策——SurroundingSync 透传事实 + 入缓冲重置 + 标点提交。
+    /// 覆盖任务单三个边界场景：
+    /// - 场景 A（空缓冲 3.14）：SurroundingSync 置 after_digit 后 '.' 保半角；
+    /// - 场景 B（1+ni+.）：字母入缓冲即清 after_digit，透传 '1' 不污染后续拼音句号；
+    /// - 引号奇偶交替（非配对态 Mealy 子状态）。
+    #[test]
+    fn b1_after_digit_surrounding_sync_and_buffer_entry_reset() {
+        let (lex, mem) = step_fixture();
+        let mut st = EditState::default();
+
+        // 场景 A：透传数字 '3' → SurroundingSync 上报宿主事实 → after_digit=true
+        let sync = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::SurroundingSync {
+                before: "3".to_string(),
+                after: String::new(),
+            },
+        );
+        assert!(sync.next_state.punct.after_digit);
+        st = sync.next_state;
+
+        // 空缓冲 '.' → 直接上屏半角 '.'（'.' vs '。' 由 classify 裁决；step 只提交）
+        let dot = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::Char('.'),
+            },
+        );
+        assert_eq!(
+            dot.host_tx
+                .as_ref()
+                .and_then(|t| t.commit_text.as_deref()),
+            Some(".")
+        );
+        assert!(
+            !dot.next_state.punct.after_digit,
+            "提交 '.' 后 after_digit 清零"
+        );
+        st = dot.next_state;
+
+        // 场景 B：透传 '1' → SurroundingSync → after_digit=true
+        let sync2 = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::SurroundingSync {
+                before: "1".to_string(),
+                after: String::new(),
+            },
+        );
+        assert!(sync2.next_state.punct.after_digit);
+        st = sync2.next_state;
+
+        // 字母 'n' 入缓冲 → after_digit 立即清零（核心断言：透传数字不污染拼音）
+        let n = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::Char('n'),
+            },
+        );
+        assert!(
+            !n.next_state.punct.after_digit,
+            "字母入缓冲后 after_digit 必须清零"
+        );
+        st = n.next_state;
+
+        let i = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::Char('i'),
+            },
+        );
+        st = i.next_state;
+        assert_eq!(st.buffer.iter().collect::<String>(), "ni");
+
+        // '.' → 先提交首选「你」再拼「。」（classify 已按 after_digit=false 裁 '。'）
+        let period = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::Char('。'),
+            },
+        );
+        assert_eq!(
+            period.host_tx
+                .as_ref()
+                .and_then(|t| t.commit_text.as_deref()),
+            Some("你。"),
+            "1+ni+. 必须提交 你。 而非 你."
+        );
+    }
+
+    /// B1/F5：非配对引号奇偶交替（update_punct_from_text Mealy 子状态）。
+    #[test]
+    fn b1_quote_parity_alternation() {
+        let (lex, mem) = step_fixture();
+        let mut st = EditState::default();
+
+        // 双引号：“ → 开，” → 闭，交替
+        for (ch, expect_open) in [('“', true), ('”', false), ('“', true), ('”', false)] {
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            assert_eq!(
+                out.host_tx
+                    .as_ref()
+                    .and_then(|t| t.commit_text.as_deref()),
+                Some(ch.to_string().as_str())
+            );
+            assert_eq!(out.next_state.punct.double_quote_open, expect_open);
+            st = out.next_state;
+        }
+
+        // 单引号：‘ → 开，’ → 闭
+        for (ch, expect_open) in [('‘', true), ('’', false)] {
+            let out = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::Char(ch),
+                },
+            );
+            assert_eq!(out.next_state.punct.single_quote_open, expect_open);
+            st = out.next_state;
         }
     }
 }

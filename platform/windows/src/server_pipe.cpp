@@ -376,6 +376,34 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
             continue;
         }
 
+        // B1/F5：光标周围文本反向同步——透传事实交 core::step 更新 punct 状态，回权威 stateB64。
+        if (op == "surrounding_sync") {
+            taishen::ipc::SurroundingSyncRequest syncReq;
+            if (!taishen::ipc::DecodeSurroundingSync(payload, syncReq)) {
+                taishen::ForceLog("taishen_server: invalid surrounding_sync payload clientPid=" +
+                                  std::to_string(clientPid));
+                break;
+            }
+            if (syncReq.hostPid != 0 && syncReq.hostPid != clientPid) {
+                taishen::ForceLog("taishen_server: hostPid mismatch on surrounding_sync claimed=" +
+                                  std::to_string(syncReq.hostPid) +
+                                  " actual=" + std::to_string(clientPid));
+                break;
+            }
+            connLastSid = syncReq.sessionId;
+            taishen::ipc::CandidateListResponse syncResp;
+            {
+                std::lock_guard<std::mutex> lock(st->engineMutex);
+                HandleServerSurroundingSync(*st, syncReq, syncResp);
+            }
+            if (!taishen::ipc::WritePipeFrameTimed(
+                    hPipe, taishen::ipc::EncodeCandidateList(syncResp, connVersion),
+                    kServerWriteTimeoutMs)) {
+                break;
+            }
+            continue;
+        }
+
         if (op == "commit") {
             taishen::ipc::CommitRequest commitReq;
             if (!taishen::ipc::DecodeCommit(payload, commitReq)) {

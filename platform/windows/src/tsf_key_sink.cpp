@@ -70,7 +70,6 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam,
     }
 
     const int rawVk = static_cast<int>(wParam);
-    const int effVk = taishen::NormalizeKeypad(rawVk);
     const bool vimPass = taishen::AppStateIsVimForeground(m_appCfg);
     if (m_renderClient.IsProtocolIncompatible()) {
         m_renderClient.TryReconnectIfMismatchDue();
@@ -95,11 +94,8 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam,
     const uint8_t verdict = m_renderClient.ClassifyKey(
         snap, static_cast<uint32_t>(rawVk), mods, caps, m_renderSessionId);
     const bool eat = (verdict != taishen::kKeyVerdictPass);
-    const bool shiftDown = shiftRaw || taishen::KeypadShiftEquivalent(rawVk);
-    if (!eat) {
-        taishen::UpdateAfterDigitOnPassthrough(
-            m_editState.afterDigit, effVk, rawVk, shiftDown, ctrlDown, altDown);
-    }
+    // B1/F5：测试路径不再本地维护 afterDigit——权威 punct 状态由 core::step 维护，
+    // DLL 侧镜像经 server 回包更新（生产路径 ApplyRemoteResponse）。
     taishen::DebugLog("OnTestKeyDown vk=" + std::to_string(wParam) +
                       " eat=" + (eat ? "T" : "F"));
     if (pfEaten != nullptr) {
@@ -206,6 +202,11 @@ void CTextService::ApplyRemoteResponse(
         (std::min)(resp.candidates.size(), static_cast<size_t>(10)));
     m_editState.pageCursor =
         (resp.page > 0) ? static_cast<uint16_t>((std::min)(resp.page, 65535)) : 0u;
+    // B1/F5：权威 punct 状态覆盖——标点语义（after_digit / 引号奇偶）决策权唯一在 core::step，
+    // DLL 侧镜像仅经 server 回包更新，绝不做本地语义计算。
+    m_editState.afterDigit = resp.afterDigit;
+    m_editState.doubleQuoteOpen = resp.doubleQuoteOpen;
+    m_editState.singleQuoteOpen = resp.singleQuoteOpen;
     m_editState.serverPostcardBytes = m_renderClient.LastServerStatePostcard();
 
     m_viewCache.preedit = resp.preedit;
@@ -235,16 +236,14 @@ void CTextService::ApplyRemoteResponse(
 
 void CTextService::CommitRemoteText(ITfContext* pic,
                                     const std::wstring& wideText,
-                                    int caretOffset,
-                                    const std::string& digitFollowText)
+                                    int caretOffset)
 {
     // 全角转换已在 tsf_composition.cpp 提交路径内统一执行
-    m_editState.afterDigit =
-        !wideText.empty() && wideText.back() >= L'0' && wideText.back() <= L'9';
+    // B1/F5：不再本地维护 afterDigit——权威 punct 状态经 ApplyRemoteResponse（server 回包）更新
     m_committedText = wideText;
     const std::string utf8 = taishen::WideToUtf8(wideText);
     RunCompositionOp(pic, CEditSessionComposition::Op::Commit, utf8, caretOffset,
-                     0, false, -1, digitFollowText);
+                     0, false, -1);
 }
 
 // ---------------------------------------------------------------------------
@@ -500,85 +499,40 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         }
     };
 
-    auto tryHandleRemotePunct = [&]() -> bool {
-        if (m_editState.IsAscii() || m_editState.IsAsciiPunct() ||
-            ctrlDown || altDown || (effVk >= 'A' && effVk <= 'Z')) {
-            return false;
+    // B1/F5：透传事实上报——刚透传的按键字符成为光标前新事实。
+    // 仅中文标点态触发（英文态零多余 IPC），且仅非修饰键的数字/字母；
+    // server core::step 权威维护 punct.after_digit / 引号奇偶，DLL 按回包覆盖本地镜像。
+    // 触发条件：① 空缓冲 + 数字透传（3.14 场景）；② afterDigit 已置 + 字母透传（清 after_digit）。
+    auto reportSurroundingOnPassthrough = [&](int effVkIn, int rawVkIn,
+                                              bool shiftIn, bool ctrlIn, bool altIn) {
+        if (m_editState.IsAscii() || m_editState.IsAsciiPunct()) {
+            return;
         }
-        uint32_t mods = 0;
-        uint32_t caps = taishen::kInterpCapsLower;
-        taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown, superDown,
-                                        keypad, capsLock, mods, caps);
-
-        auto evalPunct = [&](bool afterDigitFlag,
-                             taishen::DecodedKeyIntent& decoded) -> bool {
-            taishen::EditStateCache probe = m_editState;
-            probe.ClearComposition();
-            probe.SetVimApp(false);
-            probe.SetSecure(false);
-            probe.afterDigit = afterDigitFlag;
-            std::vector<uint8_t> intentBytes;
-            const uint8_t verdict = m_renderClient.ClassifyKey(
-                probe, static_cast<uint32_t>(rawVk), mods, caps,
-                m_renderSessionId, &intentBytes);
-            if (verdict != taishen::kKeyVerdictEatAndStep || intentBytes.empty()) {
-                return false;
-            }
-            if (!taishen::DecodeKeyIntentPostcard(
-                    intentBytes.data(), intentBytes.size(), decoded)) {
-                taishen::ForceLog(
-                    "tsf_key_sink: DecodeKeyIntentPostcard failed (unknown/invalid KeyIntent tag=" +
-                    std::to_string(decoded.variant) +
-                    " vk=" + std::to_string(rawVk) +
-                    " bytes=" + std::to_string(intentBytes.size()) + ")");
-                return false;
-            }
-            return decoded.IsTextOutput();
-        };
-
-        const bool hadDigitBefore = m_editState.afterDigit;
-        const bool hasActiveInput = m_editState.HasBuffer() ||
-                                    m_editState.inCompose ||
-                                    !m_viewCache.candidates.empty();
-        taishen::DecodedKeyIntent probeIntent;
-        if (!evalPunct(hadDigitBefore, probeIntent)) {
-            return false;
+        if (ctrlIn || altIn || shiftIn) {
+            return;
         }
-
-        std::string prefix;
-        if (hasActiveInput) {
-            consumePrefixForPunct(prefix);
+        const bool isEmptyBuffer = !m_editState.HasBuffer() && !m_editState.inCompose;
+        const bool isDigit = (effVkIn >= '0' && effVkIn <= '9') ||
+                             (rawVkIn >= VK_NUMPAD0 && rawVkIn <= VK_NUMPAD9);
+        if (!((isEmptyBuffer && isDigit) || m_editState.afterDigit)) {
+            return;
         }
-        const bool evalAfterDigit =
-            hasActiveInput
-                ? (!prefix.empty() && prefix.back() >= '0' && prefix.back() <= '9')
-                : hadDigitBefore;
-        taishen::DecodedKeyIntent finalIntent = probeIntent;
-        if (evalAfterDigit != hadDigitBefore) {
-            evalPunct(evalAfterDigit, finalIntent);
+        std::string before;
+        if (effVkIn >= '0' && effVkIn <= '9') {
+            before = std::string(1, static_cast<char>(effVkIn));
+        } else if (effVkIn >= 'A' && effVkIn <= 'Z') {
+            before = std::string(1, static_cast<char>(effVkIn + 32));
+        } else if (effVkIn >= 'a' && effVkIn <= 'z') {
+            before = std::string(1, static_cast<char>(effVkIn));
+        } else {
+            return;
         }
-
-        const std::string finalUtf8 = finalIntent.TextUtf8();
-        // 无拼音前缀且当前 afterDigit=false 时，向 interp 探测 afterDigit=true 对应输出；
-        // 若与正常输出不同（仅小数点 '.' vs '。'），作为 digitFollowText 传入编辑会话核对光标前真实字符。
-        std::string digitFallback;
-        if (prefix.empty() && !evalAfterDigit) {
-            taishen::DecodedKeyIntent digitIntent;
-            if (evalPunct(true, digitIntent)) {
-                const std::string digitUtf8 = digitIntent.TextUtf8();
-                if (!digitUtf8.empty() && digitUtf8 != finalUtf8) {
-                    digitFallback = digitUtf8;
-                }
-            }
+        taishen::ipc::CandidateListResponse syncResp;
+        if (m_renderClient.SendSurroundingSync(m_renderSessionId, before, "", syncResp)) {
+            m_editState.afterDigit = syncResp.afterDigit;
+            m_editState.doubleQuoteOpen = syncResp.doubleQuoteOpen;
+            m_editState.singleQuoteOpen = syncResp.singleQuoteOpen;
         }
-
-        taishen::UpdatePunctStateFromDecodedIntent(m_editState, finalIntent);
-        const std::wstring committed =
-            taishen::Utf8ToWide(prefix) + taishen::Utf8ToWide(finalUtf8);
-        CommitRemoteText(pic, committed, finalIntent.CaretOffset(), digitFallback);
-        HideCandidateUi();
-        m_shiftTapArmed = false;
-        return true;
     };
 
     // hard backoff 或服务端词库未就绪且无活跃输入时直接透传
@@ -654,10 +608,6 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
     }
 
     if (!routeToServer) {
-        if (tryHandleRemotePunct()) {
-            return finish(true);
-        }
-
         if (effVk >= 'A' && effVk <= 'Z') {
             if (ctrlDown || altDown || m_editState.IsAscii()) {
                 return finish(false);
@@ -719,16 +669,16 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
                 m_editState.inCompose) {
                 routeToServer = true;
             } else {
-                taishen::UpdateAfterDigitOnPassthrough(
-                    m_editState.afterDigit, effVk, rawVk, shiftDown, ctrlDown, altDown);
+                // B1/F5：透传数字 → SurroundingSync 上报光标前事实（core 权威维护 after_digit）
+                reportSurroundingOnPassthrough(effVk, rawVk, shiftDown, ctrlDown, altDown);
                 return finish(false);
             }
         } else if (effVk >= '0' && effVk <= '9') {
             if (m_editState.HasBuffer() || m_editState.inCompose) {
                 return finish(true);
             }
-            taishen::UpdateAfterDigitOnPassthrough(
-                m_editState.afterDigit, effVk, rawVk, shiftDown, ctrlDown, altDown);
+            // B1/F5：透传数字 → SurroundingSync 上报光标前事实（core 权威维护 after_digit）
+            reportSurroundingOnPassthrough(effVk, rawVk, shiftDown, ctrlDown, altDown);
             return finish(false);
         } else if (effVk == VK_BACK) {
             if (m_editState.HasBuffer() || m_editState.inCompose) {
@@ -759,15 +709,29 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
                 return finish(false);
             }
         } else {
-            taishen::UpdateAfterDigitOnPassthrough(
-                m_editState.afterDigit, effVk, rawVk, shiftDown, ctrlDown, altDown);
-            return finish(false);
+            // B1/F5：标点键及其余未显式处理的键——ClassifyKey 权威裁决。
+            // EatAndStep（标点/配对符等）→ 路由主链路（携 intent，server StepEvent 统一执行）；
+            // Pass → 透传，并经 SurroundingSync 上报光标前事实（core 权威维护 punct 状态）。
+            uint32_t elseMods = 0;
+            uint32_t elseCaps = taishen::kInterpCapsLower;
+            taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown, superDown,
+                                            keypad, capsLock, elseMods, elseCaps);
+            std::vector<uint8_t> elseIntent;
+            const uint8_t elseVerdict = m_renderClient.ClassifyKey(
+                m_editState, static_cast<uint32_t>(rawVk), elseMods, elseCaps,
+                m_renderSessionId, &elseIntent);
+            if (elseVerdict == taishen::kKeyVerdictEatAndStep && !elseIntent.empty()) {
+                routeToServer = true;
+            } else {
+                reportSurroundingOnPassthrough(effVk, rawVk, shiftDown, ctrlDown, altDown);
+                return finish(false);
+            }
         }
     }
 
     if (!routeToServer) {
-        taishen::UpdateAfterDigitOnPassthrough(
-            m_editState.afterDigit, effVk, rawVk, shiftDown, ctrlDown, altDown);
+        // B1/F5：兜底透传——同样经 SurroundingSync 上报光标前事实。
+        reportSurroundingOnPassthrough(effVk, rawVk, shiftDown, ctrlDown, altDown);
         return finish(false);
     }
 
@@ -908,9 +872,7 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
     }
 
     if (isPaginationKey && !resp.eaten) {
-        if (tryHandleRemotePunct()) {
-            return finish(true);
-        }
+        // B1/F5：翻页键未被 server 消费 → 直接透传（标点语义已由主链路 ClassifyKey 路由承担）
         return finish(false);
     }
 
@@ -925,7 +887,11 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
     ApplyRemoteResponse(resp);
 
     if (!resp.committed.empty() && !resp.inCompose) {
-        CommitRemoteText(pic, taishen::Utf8ToWide(resp.committed), -1);
+        // B1/F5：caretDelta → caretOffset 换算。core 的 caretDelta 是相对偏移
+        // （配对符 -1 = 上屏后左移 1 字；普通/双字符 0 = 留在末尾）；
+        // CommitRemoteText 的 caretOffset 语义为「左移字符数，-1 = 不移动」。
+        const int caretOffset = (resp.caretDelta < 0) ? (-resp.caretDelta) : -1;
+        CommitRemoteText(pic, taishen::Utf8ToWide(resp.committed), caretOffset);
         ClearRemoteState();
         HideCandidateUi();
         m_shiftTapArmed = false;

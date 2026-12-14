@@ -187,7 +187,6 @@ BOOL WINAPI ImeProcessKey(HIMC /*hIMC*/, UINT uVirKey, LPARAM /*lParam*/,
         return FALSE;
     }
     const int rawVk = static_cast<int>(uVirKey);
-    const int effVk = taishen::NormalizeKeypad(rawVk);
     const bool shiftRaw = KeyDownInState(VK_SHIFT, lpbKeyState);
     const bool ctrlDown = KeyDownInState(VK_CONTROL, lpbKeyState);
     const bool altDown = KeyDownInState(VK_MENU, lpbKeyState);
@@ -212,11 +211,8 @@ BOOL WINAPI ImeProcessKey(HIMC /*hIMC*/, UINT uVirKey, LPARAM /*lParam*/,
     const uint8_t verdict = Client().ClassifyKey(
         snap, static_cast<uint32_t>(rawVk), mods, caps, g_renderSessionId);
     const bool eat = (verdict != taishen::kKeyVerdictPass);
-    const bool shiftDown = shiftRaw || taishen::KeypadShiftEquivalent(rawVk);
-    if (!eat) {
-        taishen::UpdateAfterDigitOnPassthrough(
-            g_editState.afterDigit, effVk, rawVk, shiftDown, ctrlDown, altDown);
-    }
+    // B1/F5：透传判定路径不再本地维护 afterDigit——权威 punct 状态由 core::step 维护，
+    // DLL 侧镜像经 server 回包更新（ApplyRemoteResponseLocked）。
     return eat ? TRUE : FALSE;
 }
 
@@ -346,11 +342,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
             commitText = text;
             commitFullWidth = g_editState.IsFullWidth();
             hasCommit = true;
-            const std::wstring effective =
-                commitFullWidth ? taishen::ToFullWidth(text) : text;
-            g_editState.afterDigit =
-                !effective.empty() &&
-                effective.back() >= L'0' && effective.back() <= L'9';
+            // B1/F5：不再本地维护 afterDigit——权威 punct 状态经 ApplyRemoteResponseLocked（server 回包）更新
             needSyncComp = true;
             compText.clear();
             needUiHide = true;
@@ -467,78 +459,13 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                 collapseMultiRow = true;
             }
 
-            auto tryPunct = [&]() -> bool {
-                if (g_editState.IsAscii() || g_editState.IsAsciiPunct() ||
-                    ctrlDown || altDown || (effVk >= 'A' && effVk <= 'Z')) {
-                    return false;
-                }
-                uint32_t mods = 0;
-                uint32_t caps = taishen::kInterpCapsLower;
-                taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown,
-                                                superDown, keypad, capsLock,
-                                                mods, caps);
-
-                auto evalPunct = [&](bool afterDigitFlag,
-                                     taishen::DecodedKeyIntent& decoded) -> bool {
-                    taishen::EditStateCache probe = g_editState;
-                    probe.ClearComposition();
-                    probe.SetVimApp(false);
-                    probe.SetSecure(false);
-                    probe.afterDigit = afterDigitFlag;
-                    std::vector<uint8_t> intentBytes;
-                    const uint8_t verdict = Client().ClassifyKey(
-                        probe, static_cast<uint32_t>(rawVk), mods, caps,
-                        g_renderSessionId, &intentBytes);
-                    if (verdict != taishen::kKeyVerdictEatAndStep || intentBytes.empty()) {
-                        return false;
-                    }
-                    if (!taishen::DecodeKeyIntentPostcard(
-                            intentBytes.data(), intentBytes.size(), decoded)) {
-                        taishen::ForceLog(
-                            "imm32: DecodeKeyIntentPostcard failed (unknown/invalid KeyIntent tag=" +
-                            std::to_string(decoded.variant) +
-                            " vk=" + std::to_string(rawVk) +
-                            " bytes=" + std::to_string(intentBytes.size()) + ")");
-                        return false;
-                    }
-                    return decoded.IsTextOutput();
-                };
-
-                const bool hadDigitBefore = g_editState.afterDigit;
-                const bool hasActiveInput = g_editState.HasBuffer() ||
-                                            g_editState.inCompose ||
-                                            !g_viewCache.candidates.empty();
-                taishen::DecodedKeyIntent probeIntent;
-                if (!evalPunct(hadDigitBefore, probeIntent)) {
-                    return false;
-                }
-
-                std::string prefix;
-                if (hasActiveInput) {
-                    ConsumePrefixForPunctLocked(prefix);
-                }
-                const bool evalAfterDigit =
-                    hasActiveInput
-                        ? (!prefix.empty() && prefix.back() >= '0' &&
-                           prefix.back() <= '9')
-                        : hadDigitBefore;
-                taishen::DecodedKeyIntent finalIntent = probeIntent;
-                if (evalAfterDigit != hadDigitBefore) {
-                    evalPunct(evalAfterDigit, finalIntent);
-                }
-
-                taishen::UpdatePunctStateFromDecodedIntent(g_editState,
-                                                           finalIntent);
-                scheduleCommit(taishen::Utf8ToWide(prefix) +
-                               taishen::Utf8ToWide(finalIntent.TextUtf8()));
-                return true;
-            };
+            // B1/F5：本地 tryPunct 标点语义副本已删除——标点键统一由 ClassifyKey 产出
+            // EatAndStep + intent，走 SendKeyInput(intentB64) → server rt::StepEvent →
+            // core::step 统一执行（见下方 else 分支的 ClassifyKey 路由）。
 
             bool doneLocally = false;
             if (!routeToServer) {
-                if (tryPunct()) {
-                    doneLocally = true;
-                } else if (effVk >= 'A' && effVk <= 'Z') {
+                if (effVk >= 'A' && effVk <= 'Z') {
                     if (!ctrlDown && !altDown && !g_editState.IsAscii()) {
                         if (capsLock || shiftRaw) {
                             std::string prefix;
@@ -551,7 +478,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                             scheduleCommit(out);
                             doneLocally = true;
                         } else {
-                            g_editState.afterDigit = false;
+                            // B1/F5：不再本地维护 afterDigit——权威 punct 状态经 server 回包更新
                             routeToServer = true;
                             collapseMultiRow = true;
                         }
@@ -582,6 +509,23 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                            !g_viewCache.candidates.empty()) {
                     routeToServer = true;
                     collapseMultiRow = true;
+                } else {
+                    // B1/F5：标点键及其余未显式处理的键——ClassifyKey 权威裁决。
+                    // EatAndStep → 路由主链路（携 intent，server StepEvent 统一执行）；
+                    // Pass → 透传（权威 punct 状态由 core 维护，DLL 镜像经回包更新）。
+                    uint32_t elseMods = 0;
+                    uint32_t elseCaps = taishen::kInterpCapsLower;
+                    taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown,
+                                                    superDown, keypad, capsLock,
+                                                    elseMods, elseCaps);
+                    std::vector<uint8_t> elseIntent;
+                    const uint8_t elseVerdict = Client().ClassifyKey(
+                        g_editState, static_cast<uint32_t>(rawVk), elseMods,
+                        elseCaps, g_renderSessionId, &elseIntent);
+                    if (elseVerdict == taishen::kKeyVerdictEatAndStep &&
+                        !elseIntent.empty()) {
+                        routeToServer = true;
+                    }
                 }
             }
 
@@ -642,7 +586,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                     }
                     clearState();
                 } else if (isPaginationKey && !resp.eaten) {
-                    tryPunct();
+                    // B1/F5：翻页键未被 server 消费 → 直接透传（标点语义已由主链路 ClassifyKey 路由承担）
                 } else if (resp.eaten) {
                     if (collapseMultiRow) {
                         g_multiRowExpanded = false;

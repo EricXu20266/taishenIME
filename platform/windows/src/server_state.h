@@ -211,7 +211,10 @@ std::string BuildServerEditStateB64Locked(ServerState& st,
                                           bool semicolonActive,
                                           bool inCompose,
                                           size_t pageLen,
-                                          int32_t page);
+                                          int32_t page,
+                                          bool afterDigit,
+                                          bool doubleQuoteOpen,
+                                          bool singleQuoteOpen);
 /// 构造无组合态初始 `EditState` postcard Base64（用于 `ping` 握手下发）
 std::string BuildInitialEditStateB64(ServerState& st);
 /// 处理 IPC v4 同步 `classify` 回退请求（调用 `taishen_server_classify_sync`）
@@ -223,6 +226,11 @@ void ProcessServerKeyInputLocked(ServerState& st,
                                  const taishen::ipc::KeyInputRequest& req,
                                  taishen::ipc::CandidateListResponse& resp);
 void HandleServerCommit(ServerState& st, const taishen::ipc::CommitRequest& req);
+/// B1/F5：处理宿主光标周围文本反向同步（调用 `InputEvent::SurroundingSync` → core::step）。
+/// 调用方须持有 `st.engineMutex`。回包携权威 `stateB64`（含 punct 状态）。
+void HandleServerSurroundingSync(ServerState& st,
+                                 const taishen::ipc::SurroundingSyncRequest& req,
+                                 taishen::ipc::CandidateListResponse& resp);
 /// 处理 IPC v5 宿主投机帧消费回报（内部自行持 `st.engineMutex`；零重算直转 runtime）。
 /// **必须回包**：`resp` 携带命中后的快照 / 上屏文本 / 新一批投机三元组，供宿主渲染。
 void HandleServerHostConsumed(ServerState& st,

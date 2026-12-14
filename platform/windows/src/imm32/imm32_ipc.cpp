@@ -292,6 +292,11 @@ void ApplyRemoteResponseLocked(const taishen::ipc::CandidateListResponse& resp)
         (std::min)(resp.candidates.size(), static_cast<size_t>(10)));
     g_editState.pageCursor =
         (resp.page > 0) ? static_cast<uint16_t>((std::min)(resp.page, 65535)) : 0u;
+    // B1/F5：权威 punct 状态覆盖——标点语义（after_digit / 引号奇偶）决策权唯一在 core::step，
+    // DLL 侧镜像仅经 server 回包更新，绝不做本地语义计算。
+    g_editState.afterDigit = resp.afterDigit;
+    g_editState.doubleQuoteOpen = resp.doubleQuoteOpen;
+    g_editState.singleQuoteOpen = resp.singleQuoteOpen;
     g_editState.serverPostcardBytes = Client().LastServerStatePostcard();
 
     g_viewCache.preedit = resp.preedit;
