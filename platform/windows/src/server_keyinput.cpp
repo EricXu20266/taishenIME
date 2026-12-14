@@ -21,33 +21,6 @@
 namespace taishen {
 namespace server {
 
-namespace {
-
-bool IsServerKeypadKey(uint32_t rawVk)
-{
-    if (rawVk >= VK_NUMPAD0 && rawVk <= VK_NUMPAD9) {
-        return true;
-    }
-    switch (rawVk) {
-    case VK_MULTIPLY:
-    case VK_ADD:
-    case VK_SEPARATOR:
-    case VK_SUBTRACT:
-    case VK_DECIMAL:
-    case VK_DIVIDE:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool ServerKeypadShiftEquivalent(uint32_t rawVk)
-{
-    return rawVk == VK_ADD || rawVk == VK_MULTIPLY;
-}
-
-} // namespace
-
 void PopulateCandidateResponse(ServerState& st,
                                const taishen::rt::SessionSnapshot& snap,
                                taishen::ipc::CandidateListResponse& resp)
@@ -140,22 +113,13 @@ void ProcessServerKeyInputLocked(ServerState& st,
         }
     }
 
-    const uint32_t effVk = req.vk;
-    const uint32_t rawVk = (req.rawVk != 0) ? req.rawVk : req.vk;
-    const bool shift = (req.modifiers & taishen::ipc::kModShift) != 0;
-    const bool ctrl = (req.modifiers & taishen::ipc::kModCtrl) != 0;
-    const bool alt = (req.modifiers & taishen::ipc::kModAlt) != 0;
-    const bool capsLock = (req.modifiers & taishen::ipc::kModCapsLock) != 0;
-    const bool keypad = IsServerKeypadKey(rawVk);
-    const bool shiftDown = shift || ServerKeypadShiftEquivalent(rawVk);
-    const taishen::KeyBindings& keys = st.cfg.keys;
-
     bool handled = false;
     bool eaten = false;
     bool intentConsumed = false;
 
-    // F4b：intent 驱动（v6 新 DLL 发 classify 意图）。v5 旧 DLL 不发 intentB64，
-    // 或解码失败 / StepEvent 未消费 → handled 保持 false，无损回落下方 16 路由。
+    // F4c 第二刀：intent 驱动是唯一语义通路（v6 DLL 携 classify 意图 intentB64）。
+    // v5 旧 DLL 不发 intentB64，或解码失败 / StepEvent 未消费 → handled 保持 false，
+    // 按键原样透传（A1 决策：新 DLL 直接上线，旧 DLL 在这些键上透传）。
     if (!req.intentB64.empty()) {
         std::vector<uint8_t> intentBytes;
         if (taishen::Base64Decode(req.intentB64, intentBytes) && !intentBytes.empty()) {
@@ -177,138 +141,17 @@ void ProcessServerKeyInputLocked(ServerState& st,
                     resp.committed = reply.committedText;
                 }
             }
-            // consumed=false：权威态零触碰，不置 handled → 回落 16 路由
+            // consumed=false：权威态零触碰，不置 handled → 按键透传
         }
-        // 解码失败：不置 handled → 回落 16 路由
+        // 解码失败：不置 handled → 按键透传
     }
 
-    // 1. 组词中间态回车 / 退格优先接管
-    if (effVk == VK_RETURN && snap.inCompose && !snap.composePrefix.empty()) {
-        resp.committed = snap.composePrefix;
-        snap = taishen::rt::Reset().snapshot;
-        eaten = true;
-        handled = true;
-        // F4c 观测：该键的最终语义由路由决定（意图已执行但结果被覆盖），计入 legacy。
-        intentConsumed = false;
-    }
-    if (!handled && effVk == VK_BACK && !ctrl && snap.inCompose && !snap.composePrefix.empty()) {
-        captureStep(taishen::rt::ComposeUndo());
-        eaten = true;
-        handled = true;
-    }
-
-    // 2. 特殊模式（计算器 c / 数字大写 R / Unicode U）
-    if (!handled) {
-        const int mode = static_cast<int>(snap.inputMode);
-        if (mode == 1 || mode == 2 || mode == 3) {
-            if (keypad && (mode == 1 || mode == 2)) {
-                char kp = 0;
-                switch (rawVk) {
-                case VK_ADD:       kp = '+'; break;
-                case VK_SUBTRACT:  kp = '-'; break;
-                case VK_MULTIPLY:  kp = '*'; break;
-                case VK_DIVIDE:    kp = '/'; break;
-                case VK_DECIMAL:   kp = '.'; break;
-                case VK_SEPARATOR: kp = ','; break;
-                default: break;
-                }
-                if (kp != 0) {
-                    captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>(kp)));
-                    eaten = true;
-                    handled = true;
-                }
-            }
-            if (!handled && effVk >= '0' && effVk <= '9') {
-                char ch = static_cast<char>(effVk);
-                bool badShift = false;
-                if (shift && effVk == '8') ch = '*';
-                else if (shift && effVk == '9') ch = '(';
-                else if (shift && effVk == '0') ch = ')';
-                else if (shift) badShift = true;
-                if (!badShift) {
-                    captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>(ch)));
-                    eaten = true;
-                }
-                handled = true;
-            }
-            if (!handled && (mode == 1 || mode == 2)) {
-                char ch = 0;
-                if (effVk == VK_OEM_PERIOD && !shift) ch = '.';
-                else if (effVk == VK_OEM_PLUS && !shift) ch = '+';
-                else if (effVk == VK_OEM_MINUS && !shift) ch = '-';
-                else if (effVk == VK_OEM_2 && !shift) ch = '/';
-                else if (effVk == VK_OEM_5 && !shift) ch = '%';
-                else if (effVk == '6' && shift) ch = '^';
-                if (ch != 0) {
-                    captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>(ch)));
-                    eaten = true;
-                    handled = true;
-                }
-            }
-        }
-    }
-
-    // 4. 以词定字（[ 首字 / ] 末字）
-    if (!handled && (effVk == VK_OEM_4 || effVk == VK_OEM_6) && !shiftDown &&
-        keys.page_brackets && snap.CandidateCount() > 0) {
-        const auto reply = taishen::rt::TakeChar(effVk == VK_OEM_4);
-        captureStep(reply);
-        if (reply.hasCommitted && !reply.committedText.empty()) {
-            resp.committed = reply.committedText;
-            eaten = true;
-            handled = true;
-        }
-    }
-
-    // 5. 双拼分号编码键
-    if (!handled && effVk == VK_OEM_1 && !shift && snap.semicolonActive) {
-        captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>(';')));
-        eaten = true;
-        handled = true;
-    }
-
-    // 5b. 全拼显式隔音符 '（xi'an / fan'gan）：普通中文全拼输入非空时送入引擎
-    if (!handled && effVk == VK_OEM_7 && !shift && !ctrl && !alt &&
-        !req.asciiMode && !st.curShuangpin.load() &&
-        !snap.inCompose && snap.inputMode == 0 && !snap.pinyin.empty()) {
-        captureStep(taishen::rt::ProcessKey(static_cast<uint32_t>('\'')));
-        eaten = true;
-        handled = true;
-    }
-
-    // 7. Ctrl+BackSpace 删音节
-    if (!handled && effVk == VK_BACK && ctrl) {
-        if (!snap.pinyin.empty()) {
-            captureStep(taishen::rt::BackspaceSyllable());
-            eaten = true;
-        }
-        handled = true;
-    }
-
-    // 8. Tab / Shift+Tab 移光标
-    if (!handled && effVk == VK_TAB) {
-        if (!snap.pinyin.empty()) {
-            captureStep(taishen::rt::MoveCursor(shift ? -1 : 1));
-            eaten = true;
-        }
-        handled = true;
-    }
-
-    // 9. Ctrl+Delete 删候选
-    if (!handled && effVk == VK_DELETE && ctrl) {
-        if (snap.CandidateCount() > 0) {
-            taishen::rt::CandidateMemoryOp(
-                taishen::rt::kMemOpDeleteCandidate, nullptr, "", 0, &snap);
-            eaten = true;
-        }
-        handled = true;
-    }
-
-    // ── 第一刀（F4c）已删除的路由：翻页 / 字母 / 光标 / 退格 / 空格 / 数字选词 /
-    // v 前缀数字 / 回车提交 / Esc 取消。这些键的语义已完整由 classify 意图 + core::step 承担，
-    // server 不再做 vk 判定；不带 intentB64 的旧 DLL 在这些键上会透传（A1 决策：新 DLL 直接上线）。
-    // 保留未删：#1 组词中间态、#2 特殊模式、#4 以词定字、#5 分号、#5b 隔音符、
-    // #7 Ctrl+Backspace、#8 Tab、#9 Ctrl+Delete —— 后六项缺 KeyIntent 变体，随 F5 下沉后第二刀删除。
+    // ── F4c 第一刀 + 第二刀：全部 16 条 vk 路由已删除。翻页 / 字母 / 光标 / 退格 / 空格 /
+    // 数字选词 / v 前缀数字 / 回车提交 / Esc 取消 / 组词中间态 / 特殊模式 / 以词定字 /
+    // 双拼分号 / 隔音符 / Ctrl+Backspace / Tab / Ctrl+Delete 的语义已完整由 classify 意图 +
+    // core::step 承担，server 不再做 vk 判定；不带 intentB64 的旧 DLL 在这些键上会透传
+    // （A1 决策：新 DLL 直接上线）。ProcessServerKeyInputLocked 只保留「会话前置 +
+    // intentB64 → rt::StepEvent」唯一语义通路，legacyPathCount 恒为 0。
 
     resp.eaten = eaten;
     // B1/F5：透传 core 宿主事务的光标相对偏移（配对符 -1 / 普通 0）。

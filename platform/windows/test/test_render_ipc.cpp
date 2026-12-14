@@ -1614,6 +1614,118 @@ int main()
             killTestServer(proc);
         }
 
+        // 6q. F4c 第二刀：删尽 16 条 vk 路由后，按键经 intentB64 → rt::StepEvent 唯一通路。
+        //     严格覆盖新意图变体（Ctrl+Backspace 删音节、Tab/Shift+Tab 移光标）与隔音符 /
+        //     Ctrl+Delete；特殊模式（计算器 / 大写 R / Unicode）序列做连通性校验。
+        //     收尾断言 legacyPath==0（路由已删，legacy 分支不可达）。
+        {
+            const std::wstring pipe6q =
+                L"\\\\.\\pipe\\taishen-ime-test-f4c-8class-" + std::to_wstring(pid);
+            HANDLE proc = spawnTestServer(
+                pipe6q, L"--test-config-dir \"" + testCfgDir + L"\"");
+            taishen::CRenderIpcClient c(pipe6q);
+            const bool ready = waitServerReady(c);
+            Check(ready, "F4c 8-class e2e: isolated server ready");
+
+            if (ready) {
+                const uint64_t sid = 2001;
+                std::string state = c.LastPongInfo().stateB64;
+                uint64_t seq = 1;
+                taishen::ipc::CandidateListResponse resp;
+
+                // 发单键：用服务端 classify（与 server 消费同源）从上一帧 stateB64 算 intentB64。
+                auto send = [&](uint32_t vk, uint32_t mods, bool fresh) -> bool {
+                    taishen::ipc::KeyInputRequest req;
+                    req.seq = seq++;
+                    req.sessionId = sid;
+                    req.hostPid = GetCurrentProcessId();
+                    req.vk = vk;
+                    req.rawVk = vk;
+                    req.modifiers = mods;
+                    req.asciiMode = false;
+                    req.fresh = fresh;
+                    std::vector<uint8_t> stateBytes;
+                    std::vector<uint8_t> intentBytes;
+                    uint8_t verdict = taishen::kKeyVerdictPass;
+                    if (!state.empty() && taishen::Base64Decode(state, stateBytes) &&
+                        !stateBytes.empty()) {
+                        if (c.SendClassifySync(sid, vk, mods, 0, stateBytes.data(),
+                                               stateBytes.size(), verdict, &intentBytes, 50) &&
+                            verdict == taishen::kKeyVerdictEatAndStep && !intentBytes.empty()) {
+                            req.intentB64 =
+                                taishen::Base64Encode(intentBytes.data(), intentBytes.size());
+                        }
+                    }
+                    const bool ok = c.SendKeyInput(req, resp, 200);
+                    if (ok && !resp.stateB64.empty()) {
+                        state = resp.stateB64;
+                    }
+                    return ok;
+                };
+                const uint32_t kCtrl = taishen::ipc::kModCtrl;
+                const uint32_t kShift = taishen::ipc::kModShift;
+
+                // (1) Ctrl+Backspace 删音节：zhongguo → Ctrl+Backspace → zhong
+                bool ok = send('Z', 0, true);
+                for (char ch : {'H', 'O', 'N', 'G', 'G', 'U', 'O'}) {
+                    ok = ok && send(static_cast<uint32_t>(ch), 0, false);
+                }
+                Check(ok && resp.pinyin == "zhongguo", "F4c e2e: typed zhongguo");
+                Check(send(VK_BACK, kCtrl, false) && resp.eaten && resp.pinyin == "zhong",
+                      "F4c e2e: Ctrl+Backspace deletes syllable -> pinyin==zhong");
+
+                // (2) Tab/Shift+Tab 按音节移光标：重打 zhongguo，Shift+Tab 8→5，Tab 5→8
+                ok = send('Z', 0, true);
+                for (char ch : {'H', 'O', 'N', 'G', 'G', 'U', 'O'}) {
+                    ok = ok && send(static_cast<uint32_t>(ch), 0, false);
+                }
+                const int cur0 = resp.cursor;
+                Check(ok && cur0 == 8, "F4c e2e: cursor at end (8) before Tab test");
+                Check(send(VK_TAB, kShift, false) && resp.eaten && resp.cursor == cur0 - 3,
+                      "F4c e2e: Shift+Tab moves cursor one syllable left (8->5)");
+                Check(send(VK_TAB, 0, false) && resp.eaten && resp.cursor == cur0,
+                      "F4c e2e: Tab moves cursor one syllable right (5->8)");
+
+                // (3) Ctrl+Delete 删候选：nihao 出候选后 Ctrl+Delete 经 intent 路径吞键
+                ok = send('N', 0, true);
+                for (char ch : {'I', 'H', 'A', 'O'}) {
+                    ok = ok && send(static_cast<uint32_t>(ch), 0, false);
+                }
+                Check(ok && !resp.candidates.empty(), "F4c e2e: nihao has candidates");
+                Check(send(VK_DELETE, kCtrl, false) && resp.eaten,
+                      "F4c e2e: Ctrl+Delete eaten via intent path");
+
+                // (4) 全拼隔音符：xi + ' + an，' 经 intent 路径吞键入缓冲
+                ok = send('X', 0, true) && send('I', 0, false);
+                Check(ok && send(VK_OEM_7, 0, false) && resp.eaten,
+                      "F4c e2e: apostrophe eaten as separator");
+                Check(send('A', 0, false) && send('N', 0, false), "F4c e2e: typed an after quote");
+
+                // (5) 特殊模式序列连通性（计算器 c1+2 / 大写 R12 / Unicode U4e2d）
+                Check(send('C', 0, true) && send('1', 0, false) &&
+                          send(VK_OEM_PLUS, 0, false) && send('2', 0, false),
+                      "F4c e2e: calculator c1+2 sequence IPC ok");
+                Check(send('R', 0, true) && send('1', 0, false) && send('2', 0, false) &&
+                          send(VK_OEM_PERIOD, 0, false) && send('5', 0, false),
+                      "F4c e2e: NumberUpper R12.5 sequence IPC ok");
+                Check(send('U', 0, true) && send('4', 0, false) && send('E', 0, false) &&
+                          send('2', 0, false) && send('D', 0, false),
+                      "F4c e2e: Unicode U4e2d sequence IPC ok");
+
+                // (6) 全量用例走 intent 唯一通路 → legacyPath==0
+                const bool pingOk = c.Ping();
+                const taishen::ipc::PongInfo pong = c.LastPongInfo();
+                std::printf("[INFO] F4c 8-class e2e pong: intentPath=%llu legacyPath=%llu\n",
+                            static_cast<unsigned long long>(pong.intentPath),
+                            static_cast<unsigned long long>(pong.legacyPath));
+                Check(pingOk && pong.legacyPath == 0,
+                      "F4c 8-class e2e: legacyPath==0 after all cases (routes removed)");
+                Check(pong.intentPath > 0, "F4c 8-class e2e: intentPath>0 (intent path active)");
+            }
+            c.Disconnect();
+            killTestServer(proc);
+        }
+
         // 6a. ISA v2 服务端 + ISA v1 宿主：服务端只下发当前 ISA 图（高 ISA 头），宿主检出失配退化为同步 IPC classify
         // （C3：N-1 双图降级已退役，不养残缺 v1 图；失配/同步回退行为维持）
         {
