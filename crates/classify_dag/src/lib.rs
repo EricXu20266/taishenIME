@@ -152,17 +152,24 @@ pub fn build_rule_dag(
     {
         let bs = dag.ret_eat_step(Some(KeyIntent::Backspace));
         let ret = dag.ret_eat_step(Some(KeyIntent::CommitRaw));
-        let tab = dag.ret_eat_step(None);
+        // F4c 第二刀：Ctrl+Backspace → 删音节；Tab/Shift+Tab → 按音节移光标；
+        // Ctrl+←/→ → 按音节移光标，裸 ←/→ → 按字符移光标。
+        let bs_syllable = dag.ret_eat_step(Some(KeyIntent::BackspaceSyllable));
+        let mv_syl_left = dag.ret_eat_step(Some(KeyIntent::MoveSyllableLeft));
+        let mv_syl_right = dag.ret_eat_step(Some(KeyIntent::MoveSyllableRight));
         let mv_left = dag.ret_eat_step(Some(KeyIntent::MoveLeft));
         let mv_right = dag.ret_eat_step(Some(KeyIntent::MoveRight));
         let mv_home = dag.ret_eat_step(Some(KeyIntent::MoveHome));
         let mv_end = dag.ret_eat_step(Some(KeyIntent::MoveEnd));
-        let left = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), mv_left, cur);
-        let right = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), mv_right, cur);
-        // Ctrl+Backspace 是「删音节」，KeyIntent 缺该变体（S0.5-2 §五）：
-        // ctrl 时返回 EatAndStep+None，由 server 16 路由执行 BackspaceSyllable（与 Tab/删词同约定）。
-        let bs_ctrl_none = dag.ret_eat_step(None);
-        let ctrl_bs = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL), bs_ctrl_none, bs);
+        // Tab：shift → 音节左移，否则 → 音节右移（对齐 C++ 路由 #8 MoveCursor(shift?-1:1)）
+        let tab = dag.bit_all(VAR_MODS, u32::from(Mods::SHIFT), mv_syl_left, mv_syl_right);
+        // Ctrl+Backspace → 删音节；裸 Backspace → 删字符
+        let ctrl_bs = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL), bs_syllable, bs);
+        // ←/→：ctrl → 按音节，否则 → 按字符；alt → 透传
+        let left_inner = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL), mv_syl_left, mv_left);
+        let left = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), left_inner, cur);
+        let right_inner = dag.bit_all(VAR_MODS, u32::from(Mods::CTRL), mv_syl_right, mv_right);
+        let right = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), right_inner, cur);
         let home = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), mv_home, cur);
         let end = dag.bit_none(VAR_MODS, u32::from(Mods::ALT), mv_end, cur);
         let body = dispatch_logical_keys(
@@ -233,7 +240,10 @@ pub fn build_rule_dag(
             (LogicalKey::Minus, dag.exec_mealy(PUNCT_MINUS)),
             (LogicalKey::KeypadSubtract, dag.exec_mealy(PUNCT_MINUS)),
             (LogicalKey::Equal, dag.exec_mealy(PUNCT_EQUAL)),
-            (LogicalKey::KeypadAdd, dag.exec_mealy(crate::mealy::PUNCT_KEYPAD_ADD)),
+            (
+                LogicalKey::KeypadAdd,
+                dag.exec_mealy(crate::mealy::PUNCT_KEYPAD_ADD),
+            ),
             (
                 LogicalKey::KeypadMultiply,
                 dag.exec_mealy(crate::mealy::PUNCT_KEYPAD_MULTIPLY),
@@ -342,40 +352,66 @@ pub fn build_rule_dag(
     }
 
     // ── Rule 10: special_calculator_ops (tsf_keyevent.cpp:299-311) ──
+    // F4c 第二刀：小键盘运算符（+ - * / . ,）Calculator(1)/NumberUpper(2) 共享
+    // （对齐 C++ keypad && (mode==1||mode==2)）；主键盘运算符仍仅 Calculator。
     {
+        // 小键盘运算符叶子（Calculator 与 NumberUpper 共享）。
+        let kp_add = dag.ret_eat_step(Some(KeyIntent::Char('+')));
+        let kp_sub = dag.ret_eat_step(Some(KeyIntent::Char('-')));
+        let kp_mul = dag.ret_eat_step(Some(KeyIntent::Char('*')));
+        let kp_div = dag.ret_eat_step(Some(KeyIntent::Char('/')));
+        let kp_dot = dag.ret_eat_step(Some(KeyIntent::Char('.')));
+        let kp_sep = dag.ret_eat_step(Some(KeyIntent::Char(',')));
+        // 主键盘运算符叶子（仅 Calculator）。
         let c_plus = dag.ret_eat_step(Some(KeyIntent::Char('+')));
-        let c_eq = dag.ret_eat_step(Some(KeyIntent::Char('=')));
-        let eq_plus = dag.bit_all(VAR_MODS, u32::from(Mods::SHIFT), c_plus, c_eq);
         let c_minus = dag.ret_eat_step(Some(KeyIntent::Char('-')));
         let c_slash = dag.ret_eat_step(Some(KeyIntent::Char('/')));
         let c_dot = dag.ret_eat_step(Some(KeyIntent::Char('.')));
         let c_quote = dag.ret_eat_step(Some(KeyIntent::Char('\'')));
-        let c_bslash = dag.ret_eat_step(Some(KeyIntent::Char('\\')));
+        let c_pct = dag.ret_eat_step(Some(KeyIntent::Char('%')));
         let c_oem8 = dag.ret_eat_step(None);
-        let c_mul = dag.ret_eat_step(Some(KeyIntent::Char('*')));
-        let body = dispatch_logical_keys(
+        // Backslash：!shift → '%'，shift → 透传（cur，让位标点规则）。
+        let backslash = dag.bit_none(VAR_MODS, u32::from(Mods::SHIFT), c_pct, cur);
+        // 主键盘运算符分发（仅 Calculator），透传 cur。
+        let mut calc_body = cur;
+        calc_body = dispatch_logical_keys(
             &mut dag,
             keys,
             &[
-                (LogicalKey::Equal, eq_plus),
+                (LogicalKey::Equal, c_plus),
                 (LogicalKey::Minus, c_minus),
                 (LogicalKey::Slash, c_slash),
                 (LogicalKey::Period, c_dot),
                 (LogicalKey::Quote, c_quote),
-                (LogicalKey::Backslash, c_bslash),
+                (LogicalKey::Backslash, backslash),
                 (LogicalKey::Oem8, c_oem8),
-                (LogicalKey::KeypadAdd, c_plus),
-                (LogicalKey::KeypadSubtract, c_minus),
-                (LogicalKey::KeypadMultiply, c_mul),
-                (LogicalKey::KeypadDivide, c_slash),
-                (LogicalKey::KeypadDecimal, c_dot),
             ],
-            cur,
+            calc_body,
         );
-        cur = dag.eq(VAR_SPECIAL, 1, body, cur);
+        // Calculator 门：special==1 → calc_body，否则 → cur。
+        let calc_gate = dag.eq(VAR_SPECIAL, 1, calc_body, cur);
+        // 小键盘运算符分发（共享），透传 calc_gate。
+        let mut keypad_body = calc_gate;
+        keypad_body = dispatch_logical_keys(
+            &mut dag,
+            keys,
+            &[
+                (LogicalKey::KeypadAdd, kp_add),
+                (LogicalKey::KeypadSubtract, kp_sub),
+                (LogicalKey::KeypadMultiply, kp_mul),
+                (LogicalKey::KeypadDivide, kp_div),
+                (LogicalKey::KeypadDecimal, kp_dot),
+                (LogicalKey::KeypadSeparator, kp_sep),
+            ],
+            keypad_body,
+        );
+        // 总门：special ∈ [1,2] → keypad_body，否则 → cur。
+        cur = dag.in_range(VAR_SPECIAL, 1, 2, keypad_body, cur);
     }
 
     // ── Rule 9: special_mode_digits (tsf_keyevent.cpp:292-298) ──
+    // F4c 第二刀：主键盘数字看 shift（8/9/0/6 → */(/)^，其余无效 Shift 数字 → ret_pass
+    // 短路透传，避免落入规则 22 误插字符）；小键盘数字恒输出数字字符。
     {
         let dot = dag.ret_eat_step(Some(KeyIntent::Char('.')));
         let mut period_codes = codes_for(keys, LogicalKey::Period);
@@ -383,8 +419,28 @@ pub fn build_rule_dag(
         let num_upper_dot = dag.match_codes(&period_codes, dot, cur);
         let num_upper_dot = dag.bit_none(VAR_MODS, u32::from(Mods::SHIFT), num_upper_dot, cur);
         let num_upper_dot = dag.eq(VAR_SPECIAL, 2, num_upper_dot, cur);
-        let digits_or_dot = build_all_digits_char(&mut dag, keys, num_upper_dot);
-        cur = dag.ne(VAR_SPECIAL, 0, digits_or_dot, cur);
+        // 小键盘数字：Char('0'+d)（无 shift 语义）。
+        let mut digit_body = num_upper_dot;
+        for d in (0u8..=9).rev() {
+            let leaf = dag.ret_eat_step(Some(KeyIntent::Char((b'0' + d) as char)));
+            let codes = codes_for(keys, LogicalKey::NumpadDigit(d));
+            digit_body = dag.match_codes(&codes, leaf, digit_body);
+        }
+        // 主键盘数字：shift → 8:'*',9:'(',0:')',6:'^'，其余 ret_pass；!shift → Char('0'+d)。
+        for d in (0u8..=9).rev() {
+            let char_leaf = dag.ret_eat_step(Some(KeyIntent::Char((b'0' + d) as char)));
+            let shift_leaf = match d {
+                8 => dag.ret_eat_step(Some(KeyIntent::Char('*'))),
+                9 => dag.ret_eat_step(Some(KeyIntent::Char('('))),
+                0 => dag.ret_eat_step(Some(KeyIntent::Char(')'))),
+                6 => dag.ret_eat_step(Some(KeyIntent::Char('^'))),
+                _ => dag.ret_pass(),
+            };
+            let digit_node = dag.bit_all(VAR_MODS, u32::from(Mods::SHIFT), shift_leaf, char_leaf);
+            let codes = codes_for(keys, LogicalKey::Digit(d));
+            digit_body = dag.match_codes(&codes, digit_node, digit_body);
+        }
+        cur = dag.ne(VAR_SPECIAL, 0, digit_body, cur);
     }
 
     // ── Rule 8: pre_delete_user_candidate_hotkey (tsf_keyevent.cpp:267) ──

@@ -1114,19 +1114,24 @@ mod tests {
         );
         let char_wire =
             postcard::to_allocvec(&protocol::KeyIntent::Char('a')).expect("encode Char");
-        let pair_wire = postcard::to_allocvec(&protocol::KeyIntent::PunctPair {
-            open: '“',
-            close: '”',
-            caret_delta: -1,
-        })
-        .expect("encode PunctPair");
         assert_eq!(
             tag_consts[0],
             ("kTagChar".to_string(), u32::from(char_wire[0]))
         );
+        for (idx, (_, val)) in tag_consts.iter().enumerate() {
+            assert_eq!(
+                *val,
+                idx as u32,
+                "KeyIntent kTag* 判别值必须连续对齐 0..N"
+            );
+        }
+        // F4c 第二刀：末尾追加 3 个音节变体，末位为 MoveSyllableRight（26），
+        // 线判别值与 postcard 一致。
+        let move_right_wire = postcard::to_allocvec(&protocol::KeyIntent::MoveSyllableRight)
+            .expect("encode MoveSyllableRight");
         assert_eq!(
             tag_consts.last().cloned(),
-            Some(("kTagPunctPair".to_string(), u32::from(pair_wire[0])))
+            Some(("kTagMoveSyllableRight".to_string(), u32::from(move_right_wire[0])))
         );
 
         // InputEvent 生成头：判别值连续对齐 + Key 判别与 postcard 线一致

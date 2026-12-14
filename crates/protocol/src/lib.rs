@@ -124,6 +124,12 @@ pub enum KeyIntent {
         close: char,
         caret_delta: i8,
     },
+    /// F4c 第二刀：Ctrl+Backspace 按拼音音节边界原子删除一个音节。
+    BackspaceSyllable,
+    /// F4c 第二刀：Shift+Tab / Ctrl+← 按拼音音节边界左移光标。
+    MoveSyllableLeft,
+    /// F4c 第二刀：Tab / Ctrl+→ 按拼音音节边界右移光标。
+    MoveSyllableRight,
 }
 
 /// 吞键裁决

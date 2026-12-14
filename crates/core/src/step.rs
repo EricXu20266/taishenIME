@@ -508,6 +508,55 @@ fn handle_key_intent(
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
+        // F4c 第二刀：Ctrl+Backspace 按拼音音节边界原子删除一个音节。
+        // 逻辑对齐 runtime host.backspace_syllable：组词态/光标在首 → 普通退格；
+        // 单音节且光标在末尾 → 清空缓冲；否则逐字符退到上一音节边界。
+        KeyIntent::BackspaceSyllable => {
+            if state.in_compose || state.cursor == 0 || state.buffer.is_empty() {
+                handle_key_intent(
+                    dict,
+                    memory,
+                    state,
+                    opts,
+                    KeyIntent::Backspace,
+                    host_tx,
+                    memory_deltas,
+                    composition_boundary,
+                );
+            } else {
+                let (_, bounds) =
+                    compute_syllable_display_and_boundaries(dict, memory, state, opts);
+                let cursor = usize::from(state.cursor);
+                let buf_len = state.buffer.len();
+                let target = bounds
+                    .iter()
+                    .map(|&b| usize::from(b))
+                    .filter(|&b| b < cursor)
+                    .max()
+                    .unwrap_or(0);
+                if target == 0 && cursor == buf_len {
+                    clear_transient_buffer(state);
+                    *composition_boundary = true;
+                } else {
+                    let steps = cursor.saturating_sub(target).max(1);
+                    for _ in 0..steps {
+                        if state.cursor == 0 || state.buffer.is_empty() {
+                            break;
+                        }
+                        let remove_idx = usize::from(state.cursor - 1);
+                        remove_buffer_char(state, remove_idx);
+                        state.cursor -= 1;
+                    }
+                    state.in_compose = false;
+                    state.compose_stack.clear();
+                    state.page_cursor = 0;
+                    if state.buffer.is_empty() {
+                        *composition_boundary = true;
+                    }
+                }
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
+            }
+        }
         KeyIntent::Delete => {
             let idx = usize::from(state.cursor);
             if idx < state.buffer.len() {
@@ -542,6 +591,38 @@ fn handle_key_intent(
         }
         KeyIntent::MoveEnd => {
             state.cursor = state.buffer.len() as u8;
+            if !state.buffer.is_empty() {
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
+            }
+        }
+        // F4c 第二刀：Shift+Tab / Ctrl+← 按拼音音节边界左移光标。
+        // 对齐 runtime host.move_cursor(-1)：取小于当前光标的最大音节边界（无则 0）。
+        KeyIntent::MoveSyllableLeft => {
+            let (_, bounds) = compute_syllable_display_and_boundaries(dict, memory, state, opts);
+            let cur = usize::from(state.cursor);
+            let target = bounds
+                .iter()
+                .map(|&b| usize::from(b))
+                .filter(|&b| b < cur)
+                .max()
+                .unwrap_or(0);
+            state.cursor = target as u8;
+            if !state.buffer.is_empty() {
+                *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
+            }
+        }
+        // F4c 第二刀：Tab / Ctrl+→ 按拼音音节边界右移光标。
+        // 对齐 runtime host.move_cursor(+1)：取大于当前光标的最小音节边界（无则末尾）。
+        KeyIntent::MoveSyllableRight => {
+            let (_, bounds) = compute_syllable_display_and_boundaries(dict, memory, state, opts);
+            let cur = usize::from(state.cursor);
+            let len = state.buffer.len();
+            let target = bounds
+                .iter()
+                .map(|&b| usize::from(b))
+                .find(|&b| b > cur)
+                .unwrap_or(len);
+            state.cursor = target as u8;
             if !state.buffer.is_empty() {
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
@@ -618,9 +699,14 @@ fn handle_key_intent(
             let cands = query_candidates(dict, memory, state, opts);
             let page_start = usize::from(state.page_cursor) * page_size;
             if let Some(cand) = cands.get(page_start) {
-                memory_deltas.push(MemoryDelta::DeleteUserWord {
-                    word: cand.text.clone(),
-                });
+                // F4c 第二刀：对齐旧 CandidateMemoryOp(kMemOpDeleteCandidate) —— 仅删除
+                // 用户词（has_user_word_readings），系统词 no-op。候选列表的立即刷新由
+                // runtime host.step_event 消费 DeleteUserWord 后重建视图承担。
+                if memory.has_user_word_readings(&cand.text) {
+                    memory_deltas.push(MemoryDelta::DeleteUserWord {
+                        word: cand.text.clone(),
+                    });
+                }
             }
         }
         KeyIntent::CommitRaw => {
@@ -2481,6 +2567,135 @@ mod tests {
         (lex, MockMemory::new())
     }
 
+    /// F4c 第二刀：MoveSyllableLeft/Right 按音节边界移光标（"zhongguo" → 边界 [0,5,8]）。
+    #[test]
+    fn f4c_syllable_move_intents_respect_syllable_boundaries() {
+        let (lex, mem) = step_fixture();
+        let mut st = EditState::default();
+        for ch in "zhongguo".chars() {
+            let _ = st.buffer.push(ch);
+        }
+        st.cursor = 8;
+
+        // 左移：8 → 5 → 0 → 0（到头保持）。
+        let out = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::MoveSyllableLeft,
+            },
+        );
+        assert_eq!(out.next_state.cursor, 5);
+        let out = step(
+            &lex,
+            &mem,
+            &out.next_state,
+            InputEvent::Key {
+                intent: KeyIntent::MoveSyllableLeft,
+            },
+        );
+        assert_eq!(out.next_state.cursor, 0);
+        let out = step(
+            &lex,
+            &mem,
+            &out.next_state,
+            InputEvent::Key {
+                intent: KeyIntent::MoveSyllableLeft,
+            },
+        );
+        assert_eq!(out.next_state.cursor, 0);
+
+        // 右移：0 → 5 → 8 → 8（到尾保持）。
+        st.cursor = 0;
+        let out = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::MoveSyllableRight,
+            },
+        );
+        assert_eq!(out.next_state.cursor, 5);
+        let out = step(
+            &lex,
+            &mem,
+            &out.next_state,
+            InputEvent::Key {
+                intent: KeyIntent::MoveSyllableRight,
+            },
+        );
+        assert_eq!(out.next_state.cursor, 8);
+        let out = step(
+            &lex,
+            &mem,
+            &out.next_state,
+            InputEvent::Key {
+                intent: KeyIntent::MoveSyllableRight,
+            },
+        );
+        assert_eq!(out.next_state.cursor, 8);
+    }
+
+    /// F4c 第二刀：BackspaceSyllable 原子删除整音节；单音节清空缓冲；组词态退化为普通退格。
+    #[test]
+    fn f4c_backspace_syllable_deletes_atomically() {
+        let (lex, mem) = step_fixture();
+
+        // "zhongguo" cursor=8 → 删 "guo" → "zhong" cursor=5。
+        let mut st = EditState::default();
+        for ch in "zhongguo".chars() {
+            let _ = st.buffer.push(ch);
+        }
+        st.cursor = 8;
+        let out = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::BackspaceSyllable,
+            },
+        );
+        let raw: String = out.next_state.buffer.iter().collect();
+        assert_eq!(raw, "zhong");
+        assert_eq!(out.next_state.cursor, 5);
+
+        // 单音节 "zhong" cursor=5 → 清空缓冲。
+        let mut st2 = EditState::default();
+        for ch in "zhong".chars() {
+            let _ = st2.buffer.push(ch);
+        }
+        st2.cursor = 5;
+        let out = step(
+            &lex,
+            &mem,
+            &st2,
+            InputEvent::Key {
+                intent: KeyIntent::BackspaceSyllable,
+            },
+        );
+        assert!(out.next_state.buffer.is_empty());
+        assert_eq!(out.next_state.cursor, 0);
+
+        // 光标在首 → 无操作（对齐 host：cursor==0 退化普通退格，无字符可删）。
+        let mut st3 = EditState::default();
+        for ch in "zhongguo".chars() {
+            let _ = st3.buffer.push(ch);
+        }
+        st3.cursor = 0;
+        let out = step(
+            &lex,
+            &mem,
+            &st3,
+            InputEvent::Key {
+                intent: KeyIntent::BackspaceSyllable,
+            },
+        );
+        let raw: String = out.next_state.buffer.iter().collect();
+        assert_eq!(raw, "zhongguo");
+        assert_eq!(out.next_state.cursor, 0);
+    }
+
     #[test]
     fn v_symbol_prefix_and_category_mode_commit_without_learning() {
         let (lex, mem) = step_fixture();
@@ -3283,9 +3498,7 @@ mod tests {
             },
         );
         assert_eq!(
-            dot.host_tx
-                .as_ref()
-                .and_then(|t| t.commit_text.as_deref()),
+            dot.host_tx.as_ref().and_then(|t| t.commit_text.as_deref()),
             Some(".")
         );
         assert!(
@@ -3343,7 +3556,8 @@ mod tests {
             },
         );
         assert_eq!(
-            period.host_tx
+            period
+                .host_tx
                 .as_ref()
                 .and_then(|t| t.commit_text.as_deref()),
             Some("你。"),
@@ -3368,9 +3582,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                out.host_tx
-                    .as_ref()
-                    .and_then(|t| t.commit_text.as_deref()),
+                out.host_tx.as_ref().and_then(|t| t.commit_text.as_deref()),
                 Some(ch.to_string().as_str())
             );
             assert_eq!(out.next_state.punct.double_quote_open, expect_open);

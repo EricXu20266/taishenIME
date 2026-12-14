@@ -348,8 +348,25 @@ pub(crate) fn classify_ref_impl(
     }
 
     // 9. special_mode_digits (tsf_keyevent.cpp:292-298)
+    // F4c 第二刀：主键盘数字看 shift——8/9/0/6 → */(/)^；其余无效 Shift 数字（1..5/7）
+    // 透传不插数字字符（对齐 C++ badShift；短路 Pass，避免落入规则 22 误插字符）。
     if a.special != SpecialMode::None {
-        if let LogicalKey::Digit(d @ 0..=9) | LogicalKey::NumpadDigit(d @ 0..=9) = key {
+        if let LogicalKey::Digit(d @ 0..=9) = key {
+            if shift {
+                return match d {
+                    8 => (KeyVerdict::EatAndStep, Some(KeyIntent::Char('*'))),
+                    9 => (KeyVerdict::EatAndStep, Some(KeyIntent::Char('('))),
+                    0 => (KeyVerdict::EatAndStep, Some(KeyIntent::Char(')'))),
+                    6 => (KeyVerdict::EatAndStep, Some(KeyIntent::Char('^'))),
+                    _ => (KeyVerdict::Pass, None),
+                };
+            }
+            return (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::Char((b'0' + d) as char)),
+            );
+        }
+        if let LogicalKey::NumpadDigit(d @ 0..=9) = key {
             return (
                 KeyVerdict::EatAndStep,
                 Some(KeyIntent::Char((b'0' + d) as char)),
@@ -364,24 +381,43 @@ pub(crate) fn classify_ref_impl(
     }
 
     // 10. special_calculator_ops (tsf_keyevent.cpp:299-311, 含 Oem8 与小键盘运算符)
-    if a.special == SpecialMode::Calculator {
-        let calc_intent = match key {
-            LogicalKey::Equal => Some(Some(KeyIntent::Char(if shift { '+' } else { '=' }))),
-            LogicalKey::Minus => Some(Some(KeyIntent::Char('-'))),
-            LogicalKey::Slash => Some(Some(KeyIntent::Char('/'))),
-            LogicalKey::Period => Some(Some(KeyIntent::Char('.'))),
-            LogicalKey::Quote => Some(Some(KeyIntent::Char('\''))),
-            LogicalKey::Backslash => Some(Some(KeyIntent::Char('\\'))),
-            LogicalKey::Oem8 => Some(None),
-            LogicalKey::KeypadAdd => Some(Some(KeyIntent::Char('+'))),
-            LogicalKey::KeypadSubtract => Some(Some(KeyIntent::Char('-'))),
-            LogicalKey::KeypadMultiply => Some(Some(KeyIntent::Char('*'))),
-            LogicalKey::KeypadDivide => Some(Some(KeyIntent::Char('/'))),
-            LogicalKey::KeypadDecimal => Some(Some(KeyIntent::Char('.'))),
+    // F4c 第二刀：小键盘运算符（+ - * / . ,）Calculator 与 NumberUpper 共享
+    // （对齐 C++ keypad && (mode==1||mode==2)）；主键盘运算符仍仅 Calculator。
+    if a.special == SpecialMode::Calculator || a.special == SpecialMode::NumberUpper {
+        let keypad_intent = match key {
+            LogicalKey::KeypadAdd => Some(KeyIntent::Char('+')),
+            LogicalKey::KeypadSubtract => Some(KeyIntent::Char('-')),
+            LogicalKey::KeypadMultiply => Some(KeyIntent::Char('*')),
+            LogicalKey::KeypadDivide => Some(KeyIntent::Char('/')),
+            LogicalKey::KeypadDecimal => Some(KeyIntent::Char('.')),
+            LogicalKey::KeypadSeparator => Some(KeyIntent::Char(',')),
             _ => None,
         };
-        if let Some(intent) = calc_intent {
-            return (KeyVerdict::EatAndStep, intent);
+        if let Some(intent) = keypad_intent {
+            return (KeyVerdict::EatAndStep, Some(intent));
+        }
+        if a.special == SpecialMode::Calculator {
+            let calc_intent = match key {
+                // F4c 第二刀：'=' 键恒输出 '+'（对齐 C++ VK_OEM_PLUS !shift → '+'）。
+                LogicalKey::Equal => Some(Some(KeyIntent::Char('+'))),
+                LogicalKey::Minus => Some(Some(KeyIntent::Char('-'))),
+                LogicalKey::Slash => Some(Some(KeyIntent::Char('/'))),
+                LogicalKey::Period => Some(Some(KeyIntent::Char('.'))),
+                LogicalKey::Quote => Some(Some(KeyIntent::Char('\''))),
+                // F4c 第二刀：VK_OEM_5（\）!shift → '%'（取模运算符）；shift 让位标点规则（|）。
+                LogicalKey::Backslash => {
+                    if shift {
+                        None
+                    } else {
+                        Some(Some(KeyIntent::Char('%')))
+                    }
+                }
+                LogicalKey::Oem8 => Some(None),
+                _ => None,
+            };
+            if let Some(intent) = calc_intent {
+                return (KeyVerdict::EatAndStep, intent);
+            }
         }
     }
 
@@ -481,14 +517,29 @@ pub(crate) fn classify_ref_impl(
     // 19. edit_keys_with_buffer (tsf_keyevent.cpp:360-373)
     if !a.buffer_empty {
         match key {
-            // Ctrl+Backspace 是「删音节」，KeyIntent 缺该变体（S0.5-2 §五登记缺口）：
-            // 按 Tab / 删词的既有约定返回 None，由 server 16 路由执行 BackspaceSyllable。
-            LogicalKey::Backspace if ctrl => return (KeyVerdict::EatAndStep, None),
+            // F4c 第二刀：Ctrl+Backspace → 删音节；裸 Backspace → 删字符。
+            LogicalKey::Backspace if ctrl => {
+                return (KeyVerdict::EatAndStep, Some(KeyIntent::BackspaceSyllable));
+            }
             LogicalKey::Backspace => return (KeyVerdict::EatAndStep, Some(KeyIntent::Backspace)),
             LogicalKey::Return => return (KeyVerdict::EatAndStep, Some(KeyIntent::CommitRaw)),
-            // Tab 缺专用变体（S0.5-2 审计 §五登记缺口），按约定返回 None
-            LogicalKey::Tab => return (KeyVerdict::EatAndStep, None),
+            // F4c 第二刀：Tab → 音节右移，Shift+Tab → 音节左移。
+            LogicalKey::Tab => {
+                let intent = if shift {
+                    KeyIntent::MoveSyllableLeft
+                } else {
+                    KeyIntent::MoveSyllableRight
+                };
+                return (KeyVerdict::EatAndStep, Some(intent));
+            }
+            // Ctrl+←/→ → 按音节移光标；裸 ←/→ → 按字符；alt → 透传。
+            LogicalKey::Left if ctrl && !alt => {
+                return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveSyllableLeft));
+            }
             LogicalKey::Left if !alt => return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveLeft)),
+            LogicalKey::Right if ctrl && !alt => {
+                return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveSyllableRight));
+            }
             LogicalKey::Right if !alt => {
                 return (KeyVerdict::EatAndStep, Some(KeyIntent::MoveRight));
             }
@@ -521,7 +572,10 @@ pub(crate) fn classify_ref_impl(
 
     // 23. digit_select_candidate → F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit。
     //     `0` 键映射槽 9 恒越界 → core select_page_candidate 直接 return（吞键无操作）。
-    if !keypad && let LogicalKey::Digit(d @ 0..=9) = key && a.page_len > 0 {
+    if !keypad
+        && let LogicalKey::Digit(d @ 0..=9) = key
+        && a.page_len > 0
+    {
         return (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(d)));
     }
 
@@ -711,11 +765,12 @@ mod tests {
         );
     }
 
-    /// F4c 第一刀删除门槛：列出待删键在典型状态下的 `(verdict, intent)`。
+    /// F4c 第二刀删除门槛：列出主输入键在典型状态下的 `(verdict, intent)`。
     ///
     /// 判据：`EatAndStep` 且 `intent == None` 的键**不能删路由**——intent 路径无从执行，
-    /// 删了就是丢键。当前已知缺口：Tab（缺专用变体）、Ctrl+Backspace（删音节无变体）。
-    /// 本测试先把覆盖矩阵固定下来，删除路由后再按矩阵补第二刀。
+    /// 删了就是丢键。第二刀已为 Tab（→ MoveSyllableRight/Left）与 Ctrl+Backspace
+    /// （→ BackspaceSyllable）补齐变体，主输入路径缺口归零；唯一豁免规则 8
+    /// （Ctrl+Shift+1..9 删词快捷键，属 UI 快捷键），不在本矩阵单修饰键覆盖范围内。
     #[test]
     fn f4c_intent_coverage_matrix() {
         let cfg = ClassifyConfig::default();
@@ -736,8 +791,12 @@ mod tests {
         let mut ascii = EditState::default();
         ascii.mode = ModeBits(ModeBits::ASCII);
 
-        let states: [(&str, &EditState); 4] =
-            [("empty", &empty), ("buf", &buf), ("compose", &compose), ("ascii", &ascii)];
+        let states: [(&str, &EditState); 4] = [
+            ("empty", &empty),
+            ("buf", &buf),
+            ("compose", &compose),
+            ("ascii", &ascii),
+        ];
         let keys: [(&str, LogicalKey); 14] = [
             ("A", LogicalKey::Alpha(b'A')),
             ("1", LogicalKey::Digit(1)),
@@ -758,9 +817,11 @@ mod tests {
         let mut missing: alloc::string::String = alloc::string::String::new();
         for (sname, st) in states {
             for (kname, key) in keys {
-                for (mods, mname) in
-                    [(Mods::NONE, "none"), (Mods(Mods::SHIFT), "shift"), (Mods(Mods::CTRL), "ctrl")]
-                {
+                for (mods, mname) in [
+                    (Mods::NONE, "none"),
+                    (Mods(Mods::SHIFT), "shift"),
+                    (Mods(Mods::CTRL), "ctrl"),
+                ] {
                     let ev = ClassifyKeyEvent {
                         key,
                         mods,
@@ -773,22 +834,13 @@ mod tests {
                 }
             }
         }
-        // 已知缺口（第二刀补）：Tab 缺专用变体；Ctrl+Backspace 缺删音节变体（现由 server 路由兜底）。
-        // 其它任何 EatAndStep+None 组合都意味着「吞了键却没有意图可执行」，不允许删路由。
-        for part in missing.split(';') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let known = part.ends_with("/Tab/none")
-                || part.ends_with("/Tab/shift")
-                || part.ends_with("/Tab/ctrl")
-                || part.ends_with("/Back/ctrl");
-            assert!(
-                known,
-                "出现未登记的 EatAndStep+None 组合：{part}（该键不可删路由）"
-            );
-        }
+        // F4c 第二刀后：Tab → MoveSyllableRight/MoveSyllableLeft、Ctrl+Backspace → BackspaceSyllable，
+        // 主输入路径 EatAndStep+None 缺口归零。唯一豁免是规则 8（Ctrl+Shift+1..9 删词快捷键，
+        // 属 UI 快捷键、缺带序号删词变体），但本矩阵只测单修饰键组合，不覆盖 Ctrl+Shift 同按。
+        assert!(
+            missing.trim().is_empty(),
+            "出现未归零的 EatAndStep+None 组合：{missing}（该键不可删路由）"
+        );
     }
 
     #[test]

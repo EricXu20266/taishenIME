@@ -98,7 +98,7 @@ pub(crate) const INTENT_NONE: u32 = 0;
 ///
 /// 布局设计：
 /// - `0x0000_0000`：`None`
-/// - `0x0000_0001..=0x0000_0015`：21 个无参枚举变体（落入 u16，可直接用于 `IN_RANGE`）
+/// - `0x0000_0001..=0x0000_0018`：24 个无参枚举变体（落入 u16，可直接用于 `IN_RANGE`）
 /// - `0x0000_0100..=0x0000_01FF`：`SelectDigit(d)`（落入 u16，可直接用于 `IN_RANGE`）
 /// - `0x0100_0000..=0x0110_FFFF`：`Char(c)`（低 24 位为合法 Unicode 标量值）
 #[cfg(test)]
@@ -125,6 +125,9 @@ pub(crate) const fn encode_intent(intent: KeyIntent) -> u32 {
         KeyIntent::CommitRaw => 0x0013,
         KeyIntent::Cancel => 0x0014,
         KeyIntent::VimEscape => 0x0015,
+        KeyIntent::BackspaceSyllable => 0x0016,
+        KeyIntent::MoveSyllableLeft => 0x0017,
+        KeyIntent::MoveSyllableRight => 0x0018,
         KeyIntent::SelectDigit(d) => 0x0100 | (d as u32),
         KeyIntent::Char(c) => 0x0100_0000 | (c as u32),
         // KeyIntent 为 #[non_exhaustive]，但本分支仅覆盖当前 protocol 变体
@@ -156,6 +159,9 @@ pub(crate) const fn decode_intent(raw: u32) -> Option<KeyIntent> {
         0x0013 => Some(KeyIntent::CommitRaw),
         0x0014 => Some(KeyIntent::Cancel),
         0x0015 => Some(KeyIntent::VimEscape),
+        0x0016 => Some(KeyIntent::BackspaceSyllable),
+        0x0017 => Some(KeyIntent::MoveSyllableLeft),
+        0x0018 => Some(KeyIntent::MoveSyllableRight),
         0x0100..=0x01FF => Some(KeyIntent::SelectDigit((raw & 0xFF) as u8)),
         0x0100_0000..=0x0110_FFFF => match char::from_u32(raw & 0x00FF_FFFF) {
             Some(c) => Some(KeyIntent::Char(c)),
@@ -327,8 +333,7 @@ pub(crate) fn parse_and_validate(bytes: &[u8]) -> Option<ClassifyGraph> {
     let isa_version = read_u16_le(bytes, 0x04)?;
     // Why: N-1 协商（架构 §7）——server 为当前 ISA 与前一 ISA 各生成一份 classify.bin，
     // 当前解释器须能校验 N-1 图，否则双图生成时 compile 期 interp::load 拒载旧版图。
-    let isa_ok =
-        isa_version == ISA_VERSION || (ISA_VERSION >= 2 && isa_version == ISA_VERSION - 1);
+    let isa_ok = isa_version == ISA_VERSION || (ISA_VERSION >= 2 && isa_version == ISA_VERSION - 1);
     if !isa_ok {
         return None;
     }

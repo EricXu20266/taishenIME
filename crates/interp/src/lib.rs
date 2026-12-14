@@ -247,6 +247,33 @@ mod tests {
         assert_eq!(&g.content_hash()[..], &bytes[0x0C..0x1C]);
     }
 
+    /// F4c 第二刀：KeyIntent ISA 线编码往返（重点覆盖 3 个新音节变体 0x0016..=0x0018）。
+    #[test]
+    fn key_intent_wire_encoding_roundtrip() {
+        use crate::format::decode_intent;
+        use protocol::KeyIntent;
+        let cases = [
+            KeyIntent::BackspaceSyllable,
+            KeyIntent::MoveSyllableLeft,
+            KeyIntent::MoveSyllableRight,
+            KeyIntent::Backspace,
+            KeyIntent::DeleteCandidate,
+            KeyIntent::Confirm,
+            KeyIntent::SelectDigit(3),
+            KeyIntent::Char('中'),
+        ];
+        for intent in cases {
+            let raw = encode_intent(intent);
+            assert_ne!(raw, 0, "intent must not encode to INTENT_NONE");
+            let decoded = decode_intent(raw);
+            assert_eq!(decoded, Some(intent), "round-trip failed for {intent:?}");
+        }
+        // 3 个新变体线值严格互逆：BackspaceSyllable=0x16 / MoveSyllableLeft=0x17 / MoveSyllableRight=0x18。
+        assert_eq!(encode_intent(KeyIntent::BackspaceSyllable), 0x0016);
+        assert_eq!(encode_intent(KeyIntent::MoveSyllableLeft), 0x0017);
+        assert_eq!(encode_intent(KeyIntent::MoveSyllableRight), 0x0018);
+    }
+
     #[test]
     fn load_rejects_short_header_and_empty() {
         assert!(load(&[]).is_none());

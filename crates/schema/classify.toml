@@ -77,14 +77,14 @@ verdict = "EatAndStep"
 
 [[rule]]
 id = "special_mode_digits"
-desc = "tsf_keyevent.cpp:292-298 计算器/大写数字/Unicode 模式下吞数字与小数点"
+desc = "tsf_keyevent.cpp:292-298 计算器/大写数字/Unicode 模式下吞数字与小数点；F4c 第二刀：主键盘 Shift+8/9/0/6 → */(/)^，其余无效 Shift 数字（1..5/7）透传不插数字字符（短路 Pass，不落规则 22）"
 when = "special in [Calculator, NumberUpper, Unicode] && (key in Digit0..Digit9 || (special == NumberUpper && key == Period && !mods.shift))"
 verdict = "EatAndStep"
 
 [[rule]]
 id = "special_calculator_ops"
-desc = "tsf_keyevent.cpp:299-311 计算器模式吞运算符与小键盘（含 VK_OEM_8）"
-when = "special == Calculator && key in [Plus, Minus, Slash, Period, Quote, Oem8, Backslash, Shift+6, Shift+8, Keypad0..9, KeypadOps]"
+desc = "tsf_keyevent.cpp:299-311 计算器模式吞运算符与小键盘（含 VK_OEM_8）；F4c 第二刀：小键盘运算符（+ - * / . ,）由 Calculator/NumberUpper 共享（VK_SEPARATOR→','），主键盘运算符仅 Calculator（'='→'+'、'\\'→'%'、shift'\\' 让位标点）"
+when = "special in [Calculator, NumberUpper] && (key in [KeypadAdd, KeypadSubtract, KeypadMultiply, KeypadDivide, KeypadDecimal, KeypadSeparator] || (special == Calculator && key in [Plus, Minus, Slash, Period, Quote, Oem8, Backslash]))"
 verdict = "EatAndStep"
 
 [[rule]]

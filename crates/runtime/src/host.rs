@@ -1154,6 +1154,13 @@ impl RuntimeHost {
                 );
             }
 
+            // F4c 第二刀：记录本步是否产生删除用户词增量——Ctrl+Delete 删词后需立即
+            // 重建候选视图，避免回包候选列表残留已删词（对齐旧 CandidateMemoryOp 路径）。
+            let had_delete_user_word = out
+                .memory
+                .iter()
+                .any(|d| matches!(d, MemoryDelta::DeleteUserWord { .. }));
+
             // 应用长期记忆增量（N11 安全模式严格丢弃全部增量）
             if !is_secure && !out.memory.is_empty() {
                 let at_secs = if out.next_state.last_ts_ms > 0 {
@@ -1184,6 +1191,20 @@ impl RuntimeHost {
             session.last_view = out.view;
             session.last_meta = meta;
             session.last_provenance = out.provenance;
+
+            // F4c 第二刀：删除用户词后立即重建候选视图（对齐旧 CandidateMemoryOp 路径的
+            // apply_memory_op_and_refresh），使回包候选列表不残留已删词。
+            // Why 重钉：组合期 pinned_memory 钉住旧 epoch，DeleteUserWord 已推进到新 epoch，
+            // 须重钉最新 epoch 再刷新，否则 refresh_session_locked 仍读到旧视图。
+            if !is_secure && had_delete_user_word {
+                session.pinned_memory = if session.state.buffer.is_empty() {
+                    session.state.memory_epoch = mem.current_epoch();
+                    None
+                } else {
+                    Some(CompositionEpochGuard::pin_on_start(mem, &mut session.state))
+                };
+                self.refresh_session_locked(session);
+            }
 
             let consumed = out.host_tx.is_some()
                 || !session.state.buffer.is_empty()
