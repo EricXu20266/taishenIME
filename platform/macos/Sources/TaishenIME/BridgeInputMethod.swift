@@ -90,17 +90,6 @@ func taishenHostCaret(_ client: UnsafeRawPointer) -> CGRect {
     return rect
 }
 
-@_cdecl("taishen_host_previous_digit")
-func taishenHostPreviousDigit(_ pointer: UnsafeRawPointer) -> Bool {
-    let client = textClient(pointer)
-    let caret = client.selectedRange().location
-    guard caret != NSNotFound, caret > 0,
-          let byte = client.attributedSubstring(from: NSRange(location: caret - 1, length: 1))?.string.utf8.last else {
-        return false
-    }
-    return (0x30...0x39).contains(byte)
-}
-
 @_cdecl("taishen_host_mark")
 func taishenHostMark(_ client: UnsafeRawPointer, _ value: UnsafePointer<CChar>) {
     let text = String(cString: value)

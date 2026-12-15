@@ -7,7 +7,7 @@ use std::{
 use runtime::{
     ClassifyConfig,
     interp::{self, ClassifyGraph},
-    protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, ModeBits, Mods},
+    protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, Mods},
 };
 
 use crate::{
@@ -27,9 +27,6 @@ pub(crate) const fn is_keypad_keycode(key: u16) -> bool {
     )
 }
 
-/// `RETURN` / `KEYPAD_ENTER`（用于语音候选确认路由，与 `keymaps/mac.toml` 一致）。
-pub(crate) const RETURN: u16 = 0x24;
-pub(crate) const KEYPAD_ENTER: u16 = 0x4C;
 const ESCAPE: u16 = 0x35;
 const KEY_C: u16 = 0x08;
 const LEFT_BRACKET: u16 = 0x21;
@@ -58,6 +55,44 @@ pub(crate) const fn build_mods(modifiers: u8, keypad: bool) -> Mods {
         bits |= Mods::KEYPAD;
     }
     Mods(bits)
+}
+
+/// E1 双平台统一大小写口径：CapsLock && Shift 产出小写（Shift 反转 CapsLock），
+/// 仅 CapsLock 产出大写锁定，仅 Shift 产出临时大写。
+pub(crate) fn build_caps_mode(caps_lock: bool, shifted: bool) -> CapsMode {
+    if caps_lock {
+        if shifted {
+            CapsMode::Lower
+        } else {
+            CapsMode::CapsLock
+        }
+    } else if shifted {
+        CapsMode::ShiftUpper
+    } else {
+        CapsMode::Lower
+    }
+}
+
+/// Vim 逃生键：对齐 classify 规则 2（ESCAPE，或 Ctrl+C / Ctrl+[）。
+pub(crate) fn is_vim_escape_key(key: u16, modifiers: u8) -> bool {
+    key == ESCAPE || ((modifiers & CONTROL) != 0 && matches!(key, KEY_C | LEFT_BRACKET))
+}
+
+/// 仅放行 classify 明确定义的 Ctrl 意图集合，防止 Ctrl+, / Ctrl+1 等未定义
+/// Ctrl 组合误命中规则 16（标点）或规则 23（选词）。
+pub(crate) fn is_ctrl_classified_intent(intent: Option<KeyIntent>) -> bool {
+    matches!(
+        intent,
+        Some(
+            KeyIntent::ToggleAscii
+                | KeyIntent::TogglePunct
+                | KeyIntent::ToggleTraditional
+                | KeyIntent::BackspaceSyllable
+                | KeyIntent::MoveSyllableLeft
+                | KeyIntent::MoveSyllableRight
+                | KeyIntent::DeleteCandidate
+        )
+    )
 }
 
 /// 从 macOS 用户偏好构造 `ClassifyConfig`，供 `compile_macos_classify_bin`（消费 `keymaps/mac.toml` + `punct_fst.toml`）编译。
@@ -117,109 +152,6 @@ pub(crate) fn classify_key(
     interp::key(&cached.graph, state, u32::from(key), mods, caps)
 }
 
-#[repr(C)]
-pub(crate) enum Shortcut {
-    None,
-    InputMode,
-    Width,
-    Punctuation,
-    Traditional,
-    VimEscape,
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_input_shortcut(
-    key: u16,
-    modifiers: u8,
-    _scalar: u32,
-    vim: bool,
-) -> Shortcut {
-    let mods = build_mods(modifiers, is_keypad_keycode(key));
-    let mut state = EditState::default();
-    state.mode.set(ModeBits::VIM_APP, vim);
-    let (verdict, intent) = classify_key(&state, key, mods, CapsMode::Lower);
-    if vim
-        && verdict == KeyVerdict::Pass
-        && (key == ESCAPE || ((modifiers & CONTROL) != 0 && matches!(key, KEY_C | LEFT_BRACKET)))
-    {
-        return Shortcut::VimEscape;
-    }
-    match intent {
-        Some(KeyIntent::ToggleAscii) => Shortcut::InputMode,
-        Some(KeyIntent::ToggleFullWidth) => Shortcut::Width,
-        Some(KeyIntent::TogglePunct) => Shortcut::Punctuation,
-        Some(KeyIntent::ToggleTraditional) => Shortcut::Traditional,
-        _ => Shortcut::None,
-    }
-}
-
-#[repr(C)]
-pub(crate) enum CompositionAction {
-    None,
-    Delete,
-    Discard,
-    CommitPreedit,
-    CommitCandidate,
-    Move,
-    Page,
-    SelectEdge,
-    SelectNumber,
-}
-
-#[repr(C)]
-pub(crate) struct KeyAction {
-    pub kind: CompositionAction,
-    pub value: i32,
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_composition_key(
-    key: u16,
-    _digit: i32,
-    shifted: bool,
-    has_candidates: bool,
-    has_highlight: bool,
-) -> KeyAction {
-    use CompositionAction::*;
-    if key == ESCAPE {
-        return KeyAction {
-            kind: Discard,
-            value: 0,
-        };
-    }
-
-    let keypad = is_keypad_keycode(key);
-    let mods = build_mods(u8::from(shifted), keypad);
-    let mut state = EditState::default();
-    // 置 buffer 非空且临时跳过中文标点 Mealy，使 `classify.bin` 按 `keymaps/mac.toml` 与
-    // `classify.toml`（Rule 11/17/19/21/22/24/25）裁决编辑/翻页/以词定字/选词意图。
-    let _ = state.buffer.push('a');
-    state.cursor = 1;
-    state.mode.set(ModeBits::ASCII_PUNCT, true);
-    state.page_len = if has_candidates { 9 } else { 0 };
-
-    let (_, intent) = classify_key(&state, key, mods, CapsMode::Lower);
-    let (kind, value) = match intent {
-        Some(KeyIntent::Backspace) => (Delete, 0),
-        Some(KeyIntent::CommitRaw) => (CommitPreedit, 0),
-        Some(KeyIntent::Confirm) => (CommitCandidate, 0),
-        Some(KeyIntent::MoveLeft) => (Move, -1),
-        Some(KeyIntent::MoveRight) => (Move, 1),
-        Some(KeyIntent::CandidatePrev) => (Move, -2),
-        Some(KeyIntent::CandidateNext) => (Move, 2),
-        Some(KeyIntent::PagePrev) => (Page, -1),
-        Some(KeyIntent::PageNext) => (Page, 1),
-        Some(KeyIntent::SelectEdgeLeft) if !shifted && has_highlight => (SelectEdge, -1),
-        Some(KeyIntent::SelectEdgeRight) if !shifted && has_highlight => (SelectEdge, 1),
-        Some(KeyIntent::SelectDigit(d)) if !shifted => (SelectNumber, i32::from(d)),
-        // F1：删除旧 `Char('0'..='9') → SelectNumber` 补偿。修正后数字键在 page_len>0 时
-        // 由 classify 统一返回 SelectDigit（上行处理）；`0` 键映射槽 9 恒越界 → core 吞键无操作，
-        // 不再出现 macOS「Char('0') 选第 0 候选」与 Windows「0 不选」相反的问题（审计 P0-2）。
-        _ => (None, 0),
-    };
-    KeyAction { kind, value }
-}
-
 /// Shift+Space 全角模式下的 ASCII 可见字符转全角辅助（非中文标点映射表，与 Windows `ToFullWidth` 对齐）。
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn taishen_input_fullwidth(scalar: u32, ascii_mode: bool) -> u32 {
@@ -231,44 +163,6 @@ pub(crate) extern "C" fn taishen_input_fullwidth(scalar: u32, ascii_mode: bool) 
     } else {
         scalar + 0xfee0
     }
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_input_letter(scalar: u32, shifted: bool, caps_lock: bool) -> i32 {
-    let Some(letter) = char::from_u32(scalar).filter(char::is_ascii_alphabetic) else {
-        return -1;
-    };
-    let letter = if shifted != caps_lock {
-        letter.to_ascii_uppercase()
-    } else {
-        letter.to_ascii_lowercase()
-    };
-    let reply = host().process_key(0, letter);
-    i32::from(reply.consumed && !reply.snapshot.pinyin.is_empty())
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_input_composition_character(scalar: u32) -> bool {
-    let Some(glyph) = char::from_u32(scalar).filter(char::is_ascii) else {
-        return false;
-    };
-    let snap = host().session_snapshot(0);
-    let mode = snap.input_mode;
-    let symbols = snap.is_symbol_prefix;
-    let allowed = match glyph {
-        ';' => snap.semicolon_active,
-        '\'' => mode == 0 && !snap.in_compose && !symbols && !enabled(Id::Shuangpin),
-        '0'..='9' => symbols || (1..=3).contains(&mode),
-        '+' | '-' | '*' | '/' | '(' | ')' | '%' | '^' | '.' => {
-            mode == 1 || (glyph == '.' && mode == 2) || snap.pinyin == "c"
-        }
-        _ => false,
-    };
-    if !allowed {
-        return false;
-    }
-    let reply = host().process_key(0, glyph);
-    reply.snapshot.pinyin != snap.pinyin
 }
 
 #[derive(Default)]

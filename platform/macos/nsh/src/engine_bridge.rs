@@ -1,10 +1,6 @@
 //! macOS 进程内运行时桥接（S1-6：直接调用 `runtime::RuntimeHost::global()`，零 C FFI）。
 
-use std::ffi::CString;
-
 use runtime::{RuntimeHost, protocol::ModeBits};
-
-use crate::preferences::{Id, taishen_preference_read};
 
 #[inline]
 pub(crate) fn host() -> &'static RuntimeHost {
@@ -13,14 +9,6 @@ pub(crate) fn host() -> &'static RuntimeHost {
 
 pub(crate) fn composing() -> bool {
     !host().session_snapshot(0).pinyin.is_empty()
-}
-
-pub(crate) fn in_compose() -> bool {
-    host().session_snapshot(0).in_compose
-}
-
-pub(crate) fn compose_prefix() -> String {
-    host().session_snapshot(0).compose_prefix
 }
 
 pub(crate) fn ascii_mode() -> bool {
@@ -41,8 +29,9 @@ pub(crate) fn ascii_punct() -> bool {
     host().session_settings(0).ascii_punct
 }
 
+/// 候选页大小唯一真源 = 运行时会话 `page_size`（F1/F3 九槽语义，钳制 1..=9）。
 pub(crate) fn page_size() -> i32 {
-    taishen_preference_read(Id::CandidateCount as i32).clamp(1, 20)
+    i32::from(host().session_settings(0).page_size.clamp(1, 9))
 }
 
 pub(crate) fn preedit() -> String {
@@ -65,17 +54,5 @@ pub(crate) fn candidates() -> Vec<String> {
             .into_iter()
             .map(|c| c.text)
             .collect()
-    }
-}
-
-pub(crate) fn select(index: i32) -> Option<CString> {
-    let idx = usize::try_from(index).ok()?;
-    let reply = host().select_global_candidate(0, idx);
-    if let Some(text) = reply.committed_text.filter(|s| !s.is_empty()) {
-        CString::new(text).ok()
-    } else if reply.snapshot.in_compose {
-        CString::new(reply.snapshot.compose_prefix).ok()
-    } else {
-        None
     }
 }

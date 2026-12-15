@@ -15,15 +15,18 @@ use nsh_platform_macos::{
     objc2_foundation::{NSRect, NSString},
 };
 
-use runtime::protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, ModeBits, Mods, PunctState};
+use runtime::{
+    StepReply,
+    protocol::{InputEvent, KeyIntent, KeyVerdict, ModeBits},
+};
 
 use crate::{
     Surface, SurfaceKind,
-    candidate_layout::{self, Cursor, taishen_candidate_move, taishen_candidate_page},
+    candidate_layout::{self, Cursor, taishen_candidate_move},
     candidate_view::CandidateMenu,
     engine_bridge::{self, host},
     input_key_state::{ShiftTap, taishen_shift_tap_changed},
-    input_routing::{self, CompositionAction, Shortcut, enabled},
+    input_routing::{self, enabled},
     interface_language,
     popup::{taishen_popup_hide, taishen_popup_indicator, taishen_popup_toolbar},
     preferences::{Id, taishen_preference_apply, taishen_preference_write},
@@ -35,7 +38,6 @@ unsafe extern "C" {
     fn taishen_host_client(owner: NonNull<AnyObject>) -> *mut AnyObject;
     fn taishen_host_bundle(client: &AnyObject) -> *mut NSString;
     fn taishen_host_caret(client: &AnyObject) -> NSRect;
-    fn taishen_host_previous_digit(client: &AnyObject) -> bool;
     fn taishen_host_mark(client: &AnyObject, text: *const c_char);
     fn taishen_host_insert(client: &AnyObject, text: *const c_char);
     fn taishen_host_insert_pair(
@@ -63,10 +65,7 @@ struct InputSession {
     cursor: Cursor,
     menu: Option<CandidateMenu>,
     shift: ShiftTap,
-    fullwidth: bool,
-    punct: PunctState,
     marked: bool,
-    voice_candidate: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -163,22 +162,31 @@ impl InputSession {
 
     fn insert(&mut self, client: &AnyObject, text: &CStr) {
         self.marked = false;
-        self.punct.after_digit = text.to_bytes().last().is_some_and(u8::is_ascii_digit);
         unsafe { taishen_host_insert(client, text.as_ptr()) };
     }
 
     fn commit_raw(&mut self, client: Option<&AnyObject>) {
-        let text = if composing() {
-            engine_bridge::preedit()
-        } else {
-            String::new()
+        let reply = host().step_event(
+            0,
+            InputEvent::Key {
+                intent: KeyIntent::CommitRaw,
+            },
+        );
+        let Some(client) = client else {
+            self.reset();
+            return;
         };
-        self.reset();
-        match (client, CString::new(text).ok()) {
-            (Some(client), Some(text)) if !text.is_empty() => self.insert(client, &text),
-            (Some(client), _) => self.set_marked(client, String::new()),
-            _ => self.marked = false,
+        if let Some(text) = &reply.committed_text
+            && let Ok(cstr) = CString::new(text.clone())
+        {
+            unsafe { taishen_host_insert(client, cstr.as_ptr()) };
         }
+        self.marked = false;
+        self.candidates.clear();
+        self.menu = None;
+        self.cursor = Cursor::default();
+        self.set_marked(client, String::new());
+        self.hide_candidate();
     }
 
     fn hide_candidate(&mut self) {
@@ -205,7 +213,6 @@ impl InputSession {
         self.cursor = Cursor::default();
         self.menu = None;
         self.candidates.clear();
-        self.voice_candidate = false;
         self.hide_candidate();
         host().reset(0);
     }
@@ -334,347 +341,274 @@ impl InputSession {
         self.shift.pending = false;
         self.hide_indicator();
         let Some(client) = client else { return false };
-        let raw = event
-            .charactersIgnoringModifiers()
-            .map(|text| text.to_string())
-            .unwrap_or_default();
+        // macOS 系统/应用修饰键放行：classify 规则均不消费 Super/Alt，
+        // 禁止吞掉 Cmd+C / Cmd+Space / Opt+Backspace。
+        if flags.intersects(Modifiers::Command | Modifiers::Option) {
+            return false;
+        }
         let chars = event
             .characters()
             .map(|text| text.to_string())
             .unwrap_or_default();
-        let scalar = raw.chars().next().map_or(0, |value| value as u32);
         let typed = chars.chars().next().map_or(0, |value| value as u32);
         let modifiers = u8::from(shifted)
             | (u8::from(flags.contains(Modifiers::Control)) << 1)
             | (u8::from(flags.contains(Modifiers::Option)) << 2)
             | (u8::from(flags.contains(Modifiers::Command)) << 3);
         let vim = self.application(|application| application.is_some_and(|rule| rule.vim));
-        let shortcut = input_routing::taishen_input_shortcut(key, modifiers, scalar, vim);
-        match shortcut {
-            Shortcut::VimEscape => {
-                self.reset();
-                self.set_marked(client, String::new());
-                engine_bridge::set_ascii_mode(true);
-                return false;
-            }
-            Shortcut::InputMode => {
+
+        // 唯一一次权威裁决：权威 EditState + 前台应用属性 → classify_key（禁伪造 default 态）。
+        let mut edit_state = host().session_edit_state(0);
+        edit_state.mode.set(ModeBits::VIM_APP, vim);
+        let mods = input_routing::build_mods(modifiers, input_routing::is_keypad_keycode(key));
+        let caps = input_routing::build_caps_mode(flags.contains(Modifiers::CapsLock), shifted);
+        let (verdict, intent) = input_routing::classify_key(&edit_state, key, mods, caps);
+
+        // Vim 逃生：vim 应用中 Esc / Ctrl+C / Ctrl+[ 判 Pass，复位并切英文。
+        if vim && verdict == KeyVerdict::Pass && input_routing::is_vim_escape_key(key, modifiers) {
+            self.reset();
+            self.set_marked(client, String::new());
+            engine_bridge::set_ascii_mode(true);
+            return false;
+        }
+
+        // Control 守卫：仅放行 classify 明确定义的 Ctrl 意图，防未定义组合误命中标点/选词。
+        if flags.contains(Modifiers::Control) && !input_routing::is_ctrl_classified_intent(intent) {
+            return false;
+        }
+
+        // 模式快捷键意图（维持旧时序：先于取消语音录音执行）。
+        match intent {
+            Some(KeyIntent::ToggleAscii) => {
                 if composing() {
                     self.commit_raw(Some(client));
                 }
                 self.toggle_mode(state, Some(client));
                 return true;
             }
-            Shortcut::Width => {
-                self.fullwidth = !self.fullwidth;
+            Some(KeyIntent::ToggleFullWidth) => {
+                host().step_event(
+                    0,
+                    InputEvent::Key {
+                        intent: KeyIntent::ToggleFullWidth,
+                    },
+                );
                 return true;
             }
-            Shortcut::Punctuation | Shortcut::Traditional => {
-                let command = if matches!(shortcut, Shortcut::Punctuation) {
-                    HostCommand::Punctuation
-                } else {
-                    HostCommand::Traditional
-                };
-                self.command(state, command);
+            Some(KeyIntent::TogglePunct) => {
+                self.command(state, HostCommand::Punctuation);
                 return true;
             }
-            Shortcut::None => {}
+            Some(KeyIntent::ToggleTraditional) => {
+                self.command(state, HostCommand::Traditional);
+                return true;
+            }
+            _ => {}
         }
-        if flags.intersects(extra) {
-            return false;
-        }
+
+        // 取消进行中的语音录音。
         if voice_session::active(state as usize) {
             voice_session::cancel(state as usize);
             self.refresh_toolbar(state);
         }
-        if self.voice_candidate {
-            if matches!(key, input_routing::RETURN | input_routing::KEYPAD_ENTER) {
-                self.select(state, client, self.cursor.highlighted);
+
+        if verdict != KeyVerdict::EatAndStep {
+            if verdict == KeyVerdict::Eat {
                 return true;
             }
-            if self.composition_key(state, client, key, &raw, shifted) {
+            // Pass：空闲且全角态时把 ASCII 可见字符转全角。
+            if !composing()
+                && edit_state.mode.contains(ModeBits::FULL_WIDTH)
+                && !flags.contains(Modifiers::Control)
+                && let Some(glyph) =
+                    char::from_u32(input_routing::taishen_input_fullwidth(typed, ascii()))
+                        .filter(|value| *value != '\0')
+            {
+                if let Ok(text) = CString::new(glyph.to_string()) {
+                    self.insert(client, &text);
+                }
+                host().step_event(
+                    0,
+                    InputEvent::SurroundingSync {
+                        before: glyph.to_string(),
+                        after: String::new(),
+                    },
+                );
                 return true;
             }
-            self.reset();
-        }
-        if self.fullwidth
-            && !composing()
-            && let Some(glyph) =
-                char::from_u32(input_routing::taishen_input_fullwidth(typed, ascii()))
-                    .filter(|value| *value != '\0')
-        {
-            if let Ok(text) = CString::new(glyph.to_string()) {
-                self.insert(client, &text);
+            // 若仍在组字：先把预编辑原样提交。
+            if composing() {
+                self.commit_raw(Some(client));
             }
-            return true;
-        }
-        if ascii() && !composing() {
+            // 透传事实上报（对齐 Windows F5 ReportSurroundingPassthrough）：
+            // 过滤控制字符与 AppKit 功能键 PUA 码位，punct 状态由 core 权威维护。
+            if !flags.contains(Modifiers::Control) {
+                let visible: String = chars
+                    .chars()
+                    .filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))
+                    .collect();
+                if !visible.is_empty() {
+                    host().step_event(
+                        0,
+                        InputEvent::SurroundingSync {
+                            before: visible,
+                            after: String::new(),
+                        },
+                    );
+                }
+            }
             return false;
         }
-        let letter = input_routing::taishen_input_letter(
-            scalar,
-            shifted,
-            flags.contains(Modifiers::CapsLock),
-        );
-        if letter >= 0 {
-            if letter == 1 {
-                self.reload(state, client);
-            }
-            return letter == 1;
-        }
-        if composing() {
-            if input_routing::taishen_input_composition_character(typed) {
-                self.reload(state, client);
-                return true;
-            }
-            if self.composition_key(state, client, key, &raw, shifted) {
-                return true;
-            }
-        }
-        if !ascii() && !engine_bridge::ascii_punct() {
-            let mods = input_routing::build_mods(modifiers, input_routing::is_keypad_keycode(key));
-            let caps = if flags.contains(Modifiers::CapsLock) {
-                CapsMode::CapsLock
-            } else if shifted {
-                CapsMode::ShiftUpper
-            } else {
-                CapsMode::Lower
+
+        let Some(intent) = intent else { return true };
+
+        // 候选网格高亮与抽屉交互（纯渲染层，不改引擎候选集）。
+        if matches!(
+            intent,
+            KeyIntent::MoveLeft
+                | KeyIntent::MoveRight
+                | KeyIntent::CandidatePrev
+                | KeyIntent::CandidateNext
+        ) && !flags.contains(Modifiers::Control)
+            && !self.candidates.is_empty()
+        {
+            let direction = match intent {
+                KeyIntent::MoveLeft => -1,
+                KeyIntent::MoveRight => 1,
+                KeyIntent::CandidatePrev => -2,
+                _ => 2,
             };
-            let mut probe = EditState {
-                punct: self.punct,
-                ..EditState::default()
-            };
-            probe.mode.set(ModeBits::FULL_WIDTH, self.fullwidth);
-            probe
-                .mode
-                .set(ModeBits::TRADITIONAL, engine_bridge::traditional());
-            let (verdict, intent) = input_routing::classify_key(&probe, key, mods, caps);
-            if verdict == KeyVerdict::EatAndStep
-                && let Some(intent @ (KeyIntent::Char(_) | KeyIntent::PunctPair { .. })) = intent
+            let page_size = engine_bridge::page_size();
+            if let Some(surface) = &self.candidate
+                && taishen_candidate_move(
+                    surface,
+                    &mut self.cursor,
+                    self.candidates.len() as i32,
+                    page_size,
+                    enabled(Id::Vertical),
+                    direction,
+                )
             {
-                self.punctuation(state, client, key, mods, caps, intent);
-                return true;
-            }
-        }
-        if composing() {
-            self.commit_raw(Some(client));
-        }
-        self.punct.after_digit =
-            chars.len() == 1 && chars.as_bytes()[0].is_ascii_digit() && !shifted;
-        false
-    }
-
-    fn composition_key(
-        &mut self,
-        state: *const RefCell<Self>,
-        client: &AnyObject,
-        key: u16,
-        chars: &str,
-        shifted: bool,
-    ) -> bool {
-        let count = self.candidates.len() as i32;
-        let page_size = engine_bridge::page_size();
-        let highlight = self.cursor.highlighted;
-        let action = input_routing::taishen_composition_key(
-            key,
-            chars.parse().unwrap_or(-1),
-            shifted,
-            count != 0,
-            contains(&self.candidates, highlight),
-        );
-        match action.kind {
-            CompositionAction::None => return false,
-            CompositionAction::Delete => {
-                host().backspace(0);
-                self.reload(state, client);
-            }
-            CompositionAction::Discard => {
-                self.reset();
-                self.set_marked(client, String::new());
-            }
-            CompositionAction::CommitPreedit => self.commit_raw(Some(client)),
-            CompositionAction::CommitCandidate => self.select(state, client, highlight),
-            CompositionAction::Move => {
-                if let Some(surface) = &self.candidate
-                    && taishen_candidate_move(
-                        surface,
-                        &mut self.cursor,
-                        count,
-                        page_size,
-                        enabled(Id::Vertical),
-                        action.value,
-                    )
-                {
-                    self.menu = None;
-                    self.refresh(state, client);
-                }
-            }
-            CompositionAction::Page => self.page(state, client, action.value),
-            CompositionAction::SelectEdge => {
-                let mut chars = self.candidates[highlight as usize].chars();
-                if let Some(glyph) = if action.value < 0 {
-                    chars.next()
-                } else {
-                    chars.next_back()
-                } {
-                    let mut text = engine_bridge::compose_prefix();
-                    text.push(glyph);
-                    self.reset();
-                    if let Ok(text) = CString::new(text) {
-                        self.insert(client, &text);
-                    }
-                }
-            }
-            CompositionAction::SelectNumber => {
-                let index = self
-                    .candidate
-                    .as_ref()
-                    .map_or(-2, |surface| surface.candidates.numbered(action.value));
-                if index == -2 {
-                    return false;
-                }
-                if index >= 0 {
-                    self.select(state, client, index);
-                }
-            }
-        }
-        true
-    }
-
-    fn update_punct_from_char(&mut self, ch: char) {
-        match ch {
-            '“' => self.punct.double_quote_open = true,
-            '”' => self.punct.double_quote_open = false,
-            '‘' => self.punct.single_quote_open = true,
-            '’' => self.punct.single_quote_open = false,
-            _ => {}
-        }
-        self.punct.after_digit = ch.is_ascii_digit();
-    }
-
-    fn punctuation(
-        &mut self,
-        state: *const RefCell<Self>,
-        client: &AnyObject,
-        key: u16,
-        mods: Mods,
-        caps: CapsMode,
-        initial_intent: KeyIntent,
-    ) {
-        let was_composing = composing();
-        let prefix = if was_composing {
-            self.cursor.expanded = false;
-            if !engine_bridge::in_compose()
-                && contains(&self.candidates, self.cursor.highlighted)
-                && let Some(selected) = engine_bridge::select(self.cursor.highlighted)
-                && !engine_bridge::in_compose()
-            {
-                selected.to_string_lossy().into_owned()
-            } else {
-                let prefix = engine_bridge::compose_prefix();
-                host().reset(0);
-                prefix
-            }
-        } else {
-            String::new()
-        };
-
-        let eval_after_digit = if was_composing {
-            prefix.as_bytes().last().is_some_and(u8::is_ascii_digit)
-        } else {
-            self.punct.after_digit || unsafe { taishen_host_previous_digit(client) }
-        };
-        let intent = if eval_after_digit != self.punct.after_digit {
-            let mut eval_state = EditState {
-                punct: PunctState {
-                    after_digit: eval_after_digit,
-                    ..self.punct
-                },
-                ..EditState::default()
-            };
-            eval_state.mode.set(ModeBits::FULL_WIDTH, self.fullwidth);
-            eval_state
-                .mode
-                .set(ModeBits::TRADITIONAL, engine_bridge::traditional());
-            match input_routing::classify_key(&eval_state, key, mods, caps) {
-                (KeyVerdict::EatAndStep, Some(re_intent)) => re_intent,
-                _ => initial_intent,
-            }
-        } else {
-            initial_intent
-        };
-
-        match intent {
-            KeyIntent::PunctPair {
-                open,
-                close,
-                caret_delta,
-            } => {
-                if caret_delta < 0 {
-                    let mut pair_text = prefix.clone();
-                    pair_text.push(open);
-                    let offset = pair_text.encode_utf16().count();
-                    pair_text.push(close);
-                    let paired = CString::new(pair_text).is_ok_and(|pair| unsafe {
-                        taishen_host_insert_pair(client, pair.as_ptr(), offset, self.marked)
-                    });
-                    if paired {
-                        self.marked = false;
-                        self.punct.after_digit = false;
+                // 逻辑页变化时把 core 的 page_cursor 对齐到同一页。
+                let new_page = self.cursor.highlighted / page_size;
+                let current_page = i32::from(edit_state.page_cursor);
+                if new_page != current_page {
+                    let (align, steps) = if new_page > current_page {
+                        (KeyIntent::PageNext, (new_page - current_page) as usize)
                     } else {
-                        let mut open_only = prefix;
-                        open_only.push(open);
-                        if let Ok(text) = CString::new(open_only) {
-                            self.insert(client, &text);
-                        }
-                        self.update_punct_from_char(open);
+                        (KeyIntent::PagePrev, (current_page - new_page) as usize)
+                    };
+                    for _ in 0..steps {
+                        host().step_event(0, InputEvent::Key { intent: align });
                     }
-                } else {
-                    let mut text = prefix;
-                    text.push(open);
-                    text.push(close);
-                    if let Ok(cstr) = CString::new(text) {
-                        self.insert(client, &cstr);
-                    }
-                    self.punct.after_digit = false;
                 }
-                host().notify_punctuation(0, open);
+                self.menu = None;
+                self.refresh(state, client);
+                return true;
             }
-            KeyIntent::Char(ch) => {
-                let mut text = prefix;
-                text.push(ch);
-                if let Ok(cstr) = CString::new(text) {
-                    self.insert(client, &cstr);
-                }
-                self.update_punct_from_char(ch);
-                host().notify_punctuation(0, ch);
-            }
-            _ => {}
         }
 
-        if was_composing {
-            self.reload(state, client);
+        if intent == KeyIntent::Confirm {
+            let page_size = engine_bridge::page_size();
+            let page_start = (self.cursor.highlighted / page_size) * page_size;
+            let reply = if self.cursor.highlighted != page_start
+                && contains(&self.candidates, self.cursor.highlighted)
+            {
+                host().select_global_candidate(0, self.cursor.highlighted as usize)
+            } else {
+                host().step_event(
+                    0,
+                    InputEvent::Key {
+                        intent: KeyIntent::Confirm,
+                    },
+                )
+            };
+            self.apply_step_reply(state, client, reply);
+            return true;
+        }
+
+        // 其余全部意图 100% 直通 step_event。
+        let reply = host().step_event(0, InputEvent::Key { intent });
+        self.apply_step_reply(state, client, reply);
+        return true;
+    }
+
+    /// 全部 StepReply 统一落盘与刷新：配对符走 insert_pair + caret 回移，
+    /// AX 不支持时优雅降级为只插开符并补发 SurroundingSync 令 core 翻转引号奇偶。
+    fn apply_step_reply(
+        &mut self,
+        state: *const RefCell<Self>,
+        client: &AnyObject,
+        reply: StepReply,
+    ) {
+        if reply.caret_delta < 0 {
+            if let Some(full) = &reply.committed_text {
+                let tail = (-i32::from(reply.caret_delta)) as usize;
+                let kept = full.chars().count().saturating_sub(tail);
+                let open_prefix: String = full.chars().take(kept).collect();
+                let offset = open_prefix.encode_utf16().count();
+                let open_tail = open_prefix.chars().next_back().unwrap_or(' ');
+                let was_marked = self.marked;
+                let paired = CString::new(full.clone()).is_ok_and(|cstr| unsafe {
+                    taishen_host_insert_pair(client, cstr.as_ptr(), offset, was_marked)
+                });
+                if paired {
+                    self.marked = false;
+                } else {
+                    // 优雅降级：仅插入去掉闭符后的开符前缀，并补发 SurroundingSync
+                    // 令 core 翻转引号奇偶（与实际落盘文档严格一致）。
+                    if let Ok(cstr) = CString::new(open_prefix) {
+                        unsafe { taishen_host_insert(client, cstr.as_ptr()) };
+                    }
+                    self.marked = false;
+                    host().step_event(
+                        0,
+                        InputEvent::SurroundingSync {
+                            before: open_tail.to_string(),
+                            after: String::new(),
+                        },
+                    );
+                }
+            }
+        } else if let Some(text) = &reply.committed_text
+            && let Ok(cstr) = CString::new(text.clone())
+        {
+            unsafe { taishen_host_insert(client, cstr.as_ptr()) };
+            self.marked = false;
+        }
+
+        if reply.snapshot.pinyin.is_empty() {
+            self.candidates.clear();
+            self.menu = None;
+            self.cursor = Cursor::default();
+            self.set_marked(client, String::new());
+            self.hide_candidate();
+        } else {
+            self.candidates = engine_bridge::candidates();
+            self.menu = None;
+            let page_size = reply.snapshot.page_size.clamp(1, 9);
+            self.cursor.highlighted =
+                (usize::from(reply.snapshot.current_page) * usize::from(page_size))
+                    .min(self.candidates.len().saturating_sub(1)) as i32;
+            if self.candidates.is_empty() {
+                self.cursor.expanded = false;
+            }
+            let preedit = if self.inline() {
+                engine_bridge::preedit()
+            } else {
+                String::new()
+            };
+            self.set_marked(client, preedit);
+            self.refresh(state, client);
         }
     }
 
     fn select(&mut self, state: *const RefCell<Self>, client: &AnyObject, index: i32) {
-        if contains(&self.candidates, index)
-            && let Some(text) = engine_bridge::select(index)
-        {
-            self.voice_candidate = false;
-            if !engine_bridge::in_compose() {
-                self.insert(client, &text);
-            }
-            if enabled(Id::DebugLog) {
-                unsafe {
-                    libc::syslog(
-                        libc::LOG_INFO,
-                        c"TaishenIME candidate committed at index %d".as_ptr(),
-                        index,
-                    )
-                };
-            }
-            self.reload(state, client);
+        if !contains(&self.candidates, index) {
+            return;
         }
+        let reply = host().select_global_candidate(0, index as usize);
+        self.apply_step_reply(state, client, reply);
     }
 
     fn reload(&mut self, state: *const RefCell<Self>, client: &AnyObject) {
@@ -722,15 +656,13 @@ impl InputSession {
     }
 
     fn page(&mut self, state: *const RefCell<Self>, client: &AnyObject, delta: i32) {
-        if taishen_candidate_page(
-            &mut self.cursor,
-            self.candidates.len() as i32,
-            engine_bridge::page_size(),
-            delta,
-        ) {
-            self.menu = None;
-            self.refresh(state, client);
-        }
+        let intent = if delta > 0 {
+            KeyIntent::PageNext
+        } else {
+            KeyIntent::PagePrev
+        };
+        let reply = host().step_event(0, InputEvent::Key { intent });
+        self.apply_step_reply(state, client, reply);
     }
 
     fn candidate_action(
@@ -794,10 +726,7 @@ extern "C" fn taishen_session_create(owner: NonNull<AnyObject>) -> *mut RefCell<
         cursor: Cursor::default(),
         menu: None,
         shift: ShiftTap::default(),
-        fullwidth: false,
-        punct: PunctState::default(),
         marked: false,
-        voice_candidate: false,
     })))
 }
 
@@ -857,7 +786,6 @@ extern "C" fn taishen_session_deactivate(
             active.set(ptr::null());
         }
     });
-    session.punct = PunctState::default();
     session.commit_raw(client);
     session.hide_indicator();
 }
@@ -920,7 +848,6 @@ fn voice_result(owner: usize, result: Result<CString, &'static str>) {
             && let Some(client) = session.client()
             && host().inject_voice_result(0, text_str).0
         {
-            session.voice_candidate = true;
             session.reload(state, &client);
         }
     }
