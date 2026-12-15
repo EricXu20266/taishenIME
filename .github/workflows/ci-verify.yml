@@ -181,7 +181,9 @@ jobs:
         shell: pwsh
         run: |
           cargo test --release -p compiler
-          cargo run --release -p compiler -- classify --platform all --max-seconds 10
+          # Why: F1(symbol_prefix)+TD-5(special_prefix) 将 α 全空间比对点扩至 1.75 亿（+90%），
+          # 共享 Windows runner 实测约 10.7s，上限按比例调整为 20s（保持 100% 全空间穷举不变）。
+          cargo run --release -p compiler -- classify --platform all --max-seconds 20
 
       - name: Architecture boundary check (S0-3 / S1-6 C4 & FFI=4)
         shell: pwsh
