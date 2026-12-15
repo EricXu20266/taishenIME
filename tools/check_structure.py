@@ -575,6 +575,85 @@ def check_c1_client_effvk_guard():
     return failed
 
 
+# ── macOS C1 守卫（E2 任务单）：防历史语义路由壳 / 影子状态回潮 ──
+# E2 提交 1 已清零的符号；macOS 平台层代码（nsh/src/*.rs + BridgeInputMethod.swift）
+# 再次出现即违规。语义裁决唯一入口 = 权威 EditState → classify_key → step_event。
+C1_MACOS_BANNED_SYMBOLS = (
+    "taishen_composition_key",
+    "taishen_input_composition_character",
+    "taishen_input_letter",
+    "taishen_input_shortcut",
+    "taishen_host_previous_digit",
+    "voice_candidate",
+    "update_punct_from_char",
+    "PunctState",
+    "CompositionAction",
+    "notify_punctuation",
+)
+# 调用形态（字面调用式，非标识符词边界）：宿主侧不得再走 process_key / backspace 旁路。
+C1_MACOS_BANNED_CALLS = (
+    (re.compile(r"host\(\)\.process_key"), "host().process_key"),
+    (re.compile(r"host\(\)\.backspace"), "host().backspace"),
+)
+
+
+def check_c1_macos_rules():
+    """macOS C1 守卫（E2 任务单）：
+    1. 严禁回归符号在 platform/macos/nsh/src/*.rs 与 BridgeInputMethod.swift 再现；
+    2. preferences.rs 必须引用 SettingKey（防退回独立手写默认表）；
+    3. input_session.rs / input_routing.rs 禁止 EditState::default() 伪造状态喂 classify_key。
+    """
+    failed = 0
+    scan_files = []
+    nsh_src = ROOT / "platform/macos/nsh/src"
+    if nsh_src.exists():
+        for p in sorted(nsh_src.glob("*.rs")):
+            scan_files.append((p.relative_to(ROOT).as_posix(), p))
+    swift = ROOT / "platform/macos/Sources/TaishenIME/BridgeInputMethod.swift"
+    if swift.exists():
+        scan_files.append((swift.relative_to(ROOT).as_posix(), swift))
+
+    # 1. 严禁回归符号 + 调用形态
+    for rel, p in scan_files:
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        for sym in C1_MACOS_BANNED_SYMBOLS:
+            if re.search(rf"\b{re.escape(sym)}\b", text):
+                print(f"[FAIL] macOS C1 严禁回归: `{sym}` 出现在 {rel}")
+                failed += 1
+        for pat, desc in C1_MACOS_BANNED_CALLS:
+            if pat.search(text):
+                print(f"[FAIL] macOS C1 严禁回归: `{desc}` 出现在 {rel}")
+                failed += 1
+
+    # 2. preferences.rs 必须引用 SettingKey（单一设置真源）
+    prefs = ROOT / "platform/macos/nsh/src/preferences.rs"
+    if not prefs.exists():
+        print("[FAIL] macOS C1: 缺少 platform/macos/nsh/src/preferences.rs")
+        failed += 1
+    elif "SettingKey" not in prefs.read_text(encoding="utf-8", errors="ignore"):
+        print("[FAIL] macOS C1: preferences.rs 未引用 SettingKey（退回独立手写默认表？）")
+        failed += 1
+
+    # 3. 禁止 EditState::default() 伪造状态喂 classify_key
+    for fname in ("input_session.rs", "input_routing.rs"):
+        f = nsh_src / fname
+        if f.exists() and "EditState::default()" in f.read_text(
+            encoding="utf-8", errors="ignore"
+        ):
+            print(
+                f"[FAIL] macOS C1: {fname} 出现 EditState::default() 伪造状态 "
+                "（权威态必须取 host().session_edit_state）"
+            )
+            failed += 1
+
+    if failed == 0:
+        print(
+            "[OK]   macOS C1: 历史路由壳/影子状态零回归，preferences 引用 SettingKey，"
+            "无 EditState::default() 伪造状态"
+        )
+    return failed
+
+
 def check_interp_standalone_gate():
     """P1-3：interp 的 std 桥接必须被 standalone-nostd 门控。
 
@@ -1305,6 +1384,7 @@ def main():
     failed += check_c1_registered_red_list()
     failed += check_c1_structural_rules()
     failed += check_c1_client_effvk_guard()
+    failed += check_c1_macos_rules()
     failed += check_interp_standalone_gate()
     if failed > 0:
         print(f"\n[FAIL] 全平台架构不变量检查共失败 {failed} 项")
