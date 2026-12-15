@@ -232,7 +232,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 代码与自动化门禁已全线收官，以下为仍未闭环的真实外部/后续项：
 
 1. **Windows 桌面真机体验验收**（用户进行中）：候选窗/设置窗/语音在真实宿主中的体验验收，受隔离桌面限制需用户在 `Default` 桌面执行。
-2. **macOS 平台层收口（E2）**：删除 `platform/macos/nsh/src/input_session.rs` 本地 `PunctState` 副本、直通 `step_event`、preferences 接 `generated_settings`；待 macOS CI 编验。
+2. **macOS 平台层收口（E2）**：代码收口已完成（`c1322e2`）——删除 `platform/macos/nsh/src/input_session.rs` 本地 `PunctState` 副本、直通 `step_event`、preferences 接 `generated_settings`，并追加三处收口审计修复（预编辑残留清除、候选边界吞键、AX 未授权标点回落）；仅余推送后由 `.github/workflows/macos-dmg.yml` 远端实编验收。
 3. **远端 CI 实跑项**：Linux Kani CI 实跑（`kani-verify.yml`）、ARM64 NEON 实跑（`engine-arm64.yml`）、S0.5-2 夜间 1h fuzz、V3 4 周日志积累。
 4. **S5**：Linux / Android / iOS 平台补齐。
 
