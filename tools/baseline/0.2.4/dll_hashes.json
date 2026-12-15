@@ -1,0 +1,31 @@
+{
+  "version": "0.2.4",
+  "recorded_at": "2026-12-15T02:54:45Z",
+  "source_dir": "platform/windows/out",
+  "artifacts": {
+    "taishen_server.exe": {
+      "sha256": "ac68c60c598c70c25b3668266c7292a8f9b7b436b1eb965ca00d490671fa830a",
+      "bytes": 6838664
+    },
+    "taishen_ime.dll": {
+      "sha256": "91a5603319fdb8043425a5f03d65bd74981934b8d8b05be2f24e1778cc6ed202",
+      "bytes": 854920
+    },
+    "taishen_ime_x86.dll": {
+      "sha256": "d61fe9fe31e19002055075859db8fd156146929a8f880b958bc3e43482fb9ba6",
+      "bytes": 730504
+    },
+    "taishen_ime_imm32.ime": {
+      "sha256": "7c20c1eb4bced01a76bb862e9acf61b5360f8bd001223332ca70d9efb9b6bcf3",
+      "bytes": 560008
+    },
+    "taishen_ime_imm32_x86.ime": {
+      "sha256": "4b9843118d3f237507d99df9472c2dcafd13b8ce232ae786b648697e9e5b6866",
+      "bytes": 471944
+    },
+    "taishen_settings.exe": {
+      "sha256": "77cc55d8c2fb38b6511d7bc8169e2ac804464f19ab8290c169c0c6576dd5f236",
+      "bytes": 16272264
+    }
+  }
+}

@@ -73,12 +73,15 @@ C1_BANNED_CPP_SYMBOLS = [
     ("g_fullWidth", "platform/windows/src/tsf_keyevent.cpp", "S2-3 清零"),
 ]
 
-# C1 已清零符号（S0.5-5）：严禁在 platform/windows/{src,include} 任意位置重新出现
+# C1 已清零符号（S0.5-5 + F8 任务单 D1 补录）：严禁在 platform/windows/{src,include} 任意位置重新出现
 C1_STRICT_BANNED_CPP_SYMBOLS = (
     "EvalEngineKeyEat",
     "EvalPreEngineEat",
     "ShouldEatKeyRemote",
     "RemoteEngineMirror",
+    # F5 已清零的本地标点副本（F8 任务单 D1 要求纳入严禁回归名单）
+    "tryHandleRemotePunct",
+    "IsCharBeforeCaretAsciiDigit",
 )
 
 
@@ -309,6 +312,216 @@ def check_c1_registered_red_list():
         f"({', '.join(C1_STRICT_BANNED_CPP_SYMBOLS)} 均已清零)"
     )
     return 0
+
+
+# ── C1 结构规则（F8 任务单 D1）：防 C++ 控制面回潮 ──
+# 语义命令 = 直接驱动引擎会话状态的 rt:: 调用（按键路由语义）。
+# 排除会话前置与单入口（GetSnapshot / Reset / SetOption / StepEvent / ClassifySync /
+# ReportConsumed / InitDict / Shutdown / 语音与词库管理通道等）——它们不构成路由语义。
+C1_RT_SEMANTIC_COMMANDS = (
+    "ProcessKey",
+    "Backspace",
+    "BackspaceSyllable",
+    "MoveCursor",
+    "Page",
+    "SelectCandidate",
+    "Confirm",
+    "CommitRaw",
+    "CommitWord",
+    "ComposeUndo",
+    "TakeChar",
+    "Reconvert",
+)
+
+# 结构规则文件白名单：历史测试模拟壳，仅供单测链接，不进生产 DLL/server。
+# 唯一文件 + 原因显式登记（F8 任务单 D1 要求）；严禁把 server_keyinput.cpp /
+# tsf_key_sink.cpp / imm32_ime.cpp 等生产文件加入白名单。
+C1_STRUCTURAL_WHITELIST = {
+    "platform/windows/src/tsf_keyevent.cpp": (
+        "测试模拟壳：仅被 test_banner_window 等单测目标链接（CMakeLists.txt），"
+        "不进生产 DLL/server；其键路由逻辑已随 F4c 删除，"
+        "现存 UpdateAfterDigitOnPassthrough 等纯函数 harness 供 test_ascii_mode/"
+        "test_punctuation 回归使用"
+    ),
+}
+
+_C1_RT_CALL_RE = re.compile(r"\btaishen::rt::(\w+)\s*\(")
+_C1_SWITCH_EFFVK_RE = re.compile(r"\bswitch\s*\(\s*effVk\s*\)")
+_C1_EFFVK_EQ_RE = re.compile(r"\beffVk\s*==")
+_C1_CTRL_KEYWORDS = frozenset(("if", "for", "while", "switch", "catch"))
+
+
+def _strip_cpp_comments(text: str) -> str:
+    """移除 C++ // 行注释与 /* */ 块注释（含字符串/字符字面量保护），保留换行以维持偏移。"""
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    in_char = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if in_char:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_char = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "'":
+            in_char = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _is_control_stmt_open(stripped: str, brace_pos: int) -> bool:
+    """判断 brace_pos 处的 `{` 是否由控制语句（if/for/while/switch/catch）打开。
+
+    取 `{` 前最近文本：以 `)` 结尾时回溯配对 `(`，看 `(` 前标识符是否控制关键字；
+    `else` / `do` / `try` 等不以 `)` 结尾的形态单独识别。
+    """
+    prefix = stripped[:brace_pos].rstrip()
+    if not prefix:
+        return False
+    if not prefix.endswith(")"):
+        return bool(re.search(r"\b(?:else|do|try)\s*$", prefix))
+    depth = 0
+    i = len(prefix) - 1
+    while i >= 0:
+        c = prefix[i]
+        if c == ")":
+            depth += 1
+        elif c == "(":
+            depth -= 1
+            if depth == 0:
+                break
+        i -= 1
+    if i < 0:
+        return False
+    m = re.search(r"([A-Za-z_]\w*)\s*$", prefix[:i])
+    return bool(m) and m.group(1) in _C1_CTRL_KEYWORDS
+
+
+def _extract_function_bodies(stripped: str):
+    """提取顶层函数体块（含嵌套 lambda/控制语句，归入最外层函数）。
+
+    返回 [(block_text, start_line)]。函数体 = 前面紧邻函数签名（非控制语句）的 `{` 块；
+    namespace / struct / 全局初始化等非函数块不触发提取，其内部函数照常识别。
+    """
+    bodies = []
+    depth = 0
+    func_start = None  # 当前函数体 `{` 的偏移（None = 不在函数体内）
+    line = 1
+    i = 0
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if ch == "\n":
+            line += 1
+        elif ch == "{":
+            if func_start is None and not _is_control_stmt_open(stripped, i):
+                # 可能是函数签名；进一步要求 `{` 前是 `)` 或签名标识符（排除 = { 初始化等）
+                prefix = stripped[:i].rstrip()
+                if prefix.endswith(")") or re.search(
+                    r"[A-Za-z_~\]]\s*$", prefix
+                ):
+                    func_start = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if func_start is not None and depth == 0:
+                start_line = stripped.count("\n", 0, func_start) + 1
+                bodies.append((stripped[func_start : i + 1], start_line))
+                func_start = None
+        i += 1
+    return bodies
+
+
+def check_c1_structural_rules():
+    """C1 结构规则（F8 任务单 D1）：扫描 C++ 生产代码，防控制面回潮。
+
+    规则 1：同一函数内出现 >= 3 个 taishen::rt:: 语义命令调用 → FAIL。
+    规则 2：同一函数内出现 switch (effVk) 或 effVk == 分支，且调用 >= 2 个语义命令 → FAIL。
+    扫描范围：platform/windows/src/*.cpp 与 platform/windows/src/imm32/*.cpp。
+    白名单：C1_STRUCTURAL_WHITELIST（历史测试模拟壳，原因已登记）。
+    """
+    files = []
+    for sub in ("platform/windows/src", "platform/windows/src/imm32"):
+        base = ROOT / sub
+        if not base.exists():
+            continue
+        for p in sorted(base.glob("*.cpp")):
+            rel = p.relative_to(ROOT).as_posix()
+            if rel in C1_STRUCTURAL_WHITELIST:
+                continue
+            files.append((rel, p))
+
+    failed = 0
+    for rel, p in files:
+        stripped = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="ignore"))
+        for block, start_line in _extract_function_bodies(stripped):
+            calls = [
+                m.group(1)
+                for m in _C1_RT_CALL_RE.finditer(block)
+                if m.group(1) in C1_RT_SEMANTIC_COMMANDS
+            ]
+            has_effvk_branch = bool(
+                _C1_SWITCH_EFFVK_RE.search(block) or _C1_EFFVK_EQ_RE.search(block)
+            )
+            if len(calls) >= 3:
+                print(
+                    f"[FAIL] C1 结构规则 1: {rel}:{start_line} 函数内出现 "
+                    f"{len(calls)} 个 rt:: 语义命令调用 {sorted(calls)}（>= 3 即 FAIL，"
+                    "按键语义必须走 intentB64 → StepEvent 单入口）"
+                )
+                failed += 1
+            elif has_effvk_branch and len(calls) >= 2:
+                print(
+                    f"[FAIL] C1 结构规则 2: {rel}:{start_line} 函数内 effVk 分支 + "
+                    f"{len(calls)} 个 rt:: 语义命令调用 {sorted(calls)}（vk 路由回潮）"
+                )
+                failed += 1
+
+    if failed == 0:
+        print(
+            f"[OK]   C1 结构规则: {len(files)} 个 C++ 生产文件零控制面回潮 "
+            "(单函数 <3 语义命令，无 effVk 分支 + 语义命令组合)"
+        )
+    return failed
 
 
 def check_interp_standalone_gate():
@@ -1039,6 +1252,7 @@ def main():
     failed += check_s3_5_objective_schema()
     failed += check_protocol_ipc_sync()
     failed += check_c1_registered_red_list()
+    failed += check_c1_structural_rules()
     failed += check_interp_standalone_gate()
     if failed > 0:
         print(f"\n[FAIL] 全平台架构不变量检查共失败 {failed} 项")

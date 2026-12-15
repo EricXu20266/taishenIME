@@ -13,6 +13,9 @@
 //!    的参考执行逐位一致（`state_hash` / `EditState` / `PresentationModel` 全相等）。
 //! 4. **N11 安全硬守卫**：`EditState.mode` 含 `ModeBits::SECURE` 时清空全部投机缓存，
 //!    生成的 `SpecFrame` 列表恒为空（严禁在密码框预计算或缓存任何帧）。
+//! 5. **B1 语音候选态守卫**：`EditState.lattice_active == true`（语音转写文本暂存 buffer）时
+//!    不生成投机帧且编码出口恒为空——候选来源是文本本身而非拼音解码，下一键语义不可预测
+//!    （决策 B1：预测器只服务拼音候选态）。
 //!
 //! 确定性约束：候选下一键预测为固定顺序的 `Vec`，零 `HashMap`/`HashSet` 随机迭代（N5 / 架构 §3.7）。
 
@@ -48,6 +51,10 @@ pub struct SpeculativeConfig {
 fn predict_next_intents(state: &EditState, view: &PresentationModel) -> Vec<KeyIntent> {
     // N11：安全框严禁投机。
     if state.mode.contains(ModeBits::SECURE) {
+        return Vec::new();
+    }
+    // B1：语音候选态（lattice_active）候选来自文本本身，拼音下一键预测无意义。
+    if state.lattice_active {
         return Vec::new();
     }
     // 空缓冲无下一键可预测。
@@ -201,6 +208,10 @@ impl SpeculativeController {
         }
         if self.state.mode.contains(ModeBits::SECURE) {
             // N11：安全框严禁预计算或缓存任何帧。
+            return;
+        }
+        if self.state.lattice_active {
+            // B1：语音候选态不生成投机帧（调用方已清 published/cache，此处为出口防线）。
             return;
         }
         let intents = predict_next_intents(&self.state, view);
@@ -357,6 +368,10 @@ impl SpeculativeController {
         if self.published.is_empty() {
             return Vec::new();
         }
+        // B1 出口防线：语音候选态即使残留旧帧也绝不编码发出（清空旧帧语义的最终保证）。
+        if self.state.lattice_active {
+            return Vec::new();
+        }
         postcard::to_allocvec(&self.published).unwrap_or_default()
     }
 
@@ -410,7 +425,7 @@ mod tests {
     use core_engine::EmptyMemoryView;
     use dict::{LexiconEntry, PolyphoneEntry, SuffixLexiconEntry};
     use interp::spec_match;
-    use protocol::{ContextSignal, Hash128, ProcessId};
+    use protocol::{ContextSignal, Hash128, InputLattice, LatticeArc, ProcessId};
     use std::collections::BTreeMap;
 
     /// 内存轻型词库 mock：仅 `lookup_full` / `lookup_prefix` / `exact_word_freq` / `full_key_count`
@@ -718,6 +733,72 @@ mod tests {
             spec_match(&bytes, ctrl.state_hash(), ctrl.epoch(), &KeyIntent::Confirm),
             -1
         );
+    }
+
+    // ── B1 语音候选态守卫：lattice_active 恒不投机 ──
+
+    #[test]
+    fn lattice_active_suppresses_spec_frames_and_resumes_after_clear() {
+        let dict = SpecMockLexicon::new();
+        let mem = EmptyMemoryView;
+        let mut ctrl =
+            SpeculativeController::new(EditState::default(), SpeculativeConfig { max_frames: 8 });
+        // 前置：正常拼音态敲 ni 出帧。
+        type_chars(&mut ctrl, &dict, &mem, "ni");
+        assert!(
+            !ctrl.spec_frames().is_empty(),
+            "正常态敲 ni 应产生投机帧（前置条件）"
+        );
+        assert!(!ctrl.encode_spec_frames().is_empty());
+
+        // 注入语音转写 → lattice_active = true（buffer 暂存语音文本）。
+        ctrl.apply_normal_event(
+            &dict,
+            &mem,
+            InputEvent::LatticeInput(InputLattice {
+                arcs: vec![LatticeArc {
+                    from: 0,
+                    to: 1,
+                    symbol: "你好".to_string(),
+                    weight: 0,
+                }],
+            }),
+        );
+        assert!(
+            ctrl.state().lattice_active,
+            "LatticeInput 应置位 lattice_active"
+        );
+        assert!(
+            ctrl.spec_frames().is_empty(),
+            "lattice_active 态严禁发布投机帧"
+        );
+        assert!(
+            ctrl.encode_spec_frames().is_empty(),
+            "lattice_active 态 encode_spec_frames 必须恒空"
+        );
+
+        // 清空 buffer（两次退格）→ lattice_active 复位。
+        for _ in 0..2 {
+            ctrl.apply_normal_event(
+                &dict,
+                &mem,
+                InputEvent::Key {
+                    intent: KeyIntent::Backspace,
+                },
+            );
+        }
+        assert!(
+            !ctrl.state().lattice_active,
+            "buffer 清空后 lattice_active 应复位"
+        );
+
+        // 退回正常态：重新敲 ni 恢复出帧。
+        type_chars(&mut ctrl, &dict, &mem, "ni");
+        assert!(
+            !ctrl.spec_frames().is_empty(),
+            "退回正常态后应恢复出帧"
+        );
+        assert!(!ctrl.encode_spec_frames().is_empty());
     }
 
     // ── 空缓冲不生成 ──

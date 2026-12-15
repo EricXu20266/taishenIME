@@ -155,13 +155,13 @@ int main()
               "page/total/sel/cursor match");
         Check(!dst.inlinePreedit && dst.multiRow, "flags match");
 
-        // 不含 cursor 的旧帧默认解码为 -1（向下兼容）
+        // IPC v6 收口（F8 任务单 D1）：旧版本帧在编解码层即被拒绝（Fail-Fast，不混跑）。
+        // 原「不含 cursor 的旧帧默认解码为 -1」向下兼容语义随 min=6 收口退役。
         taishen::ipc::RenderCommand noCursorDst;
-        Check(taishen::ipc::DecodeCommand(
+        Check(!taishen::ipc::DecodeCommand(
                   "{\"v\":2,\"op\":\"show\",\"sid\":1,\"pid\":2,\"pinyin\":\"ni\",\"cands\":[\"你\"],\"caret\":[0,0,1,1],\"page\":0,\"total\":1,\"sel\":0}",
-                  noCursorDst) &&
-              noCursorDst.cursorPos == -1,
-              "Legacy show without cursor defaults cursorPos to -1");
+                  noCursorDst),
+              "Legacy v2 show frame rejected by codec (min=6 fail-fast)");
 
         // focus_state / show_langbar_menu / pong(asciiPunct, toolbar) 编解码往返
         taishen::ipc::FocusStateMessage fsSrc;
@@ -306,7 +306,9 @@ int main()
               pongDst.windowBand == 2 && pongDst.traditional && !pongDst.shuangpin,
               "V3 EncodePongReply -> DecodePong round-trip ok");
 
-        // V2 向下兼容编解码校验（无 flags 字段、v=2 回包）
+        // IPC v6 收口（F8 任务单 D1）：编解码层对旧版本业务帧一律拒绝（Fail-Fast，不混跑）。
+        // 例外：DecodePong 的校验是 version > 0 + op 白名单（version_mismatch 错误回包也走
+        // DecodePong），不受 min 限制，故 v2 pong 往返保留。
         const std::string v2PongJson =
             taishen::ipc::EncodePongReply(true, 123, "b2", true, 2, false, false, 2);
         taishen::ipc::PongInfo v2PongDst;
@@ -314,20 +316,18 @@ int main()
               v2PongDst.version == 2 && v2PongDst.ok && v2PongDst.dictReady,
               "V2 EncodePongReply -> DecodePong round-trip ok");
 
+        // 旧版本业务帧在编解码层被拒绝：v2 key_input / candidate_list。
         taishen::ipc::KeyInputRequest v2KeyDst;
-        Check(taishen::ipc::DecodeKeyInput(
+        Check(!taishen::ipc::DecodeKeyInput(
                   "{\"v\":2,\"op\":\"key_input\",\"seq\":1,\"sid\":99,\"pid\":42,"
                   "\"vk\":78,\"rawVk\":78,\"modifiers\":0,\"asciiMode\":0,\"fresh\":1}",
-                  v2KeyDst) &&
-              v2KeyDst.version == 2 && v2KeyDst.flags == 0 && v2KeyDst.vk == 78,
-              "V2 DecodeKeyInput without flags succeeds with flags=0");
+                  v2KeyDst),
+              "V2 key_input frame rejected by codec (min=6 fail-fast)");
 
         const std::string v2CandJson = taishen::ipc::EncodeCandidateList(csrc, 2);
         taishen::ipc::CandidateListResponse v2CandDst;
-        Check(taishen::ipc::DecodeCandidateList(v2CandJson, v2CandDst) &&
-              v2CandDst.version == 2 && v2CandDst.pinyin == "nihao" &&
-              v2CandDst.candidates.size() == 2,
-              "V2 EncodeCandidateList -> DecodeCandidateList round-trip ok");
+        Check(!taishen::ipc::DecodeCandidateList(v2CandJson, v2CandDst),
+              "V2 candidate_list frame rejected by codec (min=6 fail-fast)");
 
         // F10：数字越界校验
         taishen::ipc::KeyInputRequest badKey;
@@ -424,38 +424,42 @@ int main()
                       static_cast<uint8_t>(taishen::ipc::RenderOp::HostConsumed) == 17,
                   "RenderOp append-only: Classify=16, HostConsumed=17");
 
-            // v5 candidate_list 带投机帧：三元组往返
-            taishen::ipc::CandidateListResponse v5src;
-            v5src.seq = 7;
-            v5src.sessionId = 0x5678ULL;
-            v5src.pinyin = "ni";
-            v5src.specFramesB64 = "3q2+7w==";
-            v5src.specEpoch = 3;
-            v5src.stateHash = 0xDEADBEEFCAFEULL;
-            const std::string v5json = taishen::ipc::EncodeCandidateList(v5src, 5);
-            taishen::ipc::CandidateListResponse v5dst;
-            Check(taishen::ipc::DecodeCandidateList(v5json, v5dst) &&
-                      v5dst.version == 5 && v5dst.specFramesB64 == "3q2+7w==" &&
-                      v5dst.specEpoch == 3 && v5dst.stateHash == 0xDEADBEEFCAFEULL,
-                  "V5 EncodeCandidateList -> DecodeCandidateList spec triple round-trip ok");
+            // v6 candidate_list 带投机帧：三元组往返（F8 收口：min=6 后 v5 编码被编解码层
+            // 拒绝，投机三元组功能由 v6 承载验证——v6 回包同样携带三元组）。
+            taishen::ipc::CandidateListResponse v6src;
+            v6src.seq = 7;
+            v6src.sessionId = 0x5678ULL;
+            v6src.pinyin = "ni";
+            v6src.specFramesB64 = "3q2+7w==";
+            v6src.specEpoch = 3;
+            v6src.stateHash = 0xDEADBEEFCAFEULL;
+            const std::string v6json =
+                taishen::ipc::EncodeCandidateList(v6src, taishen::ipc::kRenderIpcVersion);
+            taishen::ipc::CandidateListResponse v6dst;
+            Check(taishen::ipc::DecodeCandidateList(v6json, v6dst) &&
+                      v6dst.version == taishen::ipc::kRenderIpcVersion &&
+                      v6dst.specFramesB64 == "3q2+7w==" &&
+                      v6dst.specEpoch == 3 && v6dst.stateHash == 0xDEADBEEFCAFEULL,
+                  "V6 EncodeCandidateList -> DecodeCandidateList spec triple round-trip ok");
 
             // 空帧：三字段全部省略（禁止 "AA==" 占位），解码回空串/0
             taishen::ipc::CandidateListResponse nospec;
             nospec.seq = 8;
             nospec.pinyin = "hao";
-            const std::string nospecJson = taishen::ipc::EncodeCandidateList(nospec, 5);
+            const std::string nospecJson =
+                taishen::ipc::EncodeCandidateList(nospec, taishen::ipc::kRenderIpcVersion);
             Check(nospecJson.find("specFramesB64") == std::string::npos &&
                       nospecJson.find("specEpoch") == std::string::npos &&
                       nospecJson.find("stateHash") == std::string::npos,
-                  "V5 empty spec frames omit all three fields (no AA== placeholder)");
+                  "V6 empty spec frames omit all three fields (no AA== placeholder)");
             taishen::ipc::CandidateListResponse nospecDst;
             Check(taishen::ipc::DecodeCandidateList(nospecJson, nospecDst) &&
                       nospecDst.specFramesB64.empty() && nospecDst.specEpoch == 0 &&
                       nospecDst.stateHash == 0,
-                  "V5 candidate_list without spec fields decodes to empty/0");
+                  "V6 candidate_list without spec fields decodes to empty/0");
 
-            // 旧 v4 回包：即使三元组被置位也不得下发 v5 字段（旧 DLL 兼容）
-            taishen::ipc::CandidateListResponse v4src = v5src;
+            // 旧 v4 回包：即使三元组被置位也不得下发 v5 字段（Encode 版本门控行为）
+            taishen::ipc::CandidateListResponse v4src = v6src;
             const std::string v4json = taishen::ipc::EncodeCandidateList(v4src, 4);
             Check(v4json.find("specFramesB64") == std::string::npos &&
                       v4json.find("specEpoch") == std::string::npos &&
@@ -839,100 +843,35 @@ int main()
             client.SendCommit(commit);
         }
 
-        // 3g. §7 兼容矩阵：V4 server 必须按连接向下兼容旧 V2 与 V3 客户端
-        for (uint32_t legacyVer : {2u, 3u}) {
+        // 3g. IPC v6 收口（F8 任务单 D1）：min_ipc_version=6，旧版本握手一律
+        //     version_mismatch 干净拒绝（Fail-Fast，单真源不混跑）。旧 DLL(v2/v3/v5)
+        //     连新 server 不再被接受——宿主侧 TryHealVersionMismatch 自愈重启服务端。
+        for (uint32_t legacyVer : {2u, 3u, 5u}) {
             HANDLE legacyPipe = OpenRawPipeWithWait(isoPipe.c_str());
             Check(legacyPipe != INVALID_HANDLE_VALUE,
-                  legacyVer == 2u ? "Raw pipe connect for V2 compat test"
-                                  : "Raw pipe connect for V3 compat test");
+                  legacyVer == 2u ? "Raw pipe connect for V2 reject test"
+                  : legacyVer == 3u ? "Raw pipe connect for V3 reject test"
+                                    : "Raw pipe connect for V5 reject test");
             if (legacyPipe != INVALID_HANDLE_VALUE) {
-                const DWORD curPid = GetCurrentProcessId();
-                const uint64_t legacySid =
-                    (static_cast<uint64_t>(curPid) << 32) | (2000ULL + legacyVer);
-
                 const std::string legacyPing =
                     "{\"v\":" + std::to_string(legacyVer) +
-                    ",\"op\":\"ping\",\"sid\":0,\"pid\":" + std::to_string(curPid) + "}";
-                std::string legacyPongStr;
+                    ",\"op\":\"ping\",\"sid\":0,\"pid\":" +
+                    std::to_string(GetCurrentProcessId()) + "}";
+                std::string legacyReply;
                 taishen::ipc::PongInfo legacyPong;
-                const bool pingOkLegacy =
+                const bool gotReply =
                     taishen::ipc::WritePipeFrame(legacyPipe, legacyPing) &&
-                    taishen::ipc::ReadPipeFrame(legacyPipe, legacyPongStr) &&
-                    taishen::ipc::DecodePong(legacyPongStr, legacyPong);
-                Check(pingOkLegacy && legacyPong.ok && legacyPong.version == legacyVer &&
-                      legacyPong.dictReady && legacyPong.graphB64.empty() &&
-                      legacyPong.stateB64.empty(),
+                    taishen::ipc::ReadPipeFrame(legacyPipe, legacyReply) &&
+                    taishen::ipc::DecodePong(legacyReply, legacyPong);
+                Check(gotReply && !legacyPong.ok &&
+                          legacyPong.errorCode == "version_mismatch" &&
+                          legacyPong.expectedVersion == taishen::ipc::kRenderIpcVersion &&
+                          legacyPong.gotVersion == legacyVer,
                       legacyVer == 2u
-                          ? "V4 server accepts V2 ping and replies v=2 pong without v4 fields"
-                          : "V4 server accepts V3 ping and replies v=3 pong without v4 fields");
-
-                auto sendLegacyKey = [&](uint64_t keySeq, uint32_t vkCode, bool fresh,
-                                         taishen::ipc::CandidateListResponse& outCand) -> bool {
-                    const std::string reqJson =
-                        "{\"v\":" + std::to_string(legacyVer) +
-                        ",\"op\":\"key_input\",\"seq\":" + std::to_string(keySeq) +
-                        ",\"sid\":" + std::to_string(legacySid) +
-                        ",\"pid\":" + std::to_string(curPid) +
-                        ",\"vk\":" + std::to_string(vkCode) +
-                        ",\"rawVk\":" + std::to_string(vkCode) +
-                        ",\"modifiers\":0,\"asciiMode\":0,\"fresh\":" +
-                        (fresh ? "1" : "0") + "}";
-                    std::string replyJson;
-                    return taishen::ipc::WritePipeFrame(legacyPipe, reqJson) &&
-                           taishen::ipc::ReadPipeFrame(legacyPipe, replyJson) &&
-                           taishen::ipc::DecodeCandidateList(replyJson, outCand);
-                };
-
-                taishen::ipc::CandidateListResponse lResp1, lResp2;
-                const bool k1 = sendLegacyKey(1, 'N', true, lResp1);
-                const bool k2 = k1 && sendLegacyKey(2, 'I', false, lResp2);
-                // F4c 第一刀后：旧协议客户端仍能拿到应答（协议层兼容），但 16 路由已删，
-                // 这些键不再被吞——输入语义只由 intent 路径承担（A1 决策：新 DLL 直接上线）。
-                Check(k2 && lResp2.version == legacyVer && !lResp2.eaten &&
-                      lResp2.pinyin.empty() && lResp2.stateB64.empty() && lResp2.graphB64.empty(),
-                      legacyVer == 2u
-                          ? "V2 legacy key_input: protocol-compatible reply, key not eaten (routes removed)"
-                          : "V3 legacy key_input: protocol-compatible reply, key not eaten (routes removed)");
-
-                const std::string lShow =
-                    "{\"v\":" + std::to_string(legacyVer) + ",\"op\":\"show\",\"sid\":" +
-                    std::to_string(legacySid) + ",\"pid\":" + std::to_string(curPid) +
-                    ",\"pinyin\":\"ni\",\"cands\":[\"你\"],\"caret\":[300,300,302,320],"
-                    "\"page\":0,\"total\":1,\"sel\":0,\"inline\":1,\"multi\":0}";
-                const std::string lMove =
-                    "{\"v\":" + std::to_string(legacyVer) + ",\"op\":\"move\",\"sid\":" +
-                    std::to_string(legacySid) + ",\"caret\":[310,310,312,330]}";
-                const std::string lHide =
-                    "{\"v\":" + std::to_string(legacyVer) + ",\"op\":\"hide\",\"sid\":" +
-                    std::to_string(legacySid) + "}";
-                const std::string lCommit =
-                    "{\"v\":" + std::to_string(legacyVer) + ",\"op\":\"commit\",\"sid\":" +
-                    std::to_string(legacySid) + ",\"pid\":" + std::to_string(curPid) +
-                    ",\"pinyin\":\"\",\"word\":\"\",\"index\":-1}";
-                const bool renderWritesOk =
-                    taishen::ipc::WritePipeFrame(legacyPipe, lShow) &&
-                    taishen::ipc::WritePipeFrame(legacyPipe, lMove) &&
-                    taishen::ipc::WritePipeFrame(legacyPipe, lHide) &&
-                    taishen::ipc::WritePipeFrame(legacyPipe, lCommit);
-                Check(renderWritesOk,
-                      legacyVer == 2u ? "V2 show/move/hide/commit writes succeed on V4 server"
-                                      : "V3 show/move/hide/commit writes succeed on V4 server");
-
-                const std::string switchPing =
-                    "{\"v\":4,\"op\":\"ping\",\"sid\":0,\"pid\":" +
-                    std::to_string(curPid) + "}";
-                std::string switchReply;
-                taishen::ipc::PongInfo switchErr;
-                const bool switchRejected =
-                    taishen::ipc::WritePipeFrame(legacyPipe, switchPing) &&
-                    taishen::ipc::ReadPipeFrame(legacyPipe, switchReply) &&
-                    taishen::ipc::DecodePong(switchReply, switchErr) &&
-                    !switchErr.ok && switchErr.errorCode == "version_mismatch";
-                Check(switchRejected,
-                      legacyVer == 2u
-                          ? "Server rejects mid-connection version switch on V2 connection"
-                          : "Server rejects mid-connection version switch on V3 connection");
-
+                          ? "Server rejects V2 handshake with version_mismatch (min=6 fail-fast)"
+                          : legacyVer == 3u
+                              ? "Server rejects V3 handshake with version_mismatch (min=6 fail-fast)"
+                              : "Server rejects V5 handshake with version_mismatch (min=6 fail-fast)");
                 CloseHandle(legacyPipe);
             }
         }
@@ -2222,6 +2161,13 @@ int main()
                     "[INFO] F4c: %zu sequences -> %zu frames (A/B diff retired after route removal)\n",
                     corpus.size(), goldenFrames.size());
             }
+            // F8 任务单 D1：golden 边界语料同样走 intent 唯一通路 → legacyPath==0。
+            {
+                const bool goldenPingOk = clientB.Ping();
+                const taishen::ipc::PongInfo goldenPong = clientB.LastPongInfo();
+                Check(goldenPingOk && goldenPong.legacyPath == 0,
+                      "F4c golden: legacyPath==0 after boundary corpus (routes removed)");
+            }
         }
         clientA.Disconnect();
         clientB.Disconnect();
@@ -2330,23 +2276,25 @@ int main()
         Check(client.TrySpecMatch(intentConfirm.data(), intentConfirm.size()) == 0,
               "S4-2c-2b: precondition cache hit");
 
-        // 无投机时 v5 编码省略三字段（等价旧 server 回包形态）
+        // F8 收口后：无投机帧的 v6 回包（编码省略三字段）→ DLL 缓存被清空。
+        // 原「v5 编码等价旧 server 回包形态」随 min=6 收口退役，防御语义由 v6 无三字段回包承载。
         taishen::ipc::CandidateListResponse legacy;
         legacy.seq = 3;
         legacy.sessionId = 7;
         legacy.pinyin = "ni";
-        const std::string legacyJson = taishen::ipc::EncodeCandidateList(legacy, 5);
+        const std::string legacyJson =
+            taishen::ipc::EncodeCandidateList(legacy, taishen::ipc::kRenderIpcVersion);
         Check(legacyJson.find("specFramesB64") == std::string::npos &&
                   legacyJson.find("stateHash") == std::string::npos,
-              "S4-2c-2b: legacy json omits spec triple");
+              "S4-2c-2b: no-spec json omits spec triple");
         taishen::ipc::CandidateListResponse decoded;
         Check(taishen::ipc::DecodeCandidateList(legacyJson, decoded) &&
                   decoded.specFramesB64.empty() && decoded.specEpoch == 0 &&
                   decoded.stateHash == 0,
-              "S4-2c-2b: legacy json decodes to defaults (no error)");
+              "S4-2c-2b: no-spec json decodes to defaults (no error)");
         client.UpdateSpecFrames(decoded);
         Check(client.TrySpecMatch(intentConfirm.data(), intentConfirm.size()) == -1,
-              "S4-2c-2b: legacy resp -> cache cleared");
+              "S4-2c-2b: no-spec resp -> cache cleared");
     }
 
     std::printf("\nResult: %s (fails=%d)\n", g_fails == 0 ? "ALL PASS" : "FAILED", g_fails);
