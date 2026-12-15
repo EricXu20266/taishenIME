@@ -91,3 +91,49 @@ ac37d3f（F5 标点语义下沉）的独立审计发现 2 个 P0 生产缺陷与
 - `cmake --build platform\windows\build --config Release --clean-first`：通过（公共头 ipc_render_client.h 变更触发全量重编）。
 - `ctest -R "test_punctuation|test_step_event|test_ascii_mode|test_render_ipc"`：4/4 100% PASS。
 - `pwsh -NoProfile -File tools/check-structure.ps1`：PASS。
+
+## F8 门禁升级 · 协议收口与全量发布矩阵（D1 任务单，2026-12-15）
+
+### 背景
+
+FIX-PLAN-OMNIPLATFORM 收官批（F8）。目标：把 F0–F7 修复成果用结构化硬门禁焊死防回潮，收口 IPC 最低版本至 v6（落实「单真源、不混跑」拍板），补齐投机守卫与 DLL 哈希留档工具，跑通 x64/x86 全量发布验收矩阵。
+
+### 改动
+
+**① `lattice_active` 投机守卫（决策 B1，`crates/runtime/src/speculative.rs`）**
+
+- 三道防线：`predict_next_intents`（意图预测入口）、`generate_frames`（帧生成出口）、`encode_spec_frames`（编码出口）均在 `state.lattice_active == true` 时不生成/不编码投机帧。语音候选态候选来源是文本本身而非拼音解码，下一键语义不可预测，预测器只服务拼音候选态。
+- 新增单测 `lattice_active_suppresses_spec_frames_and_resumes_after_clear`：LatticeInput 置位后 `encode_spec_frames()` 恒空，退格清空 buffer 复位后恢复出帧。
+
+**② C1 门禁升级为结构规则（`tools/check_structure.py`）**
+
+- `tryHandleRemotePunct` / `IsCharBeforeCaretAsciiDigit`（F5 已清零）纳入 `C1_STRICT_BANNED_CPP_SYMBOLS` 严禁回归名单。
+- 新增 `check_c1_structural_rules()`：扫描 `platform/windows/src/*.cpp` 与 `imm32/*.cpp` 生产代码，规则 1「单函数 ≥3 个 `taishen::rt::` 语义命令调用」/ 规则 2「`switch (effVk)` 或 `effVk ==` 分支 + ≥2 语义命令」即 FAIL。语义命令白名单外排除会话前置与单入口（GetSnapshot/Reset/SetOption/StepEvent 等）。
+- `tsf_keyevent.cpp` 历史测试模拟壳登记唯一文件白名单（仅 test_banner_window 链接，不进生产 DLL/server）。负向/正向用例验证规则判据有效。
+
+**③ IPC 最低版本收口至 v6 + 零 legacy 门禁**
+
+- `crates/schema/protocol.toml` `min_ipc_version` 2→6；`cargo run -p xtask -- codegen` 同步 `generated_protocol.rs`（MIN_IPC_VERSION=6）；`render_ipc.h` `kMinSupportedIpcVersion` 2→6。双真源对账输出 min=6, current=6。
+- `test_render_ipc.cpp` 3g 兼容矩阵段重写：V2/V3/V5 握手一律 `version_mismatch` 干净拒绝（Fail-Fast，不再混跑）。
+- 编解码层旧版本业务帧（v2 key_input / candidate_list、v5 三元组）改为断言拒绝；投机三元组与 DLL 缓存清空防御覆盖改由 v6 编码承载（功能不丢）。
+- F4C_GOLDEN 段补 `legacyPath == 0` 断言（全量用例含 golden 语料均锁死 legacy 分支不可达）。
+
+**④ DLL 哈希留档工具（`tools/dll_hash.py`，新增）**
+
+- `--record <version>`：读取 `platform/windows/out` 六核心产物（server/x64+x86 TSF DLL/x64+x86 IMM32/设置进程）SHA256/字节数写入 `tools/baseline/<version>/dll_hashes.json`。
+- `--verify <version>`：比对一致性，支持 `--dir` 指向安装目录复核。留档只写相对路径，不落本机绝对路径。
+
+### 验证（全量发布矩阵）
+
+- Rust 全套：`codegen --check` 零差异 / `cargo build --workspace --release` 通过 / `cargo test --workspace --release -- --test-threads=1` 0 failed / `compiler -- classify` 穷举等价 100%（138,748,416 点）/ `exam` 291/296 不退化（基线一致）/ `corpus_invert` 三组 PASS（full_pinyin 96.38% / typo 77.33% / article 71.85%）。
+- 独立设置进程：`cargo test --manifest-path platform/windows/settings/Cargo.toml` 全绿（138 passed）/ `verify_config_defaults.py` PASS（config.ini 73 项 / schema 77 项）。
+- 结构门禁：`check-structure.ps1` PASS（含升级后 C1 结构规则 + α 门禁 + IPC 对账 min=6）。
+- 双架构构建：x64 + x86 `--clean-first` 全量重编 0 错误（x86 冻结解释器静态库重建后通过）。
+- `ctest -R "test_punctuation|test_step_event|test_ascii_mode|test_render_ipc|test_candidate_window|test_voice"`：6/6 100% PASS。
+- F4C_GOLDEN 连续 3 轮 0 差异（103 帧比对）+ legacyPath==0 断言通过。
+- 打包：`package.ps1` v0.2.4 全产物生成 + 代码签名 Valid + NSIS `TaishenIME-Setup-0.2.4.exe`（106.5 MB）；`dll_hash.py --record/--verify 0.2.4` 留档一致。
+
+### 留置
+
+- **安装与真机 3 窗口验收**：本批只打包与验证，未运行本机安装脚本（隔离桌面纪律）。安装与真机验收留给用户在 `WinSta0\Default` 桌面执行。
+- **`server_pipe.cpp` legacy 客户端日志分支**：收口后 `connVersion < kRenderIpcVersion` 恒不成立（死代码），任务单未要求删除，保持现状不扩大改动面。
