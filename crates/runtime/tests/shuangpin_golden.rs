@@ -381,6 +381,20 @@ fn render_all_960(host: &RuntimeHost) -> String {
     out
 }
 
+// Why: Windows CI runner 默认 core.autocrlf=true 会把仓内 LF 夹具检出为 CRLF，
+// 而内存 render_all_960 恒用 writeln! 产出 LF；归一化换行符避免跨平台检出假阴性。
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+#[test]
+fn normalize_newlines_makes_crlf_and_lf_identical() {
+    let lf = "S0#000|ni|f=0|t=0|n=1\n  你\tsystem\t0\t0\t1\t0\n";
+    let crlf = lf.replace('\n', "\r\n");
+    assert_eq!(normalize_newlines(&crlf), lf);
+    assert_eq!(normalize_newlines(&normalize_newlines(&crlf)), lf);
+}
+
 #[test]
 fn shuangpin_960_golden_matrix() {
     let host = shared_host();
@@ -400,8 +414,10 @@ fn shuangpin_960_golden_matrix() {
         let resources_ready = root.join("resources/lm/lm_ours.bin").exists()
             && root.join("resources/system_dict.db").exists();
         if resources_ready {
-            let expected = std::fs::read_to_string(GOLDEN_SNAPSHOT)
-                .expect("read in-repo shuangpin golden fixture");
+            let expected = normalize_newlines(
+                &std::fs::read_to_string(GOLDEN_SNAPSHOT)
+                    .expect("read in-repo shuangpin golden fixture"),
+            );
             if actual != expected {
                 let mut diff_lines = 0usize;
                 for (line_no, (a, e)) in actual.lines().zip(expected.lines()).enumerate() {
@@ -428,8 +444,9 @@ fn shuangpin_960_golden_matrix() {
     }
 
     if let Ok(verify_path) = std::env::var("SHUANGPIN_GOLDEN_VERIFY") {
-        let expected =
-            std::fs::read_to_string(&verify_path).expect("read shuangpin golden snapshot");
+        let expected = normalize_newlines(
+            &std::fs::read_to_string(&verify_path).expect("read shuangpin golden snapshot"),
+        );
         if actual != expected {
             let mut diff_lines = 0usize;
             for (line_no, (a, e)) in actual.lines().zip(expected.lines()).enumerate() {
