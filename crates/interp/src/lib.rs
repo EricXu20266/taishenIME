@@ -462,8 +462,8 @@ mod tests {
             assert!(load(&b.build()).is_none(), "opcode {bad_op:#x} must fail");
         }
 
-        // 非法 var_id 0x0F / 0x15 / 0x21 / 0xFF（0x20 自 F1 起为 VAR_SYMBOL_PREFIX 合法）
-        for bad_var in [0x0Fu8, 0x15, 0x21, 0xFF] {
+        // 非法 var_id 0x0F / 0x15 / 0x22 / 0xFF（0x20 自 F1 起为 VAR_SYMBOL_PREFIX 合法，0x21 自 TD-5 起为 VAR_SPECIAL_PREFIX 合法）
+        for bad_var in [0x0Fu8, 0x15, 0x22, 0xFF] {
             let mut b = RawGraphBuilder::new();
             b.dag.push(branch(OP_EQ, bad_var, 0, 1, 1));
             b.dag.push(ret_pass());

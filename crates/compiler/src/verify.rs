@@ -109,7 +109,7 @@ fn is_punct_or_digit_key(k: LogicalKey) -> bool {
 /// 编译并对单一 `(platform, cfg)` 执行完整 α 空间 × 全按键穷举翻译验证。
 ///
 /// 验证由三段互补证明构成（与 `interp::load` 单次加载句柄配合，零泄漏）：
-/// 1. **Phase 1（核心 α 全量）**：`ascii × ascii_punct × vim_app × secure × special(4) × semicolon_active × in_compose × buffer_case(3: 空/a/v) × page_len(0..=10)` = 8,448 个状态 × 平台全部物理键 × 全部 16 组修饰键（`SHIFT|CTRL|ALT|SUPER`）× 字母键全部 3 种 `CapsMode`（其余键覆测 `Lower`）。`buffer_case` 含 `v` 前缀态以穷举 F1 规则 20 的 `symbol_prefix` 分支。
+/// 1. **Phase 1（核心 α 全量）**：`ascii × ascii_punct × vim_app × secure × special(4) × semicolon_active × in_compose × buffer_case(4: 空/a/v/R) × page_len(0..=10)` = 11,264 个状态 × 平台全部物理键 × 全部 16 组修饰键（`SHIFT|CTRL|ALT|SUPER`）× 字母键全部 3 种 `CapsMode`（其余键覆测 `Lower`）。`buffer_case` 含 `v` 前缀态（F1 规则 20 `symbol_prefix` 分支）与 `R` 前缀态（TD-5 规则 22 `special_prefix` 分支）穷举覆盖。
 /// 2. **Phase 2（标点 Mealy 全量）**：`ascii × ascii_punct × vim_app × secure × special(4) × semicolon_active × in_compose × buffer_empty × page_len(0,1) × double_quote_open × single_quote_open × after_digit` = 8,192 个状态 × 全部标点/数字/小键盘物理键 × 全部 16 组修饰键。
 /// 3. **Phase 3（正交性实测 + 静态证明）**：静态校验 DAG 零引用 `full_width`/`traditional`/`cursor_at_end`，并在全部 8 组 `(full_width, traditional, cursor_at_end)` × 全物理键 × 全 16 修饰键 × 全 3 `CapsMode` 上实测逐点一致。
 pub fn compile_and_verify(
@@ -175,7 +175,7 @@ pub fn compile_and_verify(
                 state.semicolon_active = semi;
                 for in_compose in [false, true] {
                     state.in_compose = in_compose;
-                    for buf_case in 0u8..3 {
+                    for buf_case in 0u8..4 {
                         state.buffer.clear();
                         match buf_case {
                             1 => {
@@ -185,6 +185,11 @@ pub fn compile_and_verify(
                             2 => {
                                 // F1：符号前缀态（buffer 首字符 v），穷举覆盖规则 20 的 symbol_prefix 分支
                                 let _ = state.buffer.push('v');
+                                state.cursor = 1;
+                            }
+                            3 => {
+                                // TD-5：特殊模式前缀态（buffer 单字符 R），穷举覆盖规则 22 的 special_prefix 分支
+                                let _ = state.buffer.push('R');
                                 state.cursor = 1;
                             }
                             _ => {

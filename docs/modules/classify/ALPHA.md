@@ -56,6 +56,7 @@
 | `punct.single_quote_open` | `punct` | 0x0D | 在 | Mealy 机 |
 | `punct.after_digit` | `punct` | 0x0E | 在 | Mealy 机；TSF/IMM32 探测 |
 | `symbol_prefix` | `symbol_prefix`（§零 新增，`#[serde(skip)]`） | 0x20（F1 分配） | **不在** | F1 规则 20；从 `buffer` 派生 |
+| `special_prefix` | `special_prefix`（TD-5 新增，`#[serde(skip)]`） | 0x21（TD-5 分配） | **不在** | TD-5 规则 22；从 `buffer` 派生 |
 
 ### 线格式说明（为什么新字段 `#[serde(skip)]`）
 
@@ -66,6 +67,7 @@
 因此新字段不进线格式：
 
 - `symbol_prefix` 由 `buffer` 派生（`buffer` 在线上），图 VAR 与 `classify_ref` 都从 `buffer` 首字符派生，不读线值。
+- `special_prefix` 同理由 `buffer` 派生（单字符 R/U/c），图 VAR 0x21 与 `classify_ref` 都从 `buffer` 派生，不读线值。
 
 ---
 
@@ -120,5 +122,6 @@ pwsh -NoProfile -File tools/check-structure.ps1
 |---|---|---|
 | 2026-12-13 | 建立清单；新增 `symbol_prefix` / `page_advances`；落地 `check_alpha.py` | FIX-PLAN-OMNIPLATFORM §零 |
 | （F1） | `symbol_prefix` 分配 VAR 0x20，规则 20 收窄引用，移出允许清单 | 数字选词意图修正 |
+| （TD-5） | `special_prefix` 分配 VAR 0x21，规则 22 引用（R/U/c 单字符前缀态数字吞字符） | 特殊模式前缀死锁修复 |
 | （F2） | `page_advances` 由 `core::step` 维护（PageNext 累加/非 PageNext 清零，修 PagePrev 豁免 bug）；**不进 `edit_state_hash`**（serde(skip) 进哈希会破 SpecFrame 序列化自洽）；「翻页计数进组词」触发按产品决策废除（测试为准，BUG 判据 #2），组词入口保留部分选词增量组词 | 翻页进组词归位 |
 | （C3） | `page_advances` 僵尸字段清理：F2 启发式已废除、字段只写不读，从 `alpha_fields` / `EditState` / 允许清单移除（17→16 项）；`edit_state_hash` 收敛至 `protocol::EditState::feed_hash` 单源 | 任务单 C3 结构整洁化 |

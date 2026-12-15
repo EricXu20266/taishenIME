@@ -61,6 +61,9 @@ pub(crate) const VAR_PUNCT_AFTER_DIGIT: u8 = 0x0E;
 /// 符号前缀态（`buffer` 首字符为 `v`）——ISA v1 预留扩展位 0x20 首个分配
 /// （FIX-PLAN-OMNIPLATFORM F1）。派生自 `buffer`，不进 `EditState` postcard 线格式。
 pub(crate) const VAR_SYMBOL_PREFIX: u8 = 0x20;
+/// 特殊模式前缀态（TD-5：`buffer` 单字符 `R`/`U`/`c`）——ISA v1 预留扩展位 0x21 第二个分配。
+/// 派生自 `buffer`，不进 `EditState` postcard 线格式。
+pub(crate) const VAR_SPECIAL_PREFIX: u8 = 0x21;
 pub(crate) const VAR_CODE: u8 = 0x10;
 pub(crate) const VAR_MODS: u8 = 0x11;
 pub(crate) const VAR_KEYPAD: u8 = 0x12;
@@ -191,6 +194,7 @@ pub(crate) const fn is_valid_var_id(var_id: u8) -> bool {
             | VAR_PUNCT_SINGLE_QUOTE_OPEN
             | VAR_PUNCT_AFTER_DIGIT
             | VAR_SYMBOL_PREFIX
+            | VAR_SPECIAL_PREFIX
             | VAR_CODE
             | VAR_MODS
             | VAR_KEYPAD

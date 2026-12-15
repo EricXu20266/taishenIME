@@ -1695,6 +1695,10 @@ int main()
                 Check(send('C', 0, true) && send('1', 0, false) &&
                           send(VK_OEM_PLUS, 0, false) && send('2', 0, false),
                       "F4c e2e: calculator c1+2 sequence IPC ok");
+                // TD-5：c1+2 端到端真实候选断言（恢复 E1 暂撤断言）——buffer="c" 前缀态
+                // 经 special_prefix（VAR 0x21）放行数字入缓冲，Calculator 激活后求值 1+2=3。
+                Check(!resp.candidates.empty() && resp.candidates[0].text == "3",
+                      "TD-5 e2e: c1+2 produces calculator candidate 3");
                 Check(send('R', 0, true) && send('1', 0, false) && send('2', 0, false) &&
                           send(VK_OEM_PERIOD, 0, false) && send('5', 0, false),
                       "F4c e2e: NumberUpper R12.5 sequence IPC ok");
@@ -1702,18 +1706,23 @@ int main()
                           send('2', 0, false) && send('D', 0, false),
                       "F4c e2e: Unicode U4e2d sequence IPC ok");
 
-                // (5b) E1：Shift+R / Shift+U 序列经 ClassifyKey → StepEvent 连通性。
-                //      注：特殊模式候选的端到端产出受既有 classify 死锁限制——buffer="R"
-                //      （len=1，special=None）时数字键判 Pass 无法入缓冲（F1 规则 22 收窄引入，
-                //      非 E1 改动）。Shift+字母产出大写已由上方 ClassifyKey 级断言锁死
-                //      （caps=ShiftUpper → Char('R'/'U')）。完整特殊模式触发需 ISA 增加
-                //      special_prefix α 字段，另立任务。
+                // (5b) TD-5：Shift+R / Shift+U 序列经 ClassifyKey → StepEvent 产出真实候选。
+                //      TD-5 新增 special_prefix α 字段（VAR 0x21）后，buffer 单字符 R/U/c 时
+                //      数字键被规则 22 吞为字符，打通 NumberUpper/Unicode 入口（旧死锁：
+                //      buffer="R" len=1 special=None，数字键判 Pass 无法入缓冲）。
+                //      R12.5 → 大写金额候选（壹拾贰 / 壹拾贰元伍角）；U4e2d → 中。
                 Check(send('R', kShift, true) && send('1', 0, false) && send('2', 0, false) &&
                           send(VK_OEM_PERIOD, 0, false) && send('5', 0, false),
-                      "E1 e2e: Shift+R 12.5 sequence IPC ok");
+                      "TD-5 e2e: Shift+R 12.5 sequence IPC ok");
+                Check(std::any_of(resp.candidates.begin(), resp.candidates.end(),
+                                  [](const auto& c) { return c.text == "壹拾贰元伍角"; }),
+                      "TD-5 e2e: R12.5 produces uppercase amount candidate 壹拾贰元伍角");
                 Check(send('U', kShift, true) && send('4', 0, false) && send('E', 0, false) &&
                           send('2', 0, false) && send('D', 0, false),
-                      "E1 e2e: Shift+U 4e2d sequence IPC ok");
+                      "TD-5 e2e: Shift+U 4e2d sequence IPC ok");
+                // Unicode 候选 DisplayText 带注释：text="中" + comment="U+4E2D" → "中\tU+4E2D"
+                Check(!resp.candidates.empty() && resp.candidates[0].text == "中\tU+4E2D",
+                      "TD-5 e2e: U4e2d produces candidate 中 (U+4E2D)");
 
                 // (6) 全量用例走 intent 唯一通路 → legacyPath==0
                 const bool pingOk = c.Ping();

@@ -137,6 +137,9 @@ pub(crate) struct AlphaView {
     /// F1：符号前缀态（buffer 首字符 v），ISA 扩展 VAR 0x20。从 buffer 派生（大小写不敏感），
     /// 不读 `EditState.symbol_prefix` 存储字段（该字段 serde(skip)，ClassifySync 解码态不可信）。
     symbol_prefix: bool,
+    /// TD-5：特殊模式前缀态（buffer 单字符 R/U/c），ISA 扩展 VAR 0x21。从 buffer 派生（大小写敏感），
+    /// 不读 `EditState.special_prefix` 存储字段（该字段 serde(skip)，ClassifySync 解码态不可信）。
+    special_prefix: bool,
 }
 
 impl AlphaView {
@@ -161,6 +164,11 @@ impl AlphaView {
                 .buffer
                 .first()
                 .is_some_and(|ch| ch.eq_ignore_ascii_case(&'v')),
+            special_prefix: state.buffer.len() == 1
+                && state
+                    .buffer
+                    .first()
+                    .is_some_and(|ch| matches!(ch, 'R' | 'U' | 'c')),
         }
     }
 }
@@ -559,10 +567,14 @@ pub(crate) fn classify_ref_impl(
         return (KeyVerdict::EatAndStep, Some(KeyIntent::Confirm));
     }
 
-    // 22. digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态的数字键按字符吞键。
+    // 22. digit_in_buffer_or_compose → F1 收窄 + TD-5：特殊模式、符号前缀态或特殊模式前缀态的数字键按字符吞键。
     //     旧条件 `in_compose || !buffer_empty` 会把正常拼音输入中的数字选词误判为字符输入（审计 P0-2）。
+    //     TD-5：special_prefix 分支须 !shift——ascii_punct 态规则 16 不命中，Shift+数字落入本规则，
+    //     无守卫会误插 '1'；让位后落入规则 23（选词）或 default_pass。
     if let LogicalKey::Digit(d @ 0..=9) | LogicalKey::NumpadDigit(d @ 0..=9) = key
-        && (a.special != SpecialMode::None || a.symbol_prefix)
+        && (a.special != SpecialMode::None
+            || a.symbol_prefix
+            || (a.special_prefix && !shift))
     {
         return (
             KeyVerdict::EatAndStep,
@@ -1125,6 +1137,56 @@ mod tests {
         assert_eq!(
             classify_ref(&cfg, &st_idle, ev(LogicalKey::Digit(3), false)),
             (KeyVerdict::Pass, None)
+        );
+    }
+
+    /// TD-5 特殊模式前缀态死锁修复：buffer 单字符 R/U/c 时数字键按字符吞键
+    /// （打通 NumberUpper/Unicode/Calculator 入口）；输入第 2 字母后回落正常选词。
+    /// 注：直接置 buffer 而不走 step，验证 classify_ref 从 buffer 派生 special_prefix。
+    #[test]
+    fn td5_special_prefix_digit_unlocks_special_mode() {
+        let cfg = ClassifyConfig::default();
+
+        // 1. buffer="R" + page_len=0 + Digit1 → Char('1')（R12.5 数字大写入口：无候选也吞键）
+        let mut st_r = EditState::default();
+        let _ = st_r.buffer.push('R');
+        st_r.cursor = 1;
+        st_r.page_len = 0;
+        assert_eq!(
+            classify_ref(&cfg, &st_r, ev(LogicalKey::Digit(1), false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('1')))
+        );
+
+        // 2. buffer="U" + page_len=0 + Digit4 → Char('4')（U4e2d Unicode 入口）
+        let mut st_u = EditState::default();
+        let _ = st_u.buffer.push('U');
+        st_u.cursor = 1;
+        st_u.page_len = 0;
+        assert_eq!(
+            classify_ref(&cfg, &st_u, ev(LogicalKey::Digit(4), false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('4')))
+        );
+
+        // 3. buffer="c" + page_len=5 + Digit1 → Char('1')（c1+2 计算器入口：吞字符优先于选词）
+        let mut st_c = EditState::default();
+        let _ = st_c.buffer.push('c');
+        st_c.cursor = 1;
+        st_c.page_len = 5;
+        assert_eq!(
+            classify_ref(&cfg, &st_c, ev(LogicalKey::Digit(1), false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('1')))
+        );
+
+        // 4. buffer="ca"（已输入第 2 字母）+ page_len=5 + Digit1 → SelectDigit(1)（正常拼音选词不受影响）
+        let mut st_ca = EditState::default();
+        for ch in "ca".chars() {
+            let _ = st_ca.buffer.push(ch);
+        }
+        st_ca.cursor = 2;
+        st_ca.page_len = 5;
+        assert_eq!(
+            classify_ref(&cfg, &st_ca, ev(LogicalKey::Digit(1), false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(1)))
         );
     }
 

@@ -67,6 +67,8 @@ pub const EXPECTED_ALPHA_FIELDS: &[&str] = &[
     "punct.after_digit",
     // FIX-PLAN-OMNIPLATFORM §零：α 完备性清单新增（symbol_prefix 由 F1 规则 20 消费）。
     "symbol_prefix",
+    // TD-5：特殊模式前缀态（buffer 单字符 R/U/c），由规则 22 消费。
+    "special_prefix",
 ];
 
 #[derive(Debug, Deserialize)]

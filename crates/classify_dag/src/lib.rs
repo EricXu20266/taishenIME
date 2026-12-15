@@ -20,7 +20,7 @@ use crate::mealy::{
 use crate::tscg::{
     DagBuilder, FinalDagNode, NodeId, VAR_BUFFER_EMPTY, VAR_CAPS, VAR_IN_COMPOSE, VAR_KEYPAD,
     VAR_MODE_ASCII, VAR_MODE_ASCII_PUNCT, VAR_MODE_SECURE, VAR_MODE_VIM_APP, VAR_MODS,
-    VAR_PAGE_LEN, VAR_SEMICOLON_ACTIVE, VAR_SPECIAL, VAR_SYMBOL_PREFIX,
+    VAR_PAGE_LEN, VAR_SEMICOLON_ACTIVE, VAR_SPECIAL, VAR_SPECIAL_PREFIX, VAR_SYMBOL_PREFIX,
 };
 
 /// 单个物理按键到规范 `LogicalKey` 的绑定（平台无关最小形态，供规则 DAG 构造）。
@@ -132,11 +132,16 @@ pub fn build_rule_dag(
         cur = dag.eq(VAR_KEYPAD, 0, gate_len, cur);
     }
 
-    // ── Rule 22: digit_in_buffer_or_compose → F1 收窄：特殊模式或符号前缀态数字按字符吞键 ──
+    // ── Rule 22: digit_in_buffer_or_compose → F1 收窄 + TD-5：特殊模式、符号前缀态或特殊模式前缀态数字按字符吞键 ──
     //     旧条件 `in_compose || !buffer_empty` 会把正常拼音的数字选词误判为字符（审计 P0-2）。
+    //     TD-5：special_prefix 分支须 !shift（bit_none SHIFT）——ascii_punct 态规则 16 不命中，
+    //     Shift+数字落入本规则，无守卫会误插 '1'；让位后落入规则 23 / default_pass。
     {
         let digits_body = build_all_digits_char(&mut dag, keys, cur);
-        let if_symbol = dag.eq(VAR_SYMBOL_PREFIX, 1, digits_body, cur);
+        let special_prefix_no_shift =
+            dag.bit_none(VAR_MODS, u32::from(Mods::SHIFT), digits_body, cur);
+        let if_special_prefix = dag.eq(VAR_SPECIAL_PREFIX, 1, special_prefix_no_shift, cur);
+        let if_symbol = dag.eq(VAR_SYMBOL_PREFIX, 1, digits_body, if_special_prefix);
         cur = dag.eq(VAR_SPECIAL, 0, if_symbol, digits_body);
     }
 

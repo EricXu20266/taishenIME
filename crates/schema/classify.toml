@@ -23,6 +23,7 @@ alpha_fields = [
     "punct.single_quote_open",
     "punct.after_digit",
     "symbol_prefix",
+    "special_prefix",
 ]
 
 # ── 规则按自顶向下无回跳 DAG 优先级求值 ──
@@ -159,8 +160,8 @@ verdict = "EatAndStep"
 
 [[rule]]
 id = "digit_in_buffer_or_compose"
-desc = "F1 收窄：特殊模式或符号前缀态（v 前缀）数字键按字符吞键（旧条件 in_compose||!buffer_empty 会把正常拼音的数字选词误判为字符，审计 P0-2）"
-when = "key in Digit0..Digit9 && (special != None || symbol_prefix)"
+desc = "F1 收窄 + TD-5：特殊模式、符号前缀态（v 前缀）或特殊模式前缀态（R/U/c 单字符）数字键按字符吞键。TD-5 实现注：special_prefix 分支须 !shift——Shift+数字让位标点/选词，避免 ascii_punct 态下 Shift+1 误插 '1'（旧条件 in_compose||!buffer_empty 会把正常拼音的数字选词误判为字符，审计 P0-2）"
+when = "key in Digit0..Digit9 && (special != None || symbol_prefix || special_prefix)"
 verdict = "EatAndStep"
 
 [[rule]]

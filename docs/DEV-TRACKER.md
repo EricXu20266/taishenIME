@@ -170,7 +170,7 @@
 | TD-2 | 词库硬编码 → 改为 SQLite 外部加载 | #1 | ✅ 0.1.3/0.1.4 已解决 |
 | TD-3 | 无日志 → 引入 tracing crate | #9 | ✅ 0.1.10 轻量文件日志（tracing 二期） |
 | TD-4 | 构建工具链：本机唯一 MSVC 为 cl 19.0（ScopeCppSDK，不支持 /utf-8，与 Rust 1.97 lib 混链崩溃）。workaround：cl 14.0 编译 + rust-lld 链接 + 源文件 BOM + /GS-。**待找到 cl 14.5x 工具链后移除 workaround**（旧 DLL 为 14.51 链接器构建，系统某处应有 VS2022） | #3 | ✅ 0.1.16 已解决（定位 VS18 BuildTools MSVC 14.51.36231，移除 /GS- 与 rust-lld，CMake 统一构建 + 冒烟测试入 CMake） |
-| TD-5 | 特殊模式死锁：buffer="R"/"U"/"c" 前缀态（len=1，special=None）时数字/运算符键被 classify 判 Pass 无法入缓冲，特殊模式序列（R12.5 大写金额 / U4e2d Unicode / c1+2 计算器）打不出。根因：F1 收窄规则 22 为 `special != None \|\| symbol_prefix`，classify 只读 α 字段不读 buffer 内容，无法区分「正常拼音+数字」（应选词/透传）与「特殊前缀+数字」（应入缓冲）。修复：ISA 新增 special_prefix α 字段（buffer 首字符 R/U/c 前缀态），同步 classify.toml / schema.rs / classify_ref / classify_dag，重跑候选质量基线（exam）。core 侧 is_number_continuation / is_unicode_continuation / is_calc_continuation 已就绪，只差 classify 放行 | #4 | 📋 待排期（2026-12-15 E1 用户决策：接受现状另立任务；E1 已用 ClassifyKey 级断言锁死 Shift+字母产出大写） | P2 |
+| TD-5 | 特殊模式死锁：buffer="R"/"U"/"c" 前缀态（len=1，special=None）时数字/运算符键被 classify 判 Pass 无法入缓冲，特殊模式序列（R12.5 大写金额 / U4e2d Unicode / c1+2 计算器）打不出。根因：F1 收窄规则 22 为 `special != None \|\| symbol_prefix`，classify 只读 α 字段不读 buffer 内容，无法区分「正常拼音+数字」（应选词/透传）与「特殊前缀+数字」（应入缓冲）。修复：ISA 新增 special_prefix α 字段（buffer 首字符 R/U/c 前缀态），同步 classify.toml / schema.rs / classify_ref / classify_dag，重跑候选质量基线（exam）。core 侧 is_number_continuation / is_unicode_continuation / is_calc_continuation 已就绪，只差 classify 放行 | #4 | ✅ 已解决（TD-5：新增 special_prefix α 字段 VAR 0x21，规则 22 放行 R/U/c 前缀态数字吞字符；!shift 守卫避免 ascii_punct 态误插；端到端断言 R12.5/U4e2d/c1+2 入 test_render_ipc） | P2 |
 
 ## 选词逻辑优化（2026-08-03 新增）
 

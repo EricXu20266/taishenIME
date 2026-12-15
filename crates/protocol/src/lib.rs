@@ -466,6 +466,15 @@ pub struct EditState {
     /// 语音文本本身在 `buffer` 中，已被 `edit_state_hash`/EventLog 回放覆盖。
     #[serde(skip)]
     pub lattice_active: bool,
+    /// TD-5 特殊模式前缀态：`buffer` 为单字符 `R`/`U`/`c`（大小写敏感），是进入
+    /// NumberUpper/Unicode/Calculator 特殊模式的「桥梁」。`buffer.len()==1` 且首字符
+    /// 为 R/U/c 时 `detect_special_mode` 仍返回 None（len<=1），数字键被 classify 误判
+    /// Pass/SelectDigit 形成死锁；本字段让规则 22 把数字吞成字符，入缓冲后
+    /// `detect_special_mode` 正常激活。派生字段，不进线格式（14 字段 postcard 不变）
+    /// 也不进 `edit_state_hash`；`core::step` 维护存储字段，classify/interp/图 VAR 0x21
+    /// 均从 buffer 独立派生（不读此存储字段，保 ClassifySync 解码态权威）。
+    #[serde(skip)]
+    pub special_prefix: bool,
 }
 
 impl EditState {

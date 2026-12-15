@@ -52,8 +52,9 @@ Offset  Size  Field           Description
 | `0x0D` | `punct.single_quote_open` | bool (0/1) | 单引号开闭奇偶 |
 | `0x0E` | `punct.after_digit` | bool (0/1) | 数字后小数点状态 |
 | `0x20` | `symbol_prefix` | bool (0/1) | 符号前缀态（`buffer` 首字符为 `v`，大小写不敏感）。FIX-PLAN-OMNIPLATFORM F1 分配：占用预留扩展位 0x20，**派生自 `buffer`**（`read_var` 即时计算），不读 `EditState.symbol_prefix` 存储字段、不进 postcard 线格式（保旧 DLL 混跑不破） |
+| `0x21` | `special_prefix` | bool (0/1) | 特殊模式前缀态（`buffer` 为单字符 `R`/`U`/`c`，大小写敏感）。TD-5 分配：占用预留扩展位 0x21，**派生自 `buffer`**（`read_var` 即时计算），不读 `EditState.special_prefix` 存储字段、不进 postcard 线格式（保旧 DLL 混跑不破） |
 | `0x10..=0x1F` | 事件输入寄存器 | u32 | `0x10=code`, `0x11=mods`, `0x12=keypad`, `0x13=caps`, `0x14=mapped_intent` |
-| `0x21..=0xFF` | 预留扩展 | — | 未来 ISA 扩展位 |
+| `0x22..=0xFF` | 预留扩展 | — | 未来 ISA 扩展位 |
 
 > **小键盘符号键归一化（S0.5-3 翻译验证项）**：Windows 小键盘 `+`（`VK_ADD`）与 `*`（`VK_MULTIPLY`）在现行 `tsf_keyevent.cpp:183-189` 中通过 `KeypadShiftEquivalent` 补齐 Shift 语义。在 ISA v1 中，适配器应将原始键码连同 `Mods::KEYPAD` 标志直接传入 `interp::key`，由 `keymaps/win.toml` 的 `(code, keypad, mods)` 三元组将小键盘 `+`/`*` 显式映射到对应意图或标点键 ID，不在 `Mods` 中另设平台专用 `keypad_shift` 位；S0.5-3 翻译验证须覆盖该分支。
 

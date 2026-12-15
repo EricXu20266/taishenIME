@@ -372,6 +372,14 @@ pub fn step(
             .buffer
             .first()
             .is_some_and(|ch| ch.eq_ignore_ascii_case(&'v'));
+    // TD-5：特殊模式前缀态派生（buffer 单字符 R/U/c，大小写敏感）。存储字段供权威会话态使用；
+    // classify_ref 的 AlphaView 与图 VAR 0x21 均从 buffer 独立派生（不读此字段，保 ClassifySync 解码态权威）。
+    next.special_prefix = !next.lattice_active
+        && next.buffer.len() == 1
+        && next
+            .buffer
+            .first()
+            .is_some_and(|ch| matches!(ch, 'R' | 'U' | 'c'));
     if next.buffer.is_empty() {
         next.lattice_active = false;
         next.in_compose = false;
