@@ -13,6 +13,7 @@
 #include "interp_host.h"
 #include "runtime_bridge.h"
 #include "tsf_keyevent.h"
+#include "legacy_keyevent_harness.h"
 
 #include <windows.h>
 #include <cstdio>

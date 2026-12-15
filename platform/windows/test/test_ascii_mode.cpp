@@ -12,6 +12,7 @@
 #include <string>
 
 #include "tsf_keyevent.h"
+#include "legacy_keyevent_harness.h"
 #include "runtime_bridge.h"
 #include "interp_host.h"
 #include "config_reader.h"

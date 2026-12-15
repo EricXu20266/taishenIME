@@ -360,6 +360,11 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
     const bool capsLock = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
     const auto& kb = taishen::GetKeyBindings();
 
+    uint32_t mods = 0;
+    uint32_t caps = taishen::kInterpCapsLower;
+    taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown, superDown,
+                                    keypad, capsLock, mods, caps);
+
     if (taishen::AppStateIsVimForeground(m_appCfg) &&
         taishen::IsVimModeKey(rawVk)) {
         return finish(false);
@@ -426,282 +431,34 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         return finish(true);
     }
 
-    auto consumePrefixForPunct = [&](std::string& outPrefixUtf8) {
-        outPrefixUtf8.clear();
-        if (m_editState.inCompose) {
-            outPrefixUtf8 = m_viewCache.composePrefix;
-            SendRemoteResetCommit();
-            ClearRemoteState();
-        } else if (!m_viewCache.candidates.empty()) {
-            // 经服务端实时选词，避免候选窗右键置顶/降权/删词后本地缓存过期导致标点带出旧首词
-            taishen::ipc::CandidateListResponse resp;
-            bool haveResp = false;
-            // S4-2c-2b：投机消费——VK_SPACE(Confirm) 命中缓存投机帧时跳过 server 重算；
-            // 任何异常无损落回下方原 KeyInput 路径。
-            std::vector<uint8_t> specIntent;
-            const uint8_t specVerdict = m_renderClient.ClassifyKey(
-                m_editState, static_cast<uint32_t>(VK_SPACE), 0,
-                taishen::kInterpCapsLower, m_renderSessionId, &specIntent);
-            if (specVerdict == taishen::kKeyVerdictEatAndStep && !specIntent.empty() &&
-                m_renderClient.TrySpecMatch(specIntent.data(), specIntent.size()) >= 0) {
-                // Why: 同主路径——IPC 通不等于命中，consumed=false 时须回落 KeyInput。
-                taishen::ipc::CandidateListResponse consumedResp;
-                if (m_renderClient.SendHostConsumed(m_renderClient.LastStateHash(), specIntent,
-                                                    m_renderSessionId, consumedResp) &&
-                    consumedResp.eaten) {
-                    resp = std::move(consumedResp);
-                    haveResp = true;
-                }
-            }
-            if (!haveResp) {
-                taishen::ipc::KeyInputRequest req;
-                req.seq = ++m_ipcKeySeq;
-                req.sessionId = m_renderSessionId;
-                req.hostPid = GetCurrentProcessId();
-                req.vk = VK_SPACE;
-                req.rawVk = VK_SPACE;
-                req.asciiMode = m_editState.IsAscii();
-                req.fresh = false;
-                req.flags = 0;
-                if (!isContainer || m_remoteTradOverride) {
-                    req.flags |= taishen::ipc::kFlagHasTraditional;
-                    if (m_editState.IsTraditional()) {
-                        req.flags |= taishen::ipc::kFlagTraditional;
-                    }
-                }
-                if (!isContainer || m_remoteShuangpinOverride) {
-                    req.flags |= taishen::ipc::kFlagHasShuangpin;
-                    if (m_appCfg.shuangpin_mode) {
-                        req.flags |= taishen::ipc::kFlagShuangpin;
-                    }
-                }
-                haveResp = m_renderClient.SendKeyInput(req, resp, 200);
-            }
-            if (haveResp && resp.eaten) {
-                if (!resp.committed.empty() && !resp.inCompose) {
-                    outPrefixUtf8 = resp.committed;
-                } else if (resp.inCompose && !resp.composePrefix.empty()) {
-                    outPrefixUtf8 = resp.composePrefix;
-                    SendRemoteResetCommit();
-                } else if (!resp.candidates.empty()) {
-                    outPrefixUtf8 = resp.candidates[0].text;
-                    SendRemoteResetCommit();
-                }
-                ClearRemoteState();
-            } else {
-                outPrefixUtf8 = m_viewCache.candidates[0].text;
-                const bool isPrefix =
-                    (m_viewCache.candidates[0].reasons &
-                     taishen::ipc::kReasonPrefixWord) != 0;
-                taishen::ipc::CommitRequest cm;
-                cm.sessionId = m_renderSessionId;
-                cm.hostPid = GetCurrentProcessId();
-                cm.pinyin = m_editState.bufferUtf8;
-                cm.word = outPrefixUtf8;
-                cm.index = isPrefix ? -1 : 0;
-                SendRemoteCommitWithLog(cm);
-                ClearRemoteState();
-            }
-        } else if (m_editState.HasBuffer()) {
-            SendRemoteResetCommit();
-            ClearRemoteState();
-        }
-    };
-
     // hard backoff 或服务端词库未就绪且无活跃输入时直接透传
     if ((m_renderClient.IsInHardBackoff() || !m_renderClient.IsServerDictReady()) &&
         !m_editState.HasBuffer() && !m_editState.inCompose) {
         return finish(false);
     }
 
-    bool routeToServer = false;
-    bool isPaginationKey = false;
-    bool collapseMultiRow = false;
-
-    if (m_editState.inCompose &&
-        (effVk == VK_RETURN || (effVk == VK_BACK && !ctrlDown))) {
-        routeToServer = true;
-    }
-
-    if (!routeToServer &&
-        (m_editState.special == taishen::kSpecialModeCalculator ||
-         m_editState.special == taishen::kSpecialModeNumberUpper ||
-         m_editState.special == taishen::kSpecialModeUnicode)) {
-        const bool isSpecialDigit =
-            (!shiftRaw || effVk == '8' || effVk == '9' || effVk == '0') &&
-            (effVk >= '0' && effVk <= '9');
-        const bool isSpecialCalcOp =
-            (m_editState.special == taishen::kSpecialModeCalculator ||
-             m_editState.special == taishen::kSpecialModeNumberUpper) &&
-            ((keypad &&
-              (rawVk == VK_ADD || rawVk == VK_SUBTRACT ||
-               rawVk == VK_MULTIPLY || rawVk == VK_DIVIDE ||
-               rawVk == VK_DECIMAL || rawVk == VK_SEPARATOR)) ||
-             (!shiftRaw &&
-              (effVk == VK_OEM_PERIOD || effVk == VK_OEM_PLUS ||
-               effVk == VK_OEM_MINUS || effVk == VK_OEM_2 ||
-               effVk == VK_OEM_5)) ||
-             (shiftRaw && effVk == '6'));
-        if (isSpecialDigit || isSpecialCalcOp) {
-            routeToServer = true;
-        }
-    }
-
-    if (!routeToServer && !m_viewCache.candidates.empty()) {
-        const bool plusMinus =
-            (effVk == VK_OEM_PLUS || effVk == VK_OEM_MINUS) && !shiftDown &&
-            (keypad ? kb.pageNumpad : kb.pageMinusEqual);
-        const bool commaPeriod =
-            (effVk == VK_OEM_COMMA || effVk == VK_OEM_PERIOD) &&
-            !keypad && !shiftDown && kb.pageCommaPeriod;
-        if (effVk == VK_PRIOR || effVk == VK_NEXT || plusMinus || commaPeriod) {
-            routeToServer = true;
-            isPaginationKey = true;
-        }
-    }
-
-    if (!routeToServer && (effVk == VK_OEM_4 || effVk == VK_OEM_6) &&
-        !shiftDown && kb.pageBrackets && !m_viewCache.candidates.empty()) {
-        routeToServer = true;
-    }
-
-    if (!routeToServer && effVk == VK_OEM_1 && !shiftRaw &&
-        m_editState.semicolonActive) {
-        routeToServer = true;
-        collapseMultiRow = true;
-    }
-
-    // 全拼显式隔音符 '（xi'an / fan'gan）：全拼非空输入态路由至服务端处理
-    if (!routeToServer && effVk == VK_OEM_7 && !shiftRaw && !ctrlDown && !altDown &&
-        !m_editState.IsAscii() && !m_appCfg.shuangpin_mode &&
-        !m_editState.inCompose && m_editState.special == taishen::kSpecialModeNone &&
-        m_editState.HasBuffer()) {
-        routeToServer = true;
-        collapseMultiRow = true;
-    }
-
-    if (!routeToServer) {
-        if (effVk >= 'A' && effVk <= 'Z') {
-            if (ctrlDown || altDown || m_editState.IsAscii()) {
-                return finish(false);
-            }
-            if (capsLock || shiftRaw) {
-                std::string prefix;
-                consumePrefixForPunct(prefix);
-                const wchar_t ch = static_cast<wchar_t>(
-                    (capsLock && shiftRaw) ? (effVk + ('a' - 'A')) : effVk);
-                std::wstring committed = taishen::Utf8ToWide(prefix);
-                committed.push_back(ch);
-                CommitRemoteText(pic, committed, -1);
-                HideCandidateUi();
-                m_shiftTapArmed = false;
-                return finish(true);
-            }
-            // B1/F5：字母入缓冲的 after_digit 清零由 core::step 权威维护，经回包覆盖镜像
-            routeToServer = true;
-            collapseMultiRow = true;
-        } else if (effVk == VK_UP || effVk == VK_DOWN) {
-            if (m_viewCache.candidates.empty()) {
-                return finish(false);
-            }
-            m_multiRowExpanded = (effVk == VK_DOWN);
-            UpdateCandidateWindow(pic);
-            return finish(true);
-        } else if (effVk == VK_ESCAPE) {
-            if (m_editState.HasBuffer() || m_editState.inCompose) {
-                if (pic != nullptr && m_composition.IsActive()) {
-                    RunCompositionOp(pic, CEditSessionComposition::Op::Commit, "");
-                }
-                SendRemoteResetCommit();
-                ClearRemoteState();
-                HideCandidateUi();
-            }
+    // 纯候选窗渲染交互：Up/Down 且候选非空 → 切换多行展开/收起（不发 StepEvent）。
+    // 置于 ClassifyKey 之前：多行展开/收起是纯视图态，不改引擎状态，由宿主本地处理。
+    if (effVk == VK_UP || effVk == VK_DOWN) {
+        if (m_viewCache.candidates.empty()) {
             return finish(false);
-        } else if (effVk == VK_RETURN) {
-            if (m_editState.HasBuffer()) {
-                const std::wstring pyWide =
-                    taishen::Utf8ToWide(m_editState.bufferUtf8);
-                CommitRemoteText(pic, pyWide, -1);
-                SendRemoteResetCommit();
-                ClearRemoteState();
-                HideCandidateUi();
-                m_shiftTapArmed = false;
-                return finish(true);
-            }
-            return finish(false);
-        } else if (effVk == VK_SPACE) {
-            if (m_viewCache.candidates.empty() && !m_editState.inCompose) {
-                return finish(false);
-            }
-            // 统一交服务端引擎实时选词，确保右键置顶/降权/删词后与候选窗所见严格一致
-            routeToServer = true;
-        } else if (!keypad && !shiftDown && effVk >= '1' && effVk <= '9') {
-            if (m_viewCache.isSymbolPrefix ||
-                !m_viewCache.candidates.empty() ||
-                m_editState.HasBuffer() ||
-                m_editState.inCompose) {
-                routeToServer = true;
-            } else {
-                // B1/F5：透传数字；光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报
-                return finish(false);
-            }
-        } else if (!shiftDown && effVk >= '0' && effVk <= '9') {
-            if (m_editState.HasBuffer() || m_editState.inCompose) {
-                return finish(true);
-            }
-            // B1/F5：透传数字；光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报
-            return finish(false);
-        } else if (effVk == VK_BACK) {
-            if (m_editState.HasBuffer() || m_editState.inCompose) {
-                routeToServer = true;
-                collapseMultiRow = true;
-            } else {
-                return finish(false);
-            }
-        } else if (effVk == VK_TAB) {
-            if (m_editState.HasBuffer()) {
-                routeToServer = true;
-                collapseMultiRow = true;
-            } else {
-                return finish(false);
-            }
-        } else if (effVk == VK_LEFT || effVk == VK_RIGHT ||
-                   effVk == VK_HOME || effVk == VK_END) {
-            if (m_editState.HasBuffer() && !altDown) {
-                routeToServer = true;
-            } else {
-                return finish(false);
-            }
-        } else if (effVk == VK_DELETE && ctrlDown) {
-            if (!m_viewCache.candidates.empty()) {
-                routeToServer = true;
-                collapseMultiRow = true;
-            } else {
-                return finish(false);
-            }
-        } else {
-            // B1/F5：标点键及其余未显式处理的键——ClassifyKey 权威裁决。
-            // EatAndStep（标点/配对符等）→ 路由主链路（携 intent，server StepEvent 统一执行）；
-            // Pass → 透传（光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报）。
-            uint32_t elseMods = 0;
-            uint32_t elseCaps = taishen::kInterpCapsLower;
-            taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown, superDown,
-                                            keypad, capsLock, elseMods, elseCaps);
-            std::vector<uint8_t> elseIntent;
-            const uint8_t elseVerdict = m_renderClient.ClassifyKey(
-                m_editState, static_cast<uint32_t>(rawVk), elseMods, elseCaps,
-                m_renderSessionId, &elseIntent);
-            if (elseVerdict == taishen::kKeyVerdictEatAndStep && !elseIntent.empty()) {
-                routeToServer = true;
-            } else {
-                return finish(false);
-            }
         }
+        m_multiRowExpanded = (effVk == VK_DOWN);
+        UpdateCandidateWindow(pic);
+        return finish(true);
     }
 
-    if (!routeToServer) {
-        // B1/F5：兜底透传（光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报）。
-        return finish(false);
+    // E1：ClassifyKey 单通路驱动主路径——verdict 与 intent 同源一次裁决，零本地语义路由。
+    // 模式切换快捷键（Ctrl+Space 等）已在上方本地处理；此处覆盖字母/标点/数字/光标/
+    // 退格/回车/Esc/特殊模式等全部 EatAndStep 键。
+    const std::string prevPinyin = m_editState.bufferUtf8;
+    std::vector<uint8_t> intentBytes;
+    const uint8_t verdict = m_renderClient.ClassifyKey(
+        m_editState, static_cast<uint32_t>(rawVk), mods, caps,
+        m_renderSessionId, &intentBytes);
+    if (verdict != taishen::kKeyVerdictEatAndStep) {
+        // Eat：吞键不发 StepEvent；Pass：透传（光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报）。
+        return finish(verdict == taishen::kKeyVerdictEat);
     }
 
     // 同步 SendKeyInput（200ms 上限，兼顾神经 LM 重排与选词落盘抖动）
@@ -731,24 +488,16 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         }
     }
 
-    // S4-2c-2b：投机消费——本地 classify 命中缓存投机帧时跳过 server 重算；
-    // 回包照常驱动渲染，任何异常无损落回下方原 KeyInput 路径。
+    // E1：投机消费——intentBytes 与 verdict 同源一次 ClassifyKey 裁决；
+    // 命中缓存投机帧时跳过 server 重算，回包照常驱动渲染，任何异常无损落回 KeyInput。
     taishen::ipc::CandidateListResponse resp;
     bool ipcOk = false;
-    std::vector<uint8_t> specIntent;
-    uint32_t specMods = 0;
-    uint32_t specCaps = taishen::kInterpCapsLower;
-    taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown, superDown,
-                                    keypad, capsLock, specMods, specCaps);
-    const uint8_t specVerdict = m_renderClient.ClassifyKey(
-        m_editState, static_cast<uint32_t>(rawVk), specMods, specCaps,
-        m_renderSessionId, &specIntent);
-    if (specVerdict == taishen::kKeyVerdictEatAndStep && !specIntent.empty() &&
-        m_renderClient.TrySpecMatch(specIntent.data(), specIntent.size()) >= 0) {
+    if (!intentBytes.empty() &&
+        m_renderClient.TrySpecMatch(intentBytes.data(), intentBytes.size()) >= 0) {
         // Why: SendHostConsumed 成功只代表 IPC 通，命中与否由 runtime 裁决（路径 C 会回
         // consumed=false 且零触碰权威态）。未命中必须落回 KeyInput 重发，否则该键被吞掉丢失。
         taishen::ipc::CandidateListResponse consumedResp;
-        if (m_renderClient.SendHostConsumed(m_renderClient.LastStateHash(), specIntent,
+        if (m_renderClient.SendHostConsumed(m_renderClient.LastStateHash(), intentBytes,
                                             m_renderSessionId, consumedResp) &&
             consumedResp.eaten) {
             resp = std::move(consumedResp);
@@ -759,10 +508,9 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
     LARGE_INTEGER qpcFreq{}, qpcStart{}, qpcEnd{};
     QueryPerformanceFrequency(&qpcFreq);
     if (!ipcOk) {
-        // F4b：投机未命中但本地 classify 已产出 EatAndStep 意图 → 随 KeyInput 带上，
-        // server 走 StepEvent 直接路径；v5 旧 server 忽略此字段仍走 16 路由。
-        if (specVerdict == taishen::kKeyVerdictEatAndStep && !specIntent.empty()) {
-            req.intentB64 = taishen::Base64Encode(specIntent.data(), specIntent.size());
+        // E1：EatAndStep 意图随 KeyInput 上报，server 走 StepEvent 直接路径。
+        if (!intentBytes.empty()) {
+            req.intentB64 = taishen::Base64Encode(intentBytes.data(), intentBytes.size());
         }
         QueryPerformanceCounter(&qpcStart);
         ipcOk = m_renderClient.SendKeyInput(req, resp, 200);
@@ -840,16 +588,13 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         taishen::ForceLog(logLine);
     }
 
-    if (isPaginationKey && !resp.eaten) {
-        // B1/F5：翻页键未被 server 消费 → 直接透传（标点语义已由主链路 ClassifyKey 路由承担）
-        return finish(false);
-    }
-
     if (!resp.eaten) {
         return finish(false);
     }
 
-    if (collapseMultiRow) {
+    // E1：多行收起改纯视图变化判定——committed 非空或拼音变化即收起，
+    // 不再靠 effVk 猜 collapseMultiRow。
+    if (!resp.committed.empty() || resp.pinyin != prevPinyin) {
         m_multiRowExpanded = false;
     }
 

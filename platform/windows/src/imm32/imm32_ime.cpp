@@ -316,6 +316,11 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
     const bool shiftDown = shiftRaw || taishen::KeypadShiftEquivalent(rawVk);
     const bool capsLock = CapsLockInState(lpbKeyState);
 
+    uint32_t mods = 0;
+    uint32_t caps = taishen::kInterpCapsLower;
+    taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown, superDown,
+                                    keypad, capsLock, mods, caps);
+
     std::vector<TRANSMSG> msgs;
     bool needSyncComp = false;
     std::wstring compText;
@@ -382,21 +387,6 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
             g_multiRowExpanded = (effVk == VK_DOWN);
             needUiUpdate = true;
             uiPinyin = BuildDisplayPinyinWideLocked();
-        } else if (effVk == VK_ESCAPE) {
-            if (g_editState.HasBuffer() || g_editState.inCompose) {
-                SendRemoteResetCommitLocked();
-                clearState();
-                scheduleClearUi();
-            }
-        } else if (effVk == VK_RETURN && !g_editState.inCompose &&
-                   g_editState.HasBuffer()) {
-            const std::wstring pyWide = taishen::Utf8ToWide(g_editState.bufferUtf8);
-            SendRemoteResetCommitLocked();
-            clearState();
-            scheduleCommit(pyWide);
-        } else if (effVk == VK_RETURN && !g_editState.inCompose &&
-                   !g_editState.HasBuffer()) {
-            // 透传回车
         } else if (Client().IsProtocolIncompatible()) {
             if (g_editState.HasBuffer()) {
                 scheduleCommit(taishen::Utf8ToWide(g_editState.bufferUtf8));
@@ -405,140 +395,16 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
             }
             clearState();
         } else {
-            // 2) 判断是否需要优先进服务端（组词退格回车/特殊模式/翻页/[ ]/双拼分号）
-            bool routeToServer = false;
-            bool isPaginationKey = false;
-            bool collapseMultiRow = false;
-
-            if (g_editState.inCompose &&
-                (effVk == VK_RETURN || (effVk == VK_BACK && !ctrlDown))) {
-                routeToServer = true;
-            }
-            if (!routeToServer &&
-                (g_editState.special == taishen::kSpecialModeCalculator ||
-                 g_editState.special == taishen::kSpecialModeNumberUpper ||
-                 g_editState.special == taishen::kSpecialModeUnicode)) {
-                const bool isSpecialDigit =
-                    (!shiftRaw || effVk == '8' || effVk == '9' || effVk == '0') &&
-                    (effVk >= '0' && effVk <= '9');
-                const bool isSpecialCalcOp =
-                    (g_editState.special == taishen::kSpecialModeCalculator ||
-                     g_editState.special == taishen::kSpecialModeNumberUpper) &&
-                    ((keypad &&
-                      (rawVk == VK_ADD || rawVk == VK_SUBTRACT ||
-                       rawVk == VK_MULTIPLY || rawVk == VK_DIVIDE ||
-                       rawVk == VK_DECIMAL || rawVk == VK_SEPARATOR)) ||
-                     (!shiftRaw &&
-                      (effVk == VK_OEM_PERIOD || effVk == VK_OEM_PLUS ||
-                       effVk == VK_OEM_MINUS || effVk == VK_OEM_2 ||
-                       effVk == VK_OEM_5)) ||
-                     (shiftRaw && effVk == '6'));
-                if (isSpecialDigit || isSpecialCalcOp) {
-                    routeToServer = true;
-                }
-            }
-            if (!routeToServer && !g_viewCache.candidates.empty()) {
-                const bool plusMinus =
-                    (effVk == VK_OEM_PLUS || effVk == VK_OEM_MINUS) && !shiftDown &&
-                    (keypad ? kb.pageNumpad : kb.pageMinusEqual);
-                const bool commaPeriod =
-                    (effVk == VK_OEM_COMMA || effVk == VK_OEM_PERIOD) &&
-                    !keypad && !shiftDown && kb.pageCommaPeriod;
-                if (effVk == VK_PRIOR || effVk == VK_NEXT || plusMinus ||
-                    commaPeriod) {
-                    routeToServer = true;
-                    isPaginationKey = true;
-                }
-            }
-            if (!routeToServer && (effVk == VK_OEM_4 || effVk == VK_OEM_6) &&
-                !shiftDown && kb.pageBrackets && !g_viewCache.candidates.empty()) {
-                routeToServer = true;
-            }
-            if (!routeToServer && effVk == VK_OEM_1 && !shiftRaw &&
-                g_editState.semicolonActive) {
-                routeToServer = true;
-                collapseMultiRow = true;
-            }
-            if (!routeToServer && effVk == VK_OEM_7 && !shiftRaw && !ctrlDown &&
-                !altDown && !g_editState.IsAscii() && !g_appCfg.shuangpin_mode &&
-                !g_editState.inCompose &&
-                g_editState.special == taishen::kSpecialModeNone &&
-                g_editState.HasBuffer()) {
-                routeToServer = true;
-                collapseMultiRow = true;
-            }
-
-            // B1/F5：本地 tryPunct 标点语义副本已删除——标点键统一由 ClassifyKey 产出
-            // EatAndStep + intent，走 SendKeyInput(intentB64) → server rt::StepEvent →
-            // core::step 统一执行（见下方 else 分支的 ClassifyKey 路由）。
-
-            bool doneLocally = false;
-            if (!routeToServer) {
-                if (effVk >= 'A' && effVk <= 'Z') {
-                    if (!ctrlDown && !altDown && !g_editState.IsAscii()) {
-                        if (capsLock || shiftRaw) {
-                            std::string prefix;
-                            ConsumePrefixForPunctLocked(prefix);
-                            const wchar_t ch = static_cast<wchar_t>(
-                                (capsLock && shiftRaw) ? (effVk + ('a' - 'A'))
-                                                       : effVk);
-                            std::wstring out = taishen::Utf8ToWide(prefix);
-                            out.push_back(ch);
-                            scheduleCommit(out);
-                            doneLocally = true;
-                        } else {
-                            // B1/F5：不再本地维护 afterDigit——权威 punct 状态经 server 回包更新
-                            routeToServer = true;
-                            collapseMultiRow = true;
-                        }
-                    }
-                } else if (effVk == VK_SPACE &&
-                           (!g_viewCache.candidates.empty() || g_editState.inCompose)) {
-                    // 统一交服务端实时选词，保证候选窗右键提降权/删词后与提交严格一致
-                    routeToServer = true;
-                } else if (!keypad && !shiftDown && effVk >= '1' && effVk <= '9') {
-                    if (g_viewCache.isSymbolPrefix ||
-                        !g_viewCache.candidates.empty() ||
-                        g_editState.HasBuffer() ||
-                        g_editState.inCompose) {
-                        routeToServer = true;
-                    }
-                } else if (effVk == VK_BACK &&
-                           (g_editState.HasBuffer() || g_editState.inCompose)) {
-                    routeToServer = true;
-                    collapseMultiRow = true;
-                } else if (effVk == VK_TAB && g_editState.HasBuffer()) {
-                    routeToServer = true;
-                    collapseMultiRow = true;
-                } else if ((effVk == VK_LEFT || effVk == VK_RIGHT ||
-                            effVk == VK_HOME || effVk == VK_END) &&
-                           g_editState.HasBuffer() && !altDown) {
-                    routeToServer = true;
-                } else if (effVk == VK_DELETE && ctrlDown &&
-                           !g_viewCache.candidates.empty()) {
-                    routeToServer = true;
-                    collapseMultiRow = true;
-                } else {
-                    // B1/F5：标点键及其余未显式处理的键——ClassifyKey 权威裁决。
-                    // EatAndStep → 路由主链路（携 intent，server StepEvent 统一执行）；
-                    // Pass → 透传（权威 punct 状态由 core 维护，DLL 镜像经回包更新）。
-                    uint32_t elseMods = 0;
-                    uint32_t elseCaps = taishen::kInterpCapsLower;
-                    taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown,
-                                                    superDown, keypad, capsLock,
-                                                    elseMods, elseCaps);
-                    std::vector<uint8_t> elseIntent;
-                    const uint8_t elseVerdict = Client().ClassifyKey(
-                        g_editState, static_cast<uint32_t>(rawVk), elseMods,
-                        elseCaps, g_renderSessionId, &elseIntent);
-                    if (elseVerdict == taishen::kKeyVerdictEatAndStep &&
-                        !elseIntent.empty()) {
-                        routeToServer = true;
-                    }
-                }
-            }
-
-            if (!doneLocally && routeToServer) {
+            // E1：ClassifyKey 单通路驱动主路径——verdict 与 intent 同源一次裁决，零本地语义路由。
+            // 模式切换快捷键 / Up-Down 渲染 / 协议熔断已在上方处理；此处覆盖全部 EatAndStep 键。
+            taishen::EditStateCache snap = g_editState;
+            snap.SetVimApp(taishen::AppStateIsVimForeground(g_appCfg));
+            const std::string prevPinyin = g_editState.bufferUtf8;
+            std::vector<uint8_t> intentBytes;
+            const uint8_t verdict = Client().ClassifyKey(
+                snap, static_cast<uint32_t>(rawVk), mods, caps,
+                g_renderSessionId, &intentBytes);
+            if (verdict == taishen::kKeyVerdictEatAndStep) {
                 taishen::ipc::KeyInputRequest req;
                 req.seq = ++g_keySeq;
                 req.sessionId = g_renderSessionId;
@@ -561,28 +427,9 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                             (g_appCfg.shuangpin_mode
                                  ? taishen::ipc::kFlagShuangpin
                                  : 0u);
-
-                // F4c：把 classify 意图随键上报，与 TSF（tsf_key_sink 填 specIntent）同构。
-                // Why 重算而不跨调用传状态：ImeProcessKey 与 ImeToAsciiEx 是两次独立 IME API 调用，
-                // 局部变量不共享；此处用当前 DLL 镜像态重跑同一纯函数 (state, rawVk, mods, caps)，
-                // 结果与 ImeProcessKey 的裁决同源。仅 EatAndStep 携带意图，Eat/Pass 留空
-                // → server 保持旧行为（无损回落 16 路由）。
-                {
-                    uint32_t keyMods = 0;
-                    uint32_t keyCaps = taishen::kInterpCapsLower;
-                    taishen::BuildInterpModsAndCaps(shiftRaw, ctrlDown, altDown,
-                                                    superDown, keypad, capsLock,
-                                                    keyMods, keyCaps);
-                    taishen::EditStateCache intentSnap = g_editState;
-                    intentSnap.SetVimApp(taishen::AppStateIsVimForeground(g_appCfg));
-                    std::vector<uint8_t> keyIntent;
-                    const uint8_t intentVerdict = Client().ClassifyKey(
-                        intentSnap, static_cast<uint32_t>(rawVk), keyMods, keyCaps,
-                        g_renderSessionId, &keyIntent);
-                    if (intentVerdict == taishen::kKeyVerdictEatAndStep && !keyIntent.empty()) {
-                        req.intentB64 =
-                            taishen::Base64Encode(keyIntent.data(), keyIntent.size());
-                    }
+                if (!intentBytes.empty()) {
+                    req.intentB64 =
+                        taishen::Base64Encode(intentBytes.data(), intentBytes.size());
                 }
 
                 taishen::ipc::CandidateListResponse resp;
@@ -594,10 +441,9 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                         scheduleClearUi();
                     }
                     clearState();
-                } else if (isPaginationKey && !resp.eaten) {
-                    // B1/F5：翻页键未被 server 消费 → 直接透传（标点语义已由主链路 ClassifyKey 路由承担）
                 } else if (resp.eaten) {
-                    if (collapseMultiRow) {
+                    // E1：多行收起改纯视图变化判定——committed 非空或拼音变化即收起。
+                    if (!resp.committed.empty() || resp.pinyin != prevPinyin) {
                         g_multiRowExpanded = false;
                     }
                     ApplyRemoteResponseLocked(resp);
@@ -619,8 +465,7 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                         scheduleClearUi();
                     }
                 }
-            }
-        }
+            }        }
 
         if (needUiHide) {
             Client().SendHide(g_renderSessionId);

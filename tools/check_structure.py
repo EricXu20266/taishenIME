@@ -82,6 +82,10 @@ C1_STRICT_BANNED_CPP_SYMBOLS = (
     # F5 已清零的本地标点副本（F8 任务单 D1 要求纳入严禁回归名单）
     "tryHandleRemotePunct",
     "IsCharBeforeCaretAsciiDigit",
+    # E1 已清零的本地前缀消费提交（任务单 E1 提交 2：大写字母/标点前缀统一走
+    # ClassifyKey → KeyIntent → StepEvent，DLL 侧不得再本地拼前缀提交）
+    "consumePrefixForPunct",
+    "ConsumePrefixForPunctLocked",
 )
 
 
@@ -333,17 +337,11 @@ C1_RT_SEMANTIC_COMMANDS = (
     "Reconvert",
 )
 
-# 结构规则文件白名单：历史测试模拟壳，仅供单测链接，不进生产 DLL/server。
-# 唯一文件 + 原因显式登记（F8 任务单 D1 要求）；严禁把 server_keyinput.cpp /
+# 结构规则文件白名单：E1 已清零——测试模拟壳迁出至 platform/windows/test/
+# legacy_keyevent_harness.{h,cpp}（仅 test_ascii_mode / test_punctuation 链接），
+# src/ 下不再有任何测试模拟壳，白名单归零。严禁把 server_keyinput.cpp /
 # tsf_key_sink.cpp / imm32_ime.cpp 等生产文件加入白名单。
-C1_STRUCTURAL_WHITELIST = {
-    "platform/windows/src/tsf_keyevent.cpp": (
-        "测试模拟壳：仅被 test_banner_window 等单测目标链接（CMakeLists.txt），"
-        "不进生产 DLL/server；其键路由逻辑已随 F4c 删除，"
-        "现存 UpdateAfterDigitOnPassthrough 等纯函数 harness 供 test_ascii_mode/"
-        "test_punctuation 回归使用"
-    ),
-}
+C1_STRUCTURAL_WHITELIST = {}
 
 _C1_RT_CALL_RE = re.compile(r"\btaishen::rt::(\w+)\s*\(")
 _C1_SWITCH_EFFVK_RE = re.compile(r"\bswitch\s*\(\s*effVk\s*\)")
@@ -520,6 +518,59 @@ def check_c1_structural_rules():
         print(
             f"[OK]   C1 结构规则: {len(files)} 个 C++ 生产文件零控制面回潮 "
             "(单函数 <3 语义命令，无 effVk 分支 + 语义命令组合)"
+        )
+    return failed
+
+
+# ── E1 客户端轻量守卫：防 tsf_key_sink / imm32_ime 重新长出大段 effVk 路由链 ──
+# 语义裁决唯一入口是 ClassifyKey → intentB64 → StepEvent。客户端函数内只允许
+# 模式切换快捷键、Up/Down 候选窗渲染、超时兜底等纯宿主/渲染逻辑使用 effVk。
+# 当前合法用量：tsf_key_sink.cpp 8 处 / imm32_ime.cpp 7 处；旧语义路由链为 20+ 处。
+C1_CLIENT_EFFVK_GUARD = {
+    "platform/windows/src/tsf_key_sink.cpp": "HandleRemoteKeyDown",
+    "platform/windows/src/imm32/imm32_ime.cpp": "ImeToAsciiEx",
+}
+C1_CLIENT_EFFVK_LIMIT = 12
+
+
+def check_c1_client_effvk_guard():
+    """E1 客户端轻量守卫：HandleRemoteKeyDown / ImeToAsciiEx 内 effVk == 分支数超限即 FAIL。"""
+    failed = 0
+    for rel, func_sig in C1_CLIENT_EFFVK_GUARD.items():
+        p = ROOT / rel
+        if not p.exists():
+            continue
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        stripped = _strip_cpp_comments(text)
+        sig_line = None
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if func_sig in line:
+                sig_line = lineno
+                break
+        if sig_line is None:
+            print(f"[FAIL] C1 客户端守卫: {rel} 未找到 `{func_sig}` 函数签名")
+            failed += 1
+            continue
+        body = None
+        for block, start_line in _extract_function_bodies(stripped):
+            if start_line >= sig_line:
+                body = block
+                break
+        if body is None:
+            print(f"[FAIL] C1 客户端守卫: {rel} 无法提取 `{func_sig}` 函数体")
+            failed += 1
+            continue
+        n = len(re.findall(r"\beffVk\s*==", body))
+        if n > C1_CLIENT_EFFVK_LIMIT:
+            print(
+                f"[FAIL] C1 客户端守卫: {rel} `{func_sig}` 出现 {n} 处 effVk == 分支"
+                f"（超过 {C1_CLIENT_EFFVK_LIMIT}，疑似语义路由链回潮——"
+                "按键语义必须走 ClassifyKey intentB64 → StepEvent 单入口）"
+            )
+            failed += 1
+    if failed == 0:
+        print(
+            "[OK]   C1 客户端守卫: tsf_key_sink / imm32_ime 零 effVk 路由链回潮"
         )
     return failed
 
@@ -1253,6 +1304,7 @@ def main():
     failed += check_protocol_ipc_sync()
     failed += check_c1_registered_red_list()
     failed += check_c1_structural_rules()
+    failed += check_c1_client_effvk_guard()
     failed += check_interp_standalone_gate()
     if failed > 0:
         print(f"\n[FAIL] 全平台架构不变量检查共失败 {failed} 项")

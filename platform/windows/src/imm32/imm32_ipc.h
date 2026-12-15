@@ -94,6 +94,5 @@ void AppendCommitMessages(const std::wstring& text, std::vector<TRANSMSG>& msgs)
 void SyncCandidateNotify(bool open, std::vector<TRANSMSG>& msgs);
 void CommitFinalText(HIMC himc, const std::wstring& rawText,
                      std::vector<TRANSMSG>& msgs, bool fullWidth = false);
-void ConsumePrefixForPunctLocked(std::string& outPrefixUtf8);
 UINT FlushMessagesToList(HIMC hIMC, LPTRANSMSGLIST lpTransMsgList,
                          const std::vector<TRANSMSG>& msgs);

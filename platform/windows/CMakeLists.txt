@@ -287,7 +287,7 @@ target_link_libraries(test_tsf_load PRIVATE taishen_ime ole32)
 set(TAISHEN_RUST_WIN_LIBS ws2_32 ntdll bcrypt crypt32 userenv synchronization)
 
 # 中英文切换冒烟测试
-add_executable(test_ascii_mode test/test_ascii_mode.cpp ${ENGINE_SRC_FOR_TESTS})
+add_executable(test_ascii_mode test/test_ascii_mode.cpp test/legacy_keyevent_harness.cpp ${ENGINE_SRC_FOR_TESTS})
 target_include_directories(test_ascii_mode PRIVATE ${ENGINE_INCLUDE_DIR})
 target_link_directories(test_ascii_mode PRIVATE ${RUNTIME_LIB_DIR})
 target_link_libraries(test_ascii_mode PRIVATE
@@ -297,7 +297,7 @@ target_link_libraries(test_ascii_mode PRIVATE
 set_target_properties(test_ascii_mode PROPERTIES LINK_DEPENDS "${RUNTIME_LIB_FILE}")
 
 # S2-3 标点与配对 FST 综合回归测试（interp + classify.bin + HandleKeyDown）
-add_executable(test_punctuation test/test_punctuation.cpp ${ENGINE_SRC_FOR_TESTS})
+add_executable(test_punctuation test/test_punctuation.cpp test/legacy_keyevent_harness.cpp ${ENGINE_SRC_FOR_TESTS})
 target_include_directories(test_punctuation PRIVATE ${ENGINE_INCLUDE_DIR})
 target_link_directories(test_punctuation PRIVATE ${RUNTIME_LIB_DIR})
 target_link_libraries(test_punctuation PRIVATE

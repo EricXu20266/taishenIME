@@ -915,6 +915,48 @@ int main()
                       taishen::kKeyVerdictPass,
                   "S0.5-5: Vim app passes Esc & Ctrl+C");
 
+            // E1：Esc 组字 Cancel 吞键——buffer 非空 + Esc → EatAndStep + 意图；空闲态 Esc → Pass。
+            // （Vim 透传已由上方 vimState 断言覆盖；规则 2 优先于组字 Cancel 规则。）
+            taishen::EditStateCache escActiveSt;
+            escActiveSt.bufferUtf8 = "ni";
+            escActiveSt.cursor = 2;
+            std::vector<uint8_t> escIntent;
+            Check(client.ClassifyKey(escActiveSt, VK_ESCAPE, 0, taishen::kInterpCapsLower, sid,
+                                     &escIntent) == taishen::kKeyVerdictEatAndStep &&
+                      !escIntent.empty(),
+                  "E1: Esc during composition eats with intent (Cancel)");
+            taishen::EditStateCache escIdleSt;
+            Check(client.ClassifyKey(escIdleSt, VK_ESCAPE, 0, taishen::kInterpCapsLower, sid) ==
+                      taishen::kKeyVerdictPass,
+                  "E1: idle Esc passes through");
+
+            // E1：Shift+字母经 ClassifyKey 产出大写（CapsLock/Shift 口径修复核心）——
+            // caps=ShiftUpper → Char 大写；与 macOS shifted != caps_lock 口径一致。
+            taishen::EditStateCache shiftSt;
+            std::vector<uint8_t> shiftIntent;
+            Check(client.ClassifyKey(shiftSt, 'R', taishen::kInterpModShift,
+                                     taishen::kInterpCapsShiftUpper, sid, &shiftIntent) ==
+                          taishen::kKeyVerdictEatAndStep &&
+                      !shiftIntent.empty(),
+                  "E1: Shift+R eats with intent");
+            taishen::DecodedKeyIntent shiftDec;
+            Check(!shiftIntent.empty() &&
+                      taishen::DecodeKeyIntentPostcard(shiftIntent.data(),
+                                                       shiftIntent.size(), shiftDec) &&
+                      shiftDec.TextUtf8() == "R",
+                  "E1: Shift+R (caps=ShiftUpper) outputs uppercase R");
+            std::vector<uint8_t> shiftUIntent;
+            Check(client.ClassifyKey(shiftSt, 'U', taishen::kInterpModShift,
+                                     taishen::kInterpCapsShiftUpper, sid, &shiftUIntent) ==
+                          taishen::kKeyVerdictEatAndStep,
+                  "E1: Shift+U eats with intent");
+            taishen::DecodedKeyIntent shiftUDec;
+            Check(!shiftUIntent.empty() &&
+                      taishen::DecodeKeyIntentPostcard(shiftUIntent.data(),
+                                                       shiftUIntent.size(), shiftUDec) &&
+                      shiftUDec.TextUtf8() == "U",
+                  "E1: Shift+U (caps=ShiftUpper) outputs uppercase U");
+
             // A2 回归：ni 有候选时 ,/./?/! 必须 EatAndStep（d698029 全局 page_len 守卫曾判 Pass 穿透）
             taishen::EditStateCache punctSt;
             punctSt.bufferUtf8 = "ni";
@@ -1591,7 +1633,13 @@ int main()
                     uint8_t verdict = taishen::kKeyVerdictPass;
                     if (!state.empty() && taishen::Base64Decode(state, stateBytes) &&
                         !stateBytes.empty()) {
-                        if (c.SendClassifySync(sid, vk, mods, 0, stateBytes.data(),
+                        // E1：caps 随 mods 计算（Shift → ShiftUpper），与 BuildInterpModsAndCaps
+                        // 口径一致——否则 Shift+字母 会按 Lower 产出小写，特殊模式无法触发。
+                        const uint32_t caps =
+                            (mods & taishen::ipc::kModShift) != 0
+                                ? taishen::kInterpCapsShiftUpper
+                                : taishen::kInterpCapsLower;
+                        if (c.SendClassifySync(sid, vk, mods, caps, stateBytes.data(),
                                                stateBytes.size(), verdict, &intentBytes, 50) &&
                             verdict == taishen::kKeyVerdictEatAndStep && !intentBytes.empty()) {
                             req.intentB64 =
@@ -1653,6 +1701,19 @@ int main()
                 Check(send('U', 0, true) && send('4', 0, false) && send('E', 0, false) &&
                           send('2', 0, false) && send('D', 0, false),
                       "F4c e2e: Unicode U4e2d sequence IPC ok");
+
+                // (5b) E1：Shift+R / Shift+U 序列经 ClassifyKey → StepEvent 连通性。
+                //      注：特殊模式候选的端到端产出受既有 classify 死锁限制——buffer="R"
+                //      （len=1，special=None）时数字键判 Pass 无法入缓冲（F1 规则 22 收窄引入，
+                //      非 E1 改动）。Shift+字母产出大写已由上方 ClassifyKey 级断言锁死
+                //      （caps=ShiftUpper → Char('R'/'U')）。完整特殊模式触发需 ISA 增加
+                //      special_prefix α 字段，另立任务。
+                Check(send('R', kShift, true) && send('1', 0, false) && send('2', 0, false) &&
+                          send(VK_OEM_PERIOD, 0, false) && send('5', 0, false),
+                      "E1 e2e: Shift+R 12.5 sequence IPC ok");
+                Check(send('U', kShift, true) && send('4', 0, false) && send('E', 0, false) &&
+                          send('2', 0, false) && send('D', 0, false),
+                      "E1 e2e: Shift+U 4e2d sequence IPC ok");
 
                 // (6) 全量用例走 intent 唯一通路 → legacyPath==0
                 const bool pingOk = c.Ping();

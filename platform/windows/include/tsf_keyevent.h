@@ -36,18 +36,6 @@ struct KeyEventResult {
     bool multirow_collapse = false;
 };
 
-#ifndef TAISHEN_THIN_DLL
-/// 仅测试目标（链接 Rust `runtime`）使用的按键预测试包装：直接经由
-/// `rt::ClassifySync`（`core_engine::classify_ref`）求值，零 C++ 吞键/标点规则。
-bool ShouldEatKey(int vk, bool vimPassthrough = false, int rawVk = 0);
-
-/// 仅测试目标使用的标点状态辅助（对应 `EditState.punct` 与 `ClassifyConfig.pair_punct`）
-void ResetTestPunctState();
-void SetTestPairPunct(bool enabled);
-void SetTestAfterDigit(bool afterDigit);
-bool GetTestAfterDigit();
-#endif
-
 /// 纯 UI 展示视图缓存（S0.5-5）：与语义状态 `EditStateCache` 解耦，仅承载候选渲染、
 /// TSF UIElement 协商与行内组合显示字段，绝不参与吞键判定。
 struct PresentationViewCache {
@@ -82,11 +70,6 @@ struct PresentationViewCache {
 /// 只读判断（读 GetKeyState），无副作用。
 bool IsVimModeKey(int vk);
 
-#ifndef TAISHEN_THIN_DLL
-/// 仅测试目标使用的按键处理包装（标点与吞键均委托 Rust `classify_ref` / `runtime`）。
-bool HandleKeyDown(int vk, LPARAM lparam, KeyEventResult& out, int rawVk = 0);
-#endif
-
 /// 将 UTF-8 字节串转换为宽字符串（候选窗口显示用）
 std::wstring Utf8ToWide(const std::string& utf8);
 
@@ -107,14 +90,6 @@ bool IsKeypadKey(int rawVk);
 /// 需要 Shift 才产出同一字符，归一化成 OEM_PLUS / '8' 后必须补回该语义，
 /// 否则小键盘 + 会被当成 '='（原 bug）、小键盘 * 会被当成数字 8。
 bool KeypadShiftEquivalent(int rawVk);
-
-/// S2-3 透传键经放行后更新宿主 `EditStateCache.afterDigit`（纯修饰/系统键保持原值不变；无全局状态）
-void UpdateAfterDigitOnPassthrough(bool& afterDigit,
-                                   int effVk,
-                                   int rawVk,
-                                   bool shiftDown,
-                                   bool ctrlDown,
-                                   bool altDown);
 
 /// 键位绑定运行时状态（0.1.49）：由 tsf_module 在 ApplyConfig 时从
 /// config.ini 注入，tsf_keyevent 只读不改。

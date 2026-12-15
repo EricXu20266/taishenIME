@@ -479,57 +479,6 @@ void CommitFinalText(HIMC himc, const std::wstring& rawText,
     SyncCandidateNotify(false, msgs);
 }
 
-void ConsumePrefixForPunctLocked(std::string& outPrefixUtf8)
-{
-    outPrefixUtf8.clear();
-    if (g_editState.inCompose) {
-        outPrefixUtf8 = g_viewCache.composePrefix;
-        SendRemoteResetCommitLocked();
-        g_editState.ClearComposition();
-        g_viewCache.Clear();
-    } else if (!g_viewCache.candidates.empty()) {
-        // 经服务端实时选词，避免候选窗右键提降权/删词后本地缓存过期
-        taishen::ipc::KeyInputRequest req;
-        req.seq = ++g_keySeq;
-        req.sessionId = g_renderSessionId;
-        req.hostPid = GetCurrentProcessId();
-        req.vk = VK_SPACE;
-        req.rawVk = VK_SPACE;
-        req.asciiMode = g_editState.IsAscii();
-        req.fresh = false;
-        req.flags = taishen::ipc::kFlagHasTraditional |
-                    taishen::ipc::kFlagHasShuangpin |
-                    (g_editState.IsTraditional() ? taishen::ipc::kFlagTraditional : 0u) |
-                    (g_appCfg.shuangpin_mode ? taishen::ipc::kFlagShuangpin : 0u);
-        taishen::ipc::CandidateListResponse resp;
-        if (Client().SendKeyInput(req, resp, 50) && resp.eaten) {
-            if (!resp.committed.empty() && !resp.inCompose) {
-                outPrefixUtf8 = resp.committed;
-            } else if (resp.inCompose && !resp.composePrefix.empty()) {
-                outPrefixUtf8 = resp.composePrefix;
-                SendRemoteResetCommitLocked();
-            } else if (!resp.candidates.empty()) {
-                outPrefixUtf8 = resp.candidates[0].text;
-                SendRemoteResetCommitLocked();
-            }
-            g_editState.ClearComposition();
-            g_viewCache.Clear();
-        } else {
-            outPrefixUtf8 = g_viewCache.candidates[0].text;
-            const bool isPrefix =
-                (g_viewCache.candidates[0].reasons & taishen::ipc::kReasonPrefixWord) != 0;
-            SendRemoteCommitLocked(g_editState.bufferUtf8, outPrefixUtf8,
-                                   isPrefix ? -1 : 0);
-            g_editState.ClearComposition();
-            g_viewCache.Clear();
-        }
-    } else if (g_editState.HasBuffer()) {
-        SendRemoteResetCommitLocked();
-        g_editState.ClearComposition();
-        g_viewCache.Clear();
-    }
-}
-
 UINT FlushMessagesToList(HIMC hIMC, LPTRANSMSGLIST lpTransMsgList,
                          const std::vector<TRANSMSG>& msgs)
 {
