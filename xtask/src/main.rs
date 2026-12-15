@@ -524,7 +524,7 @@ fn generate_ini_layout_rust(f: &IniLayoutFile) -> Result<String, String> {
             _ => {
                 return Err(
                     "ini_layout.toml: 每个 [[line]] 必须恰有 comment / blank / key 之一".into(),
-                )
+                );
             }
         }
     }
@@ -615,10 +615,14 @@ fn validate_ini_layout(
 
     // 校验 2：键顺序 == config_reader.cpp SaveConfig 写出顺序
     let cpp_keys = parse_save_config_keys(cpp_source);
-    if layout_keys != cpp_keys.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        return Err(
-            "ini_layout.toml 键顺序与 config_reader.cpp SaveConfig 不一致".into(),
-        );
+    if layout_keys
+        != cpp_keys
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+    {
+        return Err("ini_layout.toml 键顺序与 config_reader.cpp SaveConfig 不一致".into());
     }
 
     Ok(())
@@ -2209,11 +2213,7 @@ fn main() -> ExitCode {
         toml::from_str(&ini_layout_raw).expect("parse ini_layout.toml");
     let cpp_source = fs::read_to_string(root.join("platform/windows/src/config_reader.cpp"))
         .expect("read platform/windows/src/config_reader.cpp");
-    if let Err(e) = validate_ini_layout(
-        &parsed_ini_layout,
-        &parsed_settings.setting,
-        &cpp_source,
-    ) {
+    if let Err(e) = validate_ini_layout(&parsed_ini_layout, &parsed_settings.setting, &cpp_source) {
         eprintln!("[INI-LAYOUT-ERR] {e}");
         return ExitCode::FAILURE;
     }

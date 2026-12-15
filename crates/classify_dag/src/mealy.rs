@@ -3,6 +3,7 @@
 //! 输入为平台无关的中立定义（`PunctTransitionInput` / `KeymapBindInput`）：
 //! - `compiler` 从 `crates/schema/*.toml` 解析后转换；
 //! - `runtime` 从 `xtask codegen` 生成的静态真源表转换。
+//!
 //! 两侧共用同一份构造逻辑，保证产出的 Mealy / Keymap 记录逐字节一致。
 
 use core_engine::ClassifyConfig;

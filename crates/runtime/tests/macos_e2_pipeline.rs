@@ -35,8 +35,8 @@ fn shared_host() -> &'static RuntimeHost {
 }
 
 fn graph(cfg: &ClassifyConfig) -> ClassifyGraph {
-    let bytes = runtime::compile_macos_classify_bin(cfg)
-        .expect("compile_macos_classify_bin 应成功");
+    let bytes =
+        runtime::compile_macos_classify_bin(cfg).expect("compile_macos_classify_bin 应成功");
     interp::load(&bytes).expect("classify.bin 应通过 interp::load")
 }
 
@@ -123,18 +123,29 @@ fn pinyin_input_and_digit_selection() {
     assert!(cands.iter().any(|c| c == "你"), "ni 候选应含 你: {cands:?}");
 
     // 数字 1 → 选中第一候选
-    let (_, intent, reply) = press(&host, &g, sid, KEY_1, Mods::NONE, CapsMode::Lower);
-    assert_eq!(intent, Some(KeyIntent::SelectDigit(1)), "有候选时数字 1 应判 SelectDigit(1)");
+    let (_, intent, reply) = press(host, &g, sid, KEY_1, Mods::NONE, CapsMode::Lower);
+    assert_eq!(
+        intent,
+        Some(KeyIntent::SelectDigit(1)),
+        "有候选时数字 1 应判 SelectDigit(1)"
+    );
     let committed = reply.as_ref().and_then(|r| r.committed_text.clone());
     assert_eq!(committed.as_deref(), Some("你"), "数字 1 应上屏第一候选 你");
 
     // 0 键吞而不选：重新输入 ni，按 0 → 无提交
     host.reset(sid);
     type_chars(host, &g, sid, &[KEY_N, KEY_I]);
-    let (_, intent0, reply0) = press(&host, &g, sid, KEY_0, Mods::NONE, CapsMode::Lower);
-    assert_eq!(intent0, Some(KeyIntent::SelectDigit(0)), "数字 0 应判 SelectDigit(0)");
+    let (_, intent0, reply0) = press(host, &g, sid, KEY_0, Mods::NONE, CapsMode::Lower);
+    assert_eq!(
+        intent0,
+        Some(KeyIntent::SelectDigit(0)),
+        "数字 0 应判 SelectDigit(0)"
+    );
     let committed0 = reply0.as_ref().and_then(|r| r.committed_text.clone());
-    assert!(committed0.is_none(), "数字 0 映射槽 9 越界，应吞键无提交: {committed0:?}");
+    assert!(
+        committed0.is_none(),
+        "数字 0 映射槽 9 越界，应吞键无提交: {committed0:?}"
+    );
 
     host.destroy_session(sid);
 }
@@ -152,7 +163,7 @@ fn chinese_punctuation_idle() {
     let sid = host.create_session();
 
     // 空闲态逗号 → 中文逗号「，」
-    let (_, intent, reply) = press(&host, &g, sid, KEY_COMMA, Mods::NONE, CapsMode::Lower);
+    let (_, intent, reply) = press(host, &g, sid, KEY_COMMA, Mods::NONE, CapsMode::Lower);
     assert_eq!(
         intent,
         Some(KeyIntent::Char('，')),
@@ -191,7 +202,7 @@ fn surrounding_sync_digit_keeps_halfwidth_period() {
     );
 
     // 按句号 → after_digit 态保半角「.」
-    let (_, _, reply) = press(&host, &g, sid, KEY_PERIOD, Mods::NONE, CapsMode::Lower);
+    let (_, _, reply) = press(host, &g, sid, KEY_PERIOD, Mods::NONE, CapsMode::Lower);
     let committed = reply.as_ref().and_then(|r| r.committed_text.clone());
     assert_eq!(
         committed.as_deref(),
@@ -226,7 +237,7 @@ fn surrounding_sync_digit_then_pinyin_period() {
     // 输入 ni（拼音缓冲重置 after_digit 语义由 core 维护）
     type_chars(host, &g, sid, &[KEY_N, KEY_I]);
     // 按句号 → 提交首选候选 你 + 中文句号。「」
-    let (_, _, reply) = press(&host, &g, sid, KEY_PERIOD, Mods::NONE, CapsMode::Lower);
+    let (_, _, reply) = press(host, &g, sid, KEY_PERIOD, Mods::NONE, CapsMode::Lower);
     let committed = reply.as_ref().and_then(|r| r.committed_text.clone());
     assert_eq!(
         committed.as_deref(),
@@ -251,8 +262,11 @@ fn chinese_punctuation_with_candidate() {
     host.reset(sid);
 
     type_chars(host, &g, sid, &[KEY_N, KEY_I]);
-    let (_, _, reply) = press(&host, &g, sid, KEY_COMMA, Mods::NONE, CapsMode::Lower);
-    let committed = reply.as_ref().and_then(|r| r.committed_text.clone()).unwrap_or_default();
+    let (_, _, reply) = press(host, &g, sid, KEY_COMMA, Mods::NONE, CapsMode::Lower);
+    let committed = reply
+        .as_ref()
+        .and_then(|r| r.committed_text.clone())
+        .unwrap_or_default();
     assert!(
         committed.contains("你") && committed.contains("，"),
         "ni + , 应提交 你 + 「，」，实际 {committed:?}"
@@ -269,40 +283,68 @@ fn paired_punctuation_caret_delta_minus_one() {
         eprintln!("system_dict.db 不可用，跳过");
         return;
     }
-    let mut cfg = ClassifyConfig::default();
-    cfg.pair_punct = true;
+    let cfg = ClassifyConfig {
+        pair_punct: true,
+        ..ClassifyConfig::default()
+    };
     let g = graph(&cfg);
     let sid = host.create_session();
 
     // Shift+9 → （）
     host.reset(sid);
-    let (_, intent9, reply9) = press(&host, &g, sid, 0x19 /* Digit9 */, SHIFT, CapsMode::ShiftUpper);
+    let (_, intent9, reply9) = press(
+        host,
+        &g,
+        sid,
+        0x19, /* Digit9 */
+        SHIFT,
+        CapsMode::ShiftUpper,
+    );
     assert_eq!(
         intent9,
-        Some(KeyIntent::PunctPair { open: '（', close: '）', caret_delta: -1 }),
+        Some(KeyIntent::PunctPair {
+            open: '（',
+            close: '）',
+            caret_delta: -1
+        }),
         "Shift+9 应判 PunctPair（）caret_delta=-1，实际 {intent9:?}"
     );
     assert_eq!(
-        reply9.as_ref().and_then(|r| Some(r.caret_delta)),
+        reply9.as_ref().map(|r| r.caret_delta),
         Some(-1),
         "Shift+9 回复 caret_delta 应为 -1"
     );
 
     // Shift+逗号 → 《》
     host.reset(sid);
-    let (_, intentc, _) = press(&host, &g, sid, KEY_COMMA, SHIFT, CapsMode::ShiftUpper);
+    let (_, intentc, _) = press(host, &g, sid, KEY_COMMA, SHIFT, CapsMode::ShiftUpper);
     assert_eq!(
         intentc,
-        Some(KeyIntent::PunctPair { open: '《', close: '》', caret_delta: -1 }),
+        Some(KeyIntent::PunctPair {
+            open: '《',
+            close: '》',
+            caret_delta: -1
+        }),
         "Shift+逗号 应判 PunctPair《》caret_delta=-1，实际 {intentc:?}"
     );
 
     // Shift+引号 → ""
     host.reset(sid);
-    let (_, intentq, _) = press(&host, &g, sid, 0x27 /* Quote */, SHIFT, CapsMode::ShiftUpper);
+    let (_, intentq, _) = press(
+        host,
+        &g,
+        sid,
+        0x27, /* Quote */
+        SHIFT,
+        CapsMode::ShiftUpper,
+    );
     assert_eq!(
         intentq,
-        Some(KeyIntent::PunctPair { open: '“', close: '”', caret_delta: -1 }),
+        Some(KeyIntent::PunctPair {
+            open: '“',
+            close: '”',
+            caret_delta: -1
+        }),
         "Shift+引号 应判 PunctPair「“”」caret_delta=-1，实际 {intentq:?}"
     );
 
@@ -317,15 +359,17 @@ fn ax_degradation_flips_quote_parity() {
         eprintln!("system_dict.db 不可用，跳过");
         return;
     }
-    let mut cfg = ClassifyConfig::default();
-    cfg.pair_punct = true;
+    let cfg = ClassifyConfig {
+        pair_punct: true,
+        ..ClassifyConfig::default()
+    };
     let g = graph(&cfg);
     let sid = host.create_session();
     host.reset(sid);
 
     // 配对态下按引号键 → PunctPair('“','”',-1)
     // macOS Quote 键 0x27；Shift+Quote 产出 “
-    let (_, intent, _reply) = press(&host, &g, sid, 0x27, SHIFT, CapsMode::ShiftUpper);
+    let (_, intent, _reply) = press(host, &g, sid, 0x27, SHIFT, CapsMode::ShiftUpper);
     assert!(
         matches!(intent, Some(KeyIntent::PunctPair { open: '“', .. })),
         "Shift+Quote 应判 PunctPair 开「“」，实际 {intent:?}"
@@ -362,7 +406,7 @@ fn td5_special_modes() {
     {
         let sid = host.create_session();
         host.reset(sid);
-        press(&host, &g, sid, KEY_R, SHIFT, CapsMode::ShiftUpper);
+        press(host, &g, sid, KEY_R, SHIFT, CapsMode::ShiftUpper);
         type_chars(host, &g, sid, &[KEY_1, KEY_2, KEY_PERIOD, KEY_5]);
         let cands: Vec<String> = host
             .session_all_candidates(sid)
@@ -380,14 +424,17 @@ fn td5_special_modes() {
     {
         let sid = host.create_session();
         host.reset(sid);
-        press(&host, &g, sid, KEY_U, SHIFT, CapsMode::ShiftUpper);
+        press(host, &g, sid, KEY_U, SHIFT, CapsMode::ShiftUpper);
         type_chars(host, &g, sid, &[KEY_4, KEY_E, KEY_2, KEY_D]);
         let cands: Vec<String> = host
             .session_all_candidates(sid)
             .into_iter()
             .map(|c| c.text)
             .collect();
-        assert!(cands.iter().any(|c| c == "中"), "Shift+U 4e2d 应产出 中: {cands:?}");
+        assert!(
+            cands.iter().any(|c| c == "中"),
+            "Shift+U 4e2d 应产出 中: {cands:?}"
+        );
         host.destroy_session(sid);
     }
 
@@ -395,7 +442,7 @@ fn td5_special_modes() {
     {
         let sid = host.create_session();
         host.reset(sid);
-        press(&host, &g, sid, KEY_C, Mods::NONE, CapsMode::Lower);
+        press(host, &g, sid, KEY_C, Mods::NONE, CapsMode::Lower);
         type_chars(host, &g, sid, &[KEY_1, 0x18 /* Equal */, KEY_2]);
         let cands: Vec<String> = host
             .session_all_candidates(sid)
@@ -421,17 +468,25 @@ fn orchestration_edit_keys() {
 
     // CapsLock+Shift+A → 'a'（build_caps_mode: CapsLock && Shift → Lower）
     host.reset(sid);
-    let (_, intent, _) = press(&host, &g, sid, KEY_A, SHIFT, CapsMode::Lower);
-    assert_eq!(intent, Some(KeyIntent::Char('a')), "CapsLock+Shift+A 应产出小写 'a'");
+    let (_, intent, _) = press(host, &g, sid, KEY_A, SHIFT, CapsMode::Lower);
+    assert_eq!(
+        intent,
+        Some(KeyIntent::Char('a')),
+        "CapsLock+Shift+A 应产出小写 'a'"
+    );
 
     // 输入 ni 后 Backspace 删一个字符
     host.reset(sid);
     type_chars(host, &g, sid, &[KEY_N, KEY_I]);
-    let (_, intent_bs, _) = press(&host, &g, sid, KEY_BACKSPACE, Mods::NONE, CapsMode::Lower);
-    assert_eq!(intent_bs, Some(KeyIntent::Backspace), "Backspace 应判 Backspace");
+    let (_, intent_bs, _) = press(host, &g, sid, KEY_BACKSPACE, Mods::NONE, CapsMode::Lower);
+    assert_eq!(
+        intent_bs,
+        Some(KeyIntent::Backspace),
+        "Backspace 应判 Backspace"
+    );
 
     // Ctrl+Backspace → BackspaceSyllable
-    let (_, intent_cbs, _) = press(&host, &g, sid, KEY_BACKSPACE, CTRL, CapsMode::Lower);
+    let (_, intent_cbs, _) = press(host, &g, sid, KEY_BACKSPACE, CTRL, CapsMode::Lower);
     assert_eq!(
         intent_cbs,
         Some(KeyIntent::BackspaceSyllable),
@@ -441,25 +496,29 @@ fn orchestration_edit_keys() {
     // Escape → Cancel
     host.reset(sid);
     type_chars(host, &g, sid, &[KEY_N, KEY_I]);
-    let (_, intent_esc, _) = press(&host, &g, sid, KEY_ESCAPE, Mods::NONE, CapsMode::Lower);
+    let (_, intent_esc, _) = press(host, &g, sid, KEY_ESCAPE, Mods::NONE, CapsMode::Lower);
     assert_eq!(intent_esc, Some(KeyIntent::Cancel), "Escape 应判 Cancel");
 
     // Return → CommitRaw（组字中原样提交）
     host.reset(sid);
     type_chars(host, &g, sid, &[KEY_N, KEY_I]);
-    let (_, intent_ret, _reply_ret) = press(&host, &g, sid, KEY_RETURN, Mods::NONE, CapsMode::Lower);
-    assert_eq!(intent_ret, Some(KeyIntent::CommitRaw), "Return 应判 CommitRaw");
+    let (_, intent_ret, _reply_ret) = press(host, &g, sid, KEY_RETURN, Mods::NONE, CapsMode::Lower);
+    assert_eq!(
+        intent_ret,
+        Some(KeyIntent::CommitRaw),
+        "Return 应判 CommitRaw"
+    );
 
     // Tab / Shift+Tab → 按音节移动拼音光标（F4c）
     host.reset(sid);
     type_chars(host, &g, sid, &[KEY_N, KEY_I]);
-    let (_, intent_tab, _) = press(&host, &g, sid, KEY_TAB, Mods::NONE, CapsMode::Lower);
+    let (_, intent_tab, _) = press(host, &g, sid, KEY_TAB, Mods::NONE, CapsMode::Lower);
     assert_eq!(
         intent_tab,
         Some(KeyIntent::MoveSyllableRight),
         "Tab 应判 MoveSyllableRight，实际 {intent_tab:?}"
     );
-    let (_, intentstab, _) = press(&host, &g, sid, KEY_TAB, SHIFT, CapsMode::ShiftUpper);
+    let (_, intentstab, _) = press(host, &g, sid, KEY_TAB, SHIFT, CapsMode::ShiftUpper);
     assert_eq!(
         intentstab,
         Some(KeyIntent::MoveSyllableLeft),
@@ -469,7 +528,7 @@ fn orchestration_edit_keys() {
     // Ctrl+Delete → DeleteCandidate
     host.reset(sid);
     type_chars(host, &g, sid, &[KEY_N, KEY_I]);
-    let (_, intent_del, _) = press(&host, &g, sid, KEY_DELETE, CTRL, CapsMode::Lower);
+    let (_, intent_del, _) = press(host, &g, sid, KEY_DELETE, CTRL, CapsMode::Lower);
     assert_eq!(
         intent_del,
         Some(KeyIntent::DeleteCandidate),
@@ -507,7 +566,7 @@ fn voice_inject_and_exit() {
     // Return 上屏语音文本
     host.reset(sid);
     host.inject_voice_result(sid, "你好世界");
-    let (_, _, reply_ret) = press(&host, &g, sid, KEY_RETURN, Mods::NONE, CapsMode::Lower);
+    let (_, _, reply_ret) = press(host, &g, sid, KEY_RETURN, Mods::NONE, CapsMode::Lower);
     let committed_ret = reply_ret.as_ref().and_then(|r| r.committed_text.clone());
     assert_eq!(
         committed_ret.as_deref(),
@@ -518,7 +577,14 @@ fn voice_inject_and_exit() {
     // Space（Confirm）上屏语音文本
     host.reset(sid);
     host.inject_voice_result(sid, "你好世界");
-    let (_, _, reply_sp) = press(&host, &g, sid, 0x31 /* Space */, Mods::NONE, CapsMode::Lower);
+    let (_, _, reply_sp) = press(
+        host,
+        &g,
+        sid,
+        0x31, /* Space */
+        Mods::NONE,
+        CapsMode::Lower,
+    );
     let committed_sp = reply_sp.as_ref().and_then(|r| r.committed_text.clone());
     assert_eq!(
         committed_sp.as_deref(),
@@ -529,7 +595,7 @@ fn voice_inject_and_exit() {
     // Backspace 整条清空语音态
     host.reset(sid);
     host.inject_voice_result(sid, "你好世界");
-    let (_, _, _reply_bs) = press(&host, &g, sid, KEY_BACKSPACE, Mods::NONE, CapsMode::Lower);
+    let (_, _, _reply_bs) = press(host, &g, sid, KEY_BACKSPACE, Mods::NONE, CapsMode::Lower);
     let state_bs = host.session_edit_state(sid);
     assert!(
         state_bs.buffer.is_empty() || !state_bs.lattice_active,

@@ -86,8 +86,7 @@ pub fn sort_domain_prefix_maps(
 ) {
     for v in dom_index.values_mut() {
         v.sort_by(|a, b| {
-            a.0
-                .chars()
+            a.0.chars()
                 .count()
                 .cmp(&b.0.chars().count())
                 .then_with(|| a.0.cmp(&b.0))
@@ -95,8 +94,7 @@ pub fn sort_domain_prefix_maps(
     }
     for v in dom_short.values_mut() {
         v.sort_by(|a, b| {
-            a.0
-                .chars()
+            a.0.chars()
                 .count()
                 .cmp(&b.0.chars().count())
                 .then_with(|| a.0.cmp(&b.0))

@@ -572,9 +572,7 @@ pub(crate) fn classify_ref_impl(
     //     TD-5：special_prefix 分支须 !shift——ascii_punct 态规则 16 不命中，Shift+数字落入本规则，
     //     无守卫会误插 '1'；让位后落入规则 23（选词）或 default_pass。
     if let LogicalKey::Digit(d @ 0..=9) | LogicalKey::NumpadDigit(d @ 0..=9) = key
-        && (a.special != SpecialMode::None
-            || a.symbol_prefix
-            || (a.special_prefix && !shift))
+        && (a.special != SpecialMode::None || a.symbol_prefix || (a.special_prefix && !shift))
     {
         return (
             KeyVerdict::EatAndStep,
@@ -805,8 +803,10 @@ mod tests {
         compose.cursor = 5;
         compose.page_len = 7;
         compose.in_compose = true;
-        let mut ascii = EditState::default();
-        ascii.mode = ModeBits(ModeBits::ASCII);
+        let ascii = EditState {
+            mode: ModeBits(ModeBits::ASCII),
+            ..EditState::default()
+        };
 
         let states: [(&str, &EditState); 4] = [
             ("empty", &empty),
@@ -880,8 +880,10 @@ mod tests {
         );
 
         // 2. in_compose + Esc → EatAndStep + Cancel
-        let mut compose = EditState::default();
-        compose.in_compose = true;
+        let compose = EditState {
+            in_compose: true,
+            ..EditState::default()
+        };
         assert_eq!(
             classify_ref(&cfg, &compose, ev(LogicalKey::Escape, false)),
             (KeyVerdict::EatAndStep, Some(KeyIntent::Cancel)),
@@ -897,8 +899,10 @@ mod tests {
         );
 
         // 4. vim_app + buffer 非空 + Esc → Pass（规则 2 优先）
-        let mut vim = EditState::default();
-        vim.mode = ModeBits(ModeBits::VIM_APP);
+        let mut vim = EditState {
+            mode: ModeBits(ModeBits::VIM_APP),
+            ..EditState::default()
+        };
         let _ = vim.buffer.push('n');
         vim.cursor = 1;
         assert_eq!(
@@ -908,8 +912,10 @@ mod tests {
         );
 
         // 5. secure + buffer 非空 + Esc → Pass（规则 1 优先）
-        let mut secure = EditState::default();
-        secure.mode = ModeBits(ModeBits::SECURE);
+        let mut secure = EditState {
+            mode: ModeBits(ModeBits::SECURE),
+            ..EditState::default()
+        };
         let _ = secure.buffer.push('n');
         secure.cursor = 1;
         assert_eq!(

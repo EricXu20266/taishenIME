@@ -1119,11 +1119,7 @@ mod tests {
             ("kTagChar".to_string(), u32::from(char_wire[0]))
         );
         for (idx, (_, val)) in tag_consts.iter().enumerate() {
-            assert_eq!(
-                *val,
-                idx as u32,
-                "KeyIntent kTag* 判别值必须连续对齐 0..N"
-            );
+            assert_eq!(*val, idx as u32, "KeyIntent kTag* 判别值必须连续对齐 0..N");
         }
         // F4c 第二刀：末尾追加 3 个音节变体，末位为 MoveSyllableRight（26），
         // 线判别值与 postcard 一致。
@@ -1131,12 +1127,14 @@ mod tests {
             .expect("encode MoveSyllableRight");
         assert_eq!(
             tag_consts.last().cloned(),
-            Some(("kTagMoveSyllableRight".to_string(), u32::from(move_right_wire[0])))
+            Some((
+                "kTagMoveSyllableRight".to_string(),
+                u32::from(move_right_wire[0])
+            ))
         );
 
         // InputEvent 生成头：判别值连续对齐 + Key 判别与 postcard 线一致
-        let ie_hdr_path =
-            repo_root.join("platform/windows/include/generated_input_event_tags.h");
+        let ie_hdr_path = repo_root.join("platform/windows/include/generated_input_event_tags.h");
         let ie_hdr = std::fs::read_to_string(&ie_hdr_path)
             .expect("read platform/windows/include/generated_input_event_tags.h");
         let ie_tag_consts = parse_generated_cpp_u32_consts(&ie_hdr, "kTag");
@@ -1146,11 +1144,7 @@ mod tests {
             vec![("kInputEventCount".to_string(), ie_tag_consts.len() as u32)]
         );
         for (idx, (_, val)) in ie_tag_consts.iter().enumerate() {
-            assert_eq!(
-                *val,
-                idx as u32,
-                "InputEvent kTag* 判别值必须连续对齐 0..N"
-            );
+            assert_eq!(*val, idx as u32, "InputEvent kTag* 判别值必须连续对齐 0..N");
         }
         let key_wire = postcard::to_allocvec(&protocol::InputEvent::Key {
             intent: protocol::KeyIntent::Char('a'),

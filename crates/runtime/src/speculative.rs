@@ -794,10 +794,7 @@ mod tests {
 
         // 退回正常态：重新敲 ni 恢复出帧。
         type_chars(&mut ctrl, &dict, &mem, "ni");
-        assert!(
-            !ctrl.spec_frames().is_empty(),
-            "退回正常态后应恢复出帧"
-        );
+        assert!(!ctrl.spec_frames().is_empty(), "退回正常态后应恢复出帧");
         assert!(!ctrl.encode_spec_frames().is_empty());
     }
 

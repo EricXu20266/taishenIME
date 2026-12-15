@@ -1625,10 +1625,8 @@ impl RuntimeHost {
             classify_builder::encode_edit_state(&session.state).unwrap_or_default();
 
         // F3：权威数字槽位取自 core PresentationModel.grid.digit_slots（§3.6）。
-        let digit_slot_start =
-            u8::try_from(session.last_view.grid.digit_slots.start).unwrap_or(0);
-        let digit_slot_end =
-            u8::try_from(session.last_view.grid.digit_slots.end).unwrap_or(0);
+        let digit_slot_start = u8::try_from(session.last_view.grid.digit_slots.start).unwrap_or(0);
+        let digit_slot_end = u8::try_from(session.last_view.grid.digit_slots.end).unwrap_or(0);
 
         SessionSnapshot {
             session_id: session.id,

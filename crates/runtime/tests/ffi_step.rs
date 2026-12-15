@@ -304,10 +304,13 @@ fn ffi_step_classify_graph_and_sync_fallback() {
         pair_punct: true,
     };
 
-    let graph = match call_step(&host, &RuntimeRequest::BuildClassifyGraph {
-        cfg,
-        isa_version: runtime::protocol::ISA_VERSION,
-    }) {
+    let graph = match call_step(
+        &host,
+        &RuntimeRequest::BuildClassifyGraph {
+            cfg,
+            isa_version: runtime::protocol::ISA_VERSION,
+        },
+    ) {
         RuntimeResponse::Bytes(b) => b,
         other => panic!("期望 Bytes，实际 {other:?}"),
     };

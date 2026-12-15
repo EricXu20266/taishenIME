@@ -1224,18 +1224,11 @@ void TestStep2And3ComContracts()
               tm->LastEndValid() && tm->LastEndCountSnapshot() == 0,
               "UILess '1' ended UIElement (endCount=2, active=0)");
 
-        // 3. 输入 ni -> Esc 取消 -> EndUIElement
+        // 3. 输入 ni -> Esc 取消 -> EndUIElement（E1 口径：非 Vim 组字期 Esc 吞键取消）
         Check(sendEatenKey('N') && sendEatenKey('I'), "UILess #3 type N+I eaten");
         Check(tm->UiBeginCount() == 3 && tm->UiActiveCount() == 1,
               "UILess #3 began UIElement");
-        {
-            BOOL testEsc = TRUE;
-            BOOL keyEsc = TRUE;
-            Check(SUCCEEDED(pKey->OnTestKeyDown(ctx, VK_ESCAPE, 0, &testEsc)) && testEsc == FALSE,
-                  "UILess Esc OnTestKeyDown -> FALSE");
-            Check(SUCCEEDED(pKey->OnKeyDown(ctx, VK_ESCAPE, 0, &keyEsc)) && keyEsc == FALSE,
-                  "UILess Esc OnKeyDown -> FALSE");
-        }
+        Check(sendEatenKey(VK_ESCAPE), "UILess Esc cancel eaten");
         Check(tm->UiEndCount() == 3 && tm->UiActiveCount() == 0 && tm->LastEndValid() &&
               tm->LastEndCountSnapshot() == 0,
               "UILess Esc ended UIElement (endCount=3, active=0)");

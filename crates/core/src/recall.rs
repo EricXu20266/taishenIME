@@ -237,8 +237,7 @@ pub fn query_with_split_meta(
             })
             .collect();
         active.sort_by(|a, b| {
-            b.1
-                .cmp(&a.1)
+            b.1.cmp(&a.1)
                 .then_with(|| b.0.freq.cmp(&a.0.freq))
                 .then_with(|| a.0.word.cmp(&b.0.word))
         });
@@ -320,8 +319,7 @@ pub fn query_with_split_meta(
             })
             .collect();
         active.sort_by(|a, b| {
-            b.1
-                .cmp(&a.1)
+            b.1.cmp(&a.1)
                 .then_with(|| b.0.freq.cmp(&a.0.freq))
                 .then_with(|| a.0.word.cmp(&b.0.word))
         });
@@ -752,15 +750,16 @@ pub fn completion_candidates_meta(
     });
 
     items.sort_by(|a, b| {
-        a.0.cmp(&b.0).then_with(|| {
-            if a.0 == 1 {
-                a.1.cmp(&b.1)
-            } else {
-                b.1.cmp(&a.1)
-            }
-        })
-        // 同层同频按词文本字典序决胜（跨进程确定性）
-        .then_with(|| a.2.cmp(&b.2))
+        a.0.cmp(&b.0)
+            .then_with(|| {
+                if a.0 == 1 {
+                    a.1.cmp(&b.1)
+                } else {
+                    b.1.cmp(&a.1)
+                }
+            })
+            // 同层同频按词文本字典序决胜（跨进程确定性）
+            .then_with(|| a.2.cmp(&b.2))
     });
 
     let mut out: Vec<WordEntry> = Vec::new();
@@ -2203,9 +2202,7 @@ fn compute_stage_a_picked(
                 hits.sort_by(|a, b| {
                     let ca = dict.is_common_word(&a.1);
                     let cb = dict.is_common_word(&b.1);
-                    cb.cmp(&ca)
-                        .then(b.0.cmp(&a.0))
-                        .then_with(|| a.1.cmp(&b.1))
+                    cb.cmp(&ca).then(b.0.cmp(&a.0)).then_with(|| a.1.cmp(&b.1))
                 });
             } else {
                 hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -2520,8 +2517,7 @@ pub fn phrase_group_guess(
     }
 
     out.sort_by(|a, b| {
-        a.1
-            .cmp(&b.1)
+        a.1.cmp(&b.1)
             .then(a.2.cmp(&b.2))
             .then(b.4.cmp(&a.4))
             .then(b.3.cmp(&a.3))
@@ -3013,10 +3009,7 @@ mod tests {
                 .collect();
             match &baseline {
                 None => baseline = Some(sig),
-                Some(b) => assert_eq!(
-                    &sig, b,
-                    "order {order}: 召回输出必须与词条注册顺序无关"
-                ),
+                Some(b) => assert_eq!(&sig, b, "order {order}: 召回输出必须与词条注册顺序无关"),
             }
         }
     }
@@ -3038,10 +3031,7 @@ mod tests {
                 entries.iter().map(|e| (e.word.clone(), e.freq)).collect();
             match &baseline {
                 None => baseline = Some(sig),
-                Some(b) => assert_eq!(
-                    &sig, b,
-                    "order {order}: 简拼召回输出必须与词条注册顺序无关"
-                ),
+                Some(b) => assert_eq!(&sig, b, "order {order}: 简拼召回输出必须与词条注册顺序无关"),
             }
         }
     }
