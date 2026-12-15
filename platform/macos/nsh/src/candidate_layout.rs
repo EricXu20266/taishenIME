@@ -295,7 +295,7 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
             row_width.min(desired_width)
         };
         if let Some(first) = row.first()
-            && (input.vertical || row.len() == 10 || used + style.spacing + cell_width > row_width)
+            && (input.vertical || row.len() == 9 || used + style.spacing + cell_width > row_width)
         {
             navigation.rows.push(first.index..index as i32);
             rows.push(std::mem::take(&mut row));

@@ -177,11 +177,12 @@ impl InputSession {
             return;
         };
         if let Some(text) = &reply.committed_text
+            && !text.is_empty()
             && let Ok(cstr) = CString::new(text.clone())
         {
             unsafe { taishen_host_insert(client, cstr.as_ptr()) };
+            self.marked = false;
         }
-        self.marked = false;
         self.candidates.clear();
         self.menu = None;
         self.cursor = Cursor::default();
@@ -504,8 +505,8 @@ impl InputSession {
                 }
                 self.menu = None;
                 self.refresh(state, client);
-                return true;
             }
+            return true;
         }
 
         if intent == KeyIntent::Confirm {
@@ -530,7 +531,7 @@ impl InputSession {
         // 其余全部意图 100% 直通 step_event。
         let reply = host().step_event(0, InputEvent::Key { intent });
         self.apply_step_reply(state, client, reply);
-        return true;
+        true
     }
 
     /// 全部 StepReply 统一落盘与刷新：配对符走 insert_pair + caret 回移，
@@ -571,6 +572,7 @@ impl InputSession {
                 }
             }
         } else if let Some(text) = &reply.committed_text
+            && !text.is_empty()
             && let Ok(cstr) = CString::new(text.clone())
         {
             unsafe { taishen_host_insert(client, cstr.as_ptr()) };
