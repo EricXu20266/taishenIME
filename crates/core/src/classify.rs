@@ -590,8 +590,13 @@ pub(crate) fn classify_ref_impl(
         }
     }
 
-    // 25. escape_pass_when_idle (tsf_keyevent.cpp:392)
+    // 25. escape_cancel_when_active (E1) + 26. escape_pass_when_idle (tsf_keyevent.cpp:392)
+    //     非 Vim 组字期（buffer 非空或组词中）Esc 吞键返回 Cancel，core::step 清空组字；
+    //     空闲态透传。规则 2 vim_escape_passthrough 先求值，Vim 应用下 Esc 仍透传。
     if key == LogicalKey::Escape {
+        if !a.buffer_empty || a.in_compose {
+            return (KeyVerdict::EatAndStep, Some(KeyIntent::Cancel));
+        }
         return (KeyVerdict::Pass, None);
     }
 
@@ -841,6 +846,80 @@ mod tests {
             missing.trim().is_empty(),
             "出现未归零的 EatAndStep+None 组合：{missing}（该键不可删路由）"
         );
+    }
+
+    /// E1：非 Vim 组字期（buffer 非空或组词中）Esc 吞键返回 Cancel，core::step 清空组字；
+    /// 空闲态透传；规则 1 secure / 规则 2 vim_escape_passthrough 优先于本规则。
+    #[test]
+    fn e1_escape_cancel_when_active_idle_pass() {
+        let cfg = ClassifyConfig::default();
+
+        // 1. buffer 非空 + Esc → EatAndStep + Cancel
+        let mut st = EditState::default();
+        for ch in "ni".chars() {
+            let _ = st.buffer.push(ch);
+        }
+        st.cursor = 2;
+        st.page_len = 5;
+        assert_eq!(
+            classify_ref(&cfg, &st, ev(LogicalKey::Escape, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Cancel)),
+            "组字期 Esc 必须吞键返回 Cancel"
+        );
+
+        // 2. in_compose + Esc → EatAndStep + Cancel
+        let mut compose = EditState::default();
+        compose.in_compose = true;
+        assert_eq!(
+            classify_ref(&cfg, &compose, ev(LogicalKey::Escape, false)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Cancel)),
+            "组词中 Esc 必须吞键返回 Cancel"
+        );
+
+        // 3. 空闲态（buffer 空 + !in_compose）+ Esc → Pass
+        let idle = EditState::default();
+        assert_eq!(
+            classify_ref(&cfg, &idle, ev(LogicalKey::Escape, false)),
+            (KeyVerdict::Pass, None),
+            "空闲态 Esc 必须透传"
+        );
+
+        // 4. vim_app + buffer 非空 + Esc → Pass（规则 2 优先）
+        let mut vim = EditState::default();
+        vim.mode = ModeBits(ModeBits::VIM_APP);
+        let _ = vim.buffer.push('n');
+        vim.cursor = 1;
+        assert_eq!(
+            classify_ref(&cfg, &vim, ev(LogicalKey::Escape, false)),
+            (KeyVerdict::Pass, None),
+            "Vim 应用下 Esc 仍须透传（规则 2 优先）"
+        );
+
+        // 5. secure + buffer 非空 + Esc → Pass（规则 1 优先）
+        let mut secure = EditState::default();
+        secure.mode = ModeBits(ModeBits::SECURE);
+        let _ = secure.buffer.push('n');
+        secure.cursor = 1;
+        assert_eq!(
+            classify_ref(&cfg, &secure, ev(LogicalKey::Escape, false)),
+            (KeyVerdict::Pass, None),
+            "安全模式 Esc 必须透传（规则 1 优先）"
+        );
+
+        // 6. 端到端：Cancel 意图经 core::step 清空组字
+        let lex = MockLexicon::new().with_full_dict_ready();
+        let mem = MockMemory::default();
+        let out = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::Cancel,
+            },
+        );
+        assert!(out.next_state.buffer.is_empty(), "Cancel 必须清空 buffer");
+        assert!(!out.next_state.in_compose);
+        assert_eq!(out.next_state.page_len, 0);
     }
 
     #[test]

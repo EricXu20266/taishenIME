@@ -101,10 +101,10 @@ inline void BuildInterpModsAndCaps(bool shiftDown,
               (altDown ? kInterpModAlt : 0u) |
               (superDown ? kInterpModSuper : 0u) |
               (keypad ? kInterpModKeypad : 0u);
-    if (capsLock) {
-        outCaps = kInterpCapsLock;
-    } else if (shiftDown) {
-        outCaps = kInterpCapsShiftUpper;
+    // E1：对齐 macOS taishen_input_letter 的 shifted != caps_lock 口径——
+    // CapsLock+Shift 同按时 Shift 抵消 CapsLock 产出小写；仅两者不同才大写。
+    if (capsLock != shiftDown) {
+        outCaps = capsLock ? kInterpCapsLock : kInterpCapsShiftUpper;
     } else {
         outCaps = kInterpCapsLower;
     }

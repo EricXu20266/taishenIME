@@ -72,7 +72,7 @@ fn build_all_digits_char(
     cur
 }
 
-/// 编译整张无回跳判定 DAG（按 `classify.toml` 26 条规则自底向上构造）。
+/// 编译整张无回跳判定 DAG（按 `classify.toml` 27 条规则自底向上构造）。
 ///
 /// C3：N-1 双图降级分支已退役——规则 20 唯一为 `special != None || symbol_prefix`，
 /// 不再按 `isa_version` 退化（server 只编译当前 ISA 单一真源图）。
@@ -86,9 +86,18 @@ pub fn build_rule_dag(
     // ── Rule 26: default_pass (tsf_keyevent.cpp:402) ──
     let mut cur = pass;
 
-    // ── Rule 25: escape_pass_when_idle (tsf_keyevent.cpp:392-394) ──
-    let esc_codes = codes_for(keys, LogicalKey::Escape);
-    cur = dag.match_codes(&esc_codes, pass, cur);
+    // ── Rule 25: escape_cancel_when_active (E1) + escape_pass_when_idle ──
+    //     非 Vim 组字期（buffer 非空或组词中）Esc → EatAndStep + Cancel；空闲态 → Pass。
+    //     规则 2 vim_escape_passthrough 先求值，Vim 应用下 Esc 仍透传。
+    {
+        let cancel = dag.ret_eat_step(Some(KeyIntent::Cancel));
+        // OR 语义：buffer_empty=0（!buffer_empty）→ Cancel；
+        // 否则 in_compose=1 → Cancel；都不满足（空闲）→ cur（Pass）
+        let in_compose_check = dag.eq(VAR_IN_COMPOSE, 1, cancel, cur);
+        let active = dag.eq(VAR_BUFFER_EMPTY, 0, cancel, in_compose_check);
+        let esc_codes = codes_for(keys, LogicalKey::Escape);
+        cur = dag.match_codes(&esc_codes, active, cur);
+    }
 
     // ── Rule 24: page_nav_keys (tsf_keyevent.cpp:386-391) ──
     {

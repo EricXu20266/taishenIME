@@ -176,9 +176,15 @@ when = "key in [PageUp, PageDown, Up, Down] && page_len > 0"
 verdict = "EatAndStep"
 
 [[rule]]
+id = "escape_cancel_when_active"
+desc = "E1：非 Vim 组字期（buffer 非空或组词中）Esc 吞键返回 Cancel，core::step 清空组字；规则 2 vim_escape_passthrough 先求值，Vim 应用下 Esc 仍透传"
+when = "key == Escape && (!buffer_empty || in_compose)"
+verdict = "EatAndStep"
+
+[[rule]]
 id = "escape_pass_when_idle"
 desc = "tsf_keyevent.cpp:392 Escape 交由状态机（空闲态透传）"
-when = "key == Escape && buffer_empty && page_len == 0"
+when = "key == Escape && buffer_empty && !in_compose"
 verdict = "Pass"
 
 [[rule]]

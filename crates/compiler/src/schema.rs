@@ -1,7 +1,7 @@
 //! 声明式 schema 解析与一致性校验（消费 `crates/schema/*.toml`）。
 //!
 //! 本模块读取并校验：
-//! - `classify.toml`（26 条吞键规则与 16 项 α 状态字段）
+//! - `classify.toml`（27 条吞键规则与 16 项 α 状态字段）
 //! - `punct_fst.toml`（10 组配对符号 + 30 条 Mealy 转移与无冲突校验）
 //! - `keymaps/win.toml` & `keymaps/mac.toml`（`(code, keypad, mods) -> intent` 绑定）
 //! - `settings.toml`（核对 `ClassifyConfig::default()` 与 `affects_classify` 默认值一致）
@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `classify.toml` 26 条规则的权威顺序与对应历史 C++ 行号勾销表。
+/// `classify.toml` 27 条规则的权威顺序与对应历史 C++ 行号勾销表。
 pub const CLASSIFY_RULE_SPEC: &[(&str, &str)] = &[
     ("secure_passthrough", "N11 (tsf_contracts.h:25)"),
     ("vim_escape_passthrough", "tsf_keyevent.cpp:229-237,243"),
@@ -44,6 +44,7 @@ pub const CLASSIFY_RULE_SPEC: &[(&str, &str)] = &[
     ("digit_in_buffer_or_compose", "tsf_keyevent.cpp:380-382"),
     ("digit_select_candidate", "tsf_keyevent.cpp:383-385"),
     ("page_nav_keys", "tsf_keyevent.cpp:386-391"),
+    ("escape_cancel_when_active", "E1 新增（任务单 E1 提交 1）"),
     ("escape_pass_when_idle", "tsf_keyevent.cpp:392-394"),
     ("default_pass", "tsf_keyevent.cpp:402"),
 ];

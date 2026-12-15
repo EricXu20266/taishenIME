@@ -34,7 +34,7 @@ mod tests {
     fn compiler_is_ready_and_loads_all_schemas() {
         assert!(compiler_ready());
         let bundle = SchemaBundle::load_default().expect("schema bundle must load and validate");
-        assert_eq!(bundle.classify.rule.len(), 26);
+        assert_eq!(bundle.classify.rule.len(), 27);
         assert_eq!(bundle.punct_fst.pair.len(), 10);
         assert_eq!(bundle.punct_fst.transition.len(), 31);
     }
