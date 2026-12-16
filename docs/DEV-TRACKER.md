@@ -3,7 +3,7 @@
 > 新需求先记账再开发。每项需求标注：状态、涉及 Root、预计工时、验证标准。
 > **当前活跃排期（2026-11-23，基线 `v0.1.90`）**：[V4 打薄与工程强化排期（Wave 0–Wave 5，29 项原子任务）](#v4-打薄与工程强化排期2026-11-23基线-v0190) · 统一验收与自测标准见 [AUDIT-CHECKLIST.md](AUDIT-CHECKLIST.md)。按评估方案 v3.0 / 实施计划书 v2.0，本轮取消工时估算，推进节奏由基线门禁控制；旧未启待办（`V0.7`/`V0.8`/英文输入体验）顺延至第一档 V4 打薄收口后再排。
 >
-> **全平台架构（OMNIPLATFORM，2026-12-06 起并行主线）**：开发分支 `feature/omniplatform-p0-s0-s05`，**不逐步合并 master**（master 保持稳定版本状态，阶段交付时一次性 `--no-ff` 合并）。当前进度：**P0 / S0 / S0.5 / S1 / S2 / S3 / S4 / S6 与全平台审计修复 F0–F8 + E1 + TD-5 全部收官**（`c78fe16..461de1e`，39 提交；远端 `ci-verify` / `engine-arm64` / `windows-ctest` / `macos-dmg` 全绿，macOS E2 平台层代码收口并已实编验收）。下一步：**S5 平台补齐待启**；待闭环项见计划书「未闭环项清单」（Windows 真机验收、远端 Kani / 夜间 fuzz、V3 4 周日志积累）。工作包状态与缺口详见 [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)。**架构 §11 已于 2026-12-08 拍板方案 3「部分下沉」**，执行项见下方「OMNIPLATFORM S6」小节。
+> **全平台架构（OMNIPLATFORM，2026-12-06 起并行主线）**：阶段交付分支 `feature/omniplatform-p0-s0-s05` 已于 2026-12-16 以 `--no-ff` 合并入 `master`（merge commit `e3efd42`），原「不逐步合并 master、阶段交付一次性合并」策略已执行完毕；后续阶段从 `master` 起新分支。当前进度：**P0 / S0 / S0.5 / S1 / S2 / S3 / S4 / S6 与全平台审计修复 F0–F8 + E1 + TD-5 全部收官**（`c78fe16..461de1e`，39 提交；远端 `ci-verify` / `engine-arm64` / `windows-ctest` / `macos-dmg` 全绿，macOS E2 平台层代码收口并已实编验收）。下一步：**S5 平台补齐待启**；待闭环项见计划书「未闭环项清单」（Windows 真机验收、远端 Kani / 夜间 fuzz、V3 4 周日志积累）。工作包状态与缺口详见 [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)。**架构 §11 已于 2026-12-08 拍板方案 3「部分下沉」**，执行项见下方「OMNIPLATFORM S6」小节。
 
 ## OMNIPLATFORM S6 · Windows 渲染层收敛（§11 方案 3，已完成 2026-12-11）
 

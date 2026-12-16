@@ -6,6 +6,7 @@
 > **独立评审**：[评审一](reviews/ARCHITECTURE-OMNIPLATFORM-REVIEW-2026-12-05.md) · [评审二](reviews/architecture_omniplatform_review2_2026_12_05.md) · [评审三](reviews/architecture_omniplatform_review3_2026_12_06.md) · [v1.3 复核](reviews/architecture_omniplatform_v1.3_check_2026_12_06.md)
 > **实施计划**：[IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)
 > **状态**：v1.4.2 · 2026-12-15
+> **分支与基线条注（区分历史与现状）**：本文档 v1.4.2 的修订基线为 HEAD `461de1e`（2026-12-15），成文于开发分支 `feature/omniplatform-p0-s0-s05`。该分支已于 2026-12-16 以 `--no-ff` 合并入 `master`（merge commit `e3efd42`）。文中「当前 / 已落地 / 待办」均指该基线时点的状态，属历史快照；后续演进以 `master` 现状为准，项目级当前进度见 IMPLEMENTATION-PLAN 的「未闭环项清单」。
 
 ---
 

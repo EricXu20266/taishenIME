@@ -1,15 +1,27 @@
 # 泰深输入法 (taishenIME)
 
-> 纯自研本地离线中文拼音输入法 · Rust 核心引擎 + 本地双层语言模型 + C++ Windows TSF/IMM32 平台层
+> 纯自研本地离线中文拼音输入法 · Rust 统一语义内核 + 本地双层语言模型 + C++ / NSH 平台层
 
 [![Rust](https://img.shields.io/badge/Rust-1.97+-orange.svg)](https://www.rust-lang.org)
 [![C++](https://img.shields.io/badge/C++-17-blue.svg)](https://isocpp.org)
-[![Version](https://img.shields.io/badge/version-0.2.3-blue.svg)](https://github.com/EricXu20266/taishenIME/releases)
+[![Version](https://img.shields.io/badge/version-0.2.4-blue.svg)](https://github.com/EricXu20266/taishenIME/releases)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-泰深输入法是一款从零自研的 Windows 中文拼音输入法：**100% 本地离线运行、零广告、零弹窗、不上传任何输入数据**。
+泰深输入法是一款从零自研的中文拼音输入法：**100% 本地离线运行、零广告、零弹窗、不上传任何输入数据**。当前版本 **0.2.4**，已发布 Windows 版。
 
-底层采用 **「超轻薄平台壳 + 独立后台服务」** 架构：注入宿主软件的 TSF 模块仅 **~0.7 MB**（零引擎、零渲染、零网络库依赖），词库查询、**统计搭配 + 5.5 MB 超轻量神经网络双层语言模型推理**与 Direct2D 全自绘界面统一由后台单一服务 `taishen_server.exe` 承载，多开软件不重复占内存，单键响应稳定在毫秒级。词库由独立工程 [taishen-dict](https://github.com/EricXu20266/taishen-dict) 构建与维护。
+底层采用 **「超轻薄平台壳 + 独立后台服务 + 独立设置进程」** 架构：注入宿主软件的 TSF 模块仅 **~0.8 MB**（零引擎、零渲染、零网络库依赖），词库查询、**统计搭配 + 超轻量字级神经网络双层语言模型推理**与 Direct2D 全自绘界面统一由后台单一服务 `taishen_server.exe` 承载，多开软件不重复占内存，单键响应稳定在毫秒级；9 页设置中心独立为 Rust/NSH 进程 `taishen_settings.exe`。词库由独立工程 [taishen-dict](https://github.com/EricXu20266/taishen-dict) 构建与维护。
+
+---
+
+## 当前状态与支持平台
+
+| 项目 | 状态 |
+|---|---|
+| 当前版本 | `0.2.4`（唯一真源：根 `Cargo.toml` `[workspace.package]`） |
+| 全平台架构（OMNIPLATFORM） | ✅ 2026-12-16 合并入 `master`（merge commit `e3efd42`）：语义唯一真源（`crates/core` + `protocol` + `interp` + `runtime`），Windows 平台层收敛为薄壳，macOS 平台层 E2 代码收口，IPC v6 单真源 |
+| Windows 10 / 11 | ✅ 正式支持：x64 + x86（TSF 主链路 + 可选 IMM32 兼容层），覆盖 UWP / AppContainer、任务栏搜索与游戏 |
+| macOS | 🔧 平台层代码已收口并通过 CI 实编（`macos-dmg`），尚未正式发布 |
+| Linux / Android / iOS | 📋 规划中（S5 平台补齐，见下方「后续展望」） |
 
 ---
 
@@ -72,31 +84,38 @@
 
 ---
 
-## 系统架构（V4 进程隔离架构）
+## 系统架构（OMNIPLATFORM 统一语义 + V4 进程隔离）
 
 ```
 ┌───────────────────────────────────────────────────────────┐
 │  宿主应用进程（64 位 / 32 位 / UWP 沙箱 / 游戏）             │
 │  ┌─────────────────────────────────────────────────────┐  │
-│  │ 超轻薄平台壳 taishen_ime.dll (~0.71 MB) / .ime       │  │
-│  │ TSF / IMM32 按键拦截 · 行内组合串 · 焦点与输入域感知  │  │
+│  │ 超轻薄平台壳 taishen_ime.dll (~0.81 MB) / .ime       │  │
+│  │ 冻结解释器 interp（classify.bin）· 按键路由 · 组合串  │  │
+│  │ 焦点与输入域感知 · 缓存 server 推送的 EditState       │  │
 │  └──────────────────────────┬──────────────────────────┘  │
 └─────────────────────────────┼─────────────────────────────┘
-                              │ 命名管道 IPC（低延迟共享会话）
+                              │ 命名管道 IPC v6（低延迟共享会话）
 ┌─────────────────────────────▼─────────────────────────────┐
-│  独立后台服务进程 taishen_server.exe                        │
-│  ├─ Direct2D 自绘界面：候选窗 / 右键菜单 / 工具栏 / 9页设置 │
-│  ├─ Rust 核心引擎（FFI）：切分 · 词图整句 · 纠错 · 混输 · 学习│
-│  ├─ 本地双层语言模型：统计搭配 lm_ours.bin + 神经 neural_lm │
-│  └─ 零拷贝 mmap 词库索引：系统 37.2万 + 40领域 17.7万 + 常用│
+│  独立后台服务进程 taishen_server.exe (~6.5 MB)             │
+│  ├─ Direct2D 自绘界面：候选窗 / 右键菜单 / 工具栏           │
+│  ├─ Rust runtime（唯一 FFI taishen_step）：                │
+│  │    core 确定性内核 · dict 只读词库 · rescore 整数重排     │
+│  ├─ 本地双层语言模型：统计搭配 + 字级神经网络                │
+│  └─ 零拷贝 mmap 词库索引：系统 37.2 万 + 40 领域 17.7 万    │
+└───────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────┐
+│  独立设置进程 taishen_settings.exe（Rust / NSH 自渲染）     │
+│  9 页设置中心 · 一键预设 · 窗口拾取器                       │
 └───────────────────────────────────────────────────────────┘
 ```
 
 | 层级 | 技术实现 | 说明 |
 |---|---|---|
-| 宿主平台壳 | C++17 + TSF / IMM32 | x64 (`0.71 MB`) + x86 (`0.62 MB`) 超薄 DLL，无引擎与渲染库耦合，杜绝宿主冲突 |
-| 后台服务与 UI | C++17 + Direct2D / DirectWrite | 统一承载候选窗渲染（支持 `uiAccess` 顶层穿透）、自研控件库与 9 页设置中心 |
-| 核心引擎 | Rust (`cdylib` + `staticlib`) | 音节格/双拼格切分、整句束搜索、纯 Rust 量化神经网络推理、统一排序与在线学习 |
+| 宿主平台壳 | C++17 + TSF / IMM32 | x64 (`0.81 MB`) + x86 (`0.69 MB`) 超薄 DLL，零引擎与渲染耦合；冻结解释器 `classify.bin` 决定吞键 |
+| 后台服务 | C++17 + Direct2D / DirectWrite + Rust `runtime` | 承载候选窗、右键菜单、工具栏渲染（支持 `uiAccess` 顶层穿透）；会话、学习与排序统一走 `taishen_step` |
+| 设置中心 | Rust + NSH（`taishen_settings.exe`） | 9 页设置界面与自研控件库独立进程，`settings_ui=legacy\|nsh` 可回退 |
+| 语义与内核 | Rust workspace（`crates/*`） | `core` 唯一确定性内核（`classify_ref` + `step`）、`dict` 只读词库快照、`rescore` 零浮点定点重排、`interp` 冻结吞键解释器、`protocol` 契约、`compiler` / `classify_dag` 图编译 |
 | 词库与模型 | 零拷贝 `mmap` 容器 + SQLite | 词库由 [taishen-dict](https://github.com/EricXu20266/taishen-dict) 独立构建；启动零反序列化秒开 |
 
 ---
@@ -111,13 +130,13 @@ taishen-dict（构建）：curate/ 源维护 → python pipeline.py（构建 + �
 taishenIME（消费）：  resources/ 下的词库产物 → 部署期生成零拷贝 .bin 索引
 ```
 
-当前同步词库版本（`2026.12.02.1`）规模：
+当前同步词库版本（`2026.12.03.1`）规模：
 
 | 产物 | 规模 | 用途 |
 |---|---|---|
 | `system_dict.db` | 37.2 万简体词 + 1.87 万原生繁体词 | 基础系统词库（音节边界标注） |
 | `domains/domains.db` | **40 个领域** · 17.7 万简体词 + 1.99 万繁体词 | 专业学科、日常口语、现代科技/AI、网络流行语、游戏与专名分级词库 |
-| `common.db` | 2,619 条高频词与口语短语 | 第一屏常用单字与日常高频口语优先级保障 |
+| `common.db` | 2,729 条高频词与口语短语 | 第一屏常用单字与日常高频口语优先级保障 |
 | `bigram.db` | 38.6 万组精选相邻词搭配 | 上下文智能联想与拆组消歧（已剔除单次偶然共现噪声） |
 | `polyphone_misread.txt` | 20,000 条多音字误读映射 | 单字、词组与整句常见读音偏差温和纠偏 |
 
@@ -173,7 +192,7 @@ python ../taishen-dict/pipeline.py
 python ../taishen-dict/tools/sync_to_ime.py
 
 # 方式 B：下载 GitHub Releases 中的词库资产包解压至 resources/
-curl.exe -L -o dict.zip https://github.com/EricXu20266/taishen-dict/releases/download/dict-2026.11.21.8/taishen-dict-asset.zip
+curl.exe -L -o dict.zip https://github.com/EricXu20266/taishen-dict/releases/download/dict-2026.12.03.1/taishen-dict-asset.zip
 Expand-Archive dict.zip -DestinationPath resources -Force
 ```
 
@@ -186,7 +205,7 @@ Expand-Archive dict.zip -DestinationPath resources -Force
 .\package.ps1 -SkipSign
 ```
 
-生成产物位于 `install/TaishenIME-Setup-0.2.3.exe`（约 `100 MB`），默认安装至 `C:\Program Files\TaishenIME`。无需本地编译的用户可直接前往 [Releases](https://github.com/EricXu20266/taishenIME/releases) 下载现成安装包。
+生成产物位于 `install/TaishenIME-Setup-0.2.4.exe`（约 `110 MB`），默认安装至 `C:\Program Files\TaishenIME`。无需本地编译的用户可直接前往 [Releases](https://github.com/EricXu20266/taishenIME/releases) 下载现成安装包。
 
 ### 4. 代码签名与系统顶层窗口穿透
 
@@ -204,11 +223,19 @@ Expand-Archive dict.zip -DestinationPath resources -Force
 # Rust 全 workspace 单元测试与集成测试
 cargo test --workspace --release -- --test-threads=1
 
-# 296 项核心候选质量分级必考题（L1 基础日常 100% 通过）
-cargo run --release -p runtime --example exam
+# 契约与结构门禁（codegen 零漂移、α 完备性、C1 结构规则、IPC 版本对账）
+cargo run --release -p xtask -- codegen --check
+pwsh -NoProfile -File tools/check-structure.ps1
+python tools/check_alpha.py
+
+# 冻结解释器 classify.bin 与参考实现全空间穷举等价（约 1.75 亿比对点）
+cargo run --release -p compiler -- classify
+
+# 296 条核心候选质量分级考试（当前基线 291/296）
+cargo run --release -p runtime --example exam -- --cases tools/eval/exam-cases.tsv
 
 # 语料反演评测（500 句盲测集 + 真实文章逐词回放）
-cargo run --release -p corpus_invert
+cargo run --release -p corpus_invert -- --baseline tools/baseline/2026-12/corpus_invert.json
 ```
 
 ---
@@ -219,38 +246,49 @@ cargo run --release -p corpus_invert
 taishenIME/
 ├── Cargo.toml                      # Workspace 根清单与 [workspace.package] 产品版本号唯一真源
 ├── crates/                         # 全平台分层 Rust 内核与运行时
-│   ├── protocol/                   # #![no_std] 零逻辑纯数据契约（EditState/InputEvent/Outcome）
+│   ├── schema/                     # 设置/键位/规则/协议 TOML 单一真源
+│   ├── protocol/                   # #![no_std] 纯数据契约（EditState/InputEvent/KeyIntent/Outcome）
 │   ├── dict/                       # 只读知识层 LexiconSnapshot（零拷贝 mmap + 音节/简繁表）
 │   ├── rescore/                    # #![no_std] 全链路零浮点定点神经重排（Scalar / AVX2 / NEON）
 │   ├── core/                       # #![no_std] 唯一确定性内核（classify_ref + step，无 unsafe）
-│   ├── interp/                     # #![no_std] 冻结吞键解释器（classify.bin，薄 DLL 静态链接）
+│   ├── interp/                     # #![no_std] 冻结吞键解释器（classify.bin）
+│   ├── classify_dag/               # compiler 与 runtime 共享的 DAG/Mealy/TSCG 编码器
 │   ├── compiler/                   # 离线图编译器与 α 空间穷举翻译验证器
-│   ├── runtime/                    # 宿主运行时（SessionMap/UserMemory WAL/N12 语音/单一 taishen_step FFI）
-│   └── trace/                      # 全链路 span 追踪（N11 secure 零采集）
-├── tools/eval/                     # 评测语料标尺（exam-cases.tsv / sentence-blind-500.tsv / article-*.json）
-├── platform/windows/               # Windows C++17 平台层与后台服务
-│   ├── include/                    # 模块头文件
-│   └── src/
-│       ├── taishen_server.cpp      # 独立后台服务（承载引擎会话、IPC 与全部 UI）
-│       ├── tsf_*.cpp               # 超薄 TSF 平台壳（按键/组合/焦点/标准契约/重转换）
-│       ├── ipc_render_client.cpp   # 低延迟命名管道客户端与服务自愈拉起
-│       ├── candidate_window.cpp    # 横/竖排自绘候选窗 + DirectWrite 布局缓存
-│       ├── candidate_context_menu.cpp # 无失焦自绘右键菜单
-│       ├── settings_*.cpp          # 9 页现代化设置中心（含一键预设与窗口拾取器）
-│       ├── imm32/                  # 按需启用的 IMM32 老应用兼容层
-│       └── ui_*.cpp                # 自研 Direct2D 窗体与控件库
-├── tools/                          # 基线采集、词库校验与语言模型训练/评测工具链
+│   ├── runtime/                    # 宿主运行时（SessionMap/UserMemory WAL/EventLog/单一 taishen_step FFI）
+│   ├── trace/ · eval/ · objective/ · gated/  # 追踪、评测、目标函数与升级门禁
+├── xtask/                          # codegen（Rust/C++ 契约头生成）与校验入口
+├── tools/                          # 结构/α 门禁、评测语料（eval/）、基线、词库校验、LM 训练、weight_opt
+├── platform/
+│   ├── windows/                    # Windows C++17 平台层
+│   │   ├── src/                    # taishen_server.cpp、tsf_*.cpp、candidate_window.cpp、imm32/ 等
+│   │   ├── settings/               # taishen_settings.exe（Rust/NSH 9 页设置中心）
+│   │   ├── include/ · test/ · CMakeLists.txt
+│   ├── macos/                      # macOS 平台层（nsh，Rust；E2 已收口，未发布）
+├── fuzz/                           # 解释器畸形图 fuzz 目标
 ├── resources/                      # 词库与语言模型产物（gitignore，由 taishen-dict 同步）
 ├── install/                        # NSIS 安装脚本与本机原子部署脚本
 ├── package.ps1                     # 双架构一键编译、校验、签名与打包脚本
-└── docs/                           # 架构设计、模块规格（SPEC）、基线快照与更新日志
+└── docs/                           # 架构设计、实施计划、模块规格、审计/评审、基线快照与更新日志
 ```
+
+---
+
+## 后续展望
+
+- **近期收尾**：Windows 真实桌面体验验收（候选窗 / 设置窗 / 语音）；Kani 形式化验证与解释器夜间 fuzz 的远端实跑；V3 反射锁定所需的 4 周本地日志积累。
+- **macOS**：E2 平台层收口已通过 CI 实编，下一步完成打包与真机验收后进入发布。
+- **S5 平台补齐（规划中）**：
+  - **Linux**：`taishen-daemon`（Unix socket）+ IBus / Fcitx5 插件 + `keymaps/linux`
+  - **Android**：`InputMethodService` 进程内调用 `runtime`，Compose 渲染，`Touch` 信道
+  - **iOS**：键盘扩展 + 容器 App + App Group，裁剪词库，常驻内存上限 48 MB
+- **内核演进**：`decode.bin` 静态词典层（V1-B）与投机帧（S4-2）默认开启待产品评估转正。
 
 ---
 
 ## 文档导航
 
 - [版本更新日志](docs/CHANGELOG)
+- [全平台架构蓝图 v1.4.2](docs/ARCHITECTURE-OMNIPLATFORM.md) · [实施计划书](docs/IMPLEMENTATION-PLAN-OMNIPLATFORM.md)
 - [架构设计文档](docs/ARCHITECT.md) · [V4 进程隔离设计](docs/ARCHITECT-V4.md)
 - [开发需求与里程碑跟踪](docs/DEV-TRACKER.md)
 - [自建与神经语言模型交付台账](docs/engine/LM-DELIVERY-TRACKER.md)

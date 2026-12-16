@@ -5,6 +5,7 @@
 > **计划单位**：工作包（WP）。按**依赖顺序**和**机器可执行的门禁**来定义，不按人日估算。
 > **状态**：P0–S4、S6 与全平台审计修复（F0–F8 + E1 + TD-5，`c78fe16..461de1e`）全部代码与自动化门禁收官——Windows 端控制面与设置真源 100% 收口；macOS 平台层收口（E2）代码收口并已通过远端 `macos-dmg` 实编验收。后续待办：Windows 真机体验验收、远端 Kani / 夜间 fuzz 实跑、V3 日志积累与 S5。
 > **日期**：2026-12-15
+> **分支与基线注（区分历史与现状）**：本文档成文于开发分支 `feature/omniplatform-p0-s0-s05`，各 WP 的「实际交付状态」段（如 S0 / S0.5 标明的 `HEAD e2154c4`）为该阶段**历史快照**。该分支已于 2026-12-16 以 `--no-ff` 合并入 `master`（merge commit `e3efd42`），**现状以 `master` 为准**；后续阶段（S5 等）从 `master` 起新分支推进。
 
 ---
 
@@ -132,7 +133,7 @@ S3 五个工作包不是线性关系，按依赖排出的推荐顺序：
 
 **S0 完成判据**：codegen 零差异；`protocol` 通过 N2 和 N4；裁判三件套都在 CI 中留有基线；红项清单已登记。
 
-> **S0 实际交付状态（2026-12-06，分支 `feature/omniplatform-p0-s0-s05`，HEAD `e2154c4`）**
+> **S0 实际交付状态（历史快照：2026-12-06，当时开发分支 `feature/omniplatform-p0-s0-s05`，HEAD `e2154c4`）**
 >
 > 已落地：`cargo build --workspace` 通过；`codegen --check` 零漂移（75 键 + 8 份 schema 全量校验）；`protocol` 的 N2/C2/N4 与 `EditState` 2KB 编译期断言；`check-structure` 的依赖矩阵 / N2 / C2 / N12 传递依赖 / C1 include 词边界扫描 / IPC 版本对账；`clippy.toml` 的 `disallowed-types`（HashMap/HashSet）与 `disallowed-methods`（`partial_cmp`）；exam 逐用例新增失败门禁 + 解析自洽断言；`corpus_invert` 以 CI95 下界为硬门禁。基线在 `tools/baseline/2026-12/`。
 >
@@ -157,7 +158,7 @@ S3 五个工作包不是线性关系，按依赖排出的推荐顺序：
 
 **S0.5 完成判据**：§7 的兼容矩阵全部通过（本地 x64/x86 TSF+IMM32 自动化矩阵已通过，真机 AppContainer 宿主实测仍需用户在 `Default` 桌面验证）；Kani 轨道（V4 第③项：解释器不 panic 且终止）harness 与 Linux CI workflow 已落地，待 Linux runner 实跑验收。
 
-> **S0.5 实际交付状态（2026-12-06，分支 `feature/omniplatform-p0-s0-s05`）**：
+> **S0.5 实际交付状态（历史快照：2026-12-06，当时开发分支 `feature/omniplatform-p0-s0-s05`）**：
 >
 > - **已落地（S0.5-2 已 review；S0.5-1 试编增量 / S0.5-2 P1-1 修复 / S0.5-3 / S0.5-4 / S0.5-5 / S0.5-6 未 review）**：
 >   - `crates/interp`（**S0.5-2，已 review** + **P1-1 修复 & V4 Kani #3 harness，未 review**）：TSCG 容器加载校验、零堆分配 `key()` + `taishen_interp_key()`、`spec_match` 非 panic `-1` 占位、§4.1 严格三入口；P1-1 通过进程级 `ActiveGraphSlot`（零堆分配 `SpinRwLock` 单活跃槽位、同哈希幂等、热替换自动 Drop 旧图、过时句柄安全 `Pass`）解决释放泄漏；新增 `crates/interp/src/kani_proofs.rs`（`prove_eval_key_no_panic_bounded_dag`、`prove_load_rejects_arbitrary_bytes_without_panic`）及 `.github/workflows/kani-verify.yml`（待 Linux CI 实跑）；`x86_64`/`i686` 纯 `no_std` 静态库零 `3std` 符号。
@@ -199,7 +200,7 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 > `2026-12-07-omniplatform-s1-3-4-5.md`、`2026-12-08-omniplatform-s1-6-retire-engine-review.md`、
 > `2026-12-08-omniplatform-s1-7-retire-engine-dir-review.md`。
 > 远端 `ci-verify` / `engine-arm64` 全绿；S2 与 S6-1 亦已闭环。
-> **仍未闭环**：V4 Kani #1/#2 需 `kani-verify.yml` 合入默认分支后才会实跑（当前本机无 Kani 工具链）。
+> **仍未闭环**：V4 Kani #1/#2 由 `kani-verify.yml`（每日 UTC 03:30 定时 / 手动触发）在 Linux runner 实跑；该 workflow 仅在默认分支生效（合并 `master` 后可触发），本机无 Kani 工具链。
 
 ### S2 · 键位与标点 FST
 
@@ -379,4 +380,4 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 | 9 | 从 `EvalEngineKeyEat` 中提取规则，写出 `classify.toml` 草案 | **已完成** | 草案覆盖 `:241-402` 并接入 `xtask` schema 校验（S0.5-3 逐行翻译验证勾销） |
 | 10 | ISA v1 规格与真实 `compiler` 试编验证（含 S2 `punct_fst` 31 条转移） | **已完成（未 review / 待冻结复核）** | `docs/modules/interp/ISA-v1.md` + `cargo run --release -p compiler -- classify`（102.5M 点 100% 等价） |
 
-**当前收官节点（2026-12-15，HEAD `461de1e`）**：P0–S4、S6 与全平台审计修复（F0–F8 + E1 + TD-5）全部代码与自动化门禁收官，Windows 端控制面与设置真源 100% 收口。**下一里程碑**：Windows 真机体验验收（用户进行中）→ E2 macOS 平台层收口 → S5（Linux / Android / iOS）。未闭环项清单见 §四「未闭环项清单（2026-12-15 诚实盘点）」。
+**当前状态（2026-12-16，`master` merge commit `e3efd42`）**：`feature/omniplatform-p0-s0-s05` 已合并入 `master`；P0–S4、S6 与全平台审计修复（F0–F8 + E1 + TD-5）全部代码与自动化门禁收官，macOS E2 平台层代码收口并通过远端 `macos-dmg` 实编验收。**下一里程碑**：Windows 真机体验验收（用户进行中）→ S5（Linux / Android / iOS）。未闭环项清单见 §四「未闭环项清单（2026-12-15 诚实盘点）」。
