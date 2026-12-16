@@ -3,7 +3,7 @@
 > **依据**：[ARCHITECTURE-OMNIPLATFORM.md](ARCHITECTURE-OMNIPLATFORM.md) v1.4.2（2026-12-15 回填对齐 HEAD `461de1e`）
 > **读者**：主导开发的 AI 代理、产品负责人
 > **计划单位**：工作包（WP）。按**依赖顺序**和**机器可执行的门禁**来定义，不按人日估算。
-> **状态**：P0–S4、S6 与全平台审计修复（F0–F8 + E1 + TD-5，`c78fe16..461de1e`）全部代码与自动化门禁收官——Windows 端控制面与设置真源 100% 收口。后续待办：Windows 真机体验验收、macOS 平台层收口（E2）与 S5。
+> **状态**：P0–S4、S6 与全平台审计修复（F0–F8 + E1 + TD-5，`c78fe16..461de1e`）全部代码与自动化门禁收官——Windows 端控制面与设置真源 100% 收口；macOS 平台层收口（E2）代码收口并已通过远端 `macos-dmg` 实编验收。后续待办：Windows 真机体验验收、远端 Kani / 夜间 fuzz 实跑、V3 日志积累与 S5。
 > **日期**：2026-12-15
 
 ---
@@ -232,8 +232,8 @@ S1 内部按顺序推进：**先在旧引擎里把确定性修好，再拆分**�
 代码与自动化门禁已全线收官，以下为仍未闭环的真实外部/后续项：
 
 1. **Windows 桌面真机体验验收**（用户进行中）：候选窗/设置窗/语音在真实宿主中的体验验收，受隔离桌面限制需用户在 `Default` 桌面执行。
-2. **macOS 平台层收口（E2）**：代码收口已完成（`c1322e2`）——删除 `platform/macos/nsh/src/input_session.rs` 本地 `PunctState` 副本、直通 `step_event`、preferences 接 `generated_settings`，并追加三处收口审计修复（预编辑残留清除、候选边界吞键、AX 未授权标点回落）；仅余推送后由 `.github/workflows/macos-dmg.yml` 远端实编验收。
-3. **远端 CI 实跑项**：Linux Kani CI 实跑（`kani-verify.yml`）、ARM64 NEON 实跑（`engine-arm64.yml`）、S0.5-2 夜间 1h fuzz、V3 4 周日志积累。
+2. **macOS 平台层收口（E2）**：已完成。代码收口（`c1322e2`）——删除 `platform/macos/nsh/src/input_session.rs` 本地 `PunctState` 副本、直通 `step_event`、preferences 接 `generated_settings`，并追加三处收口审计修复（预编辑残留清除、候选边界吞键、AX 未授权标点回落）；远端 `.github/workflows/macos-dmg.yml` 实编验收已通过（`fa850ab` success）。
+3. **远端 CI 实跑项**：ARM64 NEON 实跑已通过（`engine-arm64.yml`，`9e10d42` success）；仍待实跑：Linux Kani CI（`kani-verify.yml`）、S0.5-2 夜间 1h fuzz；V3 需 4 周日志积累。
 4. **S5**：Linux / Android / iOS 平台补齐。
 
 ### S5 · 平台补齐

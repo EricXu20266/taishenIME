@@ -7,7 +7,7 @@
 | [../taishenIME.md](../taishenIME.md) | 项目 L2 宪法：开发环境、工作流、工具链约定 | ✅ |
 | [ARCHITECT-V4.md](ARCHITECT-V4.md) | **架构 V4：进程边界重构**——薄 TSF DLL + 单一 server 进程；含结构判据、四步迁移、代码组织与模块边界规则 | 🔧 推进中（D1–D3 已落地至 0.1.90，V4 打薄四步已排入 DEV-TRACKER） |
 | [ARCHITECTURE-OMNIPLATFORM.md](ARCHITECTURE-OMNIPLATFORM.md) | **全平台工程管线架构 v1.4.2**：统一语义、放开渲染。schema/protocol/dict/rescore/core/interp/compiler/classify_dag/runtime/trace 分层 + `EditState`≤2KB 与 `UserMemory` 分离 + 一维 `GridSpec` + 冻结解释器 `classify.bin` 运行期同源 + 定点排序 + 字素簇删除单位 + `#![no_std]` 编译期纯净度 + N12 回环边界 + 反事实回放升级门禁 + V1–V5 验证清单 | 📐 蓝图 · v1.4.2 定稿（2026-12-15 对齐 HEAD `461de1e`） |
-| [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md) | **全平台架构实施计划书**：P0 → S0 → S0.5 → S1–S5 工作包、多代理泳道、兼容矩阵、CI 演进与 4 项复核节点台账 | 🔨 实施中（P0–S4 / S6 与审计修复 F0–F8+E1+TD-5 收官；待真机验收 / E2 macOS / S5） |
+| [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md) | **全平台架构实施计划书**：P0 → S0 → S0.5 → S1–S5 工作包、多代理泳道、兼容矩阵、CI 演进与 4 项复核节点台账 | ✅ 代码与自动化门禁收官（P0–S4 / S6 + F0–F8+E1+TD-5；E2 macOS 远端实编已过；待真机验收 / Kani·fuzz 远端实跑 / S5） |
 | [ARCHITECT.md](ARCHITECT.md) | 架构骨架 v3.1：双仓库分工 + 引擎 24 模块 + TSF/IMM32 双链路 + 整句/组词/渲染层（v2 见 archive/architecture-v2.md） | ✅ 现行结构 |
 | [modules/nsh-settings-pilot/DESIGN.md](modules/nsh-settings-pilot/DESIGN.md) | **NSH 跨平台 UI 试点设计稿**（issue #5 / PR #1）：Windows 与 macOS UI 现状盘点、NSH 平台能力与性能实证（含无激活浮层/UIA 源码证据）、三方案比较（只迁设置窗）、目标进程拓扑、复用矩阵与 Phase 0–3 门禁 | 📋 待评审 |
 | [modules/nsh-settings-pilot/PLAN.md](modules/nsh-settings-pilot/PLAN.md) | **NSH 设置窗迁移实施计划书**：Phase 0 实测快照（构建 226 s / 首帧 81–109 ms / 内存 36.7–42.5 MB / 产物 14.3 MB）、三个构建坑与处置、P1–P4 工作包、G1–G3 门禁、8 项风险登记与回退路径 | 📋 待执行 |
@@ -70,6 +70,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [changelogs/CHANGELOG_2026-12-14.md](changelogs/CHANGELOG_2026-12-14.md) | 2026-12-14 F5 标点语义下沉 + 审计修复 + F8 门禁升级·协议收口与全量发布矩阵（2026-12-15 补记） |
 | [changelogs/CHANGELOG_2026-12-13.md](changelogs/CHANGELOG_2026-12-13.md) | 2026-12-13 全平台修复 §零 + F0–F3 + F4a/F4b：α 完备性门禁、IPC 版本 6、数字选词意图修正、翻页进组词归位、digit_slots 接线、StepEvent 能力 + intent 驱动（提交 `df07310`…`face4a7`/`0a65fc5`/`0dfbd3f`） |
 | [changelogs/CHANGELOG_2026-12-05.md](changelogs/CHANGELOG_2026-12-05.md) | 2026-12-05 C++ 单文件行数棘轮清账：taishen_server 2523→813、settings_window 1820→782、imm32_ime 1461→957，棘轮表移除 |
 | [changelogs/CHANGELOG_2026-11-27.md](changelogs/CHANGELOG_2026-11-27.md) | 2026-11-27 v0.1.96 自动组词退场 + 整句分差剪枝（M1–M4）及后续候选六项整改（2 字母纯英文、2 音节 OOV 净屏、简拼词序校准、英文长前缀补全、全简混热词统一学习、`1.23.6. 6.2` 数字标点稳定性，提交 `688a4b4`） |
