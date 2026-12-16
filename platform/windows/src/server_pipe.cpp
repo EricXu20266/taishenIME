@@ -3,14 +3,15 @@
 /// 职责：
 ///   1. 以受限 DACL 创建 `\\.\pipe\taishen-ime-render` 实例（含 AppContainer 客户端）；
 ///   2. 连接上限保护 + 首帧/中帧超时读帧；
-///   3. 按 op 分发请求：ping / key_input / commit / open_settings / toggle_voice /
-///      focus_state / show_langbar_menu / reconvert / 渲染指令；
+///   3. 按 op 分发请求：ping / key_input / commit / host_consumed / open_settings /
+///      toggle_voice / focus_state / show_langbar_menu / reconvert / 渲染指令；
 ///   4. 连接断开时回收引擎会话并通知 UI 线程隐藏候选窗。
 
 #include "server_state.h"
 
 #include <sddl.h>
 
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -18,9 +19,10 @@
 #include <utility>
 #include <vector>
 
+#include "config_reader.h"
 #include "debug_log.h"
-#include "engine_bridge.h"
 #include "render_ipc.h"
+#include "runtime_bridge.h"
 #include "server_reconvert.h"
 #include "settings_dialog.h"
 #include "voice_manager.h"
@@ -186,6 +188,7 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
     uint64_t connLastSid = 0;
     uint32_t connLastTid = 0;
     uint32_t connVersion = 0;
+    uint16_t connClientIsa = 1;
     bool isFirstFrame = true;
 
     while (!st->shuttingDown.load()) {
@@ -237,20 +240,75 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                                   " actual=" + std::to_string(clientPid));
                 break;
             }
-            char buildBuf[128] = {0};
-            engine_build_id(buildBuf, static_cast<int>(sizeof(buildBuf)));
+            const auto ds = taishen::rt::QueryDictStatus();
+            const uint32_t serverProto =
+                (st->testIsolatedMode && st->hasTestProtocolVersion)
+                    ? st->testProtocolVersion
+                    : taishen::rt::QueryProtocolVersion();
+            if (connVersion >= 4 && pingCmd.protocolVersion != 0 &&
+                pingCmd.protocolVersion != serverProto) {
+                taishen::ForceLog(
+                    "taishen_server: wire protocolVersion mismatch client_proto=" +
+                    std::to_string(pingCmd.protocolVersion) +
+                    " server_proto=" + std::to_string(serverProto) +
+                    " clientPid=" + std::to_string(clientPid));
+            }
+            uint16_t serverIsa = 0;
+            uint16_t graphIsa = 0;
+            uint64_t graphGen = 0;
+            std::string graphHash;
+            std::string graphB64;
+            std::string stateB64;
+            if (connVersion >= 4) {
+                connClientIsa = (pingCmd.interpIsa > 0) ? pingCmd.interpIsa : 1;
+                SelectGraphForClient(
+                    *st, connClientIsa, serverIsa, graphIsa, graphGen, graphHash, graphB64);
+                stateB64 = BuildInitialEditStateB64(*st);
+            }
             const std::string reply = taishen::ipc::EncodePongReply(
-                engine_dict_ready() == 1,
-                engine_dict_entry_count(),
-                buildBuf[0] != '\0' ? std::string(buildBuf) : std::string("unknown"),
+                ds.ready,
+                static_cast<int>(ds.entryCount),
+                !ds.buildId.empty() ? ds.buildId : std::string("unknown"),
                 IsCurrentProcessUiAccess(),
                 st->windowBand.load(),
                 st->curTraditional.load(),
                 st->curShuangpin.load(),
                 connVersion,
                 st->curAsciiPunct.load(),
-                st->curToolbarEnabled.load());
+                st->curToolbarEnabled.load(),
+                serverIsa,
+                graphIsa,
+                graphGen,
+                graphHash,
+                graphB64,
+                stateB64,
+                serverProto,
+                st->intentPathCount.load(std::memory_order_relaxed),
+                st->legacyPathCount.load(std::memory_order_relaxed));
             if (!taishen::ipc::WritePipeFrameTimed(hPipe, reply, kServerWriteTimeoutMs)) {
+                break;
+            }
+            continue;
+        }
+
+        if (op == "classify") {
+            taishen::ipc::ClassifyRequest clsReq;
+            if (!taishen::ipc::DecodeClassifyRequest(payload, clsReq)) {
+                taishen::ForceLog("taishen_server: invalid classify payload clientPid=" +
+                                  std::to_string(clientPid));
+                break;
+            }
+            if (clsReq.hostPid != 0 && clsReq.hostPid != clientPid) {
+                taishen::ForceLog("taishen_server: hostPid mismatch on classify claimed=" +
+                                  std::to_string(clsReq.hostPid) +
+                                  " actual=" + std::to_string(clientPid));
+                break;
+            }
+            taishen::ipc::ClassifyResponse clsResp;
+            HandleServerClassify(*st, clsReq, clsResp);
+            if (!taishen::ipc::WritePipeFrameTimed(
+                    hPipe, taishen::ipc::EncodeClassifyResponse(clsResp, connVersion),
+                    kServerWriteTimeoutMs)) {
                 break;
             }
             continue;
@@ -271,17 +329,39 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
             }
             connLastSid = req.sessionId;
             taishen::ipc::CandidateListResponse resp;
-            if (engine_dict_ready() != 1) {
+            const auto ds = taishen::rt::QueryDictStatus();
+            if (!ds.ready) {
                 LogRateLimited(
                     st->lastDictNotReadyLogTick,
                     "taishen_server: key_input passthrough (dict not ready, 未就绪放行, status=" +
-                        std::to_string(engine_dict_load_status()) + ")");
+                        std::to_string(ds.loadStatus) + ")");
                 resp.seq = req.seq;
                 resp.sessionId = req.sessionId;
                 resp.eaten = false;
+                if (connVersion >= 4) {
+                    resp.stateB64 = BuildInitialEditStateB64(*st);
+                }
             } else {
                 std::lock_guard<std::mutex> lock(st->engineMutex);
                 ProcessServerKeyInputLocked(*st, req, resp);
+            }
+            if (connVersion >= 4) {
+                uint64_t curGen = 0;
+                {
+                    std::lock_guard<std::mutex> lock(st->classifyMutex);
+                    curGen = st->classifyGraphGen;
+                }
+                if (curGen > 0 && req.graphGen != curGen) {
+                    uint16_t dummyServerIsa = 0;
+                    SelectGraphForClient(
+                        *st,
+                        connClientIsa,
+                        dummyServerIsa,
+                        resp.graphIsa,
+                        resp.graphGen,
+                        resp.graphHash,
+                        resp.graphB64);
+                }
             }
             if (!taishen::ipc::WritePipeFrameTimed(
                     hPipe, taishen::ipc::EncodeCandidateList(resp, connVersion),
@@ -292,6 +372,34 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 PostMessageW(st->msgHwnd, WM_APP_HOST_KEY_ACTIVITY,
                              static_cast<WPARAM>(req.hostPid),
                              req.asciiMode ? 1 : 0);
+            }
+            continue;
+        }
+
+        // B1/F5：光标周围文本反向同步——透传事实交 core::step 更新 punct 状态，回权威 stateB64。
+        if (op == "surrounding_sync") {
+            taishen::ipc::SurroundingSyncRequest syncReq;
+            if (!taishen::ipc::DecodeSurroundingSync(payload, syncReq)) {
+                taishen::ForceLog("taishen_server: invalid surrounding_sync payload clientPid=" +
+                                  std::to_string(clientPid));
+                break;
+            }
+            if (syncReq.hostPid != 0 && syncReq.hostPid != clientPid) {
+                taishen::ForceLog("taishen_server: hostPid mismatch on surrounding_sync claimed=" +
+                                  std::to_string(syncReq.hostPid) +
+                                  " actual=" + std::to_string(clientPid));
+                break;
+            }
+            connLastSid = syncReq.sessionId;
+            taishen::ipc::CandidateListResponse syncResp;
+            {
+                std::lock_guard<std::mutex> lock(st->engineMutex);
+                HandleServerSurroundingSync(*st, syncReq, syncResp);
+            }
+            if (!taishen::ipc::WritePipeFrameTimed(
+                    hPipe, taishen::ipc::EncodeCandidateList(syncResp, connVersion),
+                    kServerWriteTimeoutMs)) {
+                break;
             }
             continue;
         }
@@ -311,6 +419,43 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
             }
             connLastSid = commitReq.sessionId;
             HandleServerCommit(*st, commitReq);
+            continue;
+        }
+
+        if (op == "host_consumed") {
+            taishen::ipc::HostConsumedRequest hcReq;
+            if (!taishen::ipc::DecodeHostConsumed(payload, hcReq)) {
+                taishen::ForceLog("taishen_server: invalid host_consumed payload clientPid=" +
+                                  std::to_string(clientPid));
+                break;
+            }
+            if (hcReq.hostPid == 0 || hcReq.hostPid != clientPid) {
+                taishen::ForceLog("taishen_server: hostPid mismatch on host_consumed claimed=" +
+                                  std::to_string(hcReq.hostPid) +
+                                  " actual=" + std::to_string(clientPid));
+                break;
+            }
+            connLastSid = hcReq.sessionId;
+            // Why: 必须回包——宿主只有拿到 CandidateListResponse 才知道命中后上屏了什么；
+            // 静默 continue 会让投机命中退化成丢键（commit 的 fire-and-forget 不适用：
+            // 那条路径宿主自带词面，本路径最终态只在 runtime 侧）。
+            taishen::ipc::CandidateListResponse consumedResp;
+            const auto cds = taishen::rt::QueryDictStatus();
+            if (!cds.ready) {
+                consumedResp.seq = hcReq.seq;
+                consumedResp.sessionId = hcReq.sessionId;
+                consumedResp.eaten = false;
+                if (connVersion >= 4) {
+                    consumedResp.stateB64 = BuildInitialEditStateB64(*st);
+                }
+            } else {
+                HandleServerHostConsumed(*st, hcReq, consumedResp);
+            }
+            if (!taishen::ipc::WritePipeFrameTimed(
+                    hPipe, taishen::ipc::EncodeCandidateList(consumedResp, connVersion),
+                    kServerWriteTimeoutMs)) {
+                break;
+            }
             continue;
         }
 
@@ -338,6 +483,87 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                 const int tab = openCmd.tabIndex;
                 std::thread([cfgDir, tab]() {
                     try {
+                        // P1-4：按 config.ini 的 settings_ui 分流。
+                        // 读不到 / 非法值 / 拉起失败一律回落 legacy，不让用户点了没反应。
+                        auto trim = [](const std::string& s) {
+                            size_t begin = 0;
+                            size_t end = s.size();
+                            while (begin < end && (s[begin] == ' ' || s[begin] == '\t' ||
+                                                   s[begin] == '\r')) {
+                                ++begin;
+                            }
+                            while (end > begin && (s[end - 1] == ' ' || s[end - 1] == '\t' ||
+                                                   s[end - 1] == '\r')) {
+                                --end;
+                            }
+                            return s.substr(begin, end - begin);
+                        };
+                        auto readSettingsUi = [&trim](const std::wstring& dir) -> std::string {
+                            const std::wstring path = taishen::ResolveConfigPath(dir);
+                            std::ifstream file(path, std::ios::binary);
+                            if (!file.is_open()) {
+                                return "legacy";
+                            }
+                            std::string value = "legacy";
+                            std::string line;
+                            while (std::getline(file, line)) {
+                                const std::string row = trim(line);
+                                if (row.empty() || row[0] == '#') {
+                                    continue;
+                                }
+                                const size_t eq = row.find('=');
+                                if (eq == std::string::npos) {
+                                    continue;
+                                }
+                                if (trim(row.substr(0, eq)) == "settings_ui") {
+                                    value = trim(row.substr(eq + 1));
+                                }
+                            }
+                            return value == "nsh" ? "nsh" : "legacy";
+                        };
+                        auto launchNshSettings = []() -> bool {
+                            // server 与 taishen_settings.exe 同目录：按自身模块路径推导，
+                            // 不写死安装路径。
+                            wchar_t exePath[MAX_PATH] = {0};
+                            if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) {
+                                return false;
+                            }
+                            std::wstring dir(exePath);
+                            const size_t slash = dir.find_last_of(L"\\/");
+                            if (slash == std::wstring::npos) {
+                                return false;
+                            }
+                            dir.resize(slash + 1);
+                            const std::wstring nshExe = dir + L"taishen_settings.exe";
+                            if (GetFileAttributesW(nshExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                                return false;
+                            }
+                            std::wstring command = L"\"" + nshExe + L"\"";
+                            std::vector<wchar_t> buffer(command.begin(), command.end());
+                            buffer.push_back(L'\0');
+                            STARTUPINFOW si{};
+                            si.cb = sizeof(si);
+                            PROCESS_INFORMATION pi{};
+                            if (!CreateProcessW(nshExe.c_str(), buffer.data(), nullptr, nullptr,
+                                                FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                                return false;
+                            }
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                            return true;
+                        };
+
+                        if (readSettingsUi(cfgDir) == "nsh") {
+                            if (launchNshSettings()) {
+                                taishen::ForceLog(
+                                    "taishen_server: open_settings -> nsh settings_ui=nsh");
+                                return;
+                            }
+                            taishen::ForceLog(
+                                "taishen_server: open_settings nsh launch failed "
+                                "(taishen_settings.exe missing or CreateProcess failed), "
+                                "fallback to legacy");
+                        }
                         taishen::ShowSettingsDialog(nullptr, cfgDir, tab);
                     } catch (const std::exception& e) {
                         taishen::ForceLog(std::string("taishen_server settings dialog crashed: ") +
@@ -466,7 +692,18 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
                               std::to_string(clientPid));
             break;
         }
-        if (cmd->op == taishen::ipc::RenderOp::Show) {
+        if (cmd->op == taishen::ipc::RenderOp::ReloadConfig) {
+            // 同步重编 classify.bin 与引擎配置，保证紧随其后的 ping / key_input 立刻拿到新图代数
+            const taishen::ImeConfig reloadedCfg = taishen::LoadConfig(st->configDir);
+            {
+                std::lock_guard<std::mutex> lock(st->engineMutex);
+                st->cfg = reloadedCfg;
+                st->curAsciiPunct.store(reloadedCfg.ascii_punct);
+                st->curToolbarEnabled.store(reloadedCfg.toolbar_enabled);
+                ApplyServerEngineConfig(*st, reloadedCfg);
+            }
+            RebuildServerClassifyGraph(*st, reloadedCfg);
+        } else if (cmd->op == taishen::ipc::RenderOp::Show) {
             if (cmd->hostPid == 0 || cmd->hostPid != clientPid) {
                 taishen::ForceLog("taishen_server: hostPid mismatch on show claimed=" +
                                   std::to_string(cmd->hostPid) +
@@ -493,7 +730,7 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
         {
             std::lock_guard<std::mutex> lock(st->engineMutex);
             if (st->activeInputSessionId == connLastSid) {
-                engine_reset();
+                taishen::rt::Reset();
                 st->activeInputSessionId = 0;
             }
         }
@@ -506,7 +743,7 @@ void HandleClientConnection(HANDLE hPipe, ServerState* st)
     CloseHandle(hPipe);
 }
 
-HANDLE CreateAppContainerPipeInstance(const std::wstring& sddl)
+HANDLE CreateAppContainerPipeInstance(const std::wstring& pipeName, const std::wstring& sddl)
 {
     PSECURITY_DESCRIPTOR pSd = nullptr;
     SECURITY_ATTRIBUTES sa{};
@@ -521,8 +758,10 @@ HANDLE CreateAppContainerPipeInstance(const std::wstring& sddl)
                           std::to_string(GetLastError()));
     }
 
+    const std::wstring& targetPipe =
+        pipeName.empty() ? std::wstring(taishen::ipc::kRenderPipeName) : pipeName;
     HANDLE hPipe = CreateNamedPipeW(
-        taishen::ipc::kRenderPipeName,
+        targetPipe.c_str(),
         PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
         static_cast<DWORD>(kMaxPipeConnections),
@@ -549,7 +788,7 @@ void PipeAcceptorLoop(ServerState* st)
             continue;
         }
 
-        HANDLE hPipe = CreateAppContainerPipeInstance(pipeSddl);
+        HANDLE hPipe = CreateAppContainerPipeInstance(st->pipeName, pipeSddl);
         if (hPipe == INVALID_HANDLE_VALUE) {
             taishen::ForceLog("taishen_server: CreateNamedPipe failed err=" +
                               std::to_string(GetLastError()));

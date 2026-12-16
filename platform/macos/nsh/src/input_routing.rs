@@ -4,136 +4,160 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+use runtime::{
+    ClassifyConfig,
+    interp::{self, ClassifyGraph},
+    protocol::{CapsMode, EditState, KeyIntent, KeyVerdict, Mods},
+};
+
 use crate::{
-    engine_bridge::engine_text,
-    ffi::*,
+    engine_bridge::{self, host},
     preferences::{Id, taishen_preference_read},
 };
+
+unsafe extern "C" {
+    fn taishen_system_ax_trusted() -> bool;
+}
 
 pub(crate) fn enabled(id: Id) -> bool {
     taishen_preference_read(id as i32) == 1
 }
 
-const SPACE: u16 = 0x31;
+/// Carbon 物理键码：小键盘键位判定（用于构造 `protocol::Mods::KEYPAD` 位，对齐 `keymaps/mac.toml`）。
+pub(crate) const fn is_keypad_keycode(key: u16) -> bool {
+    matches!(
+        key,
+        0x41 | 0x43 | 0x45 | 0x4B | 0x4C | 0x4E | 0x52..=0x5C | 0x5F
+    )
+}
+
 const ESCAPE: u16 = 0x35;
-const DELETE: u16 = 0x33;
-pub(crate) const RETURN: u16 = 0x24;
-pub(crate) const KEYPAD_ENTER: u16 = 0x4c;
-const LEFT: u16 = 0x7b;
-const RIGHT: u16 = 0x7c;
-const DOWN: u16 = 0x7d;
-const UP: u16 = 0x7e;
-const PAGE_UP: u16 = 0x74;
-const PAGE_DOWN: u16 = 0x79;
-const MINUS: u16 = 0x1b;
-const EQUAL: u16 = 0x18;
-const KEYPAD_MINUS: u16 = 0x4e;
-const KEYPAD_PLUS: u16 = 0x45;
-const COMMA: u16 = 0x2b;
-const PERIOD: u16 = 0x2f;
-const LEFT_BRACKET: u16 = 0x21;
-const RIGHT_BRACKET: u16 = 0x1e;
 const KEY_C: u16 = 0x08;
+const LEFT_BRACKET: u16 = 0x21;
 
 const SHIFT: u8 = 1;
 const CONTROL: u8 = 2;
-const CONTROL_SHIFT: u8 = CONTROL | SHIFT;
+const OPTION: u8 = 4;
+const COMMAND: u8 = 8;
 
-#[repr(C)]
-pub(crate) enum Shortcut {
-    None,
-    InputMode,
-    Width,
-    Punctuation,
-    Traditional,
-    VimEscape,
+/// 将 macOS 修饰键位图与小键盘标志编码为规范 `protocol::Mods`。
+pub(crate) const fn build_mods(modifiers: u8, keypad: bool) -> Mods {
+    let mut bits = 0u16;
+    if (modifiers & SHIFT) != 0 {
+        bits |= Mods::SHIFT;
+    }
+    if (modifiers & CONTROL) != 0 {
+        bits |= Mods::CTRL;
+    }
+    if (modifiers & OPTION) != 0 {
+        bits |= Mods::ALT;
+    }
+    if (modifiers & COMMAND) != 0 {
+        bits |= Mods::SUPER;
+    }
+    if keypad {
+        bits |= Mods::KEYPAD;
+    }
+    Mods(bits)
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_input_shortcut(
-    key: u16,
-    modifiers: u8,
-    scalar: u32,
-    vim: bool,
-) -> Shortcut {
-    match (key, modifiers) {
-        (ESCAPE, _) | (KEY_C | LEFT_BRACKET, CONTROL) if vim => Shortcut::VimEscape,
-        (SPACE, CONTROL) if enabled(Id::KeyControlSpace) => Shortcut::InputMode,
-        (SPACE, SHIFT) if enabled(Id::KeyWidth) => Shortcut::Width,
-        (PERIOD, CONTROL) if enabled(Id::KeyPunctuation) => Shortcut::Punctuation,
-        (_, CONTROL_SHIFT) => {
-            let selected = taishen_preference_read(Id::KeyTraditional as i32);
-            if selected > 0
-                && char::from_u32(scalar).is_some_and(|letter| {
-                    letter.to_ascii_lowercase() as u32 == 96 + selected as u32
-                })
-            {
-                Shortcut::Traditional
-            } else {
-                Shortcut::None
-            }
+/// E1 双平台统一大小写口径：CapsLock && Shift 产出小写（Shift 反转 CapsLock），
+/// 仅 CapsLock 产出大写锁定，仅 Shift 产出临时大写。
+pub(crate) fn build_caps_mode(caps_lock: bool, shifted: bool) -> CapsMode {
+    if caps_lock {
+        if shifted {
+            CapsMode::Lower
+        } else {
+            CapsMode::CapsLock
         }
-        _ => Shortcut::None,
+    } else if shifted {
+        CapsMode::ShiftUpper
+    } else {
+        CapsMode::Lower
     }
 }
 
-#[repr(C)]
-pub(crate) enum CompositionAction {
-    None,
-    Delete,
-    Discard,
-    CommitPreedit,
-    CommitCandidate,
-    Move,
-    Page,
-    SelectEdge,
-    SelectNumber,
+/// Vim 逃生键：对齐 classify 规则 2（ESCAPE，或 Ctrl+C / Ctrl+[）。
+pub(crate) fn is_vim_escape_key(key: u16, modifiers: u8) -> bool {
+    key == ESCAPE || ((modifiers & CONTROL) != 0 && matches!(key, KEY_C | LEFT_BRACKET))
 }
 
-#[repr(C)]
-pub(crate) struct KeyAction {
-    pub kind: CompositionAction,
-    pub value: i32,
+/// 仅放行 classify 明确定义的 Ctrl 意图集合，防止 Ctrl+, / Ctrl+1 等未定义
+/// Ctrl 组合误命中规则 16（标点）或规则 23（选词）。
+pub(crate) fn is_ctrl_classified_intent(intent: Option<KeyIntent>) -> bool {
+    matches!(
+        intent,
+        Some(
+            KeyIntent::ToggleAscii
+                | KeyIntent::TogglePunct
+                | KeyIntent::ToggleTraditional
+                | KeyIntent::BackspaceSyllable
+                | KeyIntent::MoveSyllableLeft
+                | KeyIntent::MoveSyllableRight
+                | KeyIntent::DeleteCandidate
+        )
+    )
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_composition_key(
-    key: u16,
-    digit: i32,
-    shifted: bool,
-    has_candidates: bool,
-    has_highlight: bool,
-) -> KeyAction {
-    use CompositionAction::*;
-    let (kind, value) = match key {
-        DELETE => (Delete, 0),
-        ESCAPE => (Discard, 0),
-        RETURN | KEYPAD_ENTER => (CommitPreedit, 0),
-        SPACE => (CommitCandidate, 0),
-        LEFT => (Move, -1),
-        RIGHT => (Move, 1),
-        UP => (Move, -2),
-        DOWN => (Move, 2),
-        PAGE_UP => (Page, -1),
-        PAGE_DOWN => (Page, 1),
-        MINUS | EQUAL if has_candidates && (!shifted || key == EQUAL) && enabled(Id::PageMain) => {
-            (Page, if key == MINUS { -1 } else { 1 })
-        }
-        KEYPAD_MINUS | KEYPAD_PLUS if has_candidates && enabled(Id::PageKeypad) => {
-            (Page, if key == KEYPAD_MINUS { -1 } else { 1 })
-        }
-        COMMA | PERIOD if !shifted && has_candidates && enabled(Id::PagePunctuation) => {
-            (Page, if key == COMMA { -1 } else { 1 })
-        }
-        LEFT_BRACKET | RIGHT_BRACKET if !shifted && has_highlight && enabled(Id::BracketSelect) => {
-            (SelectEdge, if key == LEFT_BRACKET { -1 } else { 1 })
-        }
-        _ if !shifted && (0..=9).contains(&digit) => (SelectNumber, digit),
-        _ => (None, 0),
+/// 从 macOS 用户偏好构造 `ClassifyConfig`，供 `compile_macos_classify_bin`（消费 `keymaps/mac.toml` + `punct_fst.toml`）编译。
+fn current_classify_config() -> ClassifyConfig {
+    let selected = taishen_preference_read(Id::KeyTraditional as i32);
+    let key_toggle_traditional = if (1..=26).contains(&selected) {
+        b'A' + (selected - 1) as u8
+    } else {
+        0
     };
-    KeyAction { kind, value }
+    ClassifyConfig {
+        key_toggle_ascii_ctrl_space: enabled(Id::KeyControlSpace),
+        key_toggle_ascii_shift: enabled(Id::KeyShift),
+        key_toggle_fullwidth: u8::from(enabled(Id::KeyWidth)),
+        key_toggle_punct: u8::from(enabled(Id::KeyPunctuation)),
+        key_toggle_traditional,
+        page_comma_period: enabled(Id::PagePunctuation),
+        page_minus_equal: enabled(Id::PageMain),
+        page_brackets: enabled(Id::BracketSelect),
+        page_numpad: enabled(Id::PageKeypad),
+        // Why: 未授 AX 权限时 insert_pair 无法回移光标，回落 punct_fst.toml 奇偶闭合引号。
+        pair_punct: enabled(Id::PairPunctuation) && unsafe { taishen_system_ax_trusted() },
+    }
 }
 
+struct CachedMacGraph {
+    cfg: ClassifyConfig,
+    graph: ClassifyGraph,
+}
+
+fn graph_cache() -> &'static Mutex<Option<CachedMacGraph>> {
+    static CACHE: OnceLock<Mutex<Option<CachedMacGraph>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 在进程内 `interp` 上执行 macOS `classify.bin`（单一真源：`keymaps/mac.toml` + `classify.toml` + `punct_fst.toml`）。
+pub(crate) fn classify_key(
+    state: &EditState,
+    key: u16,
+    mods: Mods,
+    caps: CapsMode,
+) -> (KeyVerdict, Option<KeyIntent>) {
+    let cfg = current_classify_config();
+    let mut slot = graph_cache().lock().unwrap();
+    let needs_rebuild = slot.as_ref().is_none_or(|cached| cached.cfg != cfg);
+    if needs_rebuild {
+        let Ok(bytes) = runtime::compile_macos_classify_bin(&cfg) else {
+            return (KeyVerdict::Pass, None);
+        };
+        let Some(graph) = interp::load(&bytes) else {
+            return (KeyVerdict::Pass, None);
+        };
+        *slot = Some(CachedMacGraph { cfg, graph });
+    }
+    let Some(cached) = slot.as_ref() else {
+        return (KeyVerdict::Pass, None);
+    };
+    interp::key(&cached.graph, state, u32::from(key), mods, caps)
+}
+
+/// Shift+Space 全角模式下的 ASCII 可见字符转全角辅助（非中文标点映射表，与 Windows `ToFullWidth` 对齐）。
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn taishen_input_fullwidth(scalar: u32, ascii_mode: bool) -> u32 {
     if !(0x20..=0x7e).contains(&scalar) || (!ascii_mode && (scalar as u8).is_ascii_alphabetic()) {
@@ -144,46 +168,6 @@ pub(crate) extern "C" fn taishen_input_fullwidth(scalar: u32, ascii_mode: bool) 
     } else {
         scalar + 0xfee0
     }
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_input_letter(scalar: u32, shifted: bool, caps_lock: bool) -> i32 {
-    let Some(letter) = char::from_u32(scalar).filter(char::is_ascii_alphabetic) else {
-        return -1;
-    };
-    let letter = if shifted != caps_lock {
-        letter.to_ascii_uppercase()
-    } else {
-        letter.to_ascii_lowercase()
-    };
-    i32::from(
-        engine_process_key(letter as i32) >= 0
-            && engine_get_pinyin_str(std::ptr::null_mut(), 0) > 1,
-    )
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn taishen_input_composition_character(scalar: u32) -> bool {
-    let Some(glyph) = char::from_u32(scalar).filter(char::is_ascii) else {
-        return false;
-    };
-    let mode = engine_input_mode();
-    let symbols = || engine_is_symbol_prefix() == 1;
-    let allowed = match glyph {
-        ';' => engine_semicolon_key_active() == 1,
-        '\'' => mode == 0 && engine_in_compose() == 0 && !symbols() && !enabled(Id::Shuangpin),
-        '0'..='9' => symbols() || (1..=3).contains(&mode),
-        '+' | '-' | '*' | '/' | '(' | ')' | '%' | '^' | '.' => {
-            mode == 1 || (glyph == '.' && mode == 2) || engine_text(engine_get_pinyin_str) == "c"
-        }
-        _ => false,
-    };
-    if !allowed {
-        return false;
-    }
-    let before = engine_text(engine_get_pinyin_str);
-    engine_process_key(glyph as i32);
-    engine_text(engine_get_pinyin_str) != before
 }
 
 #[derive(Default)]
@@ -218,15 +202,15 @@ pub(crate) unsafe extern "C" fn taishen_input_activate(app: *const c_char, mode:
             .copied()
             .unwrap_or(mode == 1)
     };
-    engine_set_ascii_mode(i32::from(ascii));
-    engine_clear_context();
-    engine_set_foreground_app(app);
+    engine_bridge::set_ascii_mode(ascii);
+    host().clear_context(0);
+    host().store().set_foreground_app(&id);
 }
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn taishen_input_deactivate(app: *const c_char, mode: i32) {
     let mut modes = modes().lock().unwrap();
-    let ascii = engine_get_ascii_mode() != 0;
+    let ascii = engine_bridge::ascii_mode();
     if mode == 0 {
         modes.global = ascii;
     } else {

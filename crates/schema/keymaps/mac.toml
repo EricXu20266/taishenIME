@@ -1,0 +1,87 @@
+# macOS Carbon keycode 映射表（对应 platform/macos/nsh/src/input_routing.rs）
+layout = "AnsiUs"
+platform = "macos"
+
+[[bind]]
+code = 0x33 # DELETE
+keypad = false
+mods = []
+intent = "Backspace"
+
+[[bind]]
+code = 0x24 # RETURN
+keypad = false
+mods = []
+intent = "CommitRaw"
+
+[[bind]]
+code = 0x4C # KEYPAD_ENTER
+keypad = true
+mods = []
+intent = "CommitRaw"
+
+[[bind]]
+code = 0x35 # ESCAPE
+keypad = false
+mods = []
+intent = "Cancel"
+
+[[bind]]
+code = 0x31 # SPACE
+keypad = false
+mods = []
+intent = "Confirm"
+
+[[bind]]
+code = 0x31 # SPACE + Ctrl
+keypad = false
+mods = ["ctrl"]
+intent = "ToggleAscii"
+
+[[bind]]
+code = 0x31 # SPACE + Shift
+keypad = false
+mods = ["shift"]
+intent = "ToggleFullWidth"
+
+[[bind]]
+code = 0x2F # PERIOD + Ctrl
+keypad = false
+mods = ["ctrl"]
+intent = "TogglePunct"
+
+[[bind]]
+code = 0x7B # LEFT
+keypad = false
+mods = []
+intent = "MoveLeft"
+
+[[bind]]
+code = 0x7C # RIGHT
+keypad = false
+mods = []
+intent = "MoveRight"
+
+[[bind]]
+code = 0x7E # UP
+keypad = false
+mods = []
+intent = "CandidatePrev"
+
+[[bind]]
+code = 0x7D # DOWN
+keypad = false
+mods = []
+intent = "CandidateNext"
+
+[[bind]]
+code = 0x74 # PAGE_UP
+keypad = false
+mods = []
+intent = "PagePrev"
+
+[[bind]]
+code = 0x79 # PAGE_DOWN
+keypad = false
+mods = []
+intent = "PageNext"

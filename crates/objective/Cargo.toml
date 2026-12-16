@@ -1,0 +1,12 @@
+[package]
+name = "objective"
+version = "0.1.0"
+edition = "2024"
+description = "慢脑反事实门禁目标函数（S3-5：objective.toml 运行时加载、严格校验与三项分解计分）"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[dev-dependencies]
+serde_json = "1"

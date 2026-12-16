@@ -5,6 +5,7 @@
 ///       → CandidatePanel（自绘内容：圆角背景/拼音/候选/高亮/悬停/翻页指示）。
 /// 布局算法与 0.1.x 完全一致（字号比例估算字宽），保证视觉零回归。
 
+#include "candidate_format.h"
 #include "candidate_window.h"
 #include "debug_log.h"
 #include "theme.h"
@@ -33,45 +34,6 @@ std::wstring Utf8ToWide(const std::string& utf8)
     MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
                         static_cast<int>(utf8.size()), &result[0], len);
     return result;
-}
-
-/// P0-1：按 label_format 生成候选标签文本（%d / %s 替换为序号数字）。
-/// 如 "%d." → "1."；无占位符时若为连续序号字符（如 ①②③…）按索引取第 index 个。
-std::wstring FormatLabel(const std::wstring& fmt, int index)
-{
-    if (fmt.find(L"%d") != std::wstring::npos ||
-        fmt.find(L"%s") != std::wstring::npos) {
-        const std::wstring num = std::to_wstring(index + 1);
-        const wchar_t token = fmt.find(L"%d") != std::wstring::npos ? L'd' : L's';
-        std::wstring out = fmt;
-        const std::wstring pat = std::wstring(L"%") + token;
-        size_t pos = 0;
-        while ((pos = out.find(pat, pos)) != std::wstring::npos) {
-            out.replace(pos, 2, num);
-            pos += num.size();
-        }
-        return out;
-    }
-    // 无占位符：若为连续序号字符（如 ①②③…）则按索引取第 index 个
-    if (static_cast<size_t>(index) < fmt.size()) {
-        return fmt.substr(index, 1);
-    }
-    return fmt;
-}
-
-/// P2-5：拆分候选正文与注释（支持 `\t` 分隔，如 "参差\tcenci"）
-void SplitCandidateComment(const std::wstring& raw,
-                           std::wstring& word,
-                           std::wstring& comment)
-{
-    const size_t tab = raw.find(L'\t');
-    if (tab != std::wstring::npos) {
-        word = raw.substr(0, tab);
-        comment = raw.substr(tab + 1);
-    } else {
-        word = raw;
-        comment.clear();
-    }
 }
 
 } // namespace
@@ -177,6 +139,51 @@ public:
             Invalidate();
         }
     }
+    /// S4-1b：显式数字槽位半开区间 [start, end)；触发重算布局
+    void SetDigitSlots(size_t start, size_t end)
+    {
+        if (m_digitSlotsOverride && m_digitSlotStart == start && m_digitSlotEnd == end) return;
+        m_digitSlotsOverride = true;
+        m_digitSlotStart = start;
+        m_digitSlotEnd = end;
+        m_layoutDirty = true;
+        Invalidate();
+    }
+    /// S4-1b：恢复默认一维语义 [0, min(n, 10))
+    void ClearDigitSlots()
+    {
+        if (!m_digitSlotsOverride) return;
+        m_digitSlotsOverride = false;
+        m_layoutDirty = true;
+        Invalidate();
+    }
+    /// F3：服务端权威槽位区间（快照驱动，生产路径）。触发重算布局。
+    void SetServerDigitSlots(size_t start, size_t end)
+    {
+        if (m_hasServerDigitSlots && m_serverDigitSlotStart == start &&
+            m_serverDigitSlotEnd == end) {
+            return;
+        }
+        m_hasServerDigitSlots = true;
+        m_serverDigitSlotStart = start;
+        m_serverDigitSlotEnd = end;
+        m_layoutDirty = true;
+        Invalidate();
+    }
+    /// F3：清除服务端槽位 → 回退手动 override / 自算（v5 兼容）。
+    void ClearServerDigitSlots()
+    {
+        if (!m_hasServerDigitSlots) return;
+        m_hasServerDigitSlots = false;
+        m_layoutDirty = true;
+        Invalidate();
+    }
+    /// S4-3：最近一次布局中实际绘制了非空数字标签的候选下标
+    const std::vector<size_t>& DrawnDigitSlots() const
+    {
+        EnsureLayoutPrepared();
+        return m_drawnDigitSlots;
+    }
     void SetClickCallback(ClickCallback cb) { m_clickCb = std::move(cb); }
     void SetRightClickCallback(RightClickCallback cb) { m_rightClickCb = std::move(cb); }
     void SetPageCallback(PageCallback cb) { m_pageCb = std::move(cb); }
@@ -278,12 +285,33 @@ public:
         m_maxItemW = 0.0f;
         float sumHorizontalW = 0.0f;
         const float maxAllowed = MaxItemWidthDip();
+        // S4-1b/F3：有效数字槽位区间优先级 — 手动 override（逃生口）> 服务端权威区间
+        // （快照驱动，生产路径）> 自算 [0, min(n,10))（v5 回退）。
+        const size_t nCand = m_candidates.size();
+        size_t slotStart = 0;
+        size_t slotEnd = (std::min)(nCand, static_cast<size_t>(10));
+        if (m_digitSlotsOverride) {
+            slotStart = (std::min)(m_digitSlotStart, nCand);
+            slotEnd = (std::min)(m_digitSlotEnd, nCand);
+            slotEnd = (std::min)(slotEnd, slotStart + 10);
+            if (slotEnd < slotStart) slotEnd = slotStart;
+        } else if (m_hasServerDigitSlots) {
+            // F3：服务端权威区间仅钳到候选数（core 已保证 ≤9，不再钳 10）。
+            slotStart = (std::min)(m_serverDigitSlotStart, nCand);
+            slotEnd = (std::min)(m_serverDigitSlotEnd, nCand);
+            if (slotEnd < slotStart) slotEnd = slotStart;
+        }
+        m_drawnDigitSlots.clear();
         for (size_t i = 0; i < m_candidates.size(); ++i) {
             PreparedItem item;
             const std::wstring raw = Utf8ToWide(m_candidates[i]);
             SplitCandidateComment(raw, item.word, item.comment);
-            item.label = FormatLabel(m_labelFormat, static_cast<int>(i));
-            item.labelW = MeasureTextWidth(item.label, labelFont) + 4.0f;
+            // S4-1b：仅有效槽位区间内绘制数字标签；区间外无编号（绝不出现 "11." 或重编 "1."）
+            item.label = (i >= slotStart && i < slotEnd)
+                ? FormatLabel(m_labelFormat, static_cast<int>(i - slotStart))
+                : std::wstring();
+            if (!item.label.empty()) m_drawnDigitSlots.push_back(i);
+            item.labelW = item.label.empty() ? 0.0f : (MeasureTextWidth(item.label, labelFont) + 4.0f);
             item.wordW = MeasureTextWidth(item.word, m_fontSize);
             item.commentW = item.comment.empty()
                 ? 0.0f
@@ -579,12 +607,14 @@ public:
                     m_hilite, m_theme.mark);
             }
 
-            r.DrawCachedText(item.label,
-                             D2D1::RectF(x + 2.0f, y, x + 2.0f + item.labelW, y + candH),
-                             labelFont,
-                             selected ? m_theme.highlight_label : m_theme.label,
-                             false, DWRITE_TEXT_ALIGNMENT_LEADING,
-                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, m_fontFace);
+            if (!item.label.empty()) {
+                r.DrawCachedText(item.label,
+                                 D2D1::RectF(x + 2.0f, y, x + 2.0f + item.labelW, y + candH),
+                                 labelFont,
+                                 selected ? m_theme.highlight_label : m_theme.label,
+                                 false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, m_fontFace);
+            }
 
             const float wordX = x + 2.0f + item.labelW;
             const float wordRight = item.comment.empty()
@@ -707,6 +737,14 @@ private:
     int m_hoverIndex = -1;
     int m_pageHover = 0;
     std::wstring m_labelFormat = L"%d.";
+    bool m_digitSlotsOverride = false;
+    size_t m_digitSlotStart = 0;
+    size_t m_digitSlotEnd = 0;
+    // F3：服务端权威槽位区间（快照驱动，生产路径）。优先级低于手动 override。
+    bool m_hasServerDigitSlots = false;
+    size_t m_serverDigitSlotStart = 0;
+    size_t m_serverDigitSlotEnd = 0;
+    mutable std::vector<size_t> m_drawnDigitSlots;
     float m_corner = 4.0f;
     float m_hilite = 3.0f;
     int m_padding = 8;
@@ -932,6 +970,35 @@ void CCandidateWindow::SetLabelFormat(const std::wstring& fmt)
         m_panel->SetLabelFormat(fmt);
         RefreshVisibleLayout();
     }
+}
+
+void CCandidateWindow::SetDigitSlots(size_t start, size_t end)
+{
+    m_panel->SetDigitSlots(start, end);
+    RefreshVisibleLayout();
+}
+
+void CCandidateWindow::ClearDigitSlotsOverride()
+{
+    m_panel->ClearDigitSlots();
+    RefreshVisibleLayout();
+}
+
+void CCandidateWindow::SetServerDigitSlots(size_t start, size_t end)
+{
+    m_panel->SetServerDigitSlots(start, end);
+    RefreshVisibleLayout();
+}
+
+void CCandidateWindow::ClearServerDigitSlots()
+{
+    m_panel->ClearServerDigitSlots();
+    RefreshVisibleLayout();
+}
+
+std::vector<size_t> CCandidateWindow::DrawnDigitSlotsForTest() const
+{
+    return m_panel->DrawnDigitSlots();
 }
 
 void CCandidateWindow::SetLayout(float cornerRadius, float hiliteRadius,

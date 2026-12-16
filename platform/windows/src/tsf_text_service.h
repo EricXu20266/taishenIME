@@ -125,8 +125,7 @@ private:
     void SyncRemoteModesFromPong();
     void ApplyRemoteResponse(const taishen::ipc::CandidateListResponse& resp);
     void CommitRemoteText(ITfContext* pic, const std::wstring& wideText,
-                          int caretOffset = -1,
-                          const std::string& digitFollowText = "");
+                          int caretOffset = -1);
     HRESULT HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam,
                                 BOOL* pfEaten);
 
@@ -183,8 +182,7 @@ private:
                                 int caretOffset = -1,
                                 LONG convertedChars = 0,
                                 bool forceStart = false,
-                                int cursorChars = -1,
-                                const std::string& digitFollowText = "");
+                                int cursorChars = -1);
         ~CEditSessionComposition();
 
         STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -203,14 +201,12 @@ private:
         LONG m_convertedChars;
         bool m_forceStart;
         int m_cursorChars;
-        std::string m_digitFollowText;
     };
 
     HRESULT RunCompositionOp(ITfContext* pic, CEditSessionComposition::Op op,
                              const std::string& text, int caretOffset = -1,
                              LONG convertedChars = 0, bool forceStart = false,
-                             int cursorChars = -1,
-                             const std::string& digitFollowText = "");
+                             int cursorChars = -1);
 
     // 内部编辑会话：获取光标屏幕坐标（异步安全）
     class CEditSessionGetCaret final : public ITfEditSession
@@ -250,8 +246,9 @@ private:
     std::wstring m_committedText;
     BOOL m_fActive;
 
-    // V3.1：进程内引擎已摘除，所有引擎状态统一经 IPC 镜像自 taishen_server.exe
-    taishen::RemoteEngineMirror m_remoteState;
+    // S0.5-5：极薄语义状态缓存（供冻结 interp 判定吞键）与纯 UI 视图缓存分离
+    taishen::EditStateCache m_editState;
+    taishen::PresentationViewCache m_viewCache;
     uint64_t m_ipcKeySeq = 0;
     bool m_remoteTradOverride = false;
     bool m_remoteShuangpinOverride = false;
@@ -387,6 +384,4 @@ private:
     bool m_shiftComboUsed;
     bool m_shiftActive;
     DWORD m_shiftDownTick;
-    bool m_quoteOpen;
-    bool m_dquoteOpen;
 };

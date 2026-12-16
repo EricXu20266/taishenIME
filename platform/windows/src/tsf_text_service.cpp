@@ -202,8 +202,7 @@ CTextService::CTextService()
       m_fActive(FALSE),
       m_pLangBarItem(nullptr), m_pModeItem(nullptr),
       m_multiRowExpanded(false), m_shiftTapArmed(false),
-      m_shiftComboUsed(false), m_shiftActive(false), m_shiftDownTick(0),
-      m_quoteOpen(false), m_dquoteOpen(false)
+      m_shiftComboUsed(false), m_shiftActive(false), m_shiftDownTick(0)
 {
     static volatile LONG64 s_nextRenderSid = 0;
     m_renderSessionId =
@@ -448,7 +447,7 @@ STDMETHODIMP CTextService::Deactivate()
         m_pThreadMgr = nullptr;
     }
 
-    if (!m_remoteState.rawPinyin.empty() || m_remoteState.inCompose) {
+    if (m_editState.HasBuffer() || m_editState.inCompose) {
         SendRemoteResetCommit();
         ClearRemoteState();
     }
@@ -480,7 +479,6 @@ void CTextService::ApplyConfig(const taishen::ImeConfig& cfg,
 {
     const bool isContainer = taishen::IsAppContainerProcess();
     m_appCfg = cfg;
-    taishen::SetPairPunctEnabled(cfg.pair_punct);
     {
         taishen::KeyBindingState kb;
         kb.toggleAsciiCtrlSpace = cfg.keys.toggle_ascii_ctrl_space;
@@ -502,16 +500,19 @@ void CTextService::ApplyConfig(const taishen::ImeConfig& cfg,
     }
     taishen::SetDebugLogEnabled(cfg.debug_log);
 
-    m_remoteState.asciiPunct = cfg.ascii_punct;
+    m_editState.SetAsciiPunct(cfg.ascii_punct);
     if (!isContainer || !m_remoteTradOverride) {
-        m_remoteState.traditional = cfg.traditional_enabled;
+        m_editState.SetTraditional(cfg.traditional_enabled);
     }
-    m_remoteState.pageSize = (std::max)(1, cfg.candidate_count);
+    m_viewCache.pageSize = (std::max)(1, cfg.candidate_count);
     if (IsThreadHoldingFocus()) {
-        taishen::AppStateApplyRemote(cfg, m_remoteState.asciiMode);
+        bool ascii = m_editState.IsAscii();
+        taishen::AppStateApplyRemote(cfg, ascii);
+        m_editState.SetAscii(ascii);
     }
     if (IsSecureMode()) {
-        m_remoteState.asciiMode = true;
+        m_editState.SetAscii(true);
+        m_editState.SetSecure(true);
     }
     // P0-2 D3：配置热加载对非焦点实例只更新内存状态，推迟到下次获焦时再写 compartment
     if (m_fActive) {
@@ -558,7 +559,9 @@ void CTextService::ReloadConfigIfChanged()
     const taishen::ImeConfig cfg = taishen::LoadConfig(dllDir);
     ApplyConfig(cfg, dllDir);
     taishen::DebugLog("ReloadConfigIfChanged: config.ini 已变更，热重载完成");
-    m_renderClient.SendReloadConfig();
+    if (m_renderClient.SendReloadConfig()) {
+        m_renderClient.RefreshClassifyGraph(50);
+    }
 }
 
 // ---------------------------------------------------------------------------

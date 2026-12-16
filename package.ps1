@@ -28,7 +28,7 @@ $commonDb = Join-Path $repoRoot "resources\common.db"
 
 # ---- 版本号 ----
 if (-not $Version) {
-    $cargoToml = Join-Path $repoRoot "engine\Cargo.toml"
+    $cargoToml = Join-Path $repoRoot "Cargo.toml"
     if (Test-Path $cargoToml) {
         $match = Select-String -Path $cargoToml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1
         if ($match) { $Version = $match.Matches.Groups[1].Value }
@@ -80,33 +80,36 @@ if (Test-Path $verFile) {
 & $python.Source (Join-Path $repoRoot "tools\verify_common_dict.py")
 if ($LASTEXITCODE -ne 0) { throw "常用词表校验失败（详见上面的问题清单）" }
 
-# ---- 2. Rust 引擎 Release 编译 ----
-# 必须步骤：CMake 只链接 engine/target/release 下现成的静态库，不会触发 cargo。
-# 漏掉本步会让新 C++ 协议链接到旧引擎（FFI 契约不匹配 → 选词静默失效）。
+# ---- 2. Rust 运行时 Release 编译（64 位 taishen_server.exe 单入口 taishen_step）----
+# 必须步骤：CMake 只链接 target/release 下现成的静态库，不会触发 cargo。
+# 漏掉本步会让新 C++ postcard 帧契约链接到旧 runtime.lib。
 Write-Host ""
-Write-Host "── 2/5 Rust 引擎 Release 编译 ──" -ForegroundColor Yellow
-$engineDir = Join-Path $repoRoot "engine"
-$engineLib = Join-Path $engineDir "target\release\taishen_engine.lib"
+Write-Host "── 2/5 Rust 运行时 Release 编译 ──" -ForegroundColor Yellow
+$runtimeLib = Join-Path $repoRoot "target\release\runtime.lib"
 if (-not $SkipBuild) {
-    Push-Location $engineDir
+    Push-Location $repoRoot
     try {
-        & cargo build --release 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
-        Write-Host "[OK] 引擎静态库编译完成"
+        & cargo build --release -p runtime 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p runtime failed" }
+        Write-Host "[OK] runtime 静态库编译完成"
     } finally { Pop-Location }
 
-    # 防呆：静态库必须不早于 engine/src 下任一 .rs，否则说明 cargo 未真正重建
-    if (-not (Test-Path $engineLib)) {
-        Write-Host "[ERROR] 引擎静态库缺失: $engineLib" -ForegroundColor Red
+    # 防呆：静态库必须不早于 crates/{runtime,core,dict}/src 下任一 .rs，否则说明 cargo 未真正重建
+    if (-not (Test-Path $runtimeLib)) {
+        Write-Host "[ERROR] runtime 静态库缺失: $runtimeLib" -ForegroundColor Red
         exit 1
     }
-    $libTime = (Get-Item $engineLib).LastWriteTimeUtc
-    $staleSource = Get-ChildItem (Join-Path $engineDir "src") -Recurse -Filter *.rs |
+    $libTime = (Get-Item $runtimeLib).LastWriteTimeUtc
+    $staleSource = @(
+        (Join-Path $repoRoot "crates\runtime\src"),
+        (Join-Path $repoRoot "crates\core\src"),
+        (Join-Path $repoRoot "crates\dict\src")
+    ) | ForEach-Object { Get-ChildItem $_ -Recurse -Filter *.rs } |
         Where-Object { $_.FullName -notmatch '\\src\\bin\\' -and $_.LastWriteTimeUtc -gt $libTime } |
         Select-Object -First 1
     if ($staleSource) {
-        Write-Host "[ERROR] 引擎静态库早于源码: $($staleSource.Name)" -ForegroundColor Red
-        Write-Host "        cargo 未真正重建，拒绝打包（否则选词会静默失效）" -ForegroundColor Red
+        Write-Host "[ERROR] runtime 静态库早于源码: $($staleSource.FullName)" -ForegroundColor Red
+        Write-Host "        cargo 未真正重建，拒绝打包" -ForegroundColor Red
         exit 1
     }
     Write-Host "[OK] 静态库时间戳校验通过" -ForegroundColor Green
@@ -114,23 +117,65 @@ if (-not $SkipBuild) {
     Write-Host "[SKIP] -SkipBuild"
 }
 
-# ---- 2b. Rust 引擎 32 位静态库（32 位宿主进程用）----
-# 32 位 TSF DLL 必须链接 i686 目标的静态库，否则 32 位应用（战网等）加载不了。
-$engineLibX86 = Join-Path $engineDir "target\i686-pc-windows-msvc\release\taishen_engine.lib"
+# ---- 2b. 冻结解释器 standalone no_std 静态库（64 + 32 位，S0.5-5）----
+# 宿主 DLL（taishen_ime.dll / taishen_ime_imm32.ime 及 _x86 版）只链接纯 no_std interp.lib，
+# 严禁带入 Rust std 符号或 runtime.lib（零依赖门控）。
 if (-not $SkipBuild) {
-    Push-Location $engineDir
+    $prevRustFlags = $env:RUSTFLAGS
+    $hadRustFlags = Test-Path Env:RUSTFLAGS
+    Push-Location $repoRoot
     try {
-        & cargo build --release --target i686-pc-windows-msvc 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "cargo build (i686-pc-windows-msvc) failed" }
-        Write-Host "[OK] 32 位引擎静态库编译完成"
-    } finally { Pop-Location }
-    if (-not (Test-Path $engineLibX86)) {
-        Write-Host "[ERROR] 32 位引擎静态库缺失: $engineLibX86" -ForegroundColor Red
-        exit 1
+        $env:RUSTFLAGS = '-C panic=abort -C target-feature=+crt-static'
+        foreach ($triple in @('x86_64-pc-windows-msvc', 'i686-pc-windows-msvc')) {
+            & cargo build -p interp --release --features standalone-nostd --target $triple 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "cargo build -p interp ($triple) failed" }
+            $interpLib = Join-Path $repoRoot "target\$triple\release\interp.lib"
+            if (-not (Test-Path $interpLib)) {
+                throw "interp standalone 静态库缺失: $interpLib"
+            }
+            $rawText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($interpLib))
+            if ($rawText.Contains('3std')) {
+                throw "interp standalone 静态库不纯（含 std 符号）: $interpLib"
+            }
+            Write-Host "[OK] 冻结解释器静态库就绪且零 std: $triple" -ForegroundColor Green
+        }
+    } finally {
+        if ($hadRustFlags) {
+            $env:RUSTFLAGS = $prevRustFlags
+        } else {
+            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+        }
+        Pop-Location
     }
 } else {
-    Write-Host "[SKIP] -SkipBuild (32 位引擎)"
+    Write-Host "[SKIP] -SkipBuild (interp standalone)"
 }
+
+# ---- 2c. 设置窗 Release 编译（S6-2/S6-3：九页 UI）----
+# settings 是独立 crate（根 Cargo.toml 已 exclude，独立 platform\windows\settings\target），
+# 不在 workspace members 内，必须用 --manifest-path 单独构建。
+# install.nsi 的 SRC_* 全部指向 platform\windows\out\，故产物必须复制到该目录。
+Write-Host ""
+Write-Host "── 2c. 设置窗 Release 编译 ──" -ForegroundColor Yellow
+$settingsManifest = Join-Path $repoRoot "platform\windows\settings\Cargo.toml"
+$settingsExeBuilt = Join-Path $repoRoot "platform\windows\settings\target\release\taishen_settings.exe"
+$winOutDir = Join-Path $repoRoot "platform\windows\out"
+New-Item -ItemType Directory -Path $winOutDir -Force | Out-Null
+if (-not $SkipBuild) {
+    Push-Location $repoRoot
+    try {
+        & cargo build --release --manifest-path $settingsManifest 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release --manifest-path platform\windows\settings\Cargo.toml failed" }
+    } finally { Pop-Location }
+} else {
+    Write-Host "[SKIP] -SkipBuild (settings)"
+}
+if (-not (Test-Path $settingsExeBuilt)) {
+    Write-Host "[ERROR] taishen_settings.exe 缺失: $settingsExeBuilt" -ForegroundColor Red
+    exit 1
+}
+Copy-Item $settingsExeBuilt (Join-Path $winOutDir "taishen_settings.exe") -Force
+Write-Host "[OK] taishen_settings.exe -> out\" -ForegroundColor Green
 
 # ---- 3. CMake Release 编译 DLL ----
 Write-Host ""
@@ -323,7 +368,8 @@ if (-not $SkipSign -and $SignThumbprint) {
         "taishen_ime_x86.dll",
         "taishen_server.exe",
         "taishen_ime_imm32.ime",
-        "taishen_ime_imm32_x86.ime"
+        "taishen_ime_imm32_x86.ime",
+        "taishen_settings.exe"
     )
     foreach ($name in $signTargets) {
         Sign-TaishenFile $signCert (Join-Path $buildDir "out\$name")
@@ -410,9 +456,9 @@ if (-not $needRebuildSysBin) {
 }
 if ($needRebuildSysBin) {
     Write-Host "[..] system_dict.db.bin 缺失/过期，部署期预生成（build_index）..." -ForegroundColor Yellow
-    Push-Location (Join-Path $repoRoot "engine")
+    Push-Location $repoRoot
     try {
-        & cargo run --release --bin build_index -- $sysDict $sysBin 2>&1
+        & cargo run --release -p runtime --bin build_index -- $sysDict $sysBin 2>&1
         if ($LASTEXITCODE -ne 0) { throw "build_index failed" }
         Write-Host "[OK] build_index 完成"
     } finally { Pop-Location }
@@ -491,6 +537,16 @@ if (Test-Path $serverSrc) {
     Write-Host "[OK] taishen_server.exe ($([math]::Round((Get-Item $serverSrc).Length/1KB,0)) KB)"
 } else {
     Write-Host "[ERROR] taishen_server.exe 未找到：V4 D2 服务未构建，拒绝打包" -ForegroundColor Red
+    exit 1
+}
+
+# 设置窗（S6-2/S6-3）：独立 Rust 进程，与 server 同目录
+$settingsSrc = Join-Path $buildDir "out\taishen_settings.exe"
+if (Test-Path $settingsSrc) {
+    Copy-Item $settingsSrc (Join-Path $outDir "taishen_settings.exe") -Force
+    Write-Host "[OK] taishen_settings.exe ($([math]::Round((Get-Item $settingsSrc).Length/1KB,0)) KB)"
+} else {
+    Write-Host "[ERROR] taishen_settings.exe 未找到：设置窗未构建，拒绝打包" -ForegroundColor Red
     exit 1
 }
 

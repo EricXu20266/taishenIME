@@ -8,7 +8,7 @@
 
 #include "banner_window.h"
 #include "debug_log.h"
-#include "engine_bridge.h"
+#include "runtime_bridge.h"
 #include "settings_dialog.h"
 #include "theme.h"
 #include "app_state.h"
@@ -343,16 +343,20 @@ void CBannerWindow::RefreshButtons()
     if (m_panel == nullptr) {
         return;
     }
+    taishen::rt::SessionSettings rtSettings;
+    if (!m_serverHosted && !m_remoteEngine) {
+        rtSettings = taishen::rt::GetSettings();
+    }
     const bool ascii = m_serverHosted
                            ? m_serverAscii
                            : (m_remoteEngine ? taishen::AppStateGetAsciiRemote(false)
-                                             : (engine_get_ascii_mode() == 1));
+                                             : rtSettings.asciiMode);
     const bool trad = (m_serverHosted || m_remoteEngine)
                           ? m_remoteTraditional
-                          : (engine_get_traditional() == 1);
+                          : rtSettings.traditional;
     const bool sp = (m_serverHosted || m_remoteEngine)
                         ? m_remoteShuangpin
-                        : (engine_get_shuangpin() == 1);
+                        : rtSettings.shuangpin;
     // V0.5.8：语音按钮激活态 = 录音中
     const bool voiceActive = taishen::VoiceManager::Instance().IsListening();
     m_panel->SetState(ascii, trad, sp, voiceActive);
@@ -493,18 +497,18 @@ void CBannerWindow::HandleCommand(ToolbarCmd cmd)
             const bool cur = taishen::AppStateGetAsciiRemote(false);
             taishen::AppStateSetAsciiRemote(!cur);
         } else {
-            const int cur = engine_get_ascii_mode();
-            taishen::AppStateSetAscii(cur ? false : true);
+            const bool cur = taishen::rt::GetSettings().asciiMode;
+            taishen::AppStateSetAscii(!cur);
         }
         break;
     }
     case ToolbarCmd::Trad: {
         const bool next = m_remoteEngine ? !m_remoteTraditional
-                                         : (engine_get_traditional() != 1);
+                                         : !taishen::rt::GetSettings().traditional;
         if (m_remoteEngine) {
             m_remoteTraditional = next;
         } else {
-            engine_set_traditional(next ? 1 : 0);
+            taishen::rt::SetOption(taishen::rt::kOptTraditional, next ? 1u : 0u);
         }
         // 0.1.68：写回 config.ini，设置页「简繁转换」开关与其他进程据此同步
         wchar_t dllPath[MAX_PATH] = {0};
@@ -524,11 +528,11 @@ void CBannerWindow::HandleCommand(ToolbarCmd cmd)
     }
     case ToolbarCmd::Shuangpin: {
         const bool next = m_remoteEngine ? !m_remoteShuangpin
-                                         : (engine_get_shuangpin() != 1);
+                                         : !taishen::rt::GetSettings().shuangpin;
         if (m_remoteEngine) {
             m_remoteShuangpin = next;
         } else {
-            engine_set_shuangpin(next ? 1 : 0);
+            taishen::rt::SetOption(taishen::rt::kOptShuangpin, next ? 1u : 0u);
         }
         // 0.1.68：写回 config.ini——原来只改本进程引擎，设置页读到的还是旧值，
         // 且点设置页保存会把这个未落盘的状态冲回。与「隐」按钮同一处理方式。
@@ -674,12 +678,16 @@ void CBannerWindow::PositionBottomRight()
 std::wstring CBannerWindow::StatusText() const
 {
     std::wstring text;
+    taishen::rt::SessionSettings rtSettings;
+    if (!m_remoteEngine) {
+        rtSettings = taishen::rt::GetSettings();
+    }
     const bool ascii = m_remoteEngine ? taishen::AppStateGetAsciiRemote(false)
-                                      : (engine_get_ascii_mode() == 1);
+                                      : rtSettings.asciiMode;
     const bool trad = m_remoteEngine ? m_remoteTraditional
-                                     : (engine_get_traditional() == 1);
+                                     : rtSettings.traditional;
     const bool sp = m_remoteEngine ? m_remoteShuangpin
-                                   : (engine_get_shuangpin() == 1);
+                                   : rtSettings.shuangpin;
     text += ascii ? L"英文" : L"中文";
     if (trad) {
         text += L"·繁";

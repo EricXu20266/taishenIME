@@ -1,0 +1,10 @@
+# S0-3: 禁止默认随机哈希器与浮点偏序比较（对应 ARCHITECTURE-OMNIPLATFORM.md §3.7 & N5）
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "默认 RandomState 破坏跨进程确定性，请改用 BTreeMap 或固定种子哈希" },
+    { path = "std::collections::HashSet", reason = "默认 RandomState 破坏跨进程确定性，请改用 BTreeSet 或固定种子哈希" },
+]
+
+disallowed-methods = [
+    { path = "f32::partial_cmp", reason = "禁止浮点偏序比较进入排序空间，请使用 LogProb / RankKey 全序比较（N5）" },
+    { path = "f64::partial_cmp", reason = "禁止浮点偏序比较进入排序空间，请使用 LogProb / RankKey 全序比较（N5）" },
+]

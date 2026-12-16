@@ -1,0 +1,114 @@
+# Windows 键位映射表（键为 code x keypad x mods 三元组，对应 v1.4.1 K3）
+layout = "AnsiUs"
+platform = "windows"
+
+[[bind]]
+code = 0x08 # VK_BACK
+keypad = false
+mods = []
+intent = "Backspace"
+
+[[bind]]
+code = 0x0D # VK_RETURN
+keypad = false
+mods = []
+intent = "CommitRaw"
+
+[[bind]]
+code = 0x1B # VK_ESCAPE
+keypad = false
+mods = []
+intent = "Cancel"
+
+[[bind]]
+code = 0x20 # VK_SPACE
+keypad = false
+mods = []
+intent = "Confirm"
+
+[[bind]]
+code = 0x20 # VK_SPACE + Ctrl
+keypad = false
+mods = ["ctrl"]
+intent = "ToggleAscii"
+
+[[bind]]
+code = 0x20 # VK_SPACE + Shift
+keypad = false
+mods = ["shift"]
+intent = "ToggleFullWidth"
+
+[[bind]]
+code = 0xBE # VK_OEM_PERIOD + Ctrl
+keypad = false
+mods = ["ctrl"]
+intent = "TogglePunct"
+
+[[bind]]
+code = 0x25 # VK_LEFT
+keypad = false
+mods = []
+intent = "MoveLeft"
+
+[[bind]]
+code = 0x27 # VK_RIGHT
+keypad = false
+mods = []
+intent = "MoveRight"
+
+[[bind]]
+code = 0x24 # VK_HOME
+keypad = false
+mods = []
+intent = "MoveHome"
+
+[[bind]]
+code = 0x23 # VK_END
+keypad = false
+mods = []
+intent = "MoveEnd"
+
+[[bind]]
+code = 0x26 # VK_UP
+keypad = false
+mods = []
+intent = "CandidatePrev"
+
+[[bind]]
+code = 0x28 # VK_DOWN
+keypad = false
+mods = []
+intent = "CandidateNext"
+
+[[bind]]
+code = 0x21 # VK_PRIOR (PgUp)
+keypad = false
+mods = []
+intent = "PagePrev"
+
+[[bind]]
+code = 0x22 # VK_NEXT (PgDn)
+keypad = false
+mods = []
+intent = "PageNext"
+
+[[bind]]
+code = 0x2E # VK_DELETE + Ctrl
+keypad = false
+mods = ["ctrl"]
+intent = "DeleteCandidate"
+
+# 小键盘示例（显式 keypad = true，区分主键盘与小键盘 +/-）
+[[bind]]
+code = 0x6B # VK_ADD
+keypad = true
+mods = []
+intent = "PageNext"
+when_setting = "page_numpad"
+
+[[bind]]
+code = 0x6D # VK_SUBTRACT
+keypad = true
+mods = []
+intent = "PagePrev"
+when_setting = "page_numpad"

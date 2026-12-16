@@ -1,0 +1,13 @@
+[package]
+name = "wfst_probe"
+version = "0.1.0"
+edition = "2024"
+description = "S3-2-1 V1 WFST 静态规模与状态爆炸普查（离线探针，不进解码路径）"
+
+# 独立 workspace（空声明）：不加入根 workspace，不影响 cargo test / clippy --workspace
+# 的成员计数；用 --manifest-path 运行。
+[workspace]
+
+[dependencies]
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde_json = "1"

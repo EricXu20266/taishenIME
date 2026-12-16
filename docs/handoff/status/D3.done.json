@@ -1,0 +1,53 @@
+{
+  "batch": "D3",
+  "status": "done",
+  "commit": "8b59b12",
+  "judgment": "keep",
+  "files": [
+    "crates/dict/src/hybrid_lexicon.rs（新建，689 行：HybridLexicon 70 个 trait 方法全实现 + 2 项真实词库等价性测试）",
+    "crates/dict/src/lib.rs（仅 +pub mod hybrid_lexicon 与 +pub use HybridLexicon，均 std 门控，字母序）",
+    "docs/handoff/status/D3.done.json（本回执）",
+    "docs/handoff/status/ledger.tsv（追加 batch=D3 一行）"
+  ],
+  "blocked": "无。两点与任务原文的偏离均在下方 interface/note 中写明并已用实测数据论证：(1) 等价性测试的 cfg 门控为 all(test, feature=\"std\", feature=\"sqlite\") 而非任务写的 all(test, feature=\"std\")——测试需要 rusqlite 直连原始 system_dict.db 做 rowid 抽样与原始集合对照，rusqlite 属 dict 的 sqlite feature；(2) 任务预期的「差集 17 条」实测为「图 vs 原始 db 的计数差 17」，而集合差是双向的 raw\\graph=50 / graph\\raw=33（繁转简是词形替换而非单侧删除），故核心断言改为「图集合 == SQLite 快照集合（严格相等）」，另对原始 db 断言计数差 <= 20 并逐条打印集合差。",
+  "ledger": "docs/handoff/status/ledger.tsv 已追加一行（batch=D3）",
+  "interface": {
+    "new": "pub fn new(graph: StaticGraphLexicon, sqlite: ReadOnlyLexicon) -> Self",
+    "accessors": "pub fn graph(&self) -> &StaticGraphLexicon；pub fn sqlite(&self) -> &ReadOnlyLexicon",
+    "struct": "#[derive(Debug, Clone)] pub struct HybridLexicon { graph: StaticGraphLexicon, sqlite: ReadOnlyLexicon }，字段私有，仅经 new 构造；两个成员均为不可变只读快照，全部方法仅 &self（H2 保持）",
+    "graph_methods_5": [
+      "entry_count → graph.entry_count()（FullPinyin 信道词数）",
+      "content_hash128 → graph.content_hash128()（= DecodeGraph.lexicon_hash）",
+      "lookup_full → graph.lookup_full（去 ' 后走 trie，词频降序、同频按词升序）",
+      "exact_word_freq → graph.exact_word_freq",
+      "for_each_full_entry → graph.for_each_full_entry（紧凑拼音 DFS，深度上限 256）"
+    ],
+    "sqlite_delegated_65": "其余全部 LexiconSnapshot 方法一一显式委托 ReadOnlyLexicon（含带默认实现的方法，避免落到 trait 默认值丢能力）：lookup_prefix / for_each_full / lookup_short / for_each_short / lookup_short_full / for_each_short_full / lookup_suffix / for_each_suffix / lookup_trad / exact_word_freqs / is_common_word / common_rank / common_rank_for_pinyin / lookup_common_prefix / lookup_common_short / for_each_common_short / lookup_common_short_full / for_each_common_short_full / lookup_common_full / for_each_common_full / word_domain / domain_name / domain_count / lookup_domain_prefix / lookup_domain_full / for_each_domain_full / lookup_domain_short / lookup_domain_exact_short / bigram_available / bigram_score / bigram_scores / has_polyphone_misread / lookup_polyphone_misread / is_primary_reading / word_hints / word_hints_batch / canonical_pinyin_for_word / for_each_bigram_entry / full_key_count / prefix_word_freq / short_word_freq / short_full_word_freq / domain_full_word_freq / common_full_rank / common_prefix_has_word / lookup_trad_meta / lookup_polyphone_misread_with_freq / scan_common_full_from / scan_system_full_from / scan_domain_full_from / lookup_english / lookup_radical / is_strong_english_prefix / lm_available / lm_unigram_log10_q20 / lm_unigram_nats_q20 / lm_prepare_word / lm_prepare_context / lm_lookup_edge_q20 / lm_lookup_bos_nats_q20 / lm_backoff_bos_nats_q20 / lm_direct_bigram_lift_nats_q20 / lm_bigram_lift_nats_q20 / neural_lm_available / score_neural_candidates",
+    "content_hash_divergence": "HybridLexicon::content_hash128 返回图哈希（DecodeGraph.lexicon_hash，只覆盖全拼信道词表），ReadOnlyLexicon::content_hash128 返回 SQLite 六表容器 SHA256 截断（覆盖系统/常用/领域/bigram/多音字全部已加载层）。二者不可互换，模块文档已注明：D4 端到端验证与 Provenance 溯源必须显式记录该差异。",
+    "diff_measured": {
+      "graph_vs_sqlite_snapshot": "371885 vs 371885；graph\\lex=0，lex\\graph=0（严格相等——这是 D3 要验证的真命题：decode.bin 全拼信道忠实承载 ReadOnlyLexicon 全拼词表）",
+      "raw_db": "371902 条 distinct (归一化拼音, 词)",
+      "count_diff_raw_minus_graph": 17,
+      "raw_minus_graph": 50,
+      "graph_minus_raw": 33,
+      "diff_origin": "繁转简是词形替换：原始库的繁体/异体词（魏徵劝、矽肺、瞭望、於乎、趙孟頫…）在快照与图中被换成简体（魏征劝、硅肺、了望、于乎、赵孟𫖯…），故原始集合与图集合是双向差 50/33；净计数差 17（371902-371885）与 D1 台账「差 17 条源于 dict 侧去重+繁转简」一致。",
+      "raw_minus_graph_list": "aisandingwu/捱三顶五, chendu/陳堵, chenyi/陳禕, gange/扞格, gongshangjiaozhengyu/宫商角徵羽, hahakeyixi/哈哈可以係, hangeburu/扞格不入, heguangwei/何光暐, huo/夥, ji/檵, jingwaxiji/井蛙醯鸡, ju/钜, liao/瞭, liaowang/瞭望, liaowangshao/瞭望哨, liaowangtai/瞭望台, liuyizheng/柳诒徵, luzhengxiang/陆徵祥, meng/濛, menglong/矇眬, mo/麽, ning/甯, ruo/爇, sheng/昇, tai/薹, wanguchangcunbing/万古长存並, weizhengdai/魏徵代, weizhengdian/魏徵典, weizhengjin/魏徵进, weizhengquan/魏徵劝, weizhengshao/魏徵少, weizhengsui/魏徵遂, weizhengzu/魏徵卒, wenglixiji/瓮里醯鸡, wenzhengming/文徵明, xi/矽, xi/醯, xifei/矽肺, xifeibing/矽肺病, xigang/矽钢, xigangpian/矽钢片, xiu/脩, yanjixili/言幾析理, yaomoxiaochou/幺麽小丑, yu/於, yuhu/於乎, yulihua/於梨华, zha/吒, zhaomengfu/赵孟頫, zhong/锺",
+      "graph_minus_raw_list": "chendu/陈堵, chenyi/陈禕, gange/捍格, gongshangjiaozhengyu/宫商角征羽, hahakeyixi/哈哈可以系, heguangwei/何光𬀩, ji/𪲛, jingwaxiji/井蛙酰鸡, liaowang/了望, liaowangshao/了望哨, liuyizheng/柳诒征, mo/么, ruo/𦶟, wanguchangcunbing/万古长存并, weizhengdai/魏征代, weizhengdian/魏征典, weizhengjin/魏征进, weizhengquan/魏征劝, weizhengshao/魏征少, weizhengsui/魏征遂, weizhengzu/魏征卒, wenglixiji/瓮里酰鸡, xi/硅, xi/酰, xifei/硅肺, xifeibing/硅肺病, xigang/硅钢, xigangpian/硅钢片, yanjixili/言几析理, yaomoxiaochou/幺么小丑, yuhu/于乎, yulihua/于梨华, zhaomengfu/赵孟𫖯"
+    },
+    "query_equivalence_500": "按 rowid 降序取前 500 个唯一拼音（归一化去 '），逐条比较 HybridLexicon::lookup_full 与 ReadOnlyLexicon::lookup_full：内容分歧 0（每条 Hybrid 的 (word, freq) 集合与 SQLite 完全相同且互相包含）；词频降序序列 500/500 一致；同频并列内词序分歧 3 条（jiyou / duoqi / liqiu）——图按词升序确定性排序，SQLite 按原始 rowid 顺序，属已知且无害的并列序差异。"
+  },
+  "acceptance": {
+    "dict_default_tests": "cargo test -p dict -- --test-threads=1 → 29 passed; 0 failed（等价性测试被 sqlite feature 门控剔除，其余全绿）",
+    "dict_sqlite_tests": "cargo test -p dict --features sqlite -- --test-threads=1 → 31 passed; 0 failed（含 full_word_set_equivalence 与 lookup_full_query_equivalence_500 两项真实词库测试，36.88s）",
+    "workspace_tests": "cargo test --workspace --release -- --test-threads=1 → 36 个测试套件，TOTAL_PASSED=258，TOTAL_FAILED=0（workspace 下 compiler 统一开启 dict/sqlite，两个等价性测试确已真实运行并通过；对比 D1 报的 256，本批 +2）",
+    "clippy": "cargo clippy --workspace --all-targets --release -- -D warnings → CLIPPY_EXIT=0（首轮报 unused import ToString，改到 test 模块内导入后零 error 零 warning）",
+    "fmt": "cargo fmt --all → 0；cargo fmt --all -- --check → FMT_CHECK_EXIT=0（无输出）",
+    "check_structure": "python tools/check_structure.py → STRUCT_EXIT=0，[PASS] 全平台架构不变量检查通过，含 [OK] H2: crates/dict 严格只读（零 EditState、零写操作、LexiconSnapshot 与快照类型零 &mut self）"
+  },
+  "test_coverage": [
+    "full_word_set_equivalence：图 for_each_full_entry vs ReadOnlyLexicon for_each_full_entry 全量 (拼音, 词) 集合对比，断言双向差为 0（严格相等）；另用 rusqlite 直读原始 system_dict.db 做诊断对照，打印计数差 17 与 raw\\graph=50 / graph\\raw=33 全量条目，断言计数差 <= 20",
+    "lookup_full_query_equivalence_500：按 rowid 降序取前 500 唯一拼音，逐条断言 Hybrid 结果每个 (word, freq) 都在 SQLite 结果中、内容集合相等（content_divergence==0），并统计/打印同频并列序分歧",
+    "缺文件保护：tmp/decode-d1.bin 或 resources/system_dict.db 缺失时 panic 并提示先运行 cargo run --release -p compiler -- decode --out tmp/decode-d1.bin（测试内不调外部命令）"
+  ],
+  "note": "D3 只做 dict 层与等价性验证，未接 runtime（D4 才接）。接 runtime 时的注意点：(1) HybridLexicon::content_hash128 返回图哈希而非 SQLite 六表哈希，Provenance 需分列记录；(2) for_each_full 已显式委托 SQLite，与 lookup_full（走图）在同一拼音下可能仅并列序不同，语义等价；(3) 三套双拼信道仍未进 decode.bin，本批未触及。"
+}

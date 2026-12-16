@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "config_reader.h"
+#include "interp_host.h"
 #include "render_ipc.h"
 #include "tsf_keyevent.h"
 
@@ -49,11 +50,10 @@ extern uint64_t g_renderSessionId;
 extern uint64_t g_keySeq;
 extern ULONGLONG g_configStamp;
 extern taishen::ImeConfig g_appCfg;
-extern taishen::RemoteEngineMirror g_remote;
+extern taishen::EditStateCache g_editState;
+extern taishen::PresentationViewCache g_viewCache;
 extern bool g_inlinePreedit;
 extern bool g_multiRowExpanded;
-extern bool g_quoteOpen;
-extern bool g_dquoteOpen;
 
 /// 组合与消息状态
 extern HIMC g_activeHimc;
@@ -93,7 +93,6 @@ void SyncComposition(HIMC himc, const std::wstring& pinyin,
 void AppendCommitMessages(const std::wstring& text, std::vector<TRANSMSG>& msgs);
 void SyncCandidateNotify(bool open, std::vector<TRANSMSG>& msgs);
 void CommitFinalText(HIMC himc, const std::wstring& rawText,
-                     std::vector<TRANSMSG>& msgs);
-void ConsumePrefixForPunctLocked(std::string& outPrefixUtf8);
+                     std::vector<TRANSMSG>& msgs, bool fullWidth = false);
 UINT FlushMessagesToList(HIMC hIMC, LPTRANSMSGLIST lpTransMsgList,
                          const std::vector<TRANSMSG>& msgs);

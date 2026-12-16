@@ -19,7 +19,7 @@
     }
   },
   "files": {
-    "includes": ["*.json", "*.js", "*.ts"],
+    "includes": ["*.json", "*.js", "*.ts", "!tmp/**", "!sessions/**"],
     "ignoreUnknown": true
   }
 }

@@ -1,4 +1,4 @@
-﻿# 泰深输入法架构边界自检脚本（对应 docs/ARCHITECT-V4.md §13.2）
+﻿# 泰深输入法架构边界自检脚本（对应 docs/ARCHITECT-V4.md §13.2 & docs/ARCHITECTURE-OMNIPLATFORM.md §2.3/§9）
 # 用法：pwsh -NoProfile -File tools\check-structure.ps1 [-StrictLineLimit]
 
 param(
@@ -11,14 +11,27 @@ $failed = 0
 
 Write-Host "=== 泰深架构边界自检 ===" -ForegroundColor Cyan
 
-# 1. engine/ 禁止依赖 Windows crate
-$engineToml = Join-Path $repoRoot "engine\Cargo.toml"
-$winDeps = Select-String -Path $engineToml -Pattern '\b(windows|winapi|windows-sys)\b'
+# 1. workspace 核心 crates 禁止直接依赖 Windows crate
+$crateTomls = @((Join-Path $repoRoot "Cargo.toml")) + @(
+    Get-ChildItem (Join-Path $repoRoot "crates") -Filter "Cargo.toml" -Recurse | ForEach-Object { $_.FullName }
+)
+# 检查项 1 正则修正（WP-S6-2a + 审计补强）：原正则 `[^#]*\bwindows\b` 会误报任何含 windows
+# 词的行，包括根 Cargo.toml exclude 里的路径字符串 "platform/windows/settings"（任务单要求的
+# 路径，必然含 windows 词）。改为精确匹配三种合法 TOML 依赖写法，同时不误报路径字符串与
+# [target.'cfg(windows)'] 段头：
+#   1) 行首 key：windows = / winapi = / windows-sys =
+#   2) 点号 key：dependencies.windows = （合法 TOML dotted key）
+#   3) 段头：[dependencies.windows]
+# 缺 2)、3) 会漏检，故一并纳入。
+$winDepPattern = '^\s*(windows|winapi|windows-sys)\s*=' +
+                 '|^\s*dependencies\.(windows|winapi|windows-sys)\s*=' +
+                 '|^\s*\[dependencies\.(windows|winapi|windows-sys)\]'
+$winDeps = Select-String -Path $crateTomls -Pattern $winDepPattern
 if ($winDeps) {
-    Write-Host "[FAIL] engine/Cargo.toml 含 Windows 依赖：$winDeps" -ForegroundColor Red
+    Write-Host "[FAIL] 核心 crate Cargo.toml 含 Windows 依赖：$winDeps" -ForegroundColor Red
     $failed++
 } else {
-    Write-Host "[OK]   engine/ 无 Windows crate 依赖" -ForegroundColor Green
+    Write-Host "[OK]   workspace 核心 crates 无 Windows crate 依赖" -ForegroundColor Green
 }
 
 # 2. 词库清单与常用词表一致性
@@ -71,6 +84,24 @@ if ($blocked.Count -gt 0) {
     Write-Host "[FAIL] 超 $lineLimit 行 C++ 文件：" -ForegroundColor Red
     $blocked | Sort-Object Lines -Descending | Format-Table -AutoSize | Out-String | Write-Host
     $failed++
+}
+
+# 4. 全平台 workspace 依赖矩阵、N2、C1 红项、C2、N12（S0-3）
+if ($python) {
+    $omniCheck = & $python.Source (Join-Path $repoRoot "tools\check_structure.py") 2>&1 | Out-String
+    Write-Host $omniCheck.TrimEnd()
+    if ($LASTEXITCODE -ne 0) {
+        $failed++
+    }
+}
+
+# 5. α 完备性门禁（FIX-PLAN-OMNIPLATFORM §零）：classify.toml alpha_fields ↔ EditState 双向对账
+if ($python) {
+    $alphaCheck = & $python.Source (Join-Path $repoRoot "tools\check_alpha.py") 2>&1 | Out-String
+    Write-Host $alphaCheck.TrimEnd()
+    if ($LASTEXITCODE -ne 0) {
+        $failed++
+    }
 }
 
 if ($failed -gt 0) {

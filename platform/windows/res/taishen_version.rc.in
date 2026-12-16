@@ -3,7 +3,7 @@
 // 直接写在 taishen_ime.rc.in 里（它与图标资源共用一份 rc）。
 //
 // SignPath 等签名服务要求所有签名产物具备 ProductName / ProductVersion，
-// 且每次构建保持一致——版本号来自 engine/Cargo.toml 的 version 字段。
+// 且每次构建保持一致——版本号来自根 Cargo.toml 的 [workspace.package] version 字段。
 
 1 VERSIONINFO
 FILEVERSION @TAISHEN_VERSION_COMMA@

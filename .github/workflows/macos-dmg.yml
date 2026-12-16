@@ -71,7 +71,7 @@ jobs:
         run: |
           set -euo pipefail
           APP="platform/macos/dist/TaishenIME.app"
-          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' engine/Cargo.toml | head -1)"
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           STAGE="platform/macos/dist/dmg"
           rm -rf "$STAGE"
           mkdir -p "$STAGE"

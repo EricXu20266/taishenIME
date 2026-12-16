@@ -14,6 +14,7 @@
 #include <cwctype>
 #include <fstream>
 #include <functional>
+#include <set>
 #include <sstream>
 #include <shlobj.h>
 
@@ -827,11 +828,8 @@ bool SaveConfig(const std::wstring& dllDir, const ImeConfig& cfg)
     if (slash != std::wstring::npos) {
         CreateDirectoryW(path.substr(0, slash).c_str(), nullptr);
     }
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file.is_open()) {
-        return false;
-    }
-    auto line = [&file](const std::string& s) { file << s << "\n"; };
+    std::string out;
+    auto line = [&out](const std::string& s) { out += s; out += '\n'; };
 
     line("# 泰深输入法配置（由设置窗口生成，可直接编辑）");
     line("# 修改保存后 2 秒内自动生效");
@@ -1070,6 +1068,65 @@ bool SaveConfig(const std::wstring& dllDir, const ImeConfig& cfg)
     line("# 最短语音时长（0.3-2.0s，防杂音误触发）");
     line("voice_vad_min_speech_sec=" + FloatToStr(cfg.voice.vad_min_speech_sec));
 
+    // P1-4：保留未知键与用户注释（对齐 Rust ConfigStore 的合并语义）。
+    // out 即 canonical 内容：收集已知键与 canonical 注释，旧文件的其余行追加到末尾。
+    {
+        auto trimAscii = [](const std::string& s) {
+            const size_t b = s.find_first_not_of(" \t\r");
+            const size_t e = s.find_last_not_of(" \t\r");
+            return b == std::string::npos ? std::string() : s.substr(b, e - b + 1);
+        };
+        std::set<std::string> knownKeys;
+        std::set<std::string> canonicalComments;
+        for (size_t cursor = 0; cursor < out.size();) {
+            const size_t eol = out.find('\n', cursor);
+            const std::string row =
+                out.substr(cursor, eol == std::string::npos ? std::string::npos : eol - cursor);
+            cursor = (eol == std::string::npos) ? out.size() : eol + 1;
+            const std::string trimmed = trimAscii(row);
+            if (trimmed.empty()) {
+                continue;
+            }
+            if (trimmed[0] == '#') {
+                canonicalComments.insert(trimmed);
+            } else if (const size_t eq = trimmed.find('='); eq != std::string::npos) {
+                knownKeys.insert(trimAscii(trimmed.substr(0, eq)));
+            }
+        }
+        std::wstring source = path;  // 写路径优先，首次升级回退读路径
+        if (GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            source = ResolveConfigPath(dllDir);
+        }
+        std::vector<std::string> preserved;
+        ReadConfigFile(source, [&](const std::wstring& wline) {
+            const std::string row = WToUtf8(wline);
+            const std::string trimmed = trimAscii(row);
+            if (trimmed.empty()) {
+                return;
+            }
+            if (trimmed[0] == '#' && canonicalComments.find(trimmed) != canonicalComments.end()) {
+                return;
+            }
+            const size_t eq = trimmed.find('=');
+            if (trimmed[0] != '#' && eq != std::string::npos &&
+                knownKeys.find(trimAscii(trimmed.substr(0, eq))) != knownKeys.end()) {
+                return;
+            }
+            preserved.push_back(row);
+        });
+        if (!preserved.empty()) {
+            out += '\n';
+            for (const std::string& row : preserved) {
+                out += row + "\n";
+            }
+        }
+    }
+
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file.is_open()) {
+        return false;
+    }
+    file << out;
     return true;
 }
 

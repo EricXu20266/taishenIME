@@ -1,0 +1,45 @@
+{
+  "batch": "E1",
+  "status": "done",
+  "commit": "674954e",
+  "judgment": "keep（含 3 处规格偏离，见 blocked）—— v2 紧凑布局 + 零拷贝访问按规格字节布局实现，加图缓存达成内存门禁。实测：(1) v2 文件 28824758B（27.49 MiB），states=1070812 arcs=1070811 words=371885 syllables=412；超任务 <=20MB 门禁，根因是任务规定的固定宽度布局（nodes 1070812×16B=17.13MB 单项），v1 的 16.42MB 是 postcard varint 压缩产物，固定宽度布局天然 ~27.5MB，规格内不可达（非实现缺陷）。(2) 开启组 peak_private_mb=56.05 <= 63 门禁达标；无图缓存实测 100.54 MB（rebuild_snapshot 重建 2-4 次致双图共存 + Arc::from(Vec) 瞬时拷贝），图缓存消除双份共存（命中只 bump Arc 引用计数，新旧快照共享同一字节缓冲）。(3) 关闭组 peak_private_mb=22.29（D4 的 22.87 同量级）。(4) 确定性哈希 run1=run2=f5abd6b070e8b316，开启/关闭/D4 基线三方一致，unique_hashes=1，cases_covered=307，top_n=9。(5) exam 291/296（98.3%）与 D4 B 组一致。(6) 500 条 lookup_full v2 vs SQLite 内容分歧 0、并列序分歧 <=10（D3 设计内差异）。(7) workspace 267+ passed 0 failed；dict sqlite 35 passed；clippy 0/fmt 0/check_structure PASS。",
+  "files": [
+    "crates/protocol/src/decode_graph.rs（新增 DECODE_LAYOUT_V2_MAGIC/LAYOUT_VERSION/HEADER_LEN 常量、DecodeGraphView 零拷贝视图 node/edge/word 访问器、parse_v2、DecodeGraphError 新增 BadMagicV2/BadLayoutVersion/TruncatedV2/UnsupportedChannelV2 四变体、3 项 v2 单测；v1 结构未动）",
+    "crates/compiler/src/decode.rs（新增 write_decode_bin_v2 按 v2 字节布局写盘；2 单测：mini 图 v2 往返逐项比对 + 真实词库 v2 全量逐项比对；v1 write_decode_bin 未动）",
+    "crates/compiler/src/main.rs（decode 子命令新增 --layout v1|v2 参数，默认 v2；用法串更新）",
+    "crates/dict/src/decode_graph_lexicon.rs（新增 GraphInner 枚举 V1(DecodeGraph)/V2(Arc<[u8]>)、from_bytes_v2、load_v2（Vec→Arc 零拷贝）、graph() 改 Option<&DecodeGraph>（v2 无 DecodeGraph 实例）、5 走图方法 entry_count/content_hash128/lookup_full/exact_word_freq/for_each_full_entry 改 V1/V2 分派、visit_channel_v2 DFS（遍历序与 v1 严格一致）；4 单测 + sqlite 门控 500 条等价测试）",
+    "crates/runtime/src/lexicon_store.rs（load_decode_graph 改 v2→v1→SQLite 回退链；新增 DECODE_GRAPH_CACHE 图缓存（v2-only：仅缓存 v2 存储，v1 回退不缓存以避 158MB 深拷贝回归））",
+    "docs/handoff/status/E1.done.json（本回执）",
+    "docs/handoff/status/ledger.tsv（追加 batch=E1 一行）"
+  ],
+  "blocked": "无硬阻塞。3 处与任务规格的偏离，均如实记录：(1) Header 长度——任务规格标 'Header 32B' 但字段清单合计 44B（magic 4 + layout_version/graph_version/channel_kind/node_count/edge_count/word_count 6×4=24 + lexicon_hash 16）；以字段清单为准实现（DECODE_LAYOUT_V2_HEADER_LEN=44），常量必须与实际布局一致否则解析错位。(2) 图缓存——任务对 lexicon_store.rs 的规格仅 '开关分支改用 load_v2（回退链）'，但实测无缓存峰值 100.54 MB > 63 门禁；为达成任务陈述目标 '峰值 <= 63 MB' 加 DECODE_GRAPH_CACHE（超字面规格但属必要手段，D4 回执已预埋 '若转正需加图缓存'，lexicon_store.rs 在允许修改边界内）。(3) 文件大小门禁 <=20MB 不可达——固定宽度布局（nodes 16B/项）天然产出 27.49MB，任务 20MB 预期基于 v1 的 16.42MB（postcard varint 压缩），二者矛盾；按任务 '严格按字节布局实现' 执行，文件大小如实报告。",
+  "ledger": "docs/handoff/status/ledger.tsv 已追加一行（batch=E1，commit=674954e，verdict=keep）",
+  "interface": {
+    "v2_format": "Header(44B: magic TSD2 / layout_version=2 / graph_version=1 / channel_kind=0 / node_count / edge_count / word_count / lexicon_hash16) + nodes(16B×N: edge_start/edge_len/word_start/word_len 各 u32 LE) + edges(5B×M: label u8 + target u32 LE) + word_off(4B×(K+1): 累计字节偏移，首项 0) + word_buf(UTF-8 拼接) + word_freq(4B×K)；无 padding，按序拼接",
+    "protocol_new": "DECODE_LAYOUT_V2_MAGIC=[u8;4]*b'TSD2'、DECODE_LAYOUT_V2_LAYOUT_VERSION=2、DECODE_LAYOUT_V2_HEADER_LEN=44、DecodeGraphView<'a>（node/edge/word 零拷贝访问器，越界返回 None）、parse_v2(bytes)->Result<DecodeGraphView,DecodeGraphError>",
+    "compiler_new": "write_decode_bin_v2(graph,path)；main.rs decode --layout v1|v2（默认 v2）",
+    "dict_new": "StaticGraphLexicon::from_bytes_v2(&'static [u8]) / load_v2(path)（std 门控）；graph() 改 Option<&DecodeGraph>（v2 返回 None）；持有策略 Arc<[u8]>（非 Box::leak——生产 init 重建快照 2-4 次，泄漏会累积，Arc 可随旧快照替换释放）",
+    "runtime_new": "load_decode_graph v2→v1→SQLite 回退链；DECODE_GRAPH_CACHE: Mutex<Option<StaticGraphLexicon>> 单槽缓存（v2-only，命中 Arc clone 零字节拷贝）",
+    "memory_model": "v2 常驻 = 文件字节 27.49MB（Arc 单份）；图缓存使 rebuild 复用同一缓冲，新旧快照共享（Arc 引用计数），峰值 = 基线 22.29 + 单图 27.49 + 首次加载瞬时（Vec→Arc 拷贝）≈ 56 MB",
+    "determinism": "v2 承载的 nodes/edges/words 与 v1 完全相同（compiler 单测逐项相等证明），lookup_full/for_each_full_entry 输出与 v1 逐条一致，确定性哈希 f5abd6b070e8b316 不变"
+  },
+  "acceptance": {
+    "v2_file": "tmp/decode-v2.bin = 28824758B（27.49 MiB）；states=1070812 arcs=1070811 words=371885 syllables=412；超任务 <=20MB 门禁（固定宽度布局必然，见 blocked#3）",
+    "group_on_v2_cache": {
+      "peak_private_mb": 56.05,
+      "gate": "<=63 PASS",
+      "exam": "291/296（98.3%）与 D4 B 组一致",
+      "determinism": "run1=run2=f5abd6b070e8b316，unique_hashes=1，identical=true，cases_covered=307，top_n=9"
+    },
+    "group_off_control": {
+      "peak_private_mb": 22.29,
+      "note": "D4 的 22.87 同量级（差 0.58MB 属测量噪声）",
+      "exam": "291/296",
+      "determinism": "run1=run2=f5abd6b070e8b316"
+    },
+    "no_cache_probe": "peak_private_mb=100.54（无图缓存，证明图缓存是达成 <=63 门禁的必要手段）",
+    "memory_comparison": "v1(D4,无缓存)=181.52 → v2(E1,无缓存)=100.54 → v2(E1,图缓存)=56.05 vs 关闭=22.29",
+    "unit_tests": "compiler: v2_roundtrip_node_edge_word_match_graph + real_dict_v2_roundtrip_matches_graph；dict: v2_mini_loads_and_matches_v1 + v2_rejects_bad_magic_and_truncated + load_v2_reads_file_roundtrip_and_rejects_v1 + v2_lookup_full_query_equivalence_500（sqlite）；protocol: v2_parse_and_accessors + v2_rejects_bad_magic_and_truncated + v2_rejects_bad_versions_and_empty_hash；全过",
+    "dod_checks": "cargo test --workspace --release -- --test-threads=1 → 267+ passed 0 failed；cargo test -p dict --features sqlite → 35 passed 0 failed；cargo clippy --workspace --all-targets --release -- -D warnings exit=0；cargo fmt --all -- --check exit=0；python tools/check_structure.py → [PASS]"
+  }
+}

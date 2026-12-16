@@ -210,7 +210,7 @@ STDMETHODIMP CTextService::CCandidateListUIElement::GetCount(UINT* puCount)
         *puCount = 0;
     } else {
         *puCount = static_cast<UINT>(
-            (std::max)(0, m_owner->m_remoteState.totalCandidates));
+            (std::max)(0, m_owner->m_viewCache.totalCandidates));
     }
     return S_OK;
 }
@@ -224,13 +224,13 @@ STDMETHODIMP CTextService::CCandidateListUIElement::GetSelection(UINT* puIndex)
         return S_FALSE;
     }
     InterlockedExchange(&m_owner->m_uiElementDataRead, 1);
-    const int page = (std::max)(0, m_owner->m_remoteState.page);
-    const int pageSize = (std::max)(1, m_owner->m_remoteState.pageSize);
-    const int sel = (std::max)(0, m_owner->m_remoteState.selectedIndex);
+    const int page = (std::max)(0, m_owner->m_viewCache.page);
+    const int pageSize = (std::max)(1, m_owner->m_viewCache.pageSize);
+    const int sel = (std::max)(0, m_owner->m_viewCache.selectedIndex);
     int globalIdx = page * pageSize + sel;
-    if (m_owner->m_remoteState.totalCandidates > 0 &&
-        globalIdx >= m_owner->m_remoteState.totalCandidates) {
-        globalIdx = m_owner->m_remoteState.totalCandidates - 1;
+    if (m_owner->m_viewCache.totalCandidates > 0 &&
+        globalIdx >= m_owner->m_viewCache.totalCandidates) {
+        globalIdx = m_owner->m_viewCache.totalCandidates - 1;
     }
     *puIndex = static_cast<UINT>(globalIdx);
     return S_OK;
@@ -249,9 +249,9 @@ STDMETHODIMP CTextService::CCandidateListUIElement::GetString(
     InterlockedExchange(&m_owner->m_uiElementDataRead, 1);
     std::string candidate;
     const size_t pageSz = static_cast<size_t>(
-        (std::max)(1, m_owner->m_remoteState.pageSize));
+        (std::max)(1, m_owner->m_viewCache.pageSize));
     const size_t offset = static_cast<size_t>(
-        (std::max)(0, m_owner->m_remoteState.page)) * pageSz;
+        (std::max)(0, m_owner->m_viewCache.page)) * pageSz;
     if (uIndex >= offset && (uIndex - offset) < m_owner->m_candidates.size()) {
         candidate = m_owner->m_candidates[uIndex - offset];
     } else if (uIndex < m_owner->m_candidates.size()) {
@@ -273,7 +273,7 @@ STDMETHODIMP CTextService::CCandidateListUIElement::GetPageIndex(
     if (m_owner != nullptr) {
         InterlockedExchange(&m_owner->m_uiElementDataRead, 1);
     }
-    const int rawPages = (m_owner == nullptr) ? 0 : m_owner->m_remoteState.totalPages;
+    const int rawPages = (m_owner == nullptr) ? 0 : m_owner->m_viewCache.totalPages;
     const UINT pageCount =
         (m_owner == nullptr) ? 0 : static_cast<UINT>((std::max)(1, rawPages));
     *puPageCnt = pageCount;
@@ -283,7 +283,7 @@ STDMETHODIMP CTextService::CCandidateListUIElement::GetPageIndex(
     if (uSize < pageCount) {
         return E_INVALIDARG;
     }
-    const int rawPageSize = (m_owner == nullptr) ? 1 : m_owner->m_remoteState.pageSize;
+    const int rawPageSize = (m_owner == nullptr) ? 1 : m_owner->m_viewCache.pageSize;
     const UINT pageSize = (std::max)(1u, static_cast<UINT>(rawPageSize));
     for (UINT i = 0; i < pageCount; ++i) {
         pIndex[i] = i * pageSize;
@@ -309,7 +309,7 @@ STDMETHODIMP CTextService::CCandidateListUIElement::GetCurrentPage(
     if (m_owner != nullptr) {
         InterlockedExchange(&m_owner->m_uiElementDataRead, 1);
     }
-    const int curPage = (m_owner == nullptr) ? 0 : m_owner->m_remoteState.page;
+    const int curPage = (m_owner == nullptr) ? 0 : m_owner->m_viewCache.page;
     *puPage = static_cast<UINT>((std::max)(0, curPage));
     return S_OK;
 }
@@ -478,10 +478,13 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus,
     const bool hasThreadFocus = IsThreadHoldingFocus();
     taishen::AppStateResult appRes{};
     if (hasThreadFocus) {
-        appRes = taishen::AppStateApplyRemote(m_appCfg, m_remoteState.asciiMode);
+        bool ascii = m_editState.IsAscii();
+        appRes = taishen::AppStateApplyRemote(m_appCfg, ascii);
+        m_editState.SetAscii(ascii);
     }
     if (IsSecureMode()) {
-        m_remoteState.asciiMode = true;
+        m_editState.SetAscii(true);
+        m_editState.SetSecure(true);
     }
     if (m_pFocusContext != nullptr) {
         QueryContextInputScope(m_pFocusContext);
@@ -683,9 +686,9 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
     }
 
     std::string displayPinyin = m_pinyin;
-    const bool inCompose = m_remoteState.inCompose;
+    const bool inCompose = m_editState.inCompose;
     if (inCompose) {
-        displayPinyin = BuildCompositionText(m_remoteState.syllableDisplay);
+        displayPinyin = BuildCompositionText(m_viewCache.syllableDisplay);
     }
     {
         std::string preview;
@@ -700,12 +703,12 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
                           " first3=" + preview);
     }
 
-    const int page = m_remoteState.page;
-    const int totalPages = m_remoteState.totalPages;
+    const int page = m_viewCache.page;
+    const int totalPages = m_viewCache.totalPages;
     const bool inlinePreedit =
         taishen::AppStateInlinePreeditEnabled(m_appCfg) &&
         taishen::g_inlineCompositionReadable;
-    const int cursorPos = inCompose ? -1 : m_remoteState.cursor;
+    const int cursorPos = inCompose ? -1 : m_viewCache.rawCursor;
 
     m_lastDisplayPinyin = displayPinyin;
     m_lastPage = page;
@@ -746,7 +749,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
     // 生效，既不闪在旧位置，也不会因为跳过本帧而丢掉首字母候选窗。
     // 只在「本轮尚未显示过」且 inline preedit 开启时启用：inline 关闭时宿主自管组合，
     // caret 矩形可能长期不变，坐标比较会一直判为过期，从而把候选窗长期按住。
-    if (gotCaret && !m_remoteState.inCompose && inlinePreedit &&
+    if (gotCaret && !m_editState.inCompose && inlinePreedit &&
         !m_shownThisRound && !m_holdAttemptedThisRound) {
         cmd.holdFirstFrame = true;
         m_holdAttemptedThisRound = true;
@@ -773,7 +776,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
         m_pendingFirstFrame = true;
         taishen::ForceLog(
             "[CARET] defer hr=" + std::to_string(static_cast<long>(hrCaret)) +
-            " py=" + std::to_string(m_remoteState.rawPinyin.size()) +
+            " py=" + std::to_string(m_editState.bufferUtf8.size()) +
             " cands=" + std::to_string(m_candidates.size()));
         return;
     }
@@ -782,7 +785,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
     // 等下一键才跳回真实位置——也就是切页面后首字候选窗"闪在旧位置"。
     // 改为强制异步重排一次，等宿主回调给出真实坐标后再显示。
     if (!gotCaret && hrCaret != TF_S_ASYNC && caretCtx != nullptr &&
-        !m_hasLastCaretRect && m_remoteState.rawPinyin.size() <= 1) {
+        !m_hasLastCaretRect && m_editState.bufferUtf8.size() <= 1) {
         const HRESULT hrAsync =
             GetCaretRectFromContext(caretCtx, &caretRect, /*forceAsync=*/true);
         if (hrAsync == TF_S_ASYNC) {
@@ -793,7 +796,7 @@ void CTextService::UpdateCandidateWindow(ITfContext* caretContext)
             taishen::ForceLog(
                 "[CARET] defer(sync-fail) hr=" +
                 std::to_string(static_cast<long>(hrCaret)) +
-                " py=" + std::to_string(m_remoteState.rawPinyin.size()));
+                " py=" + std::to_string(m_editState.bufferUtf8.size()));
             return;
         }
     }

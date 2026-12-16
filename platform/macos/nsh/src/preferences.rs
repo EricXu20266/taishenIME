@@ -1,5 +1,11 @@
 use objc2_foundation::{NSString, NSUserDefaults};
-use taishen_engine::ffi::*;
+use runtime::{
+    FUZZY_ALL_FLAGS, RuntimeHost,
+    protocol::{
+        ModeBits,
+        generated_settings::{SettingKey, SettingType},
+    },
+};
 
 pub(crate) struct Preference {
     id: Id,
@@ -11,73 +17,185 @@ pub(crate) struct Preference {
     pub labels: &'static [&'static str],
 }
 
+/// Str 类型设置项的 macOS 选项值表（索引即 NSUserDefaults 存储值）。
+const fn str_values(schema: SettingKey) -> &'static [&'static str] {
+    match schema {
+        SettingKey::LabelFormat => &["%d.", "①", "%d"],
+        SettingKey::ShuangpinScheme => &["mspy", "flypy", "sogou", "zrm", "ziguang", "jiajia"],
+        SettingKey::VoiceLanguage => &["zh", "auto"],
+        SettingKey::VoiceEngineFlavor => &["cpu", "accelerated"],
+        _ => &[],
+    }
+}
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Str 设置项默认值 = `meta().default_str` 在选项值表中的索引。
+const fn str_option_default(schema: SettingKey) -> i32 {
+    let default = schema.meta().default_str;
+    let values = str_values(schema);
+    let mut index = 0;
+    while index < values.len() {
+        if const_str_eq(values[index], default) {
+            return index as i32;
+        }
+        index += 1;
+    }
+    0
+}
+
+const fn str_option_count(schema: SettingKey) -> i32 {
+    str_values(schema).len() as i32
+}
+
+/// 取值下界：Int 取 `int_range()` 下界；Bool/Str 恒 0。
+const fn schema_min(schema: Option<SettingKey>) -> i32 {
+    match schema {
+        Some(key) => match key.int_range() {
+            Some((min, _)) => min as i32,
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
+/// 取值上界：Str 取选项数-1；Int 取 `int_range()` 上界；Bool 恒 1（0..=1）。
+const fn schema_max(schema: Option<SettingKey>) -> i32 {
+    match schema {
+        Some(key) => match key.meta().ty {
+            SettingType::Str => str_option_count(key) - 1,
+            _ => match key.int_range() {
+                Some((_, max)) => max as i32,
+                None => 1,
+            },
+        },
+        None => 1,
+    }
+}
+
+/// 默认值：Str 按 `default_str` 匹配索引；Int/Bool 取 `default_int`。
+const fn schema_default(schema: Option<SettingKey>) -> i32 {
+    match schema {
+        Some(key) => match key.meta().ty {
+            SettingType::Str => str_option_default(key),
+            _ => key.meta().default_int as i32,
+        },
+        None => 0,
+    }
+}
+
+// Why: schema `key_toggle_traditional` default_int 70 为 Windows ASCII 'F' 编码；
+// macOS 存储编码为 0..=26（A..Z 切换键），70 - 64 = 6（'F'）。
+const fn key_traditional_default() -> i32 {
+    SettingKey::KeyToggleTraditional.meta().default_int as i32 - 64
+}
+
 macro_rules! preferences {
-    ($($id:ident => ($key:literal, $minimum:literal, $maximum:literal, $default:literal, $control:literal $(, $label:literal)*)),+ $(,)?) => {
+    ($($id:ident => (
+        $key:literal,
+        $schema:expr,
+        $control:literal
+        $(, $label:literal)*
+        $(, mac_default $mac:literal)?
+        $(, mac_range $minr:literal ..= $maxr:literal, mac_default $dmac:expr)?
+    )),+ $(,)?) => {
         #[derive(Clone, Copy)]
         #[repr(usize)]
         pub(crate) enum Id { $($id),+ }
         pub(crate) const PREFERENCES: &[Preference] = &[
-            $(Preference {
-                id: Id::$id, key: $key, minimum: $minimum, maximum: $maximum,
-                default_value: $default, control: $control, labels: &[$($label),*],
-            }),+
+            $(preferences!(@entry $id, $key, $schema, $control, [$($label),*]
+                $(, mac_default $mac)?
+                $(, mac_range $minr ..= $maxr, mac_default $dmac)?)),+
         ];
+    };
+    (@entry $id:ident, $key:literal, $schema:expr, $control:literal, [$($label:literal),*],
+        mac_range $minr:literal ..= $maxr:literal, mac_default $dmac:expr) => {
+        Preference {
+            id: Id::$id, key: $key, minimum: $minr, maximum: $maxr, default_value: $dmac,
+            control: $control, labels: &[$($label),*],
+        }
+    };
+    (@entry $id:ident, $key:literal, $schema:expr, $control:literal, [$($label:literal),*],
+        mac_default $mac:literal) => {
+        Preference {
+            id: Id::$id, key: $key, minimum: schema_min($schema), maximum: schema_max($schema),
+            default_value: $mac, control: $control, labels: &[$($label),*],
+        }
+    };
+    (@entry $id:ident, $key:literal, $schema:expr, $control:literal, [$($label:literal),*]) => {
+        Preference {
+            id: Id::$id, key: $key, minimum: schema_min($schema), maximum: schema_max($schema),
+            default_value: schema_default($schema), control: $control, labels: &[$($label),*],
+        }
     };
 }
 
 preferences! {
-    CandidateCount => ("CandidateCount", 1, 20, 7, "number"),
-    Vertical => ("VerticalCandidateLayout", 0, 1, 0, "select", "option.horizontal", "option.vertical"),
-    InlinePreedit => ("InlinePreedit", 0, 1, 1, "toggle"),
-    Correction => ("Correction", 0, 1, 1, "toggle"),
-    Mix => ("MixMode", 0, 1, 1, "toggle"),
-    Traditional => ("Traditional", 0, 1, 0, "select", "option.simplified", "option.traditional"),
-    Fuzzy => ("FuzzyPinyin", 0, 1, 0, "toggle"),
-    AsciiPunctuation => ("ASCIIPunctuation", 0, 1, 0, "toggle"),
-    Emoji => ("Emoji", 0, 1, 1, "toggle"),
-    Context => ("ContextAssociation", 0, 1, 1, "toggle"),
-    Completion => ("CandidateCompletion", 0, 1, 1, "toggle"),
-    Sort => ("CandidateSort", 0, 2, 0, "select", "option.default", "option.singleFirst", "option.longFirst"),
-    FontSize => ("fontSize", 12, 32, 16, "number"),
-    LabelFormat => ("labelFormat", 0, 2, 0, "select", "option.periodLabel", "option.circledLabel", "option.plainLabel"),
-    DebugLog => ("debugLog", 0, 1, 0, "toggle"),
-    Toolbar => ("toolbar", 0, 1, 0, "toggle"),
-    FuzzyZZh => ("fuzzyZZh", 0, 1, 0, "toggle"),
-    FuzzyCCh => ("fuzzyCCh", 0, 1, 0, "toggle"),
-    FuzzySSh => ("fuzzySSh", 0, 1, 0, "toggle"),
-    FuzzyAnAng => ("fuzzyAnAng", 0, 1, 0, "toggle"),
-    FuzzyEnEng => ("fuzzyEnEng", 0, 1, 0, "toggle"),
-    FuzzyInIng => ("fuzzyInIng", 0, 1, 0, "toggle"),
-    FuzzyNL => ("fuzzyNL", 0, 1, 0, "toggle"),
-    FuzzyFH => ("fuzzyFH", 0, 1, 0, "toggle"),
-    FuzzyRL => ("fuzzyRL", 0, 1, 0, "toggle"),
-    Shuangpin => ("shuangpin", 0, 1, 0, "toggle"),
-    ShuangpinScheme => ("shuangpinScheme", 0, 5, 0, "select",
+    CandidateCount => ("CandidateCount", Some(SettingKey::CandidateCount), "number"),
+    Vertical => ("VerticalCandidateLayout", Some(SettingKey::VerticalCandidates), "select", "option.horizontal", "option.vertical"),
+    InlinePreedit => ("InlinePreedit", Some(SettingKey::InlinePreedit), "toggle"),
+    Correction => ("Correction", Some(SettingKey::Correction), "toggle"),
+    Mix => ("MixMode", Some(SettingKey::MixMode), "toggle"),
+    Traditional => ("Traditional", Some(SettingKey::Traditional), "select", "option.simplified", "option.traditional"),
+    Fuzzy => ("FuzzyPinyin", Some(SettingKey::Fuzzy), "toggle"),
+    AsciiPunctuation => ("ASCIIPunctuation", Some(SettingKey::AsciiPunct), "toggle"),
+    Emoji => ("Emoji", Some(SettingKey::Emoji), "toggle"),
+    Context => ("ContextAssociation", Some(SettingKey::ContextAssoc), "toggle"),
+    Completion => ("CandidateCompletion", Some(SettingKey::Completion), "toggle"),
+    Sort => ("CandidateSort", Some(SettingKey::SortMode), "select", "option.default", "option.singleFirst", "option.longFirst"),
+    FontSize => ("fontSize", Some(SettingKey::FontSize), "number"),
+    LabelFormat => ("labelFormat", Some(SettingKey::LabelFormat), "select", "option.periodLabel", "option.circledLabel", "option.plainLabel"),
+    DebugLog => ("debugLog", Some(SettingKey::DebugLog), "toggle"),
+    Toolbar => ("toolbar", Some(SettingKey::Toolbar), "toggle", mac_default 0),
+    FuzzyZZh => ("fuzzyZZh", Some(SettingKey::FuzzyZZh), "toggle"),
+    FuzzyCCh => ("fuzzyCCh", Some(SettingKey::FuzzyCCh), "toggle"),
+    FuzzySSh => ("fuzzySSh", Some(SettingKey::FuzzySSh), "toggle"),
+    FuzzyAnAng => ("fuzzyAnAng", Some(SettingKey::FuzzyAnAng), "toggle"),
+    FuzzyEnEng => ("fuzzyEnEng", Some(SettingKey::FuzzyEnEng), "toggle"),
+    FuzzyInIng => ("fuzzyInIng", Some(SettingKey::FuzzyInIng), "toggle"),
+    FuzzyNL => ("fuzzyNL", Some(SettingKey::FuzzyNL), "toggle"),
+    FuzzyFH => ("fuzzyFH", Some(SettingKey::FuzzyFH), "toggle"),
+    FuzzyRL => ("fuzzyRL", Some(SettingKey::FuzzyRL), "toggle"),
+    Shuangpin => ("shuangpin", Some(SettingKey::Shuangpin), "toggle"),
+    ShuangpinScheme => ("shuangpinScheme", Some(SettingKey::ShuangpinScheme), "select",
         "scheme.mspy", "scheme.flypy", "scheme.sogou", "scheme.zrm", "scheme.ziguang", "scheme.jiajia"),
-    ShuangpinFullPreedit => ("shuangpinFullPreedit", 0, 1, 0, "toggle"),
-    Phrase => ("phrase", 0, 1, 1, "toggle"),
-    PairPunctuation => ("pairPunctuation", 0, 1, 1, "toggle"),
-    Theme => ("theme", 0, 2, 0, "select", "option.systemLanguage", "option.dark", "option.light"),
-    Corner => ("corner", 1, 16, 9, "number"),
-    HighlightCorner => ("highlightCorner", 1, 16, 5, "number"),
-    Padding => ("padding", 0, 20, 5, "number"),
-    Spacing => ("spacing", 0, 40, 0, "number"),
-    KeyShift => ("keyShift", 0, 1, 1, "toggle"),
-    KeyControlSpace => ("keyControlSpace", 0, 1, 1, "toggle"),
-    KeyWidth => ("keyWidth", 0, 1, 1, "toggle"),
-    KeyPunctuation => ("keyPunctuation", 0, 1, 1, "toggle"),
-    KeyTraditional => ("keyTraditional", 0, 26, 6, "select"),
-    PageMain => ("pageMain", 0, 1, 1, "toggle"),
-    PageKeypad => ("pageKeypad", 0, 1, 0, "toggle"),
-    PagePunctuation => ("pagePunctuation", 0, 1, 0, "toggle"),
-    BracketSelect => ("bracketSelect", 0, 1, 0, "toggle"),
-    Voice => ("voice", 0, 1, 0, "toggle"),
-    VoiceSource => ("voiceSource", 0, 1, 0, "select", "option.voiceExisting", "option.voiceManaged"),
-    VoiceBackend => ("voiceBackend", 0, 1, 0, "select", "option.cpu", "option.accelerated"),
-    VoiceLanguage => ("voiceLanguage", 0, 1, 0, "select", "option.voiceChinese", "option.auto"),
-    VoiceThreshold => ("voiceThreshold", 5, 200, 20, "number"),
-    VoiceSilence => ("voiceSilence", 5, 50, 18, "number"),
-    VoiceMinimum => ("voiceMinimum", 3, 20, 8, "number"),
+    ShuangpinFullPreedit => ("shuangpinFullPreedit", Some(SettingKey::ShuangpinFullPreedit), "toggle"),
+    Phrase => ("phrase", Some(SettingKey::Phrase), "toggle"),
+    PairPunctuation => ("pairPunctuation", Some(SettingKey::PairPunct), "toggle"),
+    Theme => ("theme", Some(SettingKey::ThemeMode), "select", "option.systemLanguage", "option.dark", "option.light"),
+    Corner => ("corner", Some(SettingKey::CornerRadius), "number", mac_default 9),
+    HighlightCorner => ("highlightCorner", Some(SettingKey::HiliteCornerRadius), "number", mac_default 5),
+    Padding => ("padding", Some(SettingKey::Padding), "number", mac_default 5),
+    Spacing => ("spacing", Some(SettingKey::CandidateSpacing), "number", mac_default 0),
+    KeyShift => ("keyShift", Some(SettingKey::KeyToggleAsciiShift), "toggle"),
+    KeyControlSpace => ("keyControlSpace", Some(SettingKey::KeyToggleAsciiCtrlSpace), "toggle"),
+    KeyWidth => ("keyWidth", Some(SettingKey::KeyToggleFullwidth), "toggle"),
+    KeyPunctuation => ("keyPunctuation", Some(SettingKey::KeyTogglePunct), "toggle"),
+    KeyTraditional => ("keyTraditional", Some(SettingKey::KeyToggleTraditional), "select", mac_range 0..=26, mac_default key_traditional_default()),
+    PageMain => ("pageMain", Some(SettingKey::PageMinusEqual), "toggle"),
+    PageKeypad => ("pageKeypad", Some(SettingKey::PageNumpad), "toggle"),
+    PagePunctuation => ("pagePunctuation", Some(SettingKey::PageCommaPeriod), "toggle"),
+    BracketSelect => ("bracketSelect", Some(SettingKey::PageBrackets), "toggle"),
+    Voice => ("voice", Some(SettingKey::VoiceEnabled), "toggle"),
+    VoiceSource => ("voiceSource", None, "select", "option.voiceExisting", "option.voiceManaged"),
+    VoiceBackend => ("voiceBackend", Some(SettingKey::VoiceEngineFlavor), "select", "option.cpu", "option.accelerated"),
+    VoiceLanguage => ("voiceLanguage", Some(SettingKey::VoiceLanguage), "select", "option.voiceChinese", "option.auto"),
+    VoiceThreshold => ("voiceThreshold", Some(SettingKey::VoiceVadThreshold), "number"),
+    VoiceSilence => ("voiceSilence", Some(SettingKey::VoiceVadSilenceTimeoutDs), "number"),
+    VoiceMinimum => ("voiceMinimum", Some(SettingKey::VoiceVadMinSpeechDs), "number"),
 }
 
 impl Preference {
@@ -125,24 +243,101 @@ pub(crate) extern "C" fn taishen_preference_apply(id: i32, value: i32) -> bool {
     if !preference.accepts(value) {
         return false;
     }
+    let enabled = value != 0;
+    let host = RuntimeHost::global();
     match preference.id {
-        Id::CandidateCount => engine_set_candidate_count(value) == 0,
-        Id::Correction => engine_set_correction(value) == 0,
-        Id::Mix => engine_set_mix_mode(value) == 0,
-        Id::Traditional => engine_set_traditional(value) == 0,
-        Id::AsciiPunctuation => engine_set_ascii_punct(value) == 0,
-        Id::Emoji => engine_set_emoji(value) == 0,
-        Id::Context => engine_set_context_assoc(value) == 0,
-        Id::Completion => engine_set_completion(value) == 0,
-        Id::Sort => engine_set_sort_mode(value) == 0,
-        Id::Shuangpin => engine_set_shuangpin(value) == 0,
-        Id::ShuangpinScheme => {
-            let scheme =
-                [c"mspy", c"flypy", c"sogou", c"zrm", c"ziguang", c"jiajia"][value as usize];
-            engine_set_shuangpin_scheme(scheme.as_ptr()) == 1
+        Id::CandidateCount => {
+            let ps = (value as u8).clamp(1, 9);
+            host.apply_session_config(0, |_, opts, def| {
+                opts.page_size = ps;
+                def.page_size = ps;
+            });
+            true
         }
-        Id::ShuangpinFullPreedit => engine_set_shuangpin_full_preedit(value) == 0,
-        Id::Phrase => engine_set_phrase_enabled(value) == 0,
+        Id::Correction => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.correction_enabled = enabled;
+                def.correction_enabled = enabled;
+            });
+            true
+        }
+        Id::Mix => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.mix_mode_enabled = enabled;
+                def.mix_mode_enabled = enabled;
+            });
+            true
+        }
+        Id::Traditional => {
+            host.apply_session_config(0, |state, _, _| {
+                state.mode.set(ModeBits::TRADITIONAL, enabled);
+            });
+            true
+        }
+        Id::AsciiPunctuation => {
+            host.apply_session_config(0, |state, _, _| {
+                state.mode.set(ModeBits::ASCII_PUNCT, enabled);
+            });
+            true
+        }
+        Id::Emoji => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.emoji_enabled = enabled;
+                def.emoji_enabled = enabled;
+            });
+            true
+        }
+        Id::Context => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.context_enabled = enabled;
+                def.context_assoc_enabled = enabled;
+            });
+            true
+        }
+        Id::Completion => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.completion_enabled = enabled;
+                def.completion_enabled = enabled;
+            });
+            true
+        }
+        Id::Sort => {
+            let mode = (value as u8).min(2);
+            host.apply_session_config(0, |_, opts, def| {
+                opts.sort_mode = mode;
+                def.sort_mode = mode;
+            });
+            true
+        }
+        Id::Shuangpin => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.shuangpin_mode = enabled;
+                def.shuangpin_mode = enabled;
+            });
+            true
+        }
+        Id::ShuangpinScheme => {
+            let scheme = value as u8;
+            host.apply_session_config(0, |_, opts, def| {
+                opts.shuangpin_scheme = scheme;
+                def.shuangpin_scheme = scheme;
+            });
+            true
+        }
+        Id::ShuangpinFullPreedit => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.shuangpin_full_preedit = enabled;
+                def.shuangpin_full_preedit = enabled;
+            });
+            true
+        }
+        Id::Phrase => {
+            host.apply_session_config(0, |_, opts, def| {
+                opts.phrase_enabled = enabled;
+                def.phrase_enabled = enabled;
+            });
+            true
+        }
         _ => true,
     }
 }
@@ -164,13 +359,17 @@ pub(crate) extern "C" fn taishen_preferences_apply_saved() {
     let mask = if PREFERENCES[Id::Fuzzy as usize].read(&defaults) == 0 {
         0
     } else if legacy_fuzzy(&defaults) {
-        0x1ff
+        FUZZY_ALL_FLAGS
     } else {
         FUZZY_GROUPS.enumerate().fold(0, |mask, (shift, index)| {
             mask | ((PREFERENCES[index].read(&defaults) as u32) << shift)
         })
-    };
-    engine_set_fuzzy_flags(mask);
+    } & FUZZY_ALL_FLAGS;
+    RuntimeHost::global().apply_session_config(0, |_, opts, def| {
+        opts.fuzzy_flags = mask;
+        def.fuzzy_enabled = mask != 0;
+        def.fuzzy_flags = mask;
+    });
 }
 
 pub(crate) fn open(values: &mut [i32]) {
@@ -189,10 +388,10 @@ pub(crate) fn preset(values: &mut [i32], preset: i32) {
     }
     let sogou = preset == 1;
     let rime = preset == 2;
-    values[Id::CandidateCount as usize] = 7;
-    values[Id::LabelFormat as usize] = 0;
-    values[Id::PairPunctuation as usize] = 1;
-    values[Id::Phrase as usize] = 1;
+    values[Id::CandidateCount as usize] = PREFERENCES[Id::CandidateCount as usize].default_value;
+    values[Id::LabelFormat as usize] = PREFERENCES[Id::LabelFormat as usize].default_value;
+    values[Id::PairPunctuation as usize] = PREFERENCES[Id::PairPunctuation as usize].default_value;
+    values[Id::Phrase as usize] = PREFERENCES[Id::Phrase as usize].default_value;
     values[Id::Vertical as usize] = i32::from(rime);
     values[Id::InlinePreedit as usize] = i32::from(!sogou);
     values[Id::PagePunctuation as usize] = i32::from(sogou);

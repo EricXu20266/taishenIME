@@ -13,7 +13,7 @@
 #include <cstring>
 #include <vector>
 
-#include "engine_bridge.h"
+#include "runtime_bridge.h"
 #include "voice_manager.h"
 #include "config_reader.h"
 
@@ -60,51 +60,43 @@ int wmain()
         printf("STEP1 WAV 编码 OK (size=%zu)\n", wav.size());
     }
 
-    // ── 2. VAD 状态机（经 FFI）──
+    // ── 2. VAD 状态机（经 taishen_step 唯一 FFI）──
     {
-        engine_init(nullptr);
-        CHECK(engine_voice_start("http://127.0.0.1:9080", "zh") == 0, "voice_start 失败");
-        CHECK(engine_voice_state() == 1, "voice_state 应为 listening");
+        taishen::rt::InitDict(nullptr, true);
+        CHECK(taishen::rt::VoiceStart("http://127.0.0.1:9080", "zh") == 0, "voice_start 失败");
+        CHECK(taishen::rt::VoiceState() == 1, "voice_state 应为 listening");
 
         // 静音帧 → silence
         const std::vector<float> quiet = MakeFrame(0.001f, 512);
-        CHECK(engine_vad_process(quiet.data(), 512) == 0, "静音应返回 0");
+        CHECK(taishen::rt::VoiceVadProcess(quiet.data(), 512) == 0, "静音应返回 0");
 
         // 高能量帧 → speech
         const std::vector<float> loud = MakeFrame(0.1f, 512);
-        CHECK(engine_vad_process(loud.data(), 512) == 1, "说话应返回 1");
+        CHECK(taishen::rt::VoiceVadProcess(loud.data(), 512) == 1, "说话应返回 1");
 
         // 连续说话 1s → 仍 speech
         for (int i = 0; i < 30; ++i) {
-            engine_vad_process(loud.data(), 512);
+            taishen::rt::VoiceVadProcess(loud.data(), 512);
         }
-        CHECK(engine_voice_state() == 1, "录音中状态");
+        CHECK(taishen::rt::VoiceState() == 1, "录音中状态");
 
         // 停止 → idle
-        CHECK(engine_voice_stop() == 0, "voice_stop 失败");
-        CHECK(engine_voice_state() == 0, "voice_state 应为 idle");
+        CHECK(taishen::rt::VoiceStop(), "voice_stop 失败");
+        CHECK(taishen::rt::VoiceState() == 0, "voice_state 应为 idle");
         printf("STEP2 VAD 状态机 OK\n");
     }
 
     // ── 3. 泰深检测 ──
-    // 对齐 engine/src/ffi.rs:test_voice_detect_taishen (commit 1e72b05)：
-    // engine_detect_taishen(bin, port) 检查两项：bin/whisper-server.exe 是否存在，
-    // 以及 127.0.0.1:port 是否存活；只要端口连通即返回 1（直连模式），与 bin 路径无关。
-    // 原测试传 bogus/nullptr + 9080，在后台已运行 whisper-server.exe:9080 的开发机上
-    // 必然返回 1（且原 wprintf 在 C locale 遇中文截断未输出 \n，使 STEP3 失败行拼在
-    // STEP2 后显示为 "STEP2 VAD FAIL: ?????????"，误导为 STEP2 失败）。
-    // 因此用 port=0（跳过端口探测）验证不存在路径与 nullptr 返回 0，同时保留
-    // 9080 端口探测（允许返回 0=未运行 或 1=已运行）。
     {
         const std::string bogus = "Z:\\nonexistent\\bin";
-        CHECK(engine_detect_taishen(bogus.c_str(), 0) == 0,
+        CHECK(taishen::rt::DetectTaishen(bogus.c_str(), 0) == 0,
               "路径不存在且不探测端口应返回 0");
-        CHECK(engine_detect_taishen(nullptr, 0) == 0,
+        CHECK(taishen::rt::DetectTaishen(nullptr, 0) == 0,
               "NULL 路径且不探测端口应返回 0");
-        const int code9080 = engine_detect_taishen(bogus.c_str(), 9080);
+        const int code9080 = taishen::rt::DetectTaishen(bogus.c_str(), 9080);
         CHECK(code9080 == 0 || code9080 == 1,
               "9080 端口探测返回值应为 0(未运行) 或 1(已运行)");
-        const int null9080 = engine_detect_taishen(nullptr, 9080);
+        const int null9080 = taishen::rt::DetectTaishen(nullptr, 9080);
         CHECK(null9080 == 0 || null9080 == 1,
               "NULL 路径 + 9080 端口探测返回值应为 0 或 1");
         printf("STEP3 泰深检测 OK (port0=0, code9080=%d, null9080=%d)\n",
@@ -113,11 +105,11 @@ int wmain()
 
     // ── 4. 语音候选注入 ──
     {
-        CHECK(engine_voice_result("你好世界") == 1, "候选注入失败");
-        CHECK(engine_get_candidate_count() == 1, "候选数应为 1");
-        char buf[64] = {0};
-        engine_get_candidate(0, buf, sizeof(buf));
-        CHECK(strcmp(buf, "你好世界") == 0, "候选内容错误");
+        taishen::rt::SessionSnapshot snap;
+        CHECK(taishen::rt::VoiceInjectResult("你好世界", &snap), "候选注入失败");
+        CHECK(snap.CandidateCount() == 1, "候选数应为 1");
+        CHECK(!snap.pageCandidates.empty() && snap.pageCandidates[0].text == "你好世界",
+              "候选内容错误");
         printf("STEP4 语音候选注入 OK\n");
     }
 
@@ -144,13 +136,18 @@ int wmain()
         printf("STEP5 config_reader voice 往返 OK\n");
     }
 
-    // ── 6. VAD 参数注入 + 错误恢复（N4 审查修复回归）──
+    // ── 6. VAD 参数注入 + 错误恢复 + N12 强回环拦截 ──
     {
-        CHECK(engine_voice_set_vad_config(0.05f, 2.0f, 1.0f) == 0, "set_vad_config 失败");
-        CHECK(engine_voice_set_vad_config(99.0f, 1.8f, 0.8f) == -2, "越界应返回 -2");
-        // 转写失败（不可达端口）→ resume 恢复
-        CHECK(engine_voice_resume() == 0, "resume 失败");
-        printf("STEP6 VAD 配置 + 错误恢复 OK\n");
+        CHECK(taishen::rt::VoiceSetVadConfig(0.05f, 2.0f, 1.0f) == 0, "set_vad_config 失败");
+        CHECK(taishen::rt::VoiceSetVadConfig(99.0f, 1.8f, 0.8f) == -2, "越界应返回 -2");
+        CHECK(taishen::rt::VoiceResume(), "resume 失败");
+        CHECK(taishen::rt::VoiceStart("http://192.168.1.5:9080", "zh") == -12,
+              "N12 必须拦截非回环局域网地址并返回 -12");
+        CHECK(taishen::rt::VoiceStart("https://api.example.com/v1", "zh") == -12,
+              "N12 必须拦截公网域名并返回 -12");
+        CHECK(taishen::rt::VoiceStart("http://127.0.0.1@evil.com:9080", "zh") == -12,
+              "N12 必须拦截 userinfo 伪装回环并返回 -12");
+        printf("STEP6 VAD 配置 + 错误恢复 + N12 非回环拦截 OK\n");
     }
 
     CoUninitialize();

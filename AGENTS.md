@@ -39,7 +39,7 @@
 
 ## 项目关键约定速览
 
-- **版本号单一真源**：`engine/Cargo.toml` 的 `version` 字段；`package.ps1` 与 `platform/windows/CMakeLists.txt` 均自动读取。
+- **版本号单一真源**：根 `Cargo.toml` 的 `[workspace.package]` `version` 字段；`package.ps1`、`platform/windows/CMakeLists.txt`、`platform/macos/package.sh` 与 CI workflows 均自动读取。
 - **词库边界**：本仓库只读消费 `resources/` 下的词库产物，词库修改统一在独立的 `taishen-dict` 仓库完成并单向同步，禁止直接手改 `resources/common_dict.txt`。
 - **推送策略**：仅在用户明确指令时 `git push`；推送前遵守公共仓库脱敏与隐私检查（不入库 `*.db`/`*.tsv`/`*.log`/本机绝对路径/私密信息）。
 - **并发改头文件必全量重编**：公共头文件被多会话并发修改后，增量编译会残留旧布局；部署与打包前先执行 `--clean-first`（详见上一节）。

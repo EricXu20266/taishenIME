@@ -6,9 +6,7 @@ use nsh_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Surface, dispatch,
-    ffi::{engine_get_ascii_mode, engine_get_traditional},
-    interface_language,
+    Surface, dispatch, engine_bridge, interface_language,
     preferences::{Id, taishen_preference_read},
     surface_colors::{ACCENT, BACKGROUND, BORDER, FOREGROUND, HOVER},
 };
@@ -30,8 +28,8 @@ struct ToolbarItem {
 pub(crate) fn taishen_ui_toolbar(surface: &Surface, generation: u64, voice_active: bool) -> usize {
     let locale = interface_language::bundle(interface_language::taishen_locale_saved());
     let text = |key| interface_language::text(&locale, key);
-    let ascii = engine_get_ascii_mode() != 0;
-    let traditional = engine_get_traditional() != 0;
+    let ascii = engine_bridge::ascii_mode();
+    let traditional = engine_bridge::traditional();
     let shuangpin = taishen_preference_read(Id::Shuangpin as i32) == 1;
     let voice = taishen_preference_read(Id::Voice as i32) == 1;
     let item = |label: String, help: String, active, icon: Option<&str>| ToolbarItem {

@@ -19,9 +19,11 @@
 
 #include <windows.h>
 #include <sddl.h>
+#include <shellapi.h>
 #include <uiautomationclient.h>
 
 #include <atomic>
+#include <cwctype>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -33,8 +35,9 @@
 #include "config_apply.h"
 #include "config_reader.h"
 #include "debug_log.h"
-#include "engine_bridge.h"
+#include "generated_wire_tags.h"
 #include "render_ipc.h"
+#include "runtime_bridge.h"
 #include "server_state.h"
 #include "server_toolbar_menu.h"
 #include "settings_dialog.h"
@@ -178,17 +181,19 @@ void ApplyServerUiConfig(ServerState& st, const taishen::ImeConfig& cfg)
 void ApplyServerEngineConfig(ServerState& st, const taishen::ImeConfig& cfg)
 {
     taishen::ApplyConfigToEngine(cfg);
-    engine_set_phrase_enabled(cfg.phrase_enabled ? 1 : 0);
+    taishen::rt::SetOption(taishen::rt::kOptPhraseEnabled, cfg.phrase_enabled ? 1u : 0u);
     if (!cfg.phrase_path.empty()) {
         std::wstring p = cfg.phrase_path;
         if (p.size() < 2 || p[1] != L':') {
             p = st.dictDir + p;
         }
         const std::string utf8 = taishen::WideToUtf8(p);
-        engine_set_phrase_path(utf8.empty() ? nullptr : utf8.c_str());
+        taishen::rt::SetResourcePath(
+            taishen::rt::kResPhrase, utf8.empty() ? nullptr : utf8.c_str());
     }
-    st.curTraditional.store(engine_get_traditional() == 1);
-    st.curShuangpin.store(engine_get_shuangpin() == 1);
+    const auto settings = taishen::rt::GetSettings();
+    st.curTraditional.store(settings.traditional);
+    st.curShuangpin.store(settings.shuangpin);
 }
 
 void ApplyServerConfigAll(ServerState& st)
@@ -200,13 +205,9 @@ void ApplyServerConfigAll(ServerState& st)
         st.cfg = cfg;
         st.curAsciiPunct.store(cfg.ascii_punct);
         st.curToolbarEnabled.store(cfg.toolbar_enabled);
-        if (st.engineReady.load() || engine_get_ascii_mode() >= 0) {
-            ApplyServerEngineConfig(st, cfg);
-        } else {
-            st.curTraditional.store(cfg.traditional_enabled);
-            st.curShuangpin.store(cfg.shuangpin_mode);
-        }
+        ApplyServerEngineConfig(st, cfg);
     }
+    RebuildServerClassifyGraph(st, cfg);
 }
 
 void InitConfigWatch(ServerState& st)
@@ -247,23 +248,25 @@ void InitServerEngineWorker(ServerState* st)
 
     {
         std::lock_guard<std::mutex> lock(st->engineMutex);
-        const int initRet = engine_init(dictPathUtf8.empty() ? nullptr : dictPathUtf8.c_str());
-        if (initRet != 0) {
-            taishen::ForceLog("taishen_server: engine_init failed ret=" + std::to_string(initRet));
+        const bool initOk = taishen::rt::InitDict(
+            dictPathUtf8.empty() ? nullptr : dictPathUtf8.c_str(), false);
+        if (!initOk) {
+            taishen::ForceLog("taishen_server: runtime InitDict failed");
             return;
         }
-        engine_set_user_dict_path(userDictUtf8.empty() ? nullptr : userDictUtf8.c_str());
+        taishen::rt::SetResourcePath(
+            taishen::rt::kResUserDict, userDictUtf8.empty() ? nullptr : userDictUtf8.c_str());
         ApplyServerEngineConfig(*st, cfg);
 
         const std::wstring priorPath = st->dictDir + L"context_prior.db";
         if (FileExistsW(priorPath)) {
             const std::string priorUtf8 = taishen::WideToUtf8(priorPath);
-            engine_set_context_prior_path(priorUtf8.c_str());
+            taishen::rt::SetResourcePath(taishen::rt::kResContextPrior, priorUtf8.c_str());
         }
         const std::wstring bigramPath = st->dictDir + L"bigram.db";
         if (FileExistsW(bigramPath)) {
             const std::string bigramUtf8 = taishen::WideToUtf8(bigramPath);
-            engine_set_bigram_path(bigramUtf8.c_str());
+            taishen::rt::SetResourcePath(taishen::rt::kResBigram, bigramUtf8.c_str());
         }
     }
 
@@ -271,29 +274,24 @@ void InitServerEngineWorker(ServerState* st)
     const std::wstring radicalPath = st->dictDir + L"radical_pinyin.dict.yaml";
     if (FileExistsW(radicalPath)) {
         const std::string radicalUtf8 = taishen::WideToUtf8(radicalPath);
-        engine_set_radical_path(radicalUtf8.c_str());
+        taishen::rt::SetResourcePath(taishen::rt::kResRadical, radicalUtf8.c_str());
     }
 
-    int status = engine_dict_load_status();
-    while (status == 1 && (GetTickCount64() - t0) < 30000 && !st->shuttingDown.load()) {
+    auto ds = taishen::rt::QueryDictStatus();
+    while (ds.loadStatus == 1 && (GetTickCount64() - t0) < 30000 && !st->shuttingDown.load()) {
         Sleep(10);
-        status = engine_dict_load_status();
+        ds = taishen::rt::QueryDictStatus();
     }
 
-    const int entries = engine_dict_entry_count();
-    const bool ready = (engine_dict_ready() == 1);
     const ULONGLONG elapsed = GetTickCount64() - t0;
-    st->engineReady.store(ready);
-
-    char buildBuf[128] = {0};
-    engine_build_id(buildBuf, static_cast<int>(sizeof(buildBuf)));
+    st->engineReady.store(ds.ready);
 
     taishen::ForceLog(
-        "taishen_server: engine ready=" + std::string(ready ? "1" : "0") +
-        " status=" + std::to_string(status) +
-        " entries=" + std::to_string(entries) +
+        "taishen_server: runtime ready=" + std::string(ds.ready ? "1" : "0") +
+        " status=" + std::to_string(ds.loadStatus) +
+        " entries=" + std::to_string(ds.entryCount) +
         " elapsed=" + std::to_string(elapsed) + "ms" +
-        " build=" + std::string(buildBuf[0] != '\0' ? buildBuf : "unknown") +
+        " build=" + (!ds.buildId.empty() ? ds.buildId : std::string("unknown")) +
         " dict=" + (dictPathUtf8.empty() ? std::string("(builtin)") : dictPathUtf8));
 }
 
@@ -407,6 +405,15 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             } else {
                 g_state->holdShowActive = false;
                 KillTimer(g_state->msgHwnd, kTimerHoldShowId);
+                // F3：喂服务端权威数字槽位区间（快照驱动）；未设置则回退自算。
+                const uint32_t packedSlots = g_state->serverDigitSlotsPacked.load();
+                if (packedSlots == 0xFFFFFFFFu) {
+                    g_state->candidateWindow.ClearServerDigitSlots();
+                } else {
+                    g_state->candidateWindow.SetServerDigitSlots(
+                        static_cast<size_t>(packedSlots & 0xFFFFu),
+                        static_cast<size_t>(packedSlots >> 16));
+                }
                 g_state->candidateWindow.UpdateState(
                     cmd->pinyin, cmd->candidates, cmd->caret, cmd->page,
                     cmd->totalPages);
@@ -533,7 +540,7 @@ LRESULT CALLBACK ServerMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         if (wParam == kTimerMaintenanceId) {
             ReloadServerConfigIfChanged(*g_state);
             g_state->toolbar.RefreshToolbar();
-            engine_flush_user_writes(0);
+            taishen::rt::FlushUserWrites(false);
             return 0;
         }
         if (wParam == kTimerHoldShowId) {
@@ -599,12 +606,64 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         }
     }
 
+    // 解析隔离测试模式参数（仅当显式传入 --test-pipe 时生效，避免触碰用户真实桌面的常驻服务端）
+    struct TestCliOpts {
+        bool isolated = false;
+        std::wstring pipeName;
+        std::wstring configDir;
+        uint16_t serverMaxIsa = 2;
+        bool corruptGraph = false;
+        bool noGraph = false;
+        DWORD classifyDelayMs = 0;
+        bool hasProtocolVersion = false;
+        uint32_t protocolVersion = 0;
+    } testOpts;
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv != nullptr) {
+            for (int i = 1; i < argc; ++i) {
+                const std::wstring arg(argv[i]);
+                if (arg == L"--test-pipe" && i + 1 < argc) {
+                    testOpts.isolated = true;
+                    testOpts.pipeName = argv[++i];
+                } else if (arg == L"--test-config-dir" && i + 1 < argc) {
+                    testOpts.configDir = argv[++i];
+                } else if (arg == L"--test-isa" && i + 1 < argc) {
+                    const unsigned long v = wcstoul(argv[++i], nullptr, 10);
+                    if (v >= 1 && v <= 65535) {
+                        testOpts.serverMaxIsa = static_cast<uint16_t>(v);
+                    }
+                } else if (arg == L"--test-corrupt-graph") {
+                    testOpts.corruptGraph = true;
+                } else if (arg == L"--test-no-graph") {
+                    testOpts.noGraph = true;
+                } else if (arg == L"--test-classify-delay-ms" && i + 1 < argc) {
+                    testOpts.classifyDelayMs = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
+                } else if (arg == L"--test-protocol-version" && i + 1 < argc) {
+                    testOpts.hasProtocolVersion = true;
+                    testOpts.protocolVersion = static_cast<uint32_t>(wcstoul(argv[++i], nullptr, 10));
+                }
+            }
+            LocalFree(argv);
+        }
+    }
+
     // F3：安装目录的普通 server 启动前主动让位给 %ProgramFiles%\TaishenIME\taishen_server.exe（uiAccess 版）
-    if (TryDeferToProgramFilesServer()) {
+    if (!testOpts.isolated && TryDeferToProgramFilesServer()) {
         return 0;
     }
 
     // 单实例保护（仅授权当前用户 SID 与 SY/BA，确保普通中完整性宿主可 OpenMutexW(SYNCHRONIZE)）
+    std::wstring mutexName = taishen::ipc::kServerMutexName;
+    if (testOpts.isolated) {
+        std::wstring sanitized;
+        sanitized.reserve(testOpts.pipeName.size());
+        for (wchar_t ch : testOpts.pipeName) {
+            sanitized.push_back(std::iswalnum(ch) ? ch : L'_');
+        }
+        mutexName = L"Local\\TaishenIMEServerTest_" + sanitized;
+    }
     PSECURITY_DESCRIPTOR pMutexSd = nullptr;
     SECURITY_ATTRIBUTES mutexSa{};
     mutexSa.nLength = sizeof(mutexSa);
@@ -615,7 +674,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
         mutexSa.lpSecurityDescriptor = pMutexSd;
     }
     HANDLE hMutex = CreateMutexW(
-        pMutexSd != nullptr ? &mutexSa : nullptr, TRUE, taishen::ipc::kServerMutexName);
+        pMutexSd != nullptr ? &mutexSa : nullptr, TRUE, mutexName.c_str());
     if (pMutexSd != nullptr) {
         LocalFree(pMutexSd);
     }
@@ -633,7 +692,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
     ServerState state;
     state.exeDir = GetExeDirectory();
     state.dictDir = ResolveServerDictDir(state.exeDir);
-    state.configDir = ResolveServerConfigDir(state.exeDir, state.dictDir);
+    if (testOpts.isolated) {
+        state.testIsolatedMode = true;
+        state.pipeName = testOpts.pipeName;
+        state.serverMaxIsa = testOpts.serverMaxIsa;
+        state.testCorruptGraph = testOpts.corruptGraph;
+        state.testNoGraph = testOpts.noGraph;
+        state.testClassifyDelayMs = testOpts.classifyDelayMs;
+        state.hasTestProtocolVersion = testOpts.hasProtocolVersion;
+        state.testProtocolVersion = testOpts.protocolVersion;
+    }
+    if (testOpts.isolated && !testOpts.configDir.empty()) {
+        state.configDir = testOpts.configDir;
+        if (state.configDir.back() != L'\\' && state.configDir.back() != L'/') {
+            state.configDir.push_back(L'\\');
+        }
+    } else {
+        state.configDir = ResolveServerConfigDir(state.exeDir, state.dictDir);
+    }
     InitConfigWatch(state);
     g_state = &state;
     taishen::SetConfigChangedHook([]() {
@@ -674,13 +750,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
                 state.cfg = newCfg;
                 state.curAsciiPunct.store(newCfg.ascii_punct);
                 state.curToolbarEnabled.store(newCfg.toolbar_enabled);
-                if (state.engineReady.load() || engine_get_ascii_mode() >= 0) {
-                    ApplyServerEngineConfig(state, newCfg);
-                } else {
-                    state.curTraditional.store(newCfg.traditional_enabled);
-                    state.curShuangpin.store(newCfg.shuangpin_mode);
-                }
+                ApplyServerEngineConfig(state, newCfg);
             }
+            RebuildServerClassifyGraph(state, newCfg);
         },
         [&state](int tabIndex) {
             const std::wstring cfgDir = state.configDir;
@@ -774,7 +846,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
     SetTimer(state.msgHwnd, kTimerToolbarFgId, kTimerToolbarFgMs, nullptr);
     SetTimer(state.msgHwnd, kTimerMaintenanceId, kTimerMaintenanceMs, nullptr);
 
+    const uint32_t runtimeProto = taishen::rt::QueryProtocolVersion();
+    if (runtimeProto != taishen::wire::kProtocolVersion) {
+        taishen::ForceLog(
+            "taishen_server: ERROR wire protocolVersion mismatch between runtime.lib and C++ "
+            "(runtime_proto=" + std::to_string(runtimeProto) +
+            " cpp_proto=" + std::to_string(taishen::wire::kProtocolVersion) + ")");
+    }
     taishen::ForceLog("taishen_server: started v" + std::to_string(taishen::ipc::kRenderIpcVersion) +
+                      " proto=" + std::to_string(runtimeProto) +
                       " uiAccess=" + (IsCurrentProcessUiAccess() ? "1" : "0") + " band=" +
                       std::to_string(state.windowBand.load()) + " token=" + GetTokenIntegrityLabel() +
                       " dictDir=" + taishen::WideToUtf8(state.dictDir));
@@ -798,8 +878,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
     state.candidateWindow.Hide();
     {
         std::lock_guard<std::mutex> lock(state.engineMutex);
-        engine_flush_user_writes(1);
-        engine_destroy();
+        taishen::rt::FlushUserWrites(true);
+        taishen::rt::Shutdown();
     }
     g_state = nullptr;
     CloseHandle(hMutex);

@@ -1,0 +1,13 @@
+[package]
+name = "protocol"
+version = "0.1.0"
+edition = "2024"
+description = "泰深输入法零逻辑纯数据契约（#![no_std] + alloc，仅 serde + heapless）"
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+heapless = { version = "0.8", default-features = false, features = ["serde"] }
+
+[dev-dependencies]
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }

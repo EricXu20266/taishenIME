@@ -1,0 +1,16 @@
+{
+  "batch": "S34-1",
+  "status": "done",
+  "commit": "91424541416e04911a5f05c01e78c2ebf29685a0",
+  "judgment": "单测 4/4 + compile_fail doctest 3/3 全绿；workspace release 229 passed 0 failed；clippy -D warnings 0；fmt --check 无输出；check_structure PASS",
+  "files": [
+    "crates/gated/Cargo.toml",
+    "crates/gated/src/lib.rs",
+    "Cargo.toml",
+    "Cargo.lock"
+  ],
+  "blocked": null,
+  "ledger": "appended",
+  "interface": "GatedUpgrade::approve 签名、GateRecord 字段、GateError 三个变体",
+  "acceptance": "无 UI 改动"
+}

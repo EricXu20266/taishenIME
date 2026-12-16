@@ -16,8 +16,11 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "interp_host.h"
 #include "render_ipc.h"
+#include "spec_frames_cache.h"
 
 namespace taishen {
 
@@ -73,6 +76,157 @@ public:
     /// 同步健康检查（发 ping 并校验当前协议 pong，供冒烟测试与诊断使用）
     bool Ping();
 
+    /// S0.5-5：通过轻握手刷新服务端最新 `classify.bin` 与元信息（配置变更后调用）
+    bool RefreshClassifyGraph(DWORD budgetMs = 50);
+
+    /// S0.5-5 / S0.5-6：宿主侧统一吞键判定入口（0=Pass / 1=Eat / 2=EatAndStep）。
+    /// - 正常态直接调用进程内冻结解释器 `taishen_interp_key`（零 IPC、零堆分配）；
+    /// - 服务端 ISA 高于本地且无 N-1 降级图时，自动回退 50ms 同步 IPC `classify`（超时恒 Pass）；
+    /// - 未下发图 / 畸形图 / 服务端失联 / 密码框（N11）一律安全返回 `kKeyVerdictPass(0)`。
+    uint8_t ClassifyKey(const EditStateCache& state,
+                        uint32_t code,
+                        uint32_t mods,
+                        uint32_t caps,
+                        uint64_t sessionId = 0,
+                        std::vector<uint8_t>* outIntent = nullptr,
+                        DWORD syncBudgetMs = 50);
+
+    /// S0.5-6：显式同步 IPC classify 请求（总往返预算硬上限 50ms；超时断管并返回 false / Pass）
+    bool SendClassifySync(uint64_t sessionId,
+                          uint32_t code,
+                          uint32_t mods,
+                          uint32_t caps,
+                          const uint8_t* stateBytes,
+                          size_t stateLen,
+                          uint8_t& outVerdict,
+                          std::vector<uint8_t>* outIntent = nullptr,
+                          DWORD budgetMs = 50);
+
+    // ── S4-2c-2b（WP-Q8b）：DLL 侧投机帧消费与 HostConsumed 回报 ─────────────
+    // Why: 三个方法内联在本头而非 ipc_render_client.cpp——该文件受 1200 行硬门禁
+    // （tools/check-structure.ps1），当前 1179 行仅剩 21 行余量，容纳不下
+    // SendHostConsumed 的请求-响应实现；cpp 侧只保留 KeyInput 回包点的 1 行调用。
+
+    /// 用最近一次回包的投机三元组更新缓存（空串 / Base64 解码失败 → 清空缓存，不留旧帧）。
+    void UpdateSpecFrames(const ipc::CandidateListResponse& resp)
+    {
+        m_lastStateHash = resp.stateHash;
+        std::vector<uint8_t> frames;
+        if (!resp.specFramesB64.empty() && Base64Decode(resp.specFramesB64, frames) &&
+            !frames.empty()) {
+            m_specCache.Update(std::move(frames), resp.stateHash, resp.specEpoch,
+                               resp.sessionId);
+        } else {
+            m_specCache.Reset();
+        }
+    }
+
+    /// 投机帧匹配：命中返回 >=0 帧下标；不可命中一律 -1（永不抛异常）。
+    int32_t TrySpecMatch(const uint8_t* intentPtr, size_t intentLen) const
+    {
+        return m_specCache.Match(intentPtr, intentLen);
+    }
+
+    /// 发送 HostConsumed 并等待回包（server 回 CandidateListResponse，含新帧三元组）；
+    /// 失败返回 false，调用方必须无损回退 SendKeyInput。
+    /// Why: 未连接时直接失败而不触发重连——重连是 KeyInput 回退路径的职责，
+    /// 投机路径只做机会性优化，避免引发重连风暴。
+    bool SendHostConsumed(uint64_t baseHash,
+                          const std::vector<uint8_t>& intentBytes,
+                          uint64_t sessionId,
+                          ipc::CandidateListResponse& outResp)
+    {
+        if (intentBytes.empty() || baseHash == 0 || m_pipe == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        ipc::HostConsumedRequest req;
+        req.seq = ++m_hostConsumedSeq;
+        req.sessionId = sessionId;
+        req.hostPid = GetCurrentProcessId();
+        req.baseHash = baseHash;
+        req.intentB64 = Base64Encode(intentBytes.data(), intentBytes.size());
+        const ULONGLONG deadline = GetTickCount64() + 50;
+        const DWORD remMs = ipc::RemainingBudgetMs(deadline);
+        // 单帧写上限 20ms，与 SendKeyInput 的 kWriteTimeoutMs 口径一致
+        const DWORD writeBudget = (remMs > 20) ? 20 : remMs;
+        std::string reply;
+        const bool sent = writeBudget != 0 &&
+            ipc::WritePipeFrameTimed(m_pipe, ipc::EncodeHostConsumed(req), writeBudget);
+        const DWORD readBudget = sent ? ipc::RemainingBudgetMs(deadline) : 0;
+        if (!sent || readBudget == 0 ||
+            !ipc::ReadPipeFrameTimed(m_pipe, reply, readBudget) ||
+            !ipc::DecodeCandidateList(reply, outResp) || outResp.seq != req.seq ||
+            outResp.sessionId != req.sessionId) {
+            Disconnect();
+            return false;
+        }
+        ApplyServerStateB64(outResp.stateB64);
+        UpdateSpecFrames(outResp);
+        return true;
+    }
+
+    /// 最近一次回包的权威 EditState 哈希（HostConsumed 的 baseHash；0 = 无权威态）。
+    uint64_t LastStateHash() const { return m_lastStateHash; }
+
+    /// B1/F5：同步发送光标周围文本反向同步并取回回包（server 回 CandidateListResponse，
+    /// 携权威 punct 状态与 stateB64）。失败返回 false 且断管——避免「已写请求未读回包」
+    /// 导致下一次 KeyInput 读到错位回包；调用方按同步失败处理（标点语义回落本地镜像，不改写）。
+    /// Why 内联在头：ipc_render_client.cpp 受 1200 行硬门禁，与 SendHostConsumed 同因。
+    bool SendSurroundingSync(uint64_t sessionId,
+                             const std::string& before,
+                             const std::string& after,
+                             ipc::CandidateListResponse& outResp,
+                             DWORD budgetMs = 50)
+    {
+        if (m_pipe == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        ipc::SurroundingSyncRequest req;
+        req.sessionId = sessionId;
+        req.hostPid = GetCurrentProcessId();
+        req.before = before;
+        req.after = after;
+        const ULONGLONG deadline = GetTickCount64() + budgetMs;
+        const DWORD remMs = ipc::RemainingBudgetMs(deadline);
+        // 单帧写上限 20ms，与 SendKeyInput / SendHostConsumed 口径一致
+        const DWORD writeBudget = (remMs > 20) ? 20 : remMs;
+        std::string reply;
+        const bool sent = writeBudget != 0 &&
+            ipc::WritePipeFrameTimed(m_pipe, ipc::EncodeSurroundingSync(req), writeBudget);
+        const DWORD readBudget = sent ? ipc::RemainingBudgetMs(deadline) : 0;
+        if (!sent || readBudget == 0 ||
+            !ipc::ReadPipeFrameTimed(m_pipe, reply, readBudget) ||
+            !ipc::DecodeCandidateList(reply, outResp)) {
+            Disconnect();
+            return false;
+        }
+        ApplyServerStateB64(outResp.stateB64);
+        return true;
+    }
+
+    /// 本地冻结解释器是否已持有有效 `classify.bin` 图句柄
+    bool HasClassifyGraph() const { return m_classifyGraph != nullptr; }
+
+    /// 是否处于不支持 ISA 引发的同步 IPC classify 回退态
+    bool NeedsSyncClassifyFallback() const { return m_needsSyncClassifyFallback; }
+
+    /// 当前已加载分类图的代数、ISA 版本与 32 位小写十六进制哈希
+    uint64_t ClassifyGraphGen() const { return m_classifyGraphGen; }
+    uint16_t ClassifyGraphIsa() const { return m_classifyGraphIsa; }
+    const std::string& ClassifyGraphHash() const { return m_classifyGraphHash; }
+
+    /// F4c：测试注入——模拟旧 DLL 的 ISA 版本（0 = 用本地真实 `kSupportedInterpIsa`）。
+    /// 作用面：握手上报的 interpIsa 与所有图装载/回退判定，等价于「这台宿主只支持该 ISA」。
+    /// 生产代码从不设置，故行为与注入前完全一致。
+    void SetInterpIsaOverride(uint16_t isaVersion) { m_interpIsaOverride = isaVersion; }
+    uint16_t EffectiveInterpIsa() const
+    {
+        return m_interpIsaOverride != 0 ? m_interpIsaOverride : kSupportedInterpIsa;
+    }
+
+    /// 最近一次服务端下发的权威 `EditState` postcard 字节流（用于诊断与测试对拍）
+    const std::vector<uint8_t>& LastServerStatePostcard() const { return m_lastServerStatePostcard; }
+
     /// 是否正处于硬失败退避窗口内（超时/断管/版本不匹配后短期快速透传）
     bool IsInHardBackoff() const;
 
@@ -105,6 +259,14 @@ private:
     bool SendControlCommand(const std::string& payload, ipc::AckReply& outAck, DWORD budgetMs);
     /// 发送失败后的自愈：清句柄 → 进入指数退避窗口 → 普通宿主进程尝试重新拉起 server
     void HandleSendFailure(bool alreadyCountedFail = false);
+    /// 校验并装载服务端推送的 `classify.bin`（或识别高 ISA 进入 50ms 同步回退 / 畸形图清零）
+    void ApplyGraphPayload(uint16_t serverIsa,
+                           uint16_t graphIsa,
+                           uint64_t graphGen,
+                           const std::string& graphHash,
+                           const std::string& graphB64,
+                           bool isPong);
+    void ApplyServerStateB64(const std::string& stateB64);
 
     HANDLE m_pipe = INVALID_HANDLE_VALUE;
     ULONGLONG m_lastFailTick = 0;
@@ -127,6 +289,78 @@ private:
     ULONGLONG m_mismatchRetryAfter = 0;
     ULONGLONG m_lastMismatchLogTick = 0;
     ipc::PongInfo m_lastPong;
+    /// F4c 测试注入：0 = 使用本地真实 ISA（见 `EffectiveInterpIsa`）
+    uint16_t m_interpIsaOverride = 0;
+    const TaishenClassifyGraph* m_classifyGraph = nullptr;
+    uint64_t m_classifyGraphGen = 0;
+    uint16_t m_classifyGraphIsa = 0;
+    std::string m_classifyGraphHash;
+    bool m_needsSyncClassifyFallback = false;
+    std::vector<uint8_t> m_lastServerStatePostcard;
+    /// S4-2c-2b：宿主侧投机帧缓存（单会话；sessionId 变化即作废）
+    SpecFramesCache m_specCache;
+    /// S4-2c-2b：最近一次回包的权威 EditState 哈希（HostConsumed baseHash 来源）
+    uint64_t m_lastStateHash = 0;
+    /// S4-2c-2b：HostConsumed 请求序号（与 server 回包 seq 配对校验）
+    uint64_t m_hostConsumedSeq = 0;
 };
+
+/// B1/F5：透传事实上报——刚透传的按键字符成为光标前新事实。
+///
+/// TSF `OnTestKeyDown` 与 IMM32 `ImeProcessKey` 的 `!eat`（Pass）分支共用本函数，
+/// 标点语义决策权唯一在 `core::step`：DLL 侧不做本地语义计算，仅经回包覆盖镜像。
+/// 触发条件（仅中文标点态，英文态零额外 IPC）：
+///   ① 空缓冲 + 透传数字（主键盘 !shift 0..9 或小键盘 VK_NUMPAD0..9）→ before = "<digit>"；
+///   ② afterDigit 已置 + 任意非纯修饰键（字母/空格/回车/退格/方向键等）→ before = " "，
+///      让 core::step 清零 after_digit（纯修饰键 VK_SHIFT/VK_CONTROL/VK_MENU/VK_CAPITAL 豁免）。
+/// 回包成功时覆盖 afterDigit / doubleQuoteOpen / singleQuoteOpen / serverPostcardBytes。
+inline void ReportSurroundingPassthrough(EditStateCache& editState,
+                                         CRenderIpcClient& client,
+                                         uint64_t sessionId,
+                                         int effVk,
+                                         int rawVk,
+                                         bool shiftDown,
+                                         bool ctrlDown,
+                                         bool altDown)
+{
+    // 英文态（中英/中英标点）零额外 IPC
+    if (editState.IsAscii() || editState.IsAsciiPunct()) {
+        return;
+    }
+    if (ctrlDown || altDown) {
+        return;
+    }
+    // 纯修饰键自身不构成光标前事实
+    if (rawVk == VK_SHIFT || rawVk == VK_LSHIFT || rawVk == VK_RSHIFT ||
+        rawVk == VK_CONTROL || rawVk == VK_LCONTROL || rawVk == VK_RCONTROL ||
+        rawVk == VK_MENU || rawVk == VK_LMENU || rawVk == VK_RMENU ||
+        rawVk == VK_CAPITAL) {
+        return;
+    }
+    const bool isEmptyBuffer = !editState.HasBuffer() && !editState.inCompose;
+    const bool isMainDigit = !shiftDown && effVk >= '0' && effVk <= '9';
+    const bool isPadDigit = rawVk >= VK_NUMPAD0 && rawVk <= VK_NUMPAD9;
+
+    std::string before;
+    if (isEmptyBuffer && (isMainDigit || isPadDigit)) {
+        // 3.14 场景：空缓冲透传数字 → 上报数字本身，core 置 after_digit
+        before = isMainDigit
+                     ? std::string(1, static_cast<char>(effVk))
+                     : std::string(1, static_cast<char>('0' + (rawVk - VK_NUMPAD0)));
+    } else if (editState.afterDigit) {
+        // afterDigit 已置 + 任意非修饰键 → 发空格让 core 清零 after_digit
+        before = " ";
+    } else {
+        return;
+    }
+
+    ipc::CandidateListResponse syncResp;
+    if (client.SendSurroundingSync(sessionId, before, "", syncResp)) {
+        editState.afterDigit = syncResp.afterDigit;
+        editState.doubleQuoteOpen = syncResp.doubleQuoteOpen;
+        editState.singleQuoteOpen = syncResp.singleQuoteOpen;
+        editState.serverPostcardBytes = client.LastServerStatePostcard();
+    }
+}
 
 } // namespace taishen

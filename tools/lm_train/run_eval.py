@@ -138,7 +138,7 @@ def main() -> int:
     if unknown or not tasks:
         raise ValueError(f"非法 --tasks: {args.tasks!r}（仅支持 blind,corpus,exam）")
 
-    examples_dir = root / "engine" / "target" / "release" / "examples"
+    examples_dir = root / "target" / "release" / "examples"
     exe_map = {
         "blind": examples_dir / "sentence_blind_eval.exe",
         "corpus": examples_dir / "corpus_eval.exe",
@@ -148,7 +148,7 @@ def main() -> int:
         if not exe_map[t].is_file():
             raise FileNotFoundError(
                 f"缺少已编译的 release example: {exe_map[t]}；"
-                f"请先执行 cargo build --release --manifest-path engine/Cargo.toml --example {exe_map[t].stem}"
+                f"请先执行 cargo build --release -p runtime --example {exe_map[t].stem}"
             )
 
     env = os.environ.copy()

@@ -109,7 +109,7 @@ jobs:
       - name: Verify pre-signing binaries
         shell: pwsh
         run: |
-          $ver = (Select-String -Path engine/Cargo.toml -Pattern '^version\s*=\s*"(.+)"' |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' |
                   Select-Object -First 1).Matches[0].Groups[1].Value
           $names = @(
             "taishen_ime.dll",
@@ -225,7 +225,7 @@ jobs:
       - name: Package installer
         shell: pwsh
         run: |
-          $ver = (Select-String -Path engine/Cargo.toml -Pattern '^version\s*=\s*"(.+)"' |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' |
                   Select-Object -First 1).Matches[0].Groups[1].Value
           Write-Host "Packaging installer v$ver"
           # choco 装的 NSIS 不在本步骤 PATH 里，用绝对路径最稳

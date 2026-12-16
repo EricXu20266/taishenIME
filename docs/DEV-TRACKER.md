@@ -2,6 +2,20 @@
 
 > 新需求先记账再开发。每项需求标注：状态、涉及 Root、预计工时、验证标准。
 > **当前活跃排期（2026-11-23，基线 `v0.1.90`）**：[V4 打薄与工程强化排期（Wave 0–Wave 5，29 项原子任务）](#v4-打薄与工程强化排期2026-11-23基线-v0190) · 统一验收与自测标准见 [AUDIT-CHECKLIST.md](AUDIT-CHECKLIST.md)。按评估方案 v3.0 / 实施计划书 v2.0，本轮取消工时估算，推进节奏由基线门禁控制；旧未启待办（`V0.7`/`V0.8`/英文输入体验）顺延至第一档 V4 打薄收口后再排。
+>
+> **全平台架构（OMNIPLATFORM，2026-12-06 起并行主线）**：开发分支 `feature/omniplatform-p0-s0-s05`，**不逐步合并 master**（master 保持稳定版本状态，阶段交付时一次性 `--no-ff` 合并）。当前进度：**P0 / S0 / S0.5 / S1 / S2 / S3 / S4 / S6 与全平台审计修复 F0–F8 + E1 + TD-5 全部收官**（`c78fe16..461de1e`，39 提交；远端 `ci-verify` / `engine-arm64` / `windows-ctest` / `macos-dmg` 全绿，macOS E2 平台层代码收口并已实编验收）。下一步：**S5 平台补齐待启**；待闭环项见计划书「未闭环项清单」（Windows 真机验收、远端 Kani / 夜间 fuzz、V3 4 周日志积累）。工作包状态与缺口详见 [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md)。**架构 §11 已于 2026-12-08 拍板方案 3「部分下沉」**，执行项见下方「OMNIPLATFORM S6」小节。
+
+## OMNIPLATFORM S6 · Windows 渲染层收敛（§11 方案 3，已完成 2026-12-11）
+
+> 2026-12-08 拍板口径「统一语义，不同渲染」：候选窗/工具栏/UIA/WASAPI 留 C++（边界不破），9 页设置中心与自研 D2D 控件库拆为独立 `taishen_settings.exe`。
+> 与 S2–S5 主线正交，可并行推进。详见 [IMPLEMENTATION-PLAN-OMNIPLATFORM.md](IMPLEMENTATION-PLAN-OMNIPLATFORM.md) §10.3 与 [S1-7-SERVER-LANGUAGE-OPTIONS.md](reviews/S1-7-SERVER-LANGUAGE-OPTIONS.md)。
+
+| # | 任务 | Root | 状态 | 门禁 |
+|---|------|------|------|------|
+| S6-1 | `xtask` 从 `wire.rs` 变体序生成 C++ `kReq*`/`kResp*` 头，消除手工判别值漂移 | #3 #4 | ✅ 完成（2026-12-09，审计 `2026-12-09-…s6-1-wire-contract-review.md`） | 生成物与现有手写常量逐项一致后才替换；`check_structure` wire 门禁改为比对生成物 |
+| S6-2 | `taishen_settings.exe` 骨架 + `settings_ui = legacy\|nsh` 回退开关 + `config.ini` 单写者 | #7 | ✅ 完成（2026-12-11，P1-0 `4bb17b0` … P1-4 `99aa609`） | 双模式切换可用、回退即时生效、零输入热路径介入 |
+| S6-3 | 9 页设置页 + 自研 D2D 控件库迁 Rust/NSH（复用 macOS `settings_view.rs`） | #7 #8 | ✅ 完成（2026-12-11，九页装配 + Control 四变体 + 127 lib / 10 integration） | 9 页功能对等、DPI 150%/200%、配置即时生效 |
+| S6-4 | 打包与安装器双进程适配（NSIS + `package.ps1`） | #12 | ✅ 完成（2026-12-11，`86e24b8`） | NSIS 双 exe、升级/卸载干净、CTest 与 CI 全绿 |
 
 ## V0.1 MVP（第一期：能打字就行）
 
@@ -156,6 +170,7 @@
 | TD-2 | 词库硬编码 → 改为 SQLite 外部加载 | #1 | ✅ 0.1.3/0.1.4 已解决 |
 | TD-3 | 无日志 → 引入 tracing crate | #9 | ✅ 0.1.10 轻量文件日志（tracing 二期） |
 | TD-4 | 构建工具链：本机唯一 MSVC 为 cl 19.0（ScopeCppSDK，不支持 /utf-8，与 Rust 1.97 lib 混链崩溃）。workaround：cl 14.0 编译 + rust-lld 链接 + 源文件 BOM + /GS-。**待找到 cl 14.5x 工具链后移除 workaround**（旧 DLL 为 14.51 链接器构建，系统某处应有 VS2022） | #3 | ✅ 0.1.16 已解决（定位 VS18 BuildTools MSVC 14.51.36231，移除 /GS- 与 rust-lld，CMake 统一构建 + 冒烟测试入 CMake） |
+| TD-5 | 特殊模式死锁：buffer="R"/"U"/"c" 前缀态（len=1，special=None）时数字/运算符键被 classify 判 Pass 无法入缓冲，特殊模式序列（R12.5 大写金额 / U4e2d Unicode / c1+2 计算器）打不出。根因：F1 收窄规则 22 为 `special != None \|\| symbol_prefix`，classify 只读 α 字段不读 buffer 内容，无法区分「正常拼音+数字」（应选词/透传）与「特殊前缀+数字」（应入缓冲）。修复：ISA 新增 special_prefix α 字段（buffer 首字符 R/U/c 前缀态），同步 classify.toml / schema.rs / classify_ref / classify_dag，重跑候选质量基线（exam）。core 侧 is_number_continuation / is_unicode_continuation / is_calc_continuation 已就绪，只差 classify 放行 | #4 | ✅ 已解决（TD-5：新增 special_prefix α 字段 VAR 0x21，规则 22 放行 R/U/c 前缀态数字吞字符；!shift 守卫避免 ascii_punct 态误插；端到端断言 R12.5/U4e2d/c1+2 入 test_render_ipc） | P2 |
 
 ## 选词逻辑优化（2026-08-03 新增）
 

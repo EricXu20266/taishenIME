@@ -240,6 +240,9 @@ flowchart LR
 
 **验收**：全新安装 → `%ProgramFiles%\TaishenIME` 下六份二进制齐全；卸载后无残留。
 
+> **P3-1 实施完成（2026-12-11）**：`package.ps1` 增 settings 构建、`install.nsi` 增安装/卸载项、
+> 签名清单纳入 taishen_settings.exe；产物六份二进制。
+
 ### P3-2 · 体积、签名与回退实测
 
 - 记录安装包增量（预计 +14 MB，压缩后更小）。

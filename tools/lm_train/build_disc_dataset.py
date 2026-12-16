@@ -572,7 +572,7 @@ def main() -> int:
         default=[],
         help="去污染评测集 TSV（可重复指定；留空时默认加载 blind-500 + dev-2000 + 封板 blind-2000）",
     )
-    parser.add_argument("--exam-tsv", type=Path, default=root / "engine/tests/exam-cases.tsv")
+    parser.add_argument("--exam-tsv", type=Path, default=root / "tools/eval/exam-cases.tsv")
     parser.add_argument("--out-tsv", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--target", type=int, default=360000, help="目标对齐句数（默认 360,000）")
@@ -584,7 +584,7 @@ def main() -> int:
     eval_tsvs = list(args.eval_tsv)
     if not eval_tsvs:
         eval_tsvs = [
-            root / "engine/tests/sentence-blind-500.tsv",
+            root / "tools/eval/sentence-blind-500.tsv",
             root / "tmp/lm_g3_eval/dev-2000.tsv",
             root / "tmp/lm_g3_eval/final/blind-2000.tsv",
         ]

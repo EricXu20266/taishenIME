@@ -1,5 +1,5 @@
 # Rust
-engine/target/
+/target/
 
 # C++ build
 platform/windows/build/
@@ -59,9 +59,12 @@ tools/tmp_*
 # 构建日志
 platform/windows/build_log*.txt
 platform/windows/*.log
-engine/*.log
 docs/*.log
 docs/*.log.err
+
+# NSH 设置窗独立 crate（platform/windows/settings，exclude 出 workspace，独立 target 与日志）
+platform/windows/settings/target/
+platform/windows/settings/build.log
 
 # 打包产物（install.nsi 的编译输入，由 package.ps1 生成）
 install/out/
@@ -101,7 +104,6 @@ docs/modules/input-history/DESIGN.md
 resources/lm/
 
 # 探针测试产物
-engine/tests/result.jsonl
 *.result.jsonl
 
 # 项目宪法
@@ -110,6 +112,12 @@ taishenIME.md
 # CI 用词库打包产物（本地生成后上传 Release，不入库）
 dist/
 /platform/macos/.build/
+
+# CI 临时基线输出
+docs/baseline/ci-latest/
+
+# 本地基线采集输出（collect_baseline.py 生成物，不入库）
+docs/baseline/latest/
 
 # 私密计划与个人笔记（本地保留，永不入库）
 .private/

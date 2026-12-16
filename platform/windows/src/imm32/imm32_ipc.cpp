@@ -29,7 +29,18 @@ taishen::CRenderIpcClient& Client()
 {
     std::lock_guard<std::mutex> lock(g_clientPtrMutex);
     if (g_clientPtr == nullptr) {
-        g_clientPtr = new taishen::CRenderIpcClient();
+        std::wstring pipeName = taishen::ipc::kRenderPipeName;
+        wchar_t envPipe[256] = {0};
+        const DWORD n = GetEnvironmentVariableW(
+            L"TAISHEN_TEST_PIPE_NAME", envPipe,
+            static_cast<DWORD>(sizeof(envPipe) / sizeof(envPipe[0])));
+        if (n > 0 && n < 256) {
+            const std::wstring cand(envPipe, n);
+            if (cand.rfind(L"\\\\.\\pipe\\taishen-ime-test-", 0) == 0) {
+                pipeName = cand;
+            }
+        }
+        g_clientPtr = new taishen::CRenderIpcClient(pipeName);
     }
     return *g_clientPtr;
 }
@@ -43,11 +54,10 @@ uint64_t g_renderSessionId = 0;
 uint64_t g_keySeq = 0;
 ULONGLONG g_configStamp = 0;
 taishen::ImeConfig g_appCfg;
-taishen::RemoteEngineMirror g_remote;
+taishen::EditStateCache g_editState;
+taishen::PresentationViewCache g_viewCache;
 bool g_inlinePreedit = true;
 bool g_multiRowExpanded = false;
-bool g_quoteOpen = false;
-bool g_dquoteOpen = false;
 
 /// 组合与消息状态
 HIMC g_activeHimc = nullptr;
@@ -153,7 +163,6 @@ void ApplyConfigToLocalStateLocked(const taishen::ImeConfig& cfg)
     g_appCfg = cfg;
     g_inlinePreedit =
         taishen::AppStateInlinePreeditForProcess(cfg, GetSelfProcessName());
-    taishen::SetPairPunctEnabled(cfg.pair_punct);
     taishen::SetDebugLogEnabled(cfg.debug_log);
 
     taishen::KeyBindingState kb;
@@ -168,9 +177,9 @@ void ApplyConfigToLocalStateLocked(const taishen::ImeConfig& cfg)
     kb.pageNumpad = cfg.keys.page_numpad;
     taishen::SetKeyBindings(kb);
 
-    g_remote.asciiPunct = cfg.ascii_punct;
-    g_remote.traditional = cfg.traditional_enabled;
-    g_remote.pageSize = (std::max)(1, cfg.candidate_count);
+    g_editState.SetAsciiPunct(cfg.ascii_punct);
+    g_editState.SetTraditional(cfg.traditional_enabled);
+    g_viewCache.pageSize = (std::max)(1, cfg.candidate_count);
 }
 
 ULONGLONG ReadConfigStamp(const std::wstring& dllDir)
@@ -215,7 +224,9 @@ bool EnsureClientReady()
         }
         g_configStamp = stamp;
         ApplyConfigToLocalStateLocked(cfg);
-        taishen::AppStateApplyRemote(g_appCfg, g_remote.asciiMode);
+        bool ascii = g_editState.IsAscii();
+        taishen::AppStateApplyRemote(g_appCfg, ascii);
+        g_editState.SetAscii(ascii);
         Client().EnsureServerRunning(dllDir);
     }
 
@@ -235,8 +246,12 @@ void ReloadConfigIfChangedLocked()
     g_configStamp = stamp;
     const taishen::ImeConfig cfg = taishen::LoadConfig(dllDir);
     ApplyConfigToLocalStateLocked(cfg);
-    taishen::AppStateApplyRemote(g_appCfg, g_remote.asciiMode);
-    Client().SendReloadConfig();
+    bool ascii = g_editState.IsAscii();
+    taishen::AppStateApplyRemote(g_appCfg, ascii);
+    g_editState.SetAscii(ascii);
+    if (Client().SendReloadConfig()) {
+        Client().RefreshClassifyGraph(50);
+    }
     taishen::DebugLog("imm32: config.ini changed, reloaded");
 }
 
@@ -264,37 +279,53 @@ void SendRemoteCommitLocked(const std::string& pinyin,
 
 void ApplyRemoteResponseLocked(const taishen::ipc::CandidateListResponse& resp)
 {
-    g_remote.rawPinyin = resp.pinyin;
-    g_remote.preedit = resp.preedit;
-    g_remote.syllableDisplay =
+    g_editState.bufferUtf8 = resp.pinyin;
+    g_editState.cursor = static_cast<uint8_t>((resp.cursor >= 0)
+        ? (std::min)(static_cast<size_t>(resp.cursor), taishen::kEditStateBufferCap)
+        : (std::min)(resp.pinyin.size(), taishen::kEditStateBufferCap));
+    g_editState.special = (resp.inputMode >= 1 && resp.inputMode <= 3)
+                              ? static_cast<uint8_t>(resp.inputMode)
+                              : taishen::kSpecialModeNone;
+    g_editState.semicolonActive = resp.semicolonActive;
+    g_editState.inCompose = resp.inCompose;
+    g_editState.pageLen = static_cast<uint8_t>(
+        (std::min)(resp.candidates.size(), static_cast<size_t>(10)));
+    g_editState.pageCursor =
+        (resp.page > 0) ? static_cast<uint16_t>((std::min)(resp.page, 65535)) : 0u;
+    // B1/F5：权威 punct 状态覆盖——标点语义（after_digit / 引号奇偶）决策权唯一在 core::step，
+    // DLL 侧镜像仅经 server 回包更新，绝不做本地语义计算。
+    g_editState.afterDigit = resp.afterDigit;
+    g_editState.doubleQuoteOpen = resp.doubleQuoteOpen;
+    g_editState.singleQuoteOpen = resp.singleQuoteOpen;
+    g_editState.serverPostcardBytes = Client().LastServerStatePostcard();
+
+    g_viewCache.preedit = resp.preedit;
+    g_viewCache.syllableDisplay =
         resp.syllable.empty() ? resp.pinyin : resp.syllable;
-    g_remote.candidates = resp.candidates;
-    g_remote.page = resp.page;
-    g_remote.totalPages = resp.totalPages;
-    g_remote.totalCandidates = resp.totalCandidates;
+    g_viewCache.composePrefix = resp.composePrefix;
+    g_viewCache.candidates = resp.candidates;
+    g_viewCache.page = resp.page;
+    g_viewCache.totalPages = resp.totalPages;
+    g_viewCache.totalCandidates = resp.totalCandidates;
     if (resp.pageSize > 0) {
-        g_remote.pageSize = resp.pageSize;
+        g_viewCache.pageSize = resp.pageSize;
     }
-    g_remote.selectedIndex = resp.selectedIndex;
-    g_remote.cursor = resp.cursor;
-    g_remote.inCompose = resp.inCompose;
-    g_remote.composePrefix = resp.composePrefix;
-    g_remote.inputMode = resp.inputMode;
-    g_remote.isSymbolPrefix = resp.symbolPrefix;
-    g_remote.semicolonKeyActive = resp.semicolonActive;
+    g_viewCache.selectedIndex = resp.selectedIndex;
+    g_viewCache.rawCursor = resp.cursor;
+    g_viewCache.isSymbolPrefix = resp.symbolPrefix;
 }
 
 std::wstring BuildDisplayPinyinWideLocked()
 {
     std::string combined;
-    if (g_remote.inCompose) {
-        combined = g_remote.composePrefix + g_remote.syllableDisplay;
-    } else if (!g_remote.syllableDisplay.empty()) {
-        combined = g_remote.syllableDisplay;
-    } else if (!g_remote.rawPinyin.empty()) {
-        combined = g_remote.rawPinyin;
+    if (g_editState.inCompose) {
+        combined = g_viewCache.composePrefix + g_viewCache.syllableDisplay;
+    } else if (!g_viewCache.syllableDisplay.empty()) {
+        combined = g_viewCache.syllableDisplay;
+    } else if (g_editState.HasBuffer()) {
+        combined = g_editState.bufferUtf8;
     } else {
-        combined = g_remote.preedit;
+        combined = g_viewCache.preedit;
     }
     return taishen::Utf8ToWide(combined);
 }
@@ -323,8 +354,8 @@ RECT GetCaretRect()
 
 void UpdateRemoteCandidateUiLocked(const std::wstring& displayPinyin)
 {
-    if (g_remote.candidates.empty() ||
-        (displayPinyin.empty() && g_remote.candidates.empty())) {
+    if (g_viewCache.candidates.empty() ||
+        (displayPinyin.empty() && g_viewCache.candidates.empty())) {
         Client().SendHide(g_renderSessionId);
         g_candidateOpen = false;
         return;
@@ -335,15 +366,15 @@ void UpdateRemoteCandidateUiLocked(const std::wstring& displayPinyin)
     cmd.sessionId = g_renderSessionId;
     cmd.hostPid = GetCurrentProcessId();
     cmd.pinyin = taishen::WideToUtf8(displayPinyin);
-    cmd.candidates.reserve(g_remote.candidates.size());
-    for (const auto& c : g_remote.candidates) {
+    cmd.candidates.reserve(g_viewCache.candidates.size());
+    for (const auto& c : g_viewCache.candidates) {
         cmd.candidates.push_back(c.text);
     }
     cmd.caret = GetCaretRect();
-    cmd.page = g_remote.page;
-    cmd.totalPages = g_remote.totalPages;
-    cmd.selectedIndex = g_remote.selectedIndex;
-    cmd.cursorPos = g_remote.inCompose ? -1 : g_remote.cursor;
+    cmd.page = g_viewCache.page;
+    cmd.totalPages = g_viewCache.totalPages;
+    cmd.selectedIndex = g_viewCache.selectedIndex;
+    cmd.cursorPos = g_editState.inCompose ? -1 : g_viewCache.rawCursor;
     cmd.inlinePreedit = g_inlinePreedit;
     cmd.multiRow = g_multiRowExpanded;
     Client().SendShow(cmd);
@@ -434,67 +465,18 @@ void SyncCandidateNotify(bool open, std::vector<TRANSMSG>& msgs)
 }
 
 void CommitFinalText(HIMC himc, const std::wstring& rawText,
-                     std::vector<TRANSMSG>& msgs)
+                     std::vector<TRANSMSG>& msgs, bool fullWidth)
 {
     std::wstring text = rawText;
-    if (taishen::IsFullWidthMode()) {
+    if (fullWidth) {
         text = taishen::ToFullWidth(text);
     }
     if (!text.empty()) {
-        const wchar_t last = text.back();
-        taishen::g_lastCommitEndsWithDigit = (last >= L'0' && last <= L'9');
         AppendCommitMessages(text, msgs);
     }
     SyncComposition(himc, L"", msgs);
     g_candidateOpen = false;
     SyncCandidateNotify(false, msgs);
-}
-
-void ConsumePrefixForPunctLocked(std::string& outPrefixUtf8)
-{
-    outPrefixUtf8.clear();
-    if (g_remote.inCompose) {
-        outPrefixUtf8 = g_remote.composePrefix;
-        SendRemoteResetCommitLocked();
-        g_remote.ClearInput();
-    } else if (!g_remote.candidates.empty()) {
-        // 经服务端实时选词，避免候选窗右键提降权/删词后本地缓存过期
-        taishen::ipc::KeyInputRequest req;
-        req.seq = ++g_keySeq;
-        req.sessionId = g_renderSessionId;
-        req.hostPid = GetCurrentProcessId();
-        req.vk = VK_SPACE;
-        req.rawVk = VK_SPACE;
-        req.asciiMode = g_remote.asciiMode;
-        req.fresh = false;
-        req.flags = taishen::ipc::kFlagHasTraditional |
-                    taishen::ipc::kFlagHasShuangpin |
-                    (g_remote.traditional ? taishen::ipc::kFlagTraditional : 0u) |
-                    (g_appCfg.shuangpin_mode ? taishen::ipc::kFlagShuangpin : 0u);
-        taishen::ipc::CandidateListResponse resp;
-        if (Client().SendKeyInput(req, resp, 50) && resp.eaten) {
-            if (!resp.committed.empty() && !resp.inCompose) {
-                outPrefixUtf8 = resp.committed;
-            } else if (resp.inCompose && !resp.composePrefix.empty()) {
-                outPrefixUtf8 = resp.composePrefix;
-                SendRemoteResetCommitLocked();
-            } else if (!resp.candidates.empty()) {
-                outPrefixUtf8 = resp.candidates[0].text;
-                SendRemoteResetCommitLocked();
-            }
-            g_remote.ClearInput();
-        } else {
-            outPrefixUtf8 = g_remote.candidates[0].text;
-            const bool isPrefix =
-                (g_remote.candidates[0].reasons & taishen::ipc::kReasonPrefixWord) != 0;
-            SendRemoteCommitLocked(g_remote.rawPinyin, outPrefixUtf8,
-                                   isPrefix ? -1 : 0);
-            g_remote.ClearInput();
-        }
-    } else if (!g_remote.rawPinyin.empty()) {
-        SendRemoteResetCommitLocked();
-        g_remote.ClearInput();
-    }
 }
 
 UINT FlushMessagesToList(HIMC hIMC, LPTRANSMSGLIST lpTransMsgList,

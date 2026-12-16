@@ -23,6 +23,7 @@
 #include "candidate_window.h"
 #include "config_reader.h"
 #include "render_ipc.h"
+#include "runtime_bridge.h"
 #include "server_toolbar_menu.h"
 
 namespace taishen {
@@ -83,8 +84,28 @@ struct ServerState {
     std::wstring dictDir;
     std::wstring configDir;
     std::wstring configPath;
+    std::wstring pipeName = taishen::ipc::kRenderPipeName;
     FILETIME configMtime = {};
     taishen::ImeConfig cfg;
+
+    // 测试隔离与 S0.5-6 / S6-1 故障注入开关（仅在命令行显式携带 --test-pipe 时启用）
+    bool testIsolatedMode = false;
+    uint16_t serverMaxIsa = 2;
+    bool testCorruptGraph = false;
+    bool testNoGraph = false;
+    DWORD testClassifyDelayMs = 0;
+    bool hasTestProtocolVersion = false;
+    uint32_t testProtocolVersion = 0;
+
+    // IPC v4 吞键分类图缓存（独立于 engineMutex，保证 ping / classify 零阻塞词库加载）
+    std::mutex classifyMutex;
+    taishen::rt::ClassifyConfigWire classifyCfg{};
+    uint64_t classifyGraphGen = 0;
+    uint16_t classifyGraphIsa = 2;
+    std::string classifyGraphHash;
+    std::string classifyGraphB64;
+    std::vector<uint8_t> classifyGraphRaw;
+    std::atomic<uint64_t> stateViewRev{0};
 
     // 渲染活跃会话（UI 线程独占）
     uint64_t activeSessionId = 0;
@@ -112,6 +133,9 @@ struct ServerState {
     // 引擎互斥锁与活跃输入会话（管道工作线程 + 维护定时器共用）
     std::mutex engineMutex;
     uint64_t activeInputSessionId = 0;
+    // F3：服务端权威数字槽位区间（管道线程持 engineMutex 写入，UI 线程 Show handler 原子读）。
+    // packed = start | (end << 16)；0xFFFFFFFF = 未设置（候选窗回退自算，v5 兼容）。
+    std::atomic<uint32_t> serverDigitSlotsPacked{0xFFFFFFFFu};
     std::atomic<bool> engineReady{false};
     std::atomic<bool> shuttingDown{false};
     std::atomic<uint32_t> windowBand{0};
@@ -122,6 +146,10 @@ struct ServerState {
     std::atomic<int> activeConnections{0};
     std::atomic<ULONGLONG> lastDictNotReadyLogTick{0};
     std::atomic<ULONGLONG> lastConnLimitLogTick{0};
+    // F4c：按键路径覆盖统计（server 进程内累计，Pong 上报）。
+    // 门槛判据：legacyPath == 0 才允许删除 16 路由。
+    std::atomic<uint64_t> intentPathCount{0};
+    std::atomic<uint64_t> legacyPathCount{0};
     std::atomic<ULONGLONG> lastCompatClientLogTick{0};
     HWND msgHwnd = nullptr;
 };
@@ -150,12 +178,57 @@ void SendVirtualKey(WORD vk);
 LONG WINAPI ServerCrashFilter(EXCEPTION_POINTERS* info);
 
 // ---- server_keyinput.cpp：按键语义与候选响应 ----
-void PopulateCandidateResponse(taishen::ipc::CandidateListResponse& resp);
+/// 用快照填充候选响应，并把权威数字槽位区间记入 `st.serverDigitSlotsPacked`
+/// （F3：供 UI 线程 Show handler 喂候选窗，管道线程持 engineMutex 写入）。
+void PopulateCandidateResponse(ServerState& st,
+                               const taishen::rt::SessionSnapshot& snap,
+                               taishen::ipc::CandidateListResponse& resp);
+/// 将 `ImeConfig` 映射为 `ClassifyConfigWire`（仅含 `affects_classify = true` 字段）
+taishen::rt::ClassifyConfigWire BuildServerClassifyConfig(const taishen::ImeConfig& cfg);
+/// 按最新配置重新编译 Windows ISA v1 `classify.bin` 并刷新缓存代数（仅哈希变化时递增 `graphGen`）
+void RebuildServerClassifyGraph(ServerState& st, const taishen::ImeConfig& cfg);
+/// 为指定客户端协商下发的图（支持 N-1 降级及测试故障注入）
+void SelectGraphForClient(ServerState& st,
+                          uint16_t clientIsa,
+                          uint16_t& outServerIsa,
+                          uint16_t& outGraphIsa,
+                          uint64_t& outGraphGen,
+                          std::string& outGraphHash,
+                          std::string& outGraphB64);
+/// 在持有 `st.engineMutex` 下将当前引擎状态编码为权威 `EditState` postcard Base64
+std::string BuildServerEditStateB64Locked(ServerState& st,
+                                          bool asciiMode,
+                                          const std::string& rawPinyin,
+                                          int32_t cursor,
+                                          int32_t inputMode,
+                                          bool semicolonActive,
+                                          bool inCompose,
+                                          size_t pageLen,
+                                          int32_t page,
+                                          bool afterDigit,
+                                          bool doubleQuoteOpen,
+                                          bool singleQuoteOpen);
+/// 构造无组合态初始 `EditState` postcard Base64（用于 `ping` 握手下发）
+std::string BuildInitialEditStateB64(ServerState& st);
+/// 处理 IPC v4 同步 `classify` 回退请求（调用 `taishen_server_classify_sync`）
+bool HandleServerClassify(ServerState& st,
+                          const taishen::ipc::ClassifyRequest& req,
+                          taishen::ipc::ClassifyResponse& resp);
 /// 处理来自 DLL 的单次按键请求（须在持有 `st->engineMutex` 下调用）
 void ProcessServerKeyInputLocked(ServerState& st,
                                  const taishen::ipc::KeyInputRequest& req,
                                  taishen::ipc::CandidateListResponse& resp);
 void HandleServerCommit(ServerState& st, const taishen::ipc::CommitRequest& req);
+/// B1/F5：处理宿主光标周围文本反向同步（调用 `InputEvent::SurroundingSync` → core::step）。
+/// 调用方须持有 `st.engineMutex`。回包携权威 `stateB64`（含 punct 状态）。
+void HandleServerSurroundingSync(ServerState& st,
+                                 const taishen::ipc::SurroundingSyncRequest& req,
+                                 taishen::ipc::CandidateListResponse& resp);
+/// 处理 IPC v5 宿主投机帧消费回报（内部自行持 `st.engineMutex`；零重算直转 runtime）。
+/// **必须回包**：`resp` 携带命中后的快照 / 上屏文本 / 新一批投机三元组，供宿主渲染。
+void HandleServerHostConsumed(ServerState& st,
+                              const taishen::ipc::HostConsumedRequest& req,
+                              taishen::ipc::CandidateListResponse& resp);
 
 // ---- server_pipe.cpp：命名管道与连接生命周期 ----
 void PostHideForSession(ServerState* st, uint64_t sid, uint32_t ownerPid);
@@ -165,7 +238,7 @@ bool ReadServerPipeFrame(HANDLE hPipe,
                          bool isFirstFrame,
                          const std::atomic<bool>& shuttingDown);
 void HandleClientConnection(HANDLE hPipe, ServerState* st);
-HANDLE CreateAppContainerPipeInstance(const std::wstring& sddl);
+HANDLE CreateAppContainerPipeInstance(const std::wstring& pipeName, const std::wstring& sddl);
 void PipeAcceptorLoop(ServerState* st);
 
 // ---- taishen_server.cpp：配置应用与引擎初始化（供 UI 线程与管道线程共用）----

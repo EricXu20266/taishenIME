@@ -1,0 +1,419 @@
+# 泰深输入法 config.ini canonical 布局（ini.rs CANONICAL_LAYOUT 表的单一真源）。
+#
+# 每个 [[line]] 是布局的一行，三选一字段：
+#   comment = "..."   注释行（含 # 前缀）
+#   blank = true      空行
+#   key = "..."       键行
+#
+# codegen 校验门（xtask，任一失败即退出码非 0）：
+#   1. 布局键集合 == settings.toml 键集合经「拆分/合回/无载体」规则映射的结果
+#   2. 布局键顺序 == config_reader.cpp SaveConfig 的 line("key=") 写出顺序
+# 改动后运行：cargo run -p xtask -- codegen
+
+[meta]
+schema_version = 1
+
+[[line]]
+comment = "# 泰深输入法配置（由设置窗口生成，可直接编辑）"
+
+[[line]]
+comment = "# 修改保存后 2 秒内自动生效"
+
+[[line]]
+blank = true
+
+[[line]]
+comment = "# 候选词数量上限（1-20，默认 7）"
+
+[[line]]
+key = "candidate_count"
+
+[[line]]
+comment = "# 候选排序模式（0=默认 1=单字优先 2=长词优先）"
+
+[[line]]
+key = "sort_mode"
+
+[[line]]
+comment = "# 智能联想（按前文搭配与用词习惯调整候选，1=开 0=关）"
+
+[[line]]
+key = "context_assoc"
+
+[[line]]
+comment = "# 前缀补全（输入停在音节边界时补「只差一个音节」的词，1=开 0=关）"
+
+[[line]]
+key = "completion"
+
+[[line]]
+comment = "# 进程外候选窗渲染（已废弃，保留兼容；V4 THIN_DLL 统一走 taishen_server.exe，应急回退请降级安装旧版本）"
+
+[[line]]
+key = "use_server_render"
+
+[[line]]
+comment = "# 进程外服务端引擎（已废弃，保留兼容；置 0 无进程内回退且会记录警告日志，应急回退请降级安装旧版本）"
+
+[[line]]
+key = "use_server_engine"
+
+[[line]]
+comment = "# 专业词库分类（逗号分隔文件路径，空=停用）"
+
+[[line]]
+key = "domain_dicts"
+
+[[line]]
+blank = true
+
+[[line]]
+comment = "# 系统词库路径（相对 DLL 目录或绝对路径；留空 = 内置词库）"
+
+[[line]]
+key = "dict_path"
+
+[[line]]
+comment = "# 用户词库路径（留空 = 默认 %APPDATA%/taishen-ime/user_dict.db）"
+
+[[line]]
+key = "user_dict_path"
+
+[[line]]
+blank = true
+
+[[line]]
+comment = "# 模糊音总开关与 9 组独立开关（1=开，0=关；Q2.1 默认全关）"
+
+[[line]]
+key = "fuzzy"
+
+[[line]]
+key = "fuzzy_z_zh"
+
+[[line]]
+key = "fuzzy_c_ch"
+
+[[line]]
+key = "fuzzy_s_sh"
+
+[[line]]
+key = "fuzzy_an_ang"
+
+[[line]]
+key = "fuzzy_en_eng"
+
+[[line]]
+key = "fuzzy_in_ing"
+
+[[line]]
+key = "fuzzy_n_l"
+
+[[line]]
+key = "fuzzy_f_h"
+
+[[line]]
+key = "fuzzy_r_l"
+
+[[line]]
+comment = "# 智能纠错开关"
+
+[[line]]
+key = "correction"
+
+[[line]]
+comment = "# 中英混输开关"
+
+[[line]]
+key = "mix_mode"
+
+[[line]]
+comment = "# 简繁转换开关"
+
+[[line]]
+key = "traditional"
+
+[[line]]
+comment = "# 快捷短语开关"
+
+[[line]]
+key = "phrase"
+
+[[line]]
+comment = "# 自定义短语文件路径（留空 = 仅内置）"
+
+[[line]]
+key = "phrase_path"
+
+[[line]]
+comment = "# 双拼模式开关"
+
+[[line]]
+key = "shuangpin"
+
+[[line]]
+comment = "# 双拼方案（mspy/flypy/sogou/zrm/ziguang/jiajia）"
+
+[[line]]
+key = "shuangpin_scheme"
+
+[[line]]
+comment = "# 双拼组合区显示全拼音节（1=显示全拼 0=显示按键）"
+
+[[line]]
+key = "shuangpin_full_preedit"
+
+[[line]]
+comment = "# 候选窗字体名"
+
+[[line]]
+key = "font_face"
+
+[[line]]
+comment = "# 候选窗正文字号（px，12-32）"
+
+[[line]]
+key = "font_size"
+
+[[line]]
+comment = "# 行内预编辑开关"
+
+[[line]]
+key = "inline_preedit"
+
+[[line]]
+comment = "# 竖排候选窗（1=竖排，0=横排，默认 0）"
+
+[[line]]
+key = "vertical_candidates"
+
+[[line]]
+comment = "# 英文标点透传开关（1=英文标点，0=中文全角）"
+
+[[line]]
+key = "ascii_punct"
+
+[[line]]
+comment = "# 配对符号成对上屏（1=成对+光标居中，0=单符号）"
+
+[[line]]
+key = "pair_punct"
+
+[[line]]
+comment = "# 诊断日志（1=开，0=关——默认关，开发调试用）"
+
+[[line]]
+key = "debug_log"
+
+[[line]]
+comment = "# Emoji 候选开关"
+
+[[line]]
+key = "emoji"
+
+[[line]]
+comment = "# 浮动工具栏（1=显示在屏幕右下角，0=隐藏；对应托盘菜单「显示工具栏」）"
+
+[[line]]
+key = "toolbar"
+
+[[line]]
+comment = "# 中英切换键（逗号分隔：ctrl_space / shift；至少保留一个）"
+
+[[line]]
+key = "key_toggle_ascii"
+
+[[line]]
+comment = "# 全/半角切换（none / shift_space）"
+
+[[line]]
+key = "key_toggle_fullwidth"
+
+[[line]]
+comment = "# 中英标点切换（none / ctrl_period）"
+
+[[line]]
+key = "key_toggle_punct"
+
+[[line]]
+comment = "# 简繁切换（none / ctrl_shift_<字母>）"
+
+[[line]]
+key = "key_toggle_traditional"
+
+[[line]]
+comment = "# 翻页附加键（逗号分隔：comma_period / minus_equal / brackets / numpad）"
+
+[[line]]
+key = "key_page_extra"
+
+[[line]]
+comment = "# 应用级默认英文：逗号分隔进程名（小写，如 cod.exe,cmd.exe），首次进入该程序时初始英文"
+
+[[line]]
+key = "app_ascii"
+
+[[line]]
+comment = "# 应用级默认中文：逗号分隔进程名（小写，如 notepad.exe）"
+
+[[line]]
+key = "app_cn"
+
+[[line]]
+comment = "# 应用级强制行内预编辑：逗号分隔进程名（小写，如 firefox.exe）"
+
+[[line]]
+key = "app_inline"
+
+[[line]]
+comment = "# 应用级禁用行内预编辑：逗号分隔进程名（拼音只在候选窗显示，不写进应用文档）"
+
+[[line]]
+key = "app_no_inline"
+
+[[line]]
+comment = "# 应用级 vim 模式：逗号分隔进程名（小写，如 nvim-qt.exe），Esc/Ctrl+C/Ctrl+[ 切英文并透传"
+
+[[line]]
+key = "app_vim"
+
+[[line]]
+comment = "# 应用级强制自绘候选窗：逗号分隔进程名（宿主拒绝 TSF 候选 UI 时仍由我们画）"
+
+[[line]]
+key = "app_self_draw"
+
+[[line]]
+comment = "# 应用级禁止自绘候选窗：逗号分隔进程名（宿主自己绘制候选时用）"
+
+[[line]]
+key = "app_no_self_draw"
+
+[[line]]
+comment = "# 候选标签格式（%d = 数字，%s = 数字文本）"
+
+[[line]]
+key = "label_format"
+
+[[line]]
+comment = "# 候选窗口主题（HEX RRGGBB）"
+
+[[line]]
+key = "theme_bg"
+
+[[line]]
+key = "theme_text"
+
+[[line]]
+key = "theme_label"
+
+[[line]]
+key = "theme_comment"
+
+[[line]]
+key = "theme_border"
+
+[[line]]
+key = "theme_highlight"
+
+[[line]]
+key = "theme_highlight_text"
+
+[[line]]
+key = "theme_highlight_label"
+
+[[line]]
+key = "theme_dim"
+
+[[line]]
+key = "theme_mark"
+
+[[line]]
+comment = "# 主题模式（0=跟随系统 1=深色 2=浅色）"
+
+[[line]]
+key = "theme_mode"
+
+[[line]]
+comment = "# 窗口圆角（1-16）"
+
+[[line]]
+key = "corner_radius"
+
+[[line]]
+comment = "# 高亮块圆角（1-16）"
+
+[[line]]
+key = "hilite_corner_radius"
+
+[[line]]
+comment = "# 窗口内边距（0-20）"
+
+[[line]]
+key = "padding"
+
+[[line]]
+comment = "# 候选间距（0-40）"
+
+[[line]]
+key = "candidate_spacing"
+
+[[line]]
+blank = true
+
+[[line]]
+comment = "# ═══ 语音输入（V0.5）═══"
+
+[[line]]
+comment = "# 语音输入总开关（1=开，0=关——默认关，需在设置页下载引擎和模型后开启）"
+
+[[line]]
+key = "voice_enabled"
+
+[[line]]
+comment = "# 语音引擎（whisper，后续可扩展）"
+
+[[line]]
+key = "voice_engine"
+
+[[line]]
+comment = "# 模型大小（tiny/base/small/medium/large-v3-turbo，推荐 large-v3-turbo）"
+
+[[line]]
+key = "voice_model_size"
+
+[[line]]
+comment = "# whisper-server 端口（1-65535，默认 9080；与泰深 18081 冲突时修改）"
+
+[[line]]
+key = "voice_server_port"
+
+[[line]]
+comment = "# 识别语言（zh=中文 / auto=自动）"
+
+[[line]]
+key = "voice_language"
+
+[[line]]
+comment = "# 引擎风格（cpu / cuda / blas——GPU 检测后自动推荐）"
+
+[[line]]
+key = "voice_engine_flavor"
+
+[[line]]
+comment = "# VAD 能量阈值（0.005-0.20，安静环境 0.01-0.02，嘈杂调高）"
+
+[[line]]
+key = "voice_vad_threshold"
+
+[[line]]
+comment = "# 静音超时（0.5-5.0s，1.8s 是自然停顿平衡点）"
+
+[[line]]
+key = "voice_vad_silence_timeout_sec"
+
+[[line]]
+comment = "# 最短语音时长（0.3-2.0s，防杂音误触发）"
+
+[[line]]
+key = "voice_vad_min_speech_sec"

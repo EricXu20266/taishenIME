@@ -1,0 +1,48 @@
+{
+  "batch": "D2",
+  "status": "done",
+  "commit": "a5c6371",
+  "judgment": "keep",
+  "files": [
+    "crates/dict/src/decode_graph_lexicon.rs（新建，629 行：加载器 + 12 项自包含测试）",
+    "crates/dict/src/lib.rs（仅 +pub mod decode_graph_lexicon 与 +pub use {LoadError, StaticGraphLexicon}）",
+    "crates/dict/Cargo.toml（仅 +postcard = { version = \"1\", default-features = false, features = [\"alloc\"] }，feature 定义未动）",
+    "Cargo.lock（登记 dict→postcard；同一文件另含 D1 会话的 compiler→dict/postcard 行——cargo 会按全部 workspace manifest 重写 lock，裁剪后任一次 cargo 命令即复原，故无法与 D1 拆分）"
+  ],
+  "blocked": "workspace 全量测试（第 3 项自验）被并行会话 D1 的半成品阻塞：crates/compiler/src/{lib.rs,Cargo.toml} 已加 pub mod decode / dict+postcard 依赖，而 crates/compiler/src/decode.rs 未落定，导致 compiler crate 报 E0432 unresolved import dict / E0433 cannot find decode in compiler。该文件范围属 D1，本批硬边界禁止改动，故以 --exclude compiler 验证其余全部 crate。",
+  "ledger": "docs/handoff/status/ledger.tsv 已追加一行（batch=D2）",
+  "interface": {
+    "from_bytes": "pub fn from_bytes(bytes: &[u8]) -> Result<Self, LoadError>  —— no_std + alloc 与 std 两种构建均可用",
+    "load": "#[cfg(feature = \"std\")] pub fn load(path: &std::path::Path) -> Result<Self, LoadError>  —— 只读 std::fs::read，零写盘（H2 保持）",
+    "load_error": "pub enum LoadError { BadMagic, BadVersion, Truncated, Postcard(String), Invalid(DecodeGraphError) }，实现 core::fmt::Display + core::error::Error（std 下同一个 trait）。load 的文件读取失败复用 Postcard(String)（枚举里唯一带负载的变体），消息前缀「文件读取失败:」以便与反序列化错误区分。",
+    "file_format": "MAGIC(4B \"TSDG\") + version(u32 LE) + payload_len(u64 LE) + payload(postcard DecodeGraph)。payload_len 必须严格等于实际剩余字节数——少一字节（截断）或多一字节（尾部残留）均返回 Truncated；反序列化后 payload 内有未消费字节返回 Postcard。",
+    "for_each_full_entry_pinyin_form": "紧凑全拼（trie 路径字节直接拼接，不带 ' 分隔符），例：ni / nihao。理由：图的边标签就是紧凑拼音字节、重建无需音节边界信息，且与现有 full_index 键形态一致，便于编译器无损往返。",
+    "for_each_full_entry_order": "只遍历 FullPinyin 信道；顺序为「节点索引序 + 边数组序」的 DFS 先序（完全确定，但非字典序）；路径深度上限 256 字节，用于在畸形含环图上避免无限递归。",
+    "implemented_methods": "entry_count（FullPinyin 词数）/ content_hash128（= graph.lexicon_hash）/ lookup_full（去 ' 后走 trie）/ exact_word_freq / for_each_full_entry",
+    "stub_methods": "lookup_prefix / short / short_full / suffix / trad / common 全家 / domain 全家 / bigram 全家 / polyphone / is_primary_reading(恒 true) / word_hints(恒 (true,None)) / canonical_pinyin_for_word(None) / lm 全家 / neural / radical / english —— 本批空实现，这些层仍由 SQLite 路径承载",
+    "accessor": "pub fn graph(&self) -> &DecodeGraph"
+  },
+  "acceptance": {
+    "dict_tests": "cargo test -p dict -- --test-threads=1 → 29 passed; 0 failed（其中 decode_graph_lexicon 12 项新增全绿）",
+    "dict_no_std": "cargo test -p dict --no-default-features -- --test-threads=1 → 17 passed; 0 failed（该模块不受 feature 门控，from_bytes 在 no_std+alloc 下可编译可测；仅 load 的 std 测试被门控剔除，12→11）",
+    "workspace_tests": "cargo test --workspace --release --exclude compiler -- --test-threads=1 → 31 个测试套件，TOTAL_PASSED=240，TOTAL_FAILED=0",
+    "clippy": "cargo clippy --workspace --exclude compiler --all-targets --release -- -D warnings → CLIPPY_EXIT=0，零 error 零 warning",
+    "fmt": "cargo fmt -p dict -- --check → CHECK_EXIT=0（全 workspace --check 仅 crates/compiler/src/decode.rs 有 diff，属 D1 未落定文件）",
+    "check_structure": "python tools/check_structure.py → [PASS] 全平台架构不变量检查通过，含 [OK] H2: crates/dict 严格只读（零 EditState、零写操作、LexiconSnapshot 与快照类型零 &mut self）"
+  },
+  "test_coverage": [
+    "roundtrip_loads_valid_graph：手写 ni→你 / nihao→你好 的 mini 图，header + postcard 自拼，from_bytes Ok 且 validate 通过",
+    "lookup_full_returns_exact_words：ni / nihao 命中词与频次、ni'hao 分隔符归一、nihaoo / wei 未命中为空",
+    "for_each_full_entry_visits_all_words_compact_form：条目数 == 词数 2，拼音为紧凑形式（断言无 '）",
+    "for_each_full_entry_early_stop：回调返回 false 后仅 1 条",
+    "exact_word_freq_matches_graph_words：Some(5000) / Some(4200) / None",
+    "rejects_bad_magic：首字节改 X → BadMagic",
+    "rejects_bad_header_version：header version=99 → BadVersion",
+    "rejects_truncated_input：仅 8 字节 header / 截半 / payload_len 虚高 / 尾部多一字节 → Truncated",
+    "rejects_postcard_garbage_payload：正确 header + 32×0xFF 负载 → Postcard",
+    "rejects_invalid_graph_structure：图内 version=99 → Invalid(VersionMismatch)；无信道 → Invalid(NoChannels)",
+    "load_reads_file_roundtrip_and_missing_file（std 门控）：临时文件往返 Ok，不存在路径 Err",
+    "trait_is_object_safe_and_send_sync：&dyn LexiconSnapshot 可用 + Send + Sync 编译期断言"
+  ],
+  "note": "D3 接入时的已知缺口：StaticGraphLexicon 的简拼/常用/领域/bigram 层为空实现，若 D3 直接整体替换 SQLite 快照会丢这些能力；建议按编排表「优先 decode.bin 的全拼路径 + 缺失回退 SQLite」分路径接入，而非整快照替换。"
+}

@@ -12,8 +12,7 @@
 #include <vector>
 
 #include "debug_log.h"
-#include "engine_bridge.h"
-#include "engine_text.h"
+#include "runtime_bridge.h"
 
 namespace taishen {
 namespace server {
@@ -38,51 +37,52 @@ void ExecuteCandidateMenuCommand(ServerState& st, uint32_t cmd)
     std::vector<std::string> refreshedCands;
     int refreshedPage = 0;
     int refreshedTotalPages = 0;
+    // F3：锁块内提取的权威槽位区间（refreshedSnap 作用域止于锁块，需带出）。
+    size_t refreshedDigitSlotStart = 0;
+    size_t refreshedDigitSlotEnd = 0;
     bool mutated = false;
     {
         std::lock_guard<std::mutex> lock(st.engineMutex);
         if (!st.engineReady.load() || st.activeInputSessionId != ctx.sessionId) {
             return;
         }
+        taishen::rt::SessionSnapshot refreshedSnap;
         switch (cmd) {
         case kMenuCmdPin:
-            if (ctx.pinned) {
-                engine_unpin_word_scoped(nullptr, ctx.word.c_str());
-            } else {
-                engine_pin_word_scoped(nullptr, ctx.word.c_str());
-            }
+            taishen::rt::CandidateMemoryOp(
+                ctx.pinned ? taishen::rt::kMemOpUnpinScoped : taishen::rt::kMemOpPinScoped,
+                nullptr, ctx.word.c_str(), 0, &refreshedSnap);
             mutated = true;
             break;
         case kMenuCmdDemote:
-            if (ctx.demoted) {
-                engine_undemote_word_scoped(nullptr, ctx.word.c_str());
-            } else {
-                engine_demote_word_scoped(nullptr, ctx.word.c_str());
-            }
+            taishen::rt::CandidateMemoryOp(
+                ctx.demoted ? taishen::rt::kMemOpUndemoteScoped : taishen::rt::kMemOpDemoteScoped,
+                nullptr, ctx.word.c_str(), 0, &refreshedSnap);
             mutated = true;
             break;
         case kMenuCmdDelete: {
+            const auto curSnap = taishen::rt::GetSnapshot();
             int delIdx = -1;
-            const int count = engine_get_candidate_count();
+            const int count = curSnap.CandidateCount();
             if (ctx.index >= 0 && ctx.index < count) {
-                std::string cur;
-                if (taishen::ReadEngineCandidate(ctx.index, cur) &&
-                    (cur == ctx.rawWord || StripCandidateCommentUtf8(cur) == ctx.word)) {
+                const std::string cur = curSnap.pageCandidates[static_cast<size_t>(ctx.index)].DisplayText();
+                if (cur == ctx.rawWord || StripCandidateCommentUtf8(cur) == ctx.word) {
                     delIdx = ctx.index;
                 }
             }
             if (delIdx < 0) {
                 for (int i = 0; i < count; ++i) {
-                    std::string cur;
-                    if (taishen::ReadEngineCandidate(i, cur) &&
-                        (cur == ctx.rawWord || StripCandidateCommentUtf8(cur) == ctx.word)) {
+                    const std::string cur = curSnap.pageCandidates[static_cast<size_t>(i)].DisplayText();
+                    if (cur == ctx.rawWord || StripCandidateCommentUtf8(cur) == ctx.word) {
                         delIdx = i;
                         break;
                     }
                 }
             }
             if (delIdx >= 0) {
-                engine_delete_candidate(delIdx);
+                taishen::rt::CandidateMemoryOp(
+                    taishen::rt::kMemOpDeleteCandidate, nullptr, "",
+                    static_cast<uint8_t>(delIdx), &refreshedSnap);
                 mutated = true;
             }
             break;
@@ -92,15 +92,13 @@ void ExecuteCandidateMenuCommand(ServerState& st, uint32_t cmd)
         }
 
         if (mutated && st.activeInputSessionId == ctx.sessionId) {
-            refreshedPage = engine_get_current_page();
-            refreshedTotalPages = engine_get_total_pages();
-            const int count = engine_get_candidate_count();
-            refreshedCands.reserve(static_cast<size_t>(count > 0 ? count : 0));
-            for (int i = 0; i < count; ++i) {
-                std::string text;
-                if (taishen::ReadEngineCandidate(i, text)) {
-                    refreshedCands.push_back(std::move(text));
-                }
+            refreshedPage = static_cast<int>(refreshedSnap.currentPage);
+            refreshedTotalPages = static_cast<int>(refreshedSnap.totalPages);
+            refreshedDigitSlotStart = refreshedSnap.digitSlotStart;
+            refreshedDigitSlotEnd = refreshedSnap.digitSlotEnd;
+            refreshedCands.reserve(refreshedSnap.pageCandidates.size());
+            for (const auto& c : refreshedSnap.pageCandidates) {
+                refreshedCands.push_back(c.DisplayText());
             }
         }
     }
@@ -123,6 +121,9 @@ void ExecuteCandidateMenuCommand(ServerState& st, uint32_t cmd)
             st.candidateWindow.Hide();
         } else {
             st.candidateWindow.SetSelectedIndex(0);
+            // F3：菜单操作（尤其删除）后候选列表变化，用刷新快照的权威槽位区间同步候选窗。
+            st.candidateWindow.SetServerDigitSlots(
+                refreshedDigitSlotStart, refreshedDigitSlotEnd);
             st.candidateWindow.UpdateState(
                 st.lastShow.pinyin,
                 st.lastShow.candidates,
@@ -253,8 +254,10 @@ void HandleCandidateRightClick(ServerState& st, int index)
         if (!st.engineReady.load() || st.activeInputSessionId != expectedSessionId) {
             return;
         }
-        pinned = (engine_is_pinned_scoped(nullptr, word.c_str()) == 1);
-        demoted = (engine_is_demoted_scoped(nullptr, word.c_str()) == 1);
+        pinned = taishen::rt::CandidateMemoryOp(
+            taishen::rt::kMemOpIsPinnedScoped, nullptr, word.c_str(), 0);
+        demoted = taishen::rt::CandidateMemoryOp(
+            taishen::rt::kMemOpIsDemotedScoped, nullptr, word.c_str(), 0);
     }
 
     SyncContextMenuStyle(st);

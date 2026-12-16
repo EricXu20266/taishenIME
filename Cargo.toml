@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/dict",
+    "crates/rescore",
+    "crates/core",
+    "crates/interp",
+    "crates/classify_dag",
+    "crates/compiler",
+    "crates/runtime",
+    "crates/trace",
+    "crates/objective",
+    "crates/gated",
+    "crates/eval",
+    "xtask",
+    "tools/corpus_invert",
+    "tools/weight_opt",
+]
+exclude = [
+    "platform/macos/nsh",
+    "platform/windows/settings",
+    "fuzz",
+]
+
+# 产品版本号唯一真源（S1-7 起迁入 workspace.package；各内部 crate 保持独立 patch 版本）。
+[workspace.package]
+version = "0.2.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

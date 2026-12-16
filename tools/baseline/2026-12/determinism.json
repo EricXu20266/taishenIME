@@ -1,0 +1,59 @@
+{
+  "date": "2026-12-05",
+  "base_commit": "ddf4c3d",
+  "dict_version": "2026.12.03.1",
+  "dual_process_identical": true,
+  "run1_sha256": "a223b784ff95cbec25aaab078c7e36b1893bdebf99ed71439fb72f28dd532f9b",
+  "run2_sha256": "a223b784ff95cbec25aaab078c7e36b1893bdebf99ed71439fb72f28dd532f9b",
+  "corpus_invert": {
+    "full_pinyin": {
+      "samples": 500,
+      "top1_exact_pct": 78.0,
+      "top1_char_acc_pct": 96.22,
+      "top1_char_acc_ci95": [
+        95.37,
+        97.0
+      ],
+      "kspc": 3.089,
+      "rank_distribution": {
+        "miss": 59,
+        "rank_1": 390,
+        "rank_2": 44,
+        "rank_3": 6,
+        "rank_4_9": 1
+      }
+    },
+    "typo_injected": {
+      "samples": 500,
+      "top1_exact_pct": 7.6,
+      "top1_char_acc_pct": 75.0,
+      "top1_char_acc_ci95": [
+        73.27,
+        76.83
+      ],
+      "kspc": 3.089,
+      "rank_distribution": {
+        "miss": 461,
+        "rank_1": 38,
+        "rank_2": 1
+      }
+    },
+    "article_words": {
+      "samples": 69,
+      "top1_exact_pct": 65.22,
+      "top1_char_acc_pct": 66.67,
+      "top1_char_acc_ci95": [
+        48.2,
+        80.88
+      ],
+      "kspc": 2.719,
+      "rank_distribution": {
+        "miss": 9,
+        "rank_1": 45,
+        "rank_2": 8,
+        "rank_3": 5,
+        "rank_4_9": 2
+      }
+    }
+  }
+}

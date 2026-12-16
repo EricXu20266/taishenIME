@@ -337,7 +337,7 @@ class TestVocab(unittest.TestCase):
     def test_from_system_dict_save_load_and_blind_coverage(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         db_path = repo_root / "resources" / "system_dict.db"
-        blind_path = repo_root / "engine" / "tests" / "sentence-blind-500.tsv"
+        blind_path = repo_root / "tools" / "eval" / "sentence-blind-500.tsv"
         if not db_path.exists() or not blind_path.exists():
             self.skipTest("standalone train_kit environment")
 

@@ -17,11 +17,11 @@ use serde_json::{Value, json};
 
 use crate::{
     Surface, SurfaceKind, candidate_layout,
+    engine_bridge::{self, host},
     engine_session::{
         self, bundle_value, taishen_engine_session_clear, taishen_engine_session_ready,
         taishen_engine_session_stats, taishen_engine_session_transfer, with_host,
     },
-    ffi::{engine_dict_entry_count, engine_get_pinyin_str},
     interface_language,
     preferences::Id,
     settings_model::{self, Application, Command, Draft, WindowFacts},
@@ -288,8 +288,8 @@ impl Center {
             8 => with_host(|session| {
                 facts.user_path = session.dictionary().map(display_path);
                 facts.resource_path = session.resource().map(display_path);
-                facts.dictionary_entries =
-                    taishen_engine_session_ready(session).then(|| engine_dict_entry_count());
+                facts.dictionary_entries = taishen_engine_session_ready(session)
+                    .then(|| host().store().dict_entry_count().min(i32::MAX as usize) as i32);
                 let (mut words, mut contexts) = (0, 0);
                 if taishen_engine_session_stats(session, &mut words, &mut contexts) {
                     facts.learning = Some([words, contexts]);
@@ -320,7 +320,9 @@ impl Center {
             }
             Cancel => self.window.close(),
             Save => {
-                if !with_host(|session| taishen_engine_session_ready(session)) || engine_get_pinyin_str(ptr::null_mut(), 0) > 1 {
+                if !with_host(|session| taishen_engine_session_ready(session))
+                    || engine_bridge::composing()
+                {
                     self.status("status.finishComposition");
                 } else if let Err(error) = engine_session::save_host(&self.draft) {
                     self.status = Some(error);

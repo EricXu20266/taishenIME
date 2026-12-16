@@ -59,7 +59,6 @@ fn labels() -> CandidateLabels {
 
 #[derive(Default)]
 pub(crate) struct Navigation {
-    numbered: Option<Range<i32>>,
     rows: Vec<Range<i32>>,
 }
 
@@ -68,14 +67,6 @@ impl Navigation {
         let row = self.rows.iter().position(|row| row.contains(&index))?;
         let destination = self.rows.get(row.checked_add_signed(delta as isize)?)?;
         Some((destination.start + index - self.rows[row].start).min(destination.end - 1))
-    }
-
-    pub(crate) fn numbered(&self, digit: i32) -> i32 {
-        let Some(range) = &self.numbered else {
-            return -2;
-        };
-        let index = range.start + if digit == 0 { 9 } else { digit - 1 };
-        if range.contains(&index) { index } else { -1 }
     }
 }
 
@@ -250,13 +241,12 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
         };
     let label = |number: usize| {
         let circled = char::from_u32(0x245f + number as u32).unwrap();
-        let digit = if number == 10 { 0 } else { number };
         input
             .number_format
-            .replace("%d", &digit.to_string())
+            .replace("%d", &number.to_string())
             .replace('①', &circled.to_string())
     };
-    let label_width = (1..=20)
+    let label_width = (1..=9)
         .map(|number| measure(1, &label(number)))
         .fold(0.0, f32::max);
     let desired_widths: Vec<_> = indices
@@ -296,6 +286,8 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
     let mut navigation = Navigation::default();
     let mut row: Vec<Cell> = Vec::new();
     let mut used = 0.0;
+    // Why: 数字键只绑定一维逻辑页槽位（§3.6 GridSpec.digit_slots），与二维折行/展开态无关
+    let digit_slots = start..end.min(start + 9);
     for (index, desired_width) in indices.clone().zip(desired_widths) {
         let cell_width = if input.vertical {
             row_width
@@ -303,17 +295,12 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
             row_width.min(desired_width)
         };
         if let Some(first) = row.first()
-            && (input.vertical || row.len() == 10 || used + style.spacing + cell_width > row_width)
+            && (input.vertical || row.len() == 9 || used + style.spacing + cell_width > row_width)
         {
             navigation.rows.push(first.index..index as i32);
             rows.push(std::mem::take(&mut row));
             used = 0.0;
         }
-        let base = if expanded {
-            row.first().map_or(index, |first| first.index as usize)
-        } else {
-            start
-        };
         if !row.is_empty() {
             used += style.spacing;
         }
@@ -321,7 +308,11 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
         row.push(Cell {
             index: index as i32,
             text: input.candidates[index].clone(),
-            number: label(index - base + 1),
+            number: if digit_slots.contains(&index) {
+                label(index - start + 1)
+            } else {
+                String::new()
+            },
             width: cell_width,
             selected: index == input.highlighted,
         });
@@ -335,11 +326,6 @@ fn layout(input: Input, measure: impl Fn(i32, &str) -> f32) -> (Size, Navigation
         .rows
         .iter()
         .position(|row| row.contains(&highlighted));
-    navigation.numbered = if expanded {
-        active_row.map(|row| navigation.rows[row].clone())
-    } else {
-        Some(start as i32..end.min(start + 10) as i32)
-    };
     let max_rows = if expanded {
         6
     } else {

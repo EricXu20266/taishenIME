@@ -1,7 +1,7 @@
 """G3-0 评测集扩充管线（dev / blind >= 2,000 句）：语料挖掘、引擎注音、反向去污染、人工校验包与封板验收。
 
 遵循 LM-HANDBOOK-2026-11-29.md §2.3 / §3.5 / §9：
-1. 保留 engine/tests/sentence-blind-500.tsv 作为历史锚点，不混入新 blind 封板集；
+1. 保留 tools/eval/sentence-blind-500.tsv 作为历史锚点，不混入新 blind 封板集；
 2. 从未进入训练集的公开语料（如 C4-zh 分片 00020+）及可选补充源抽取完整、自足、纯汉字单句；
 3. 调用 pinyin_align.DictPinyinAligner 执行 system_dict.db 同源注音与多音字严格过滤；
 4. 执行四重零泄露反向去污染：相对训练集（lccc/c4/wiki）、blind-500、exam 及 dev/blind 互检全部零 6-gram 重合；

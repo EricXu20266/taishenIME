@@ -1,0 +1,18 @@
+[package]
+name = "compiler"
+version = "0.1.0"
+edition = "2024"
+description = "离线图编译器（schema + config -> classify.bin，含 α 空间穷举翻译验证器）"
+
+[dependencies]
+protocol = { path = "../protocol" }
+core_engine = { path = "../core" }
+interp = { path = "../interp" }
+classify_dag = { path = "../classify_dag" }
+dict = { path = "../dict", features = ["sqlite"] }
+postcard = { version = "1", features = ["alloc", "use-std"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[dev-dependencies]
+runtime = { path = "../runtime" }

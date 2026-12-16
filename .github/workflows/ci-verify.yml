@@ -13,11 +13,16 @@ name: ci-verify
     branches:
       - master
       - main
+      - 'feature/**'
     paths-ignore:
       - 'docs/**'
       - '**.md'
       - 'sessions/**'
   workflow_dispatch:
+
+concurrency:
+  group: ci-verify-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -33,7 +38,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.97.0
         with:
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
@@ -102,31 +107,99 @@ jobs:
           git checkout -- resources/common_dict.txt
           python tools/build_common_db.py
 
+      - name: Schema codegen zero-diff check (S0-1)
+        shell: pwsh
+        run: cargo run -p xtask -- codegen --check
+
       - name: Rust format check
         shell: pwsh
-        run: cargo fmt --manifest-path engine/Cargo.toml -- --check
+        run: cargo fmt --all -- --check
 
       - name: Rust clippy (-D warnings)
         shell: pwsh
-        run: cargo clippy --manifest-path engine/Cargo.toml -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p dict --no-default-features -- -D warnings
+          cargo clippy -p dict --all-features -- -D warnings
+
+      - name: Workspace build check (P0-2)
+        shell: pwsh
+        run: cargo build --workspace --release
 
       - name: Rust i686 target check
         shell: pwsh
-        run: cargo check --manifest-path engine/Cargo.toml --target i686-pc-windows-msvc
+        run: cargo check -p runtime --target i686-pc-windows-msvc
 
-      - name: Rust unit and integration tests
+      - name: Omniplatform contract & invariant tests (S0-2 / S1-3 / S1-4 N9 / S1-5 / S1-6)
         shell: pwsh
-        run: cargo test --release --lib --tests --manifest-path engine/Cargo.toml -- --test-threads=1
+        run: |
+          cargo check -p dict --no-default-features
+          cargo test --workspace
+          cargo test --release -p core_engine
+          cargo test --release -p dict --all-features
+          cargo test --release -p runtime -- --test-threads=1
 
-      - name: Architecture boundary check
+      - name: Rescore release parity & zero-float artifact gate (S1-2 N5)
+        shell: pwsh
+        run: |
+          cargo test --release -p rescore -- --nocapture
+          python tools/check_rescore_no_float.py
+          python tools/check_rescore_no_float.py --target i686-pc-windows-msvc
+
+      # 纯 no_std 静态库必须独立构建：启用 standalone-nostd 后本 crate 不再桥接 std，
+      # 与 workspace 内 std crate（compiler/runtime）不可同次混编（见 crates/interp/src/lib.rs）。
+      # 注意：RUSTFLAGS 会整体覆盖 .cargo/config.toml 的 [target.*].rustflags，
+      # 必须显式带上 +crt-static，否则产物退化为动态 CRT、与 DLL 侧 /MT 不匹配。
+      - name: interp standalone no_std build (S0.5-2)
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = '-C panic=abort -C target-feature=+crt-static'
+          cargo build -p interp --release --features standalone-nostd --target x86_64-pc-windows-msvc
+          cargo build -p interp --release --features standalone-nostd --target i686-pc-windows-msvc
+
+      # P1-3：真正链进 DLL 的 standalone 产物必须不含 std。
+      # 默认模式靠 `extern crate std as _` 桥接，产物含 std（体积 12.5MB）；
+      # standalone 产物一旦出现 std 符号，说明 RUSTFLAGS 覆盖或 feature 未生效，会破坏 V4 零依赖。
+      - name: interp standalone lib purity gate (S0.5-2 P1-3)
+        shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($t in @('x86_64-pc-windows-msvc', 'i686-pc-windows-msvc')) {
+            $lib = "target\$t\release\interp.lib"
+            if (-not (Test-Path $lib)) { throw "缺少 standalone 产物: $lib" }
+            $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($lib))
+            if ($text.Contains('3std')) {
+              Write-Host "[FAIL] $lib 含 std 符号（standalone 产物不纯）" -ForegroundColor Red
+              $failed++
+            } else {
+              Write-Host "[OK]   $lib 无 std 符号" -ForegroundColor Green
+            }
+          }
+          if ($failed -gt 0) { exit 1 }
+
+      - name: Classify translation verification gate (S0.5-3)
+        shell: pwsh
+        run: |
+          cargo test --release -p compiler
+          # Why: F1(symbol_prefix)+TD-5(special_prefix) 将 α 全空间比对点扩至 1.75 亿（+90%），
+          # 共享 Windows runner 实测约 10.7s，上限按比例调整为 20s（保持 100% 全空间穷举不变）。
+          cargo run --release -p compiler -- classify --platform all --max-seconds 20
+
+      - name: Architecture boundary check (S0-3 / S1-6 C4 & FFI=4)
         shell: pwsh
         run: pwsh -NoProfile -File tools/check-structure.ps1
 
-      - name: Exam baseline gate
-        if: vars.RUN_EXAM_GATE == '1'
+      - name: Exam baseline gate (S0-4 / S1-6)
         shell: pwsh
         run: |
           python -m pip install --quiet psutil
-          cargo build --release --examples --manifest-path engine/Cargo.toml
-          python tools/baseline/collect_baseline.py --out docs/baseline/ci-latest
-          python tools/baseline/collect_baseline.py --diff docs/baseline/v0.1.90/baseline.json --cur docs/baseline/ci-latest/baseline.json
+          cargo build --release -p runtime --example exam --example lat_probe
+          # determinism 由默认 2 次提到 5 次：单进程约 3 秒，成本可忽略，但 2 次碰巧一致的概率不低
+          python tools/baseline/collect_baseline.py --out docs/baseline/ci-latest --determinism-runs 5
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/baseline/collect_baseline.py --diff tools/baseline/2026-12/baseline.json --cur docs/baseline/ci-latest/baseline.json --mem-delta 4.0
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Corpus inversion gate (S0-4)
+        shell: pwsh
+        run: cargo run --release -p corpus_invert -- --baseline tools/baseline/2026-12/corpus_invert.json --out docs/baseline/ci-latest/corpus_invert.json

@@ -1,0 +1,8 @@
+[package]
+name = "trace"
+version = "0.1.0"
+edition = "2024"
+description = "全链路 span 追踪（N11 secure 字段零采集）"
+
+[dependencies]
+protocol = { path = "../protocol" }

@@ -23,6 +23,14 @@ import subprocess
 import sys
 import time
 
+# 中文 Windows 默认 GBK、GitHub Actions runner 默认 cp1252 控制台，
+# 直接 print 中文会 UnicodeEncodeError 崩溃（S1-6 修 check_rescore_no_float.py 的同类缺陷，
+# 本采集器是第二处，2026-12-08 CI 实测复发）。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 try:
     import psutil
 except ImportError:
@@ -35,7 +43,7 @@ BINARIES = [
     "platform/windows/out/taishen_ime.dll",
     "platform/windows/out/taishen_ime_x86.dll",
     "platform/windows/out/taishen_server.exe",
-    "engine/target/release/taishen_engine.dll",
+    "target/release/runtime.lib",
 ]
 
 # 前 6 个是链接依赖（DLL 名），后 3 个是内嵌标记（crate/库字符串），用于识别「引擎被静态链进来」
@@ -62,10 +70,10 @@ def run(cmd, timeout=600, env=None):
         return {"rc": -1, "out": "", "err": str(ex)}
 
 
-def read_version():
+def read_version(ignore_prefix=None):
     v = {"cargo": None, "git": None, "dict": None}
     try:
-        with open(os.path.join(ROOT, "engine/Cargo.toml"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
             m = re.search(r'^version\s*=\s*"(.+)"', f.read(), re.M)
             v["cargo"] = m.group(1) if m else None
     except Exception:
@@ -73,7 +81,17 @@ def read_version():
     r = run(["git", "rev-parse", "--short", "HEAD"], timeout=30)
     v["git"] = r["out"].strip() or None
     r = run(["git", "status", "--porcelain"], timeout=30)
-    v["dirty"] = bool(r["out"].strip())
+    lines = []
+    prefix = None
+    if ignore_prefix:
+        prefix = ignore_prefix.strip("./").replace("\\", "/") + "/"
+    for line in (r["out"] or "").splitlines():
+        rel = line[3:].strip().strip('"').replace("\\", "/")
+        # 采集基线本身会写输出目录，不应被算作「工作区有未提交改动」
+        if prefix and rel.startswith(prefix):
+            continue
+        lines.append(line)
+    v["dirty"] = bool(lines)
     try:
         with open(os.path.join(ROOT, "resources/VERSION.json"), encoding="utf-8") as f:
             v["dict"] = json.load(f)
@@ -116,14 +134,14 @@ def count_scale():
         return {"files": n, "lines": lines}
 
     tests = 0
-    for dp, _, fn in os.walk(os.path.join(ROOT, "engine/src")):
+    for dp, _, fn in os.walk(os.path.join(ROOT, "crates")):
         for f in fn:
             if f.endswith(".rs"):
                 with open(os.path.join(dp, f), encoding="utf-8", errors="ignore") as fh:
                     tests += fh.read().count("#[test]")
     return {
-        "engine_src_rs": walk("engine/src", (".rs",)),
-        "engine_all_rs": walk("engine", (".rs",)),
+        "engine_src_rs": walk("crates", (".rs",)),
+        "engine_all_rs": walk("crates", (".rs",)),
         "win_src_cpp_h": walk("platform/windows/src", (".cpp", ".h")),
         "win_all_cpp_h": walk("platform/windows", (".cpp", ".h")),
         "rust_test_fns": tests,
@@ -181,13 +199,33 @@ def collect_v4_state():
         "ipc_version": grep("platform/windows/include/render_ipc.h",
                             r"constexpr uint32_t k\w*IpcVersion\s*=", limit=2),
         "container_force": grep(tsf_entry_rel, r"m_useServerEngine\s*=|IsAppContainerProcess\(\)"),
-        "ime_link_engine": grep("platform/windows/CMakeLists.txt", r"target_link_libraries\(taishen_ime(_imm32)? PRIVATE taishen_engine"),
+        "ime_link_engine": grep("platform/windows/CMakeLists.txt", r"target_link_libraries\(taishen_ime(_imm32)? PRIVATE (taishen_engine|runtime)"),
         "ime_link_d2d": grep("platform/windows/CMakeLists.txt", r"^\s*(d2d1|dwrite)\s*$"),
     }
 
 
+def _parse_exam_failed_cases(text):
+    """解析 exam 输出中的「失败明细（不计已知缺陷）」，返回稳定的失败用例标识列表。"""
+    failed_cases = []
+    in_real_failures = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("失败明细（不计已知缺陷）"):
+            in_real_failures = True
+            continue
+        if in_real_failures:
+            if not s or s.startswith("已知缺陷 FAIL 明细"):
+                in_real_failures = False
+                continue
+            if s.startswith("[") and "→" in s:
+                case_id = s.split("→", 1)[0].strip()
+                if case_id:
+                    failed_cases.append(case_id)
+    return sorted(set(failed_cases))
+
+
 def run_exam(tag):
-    exe = os.path.join(ROOT, "engine/target/release/examples/exam.exe")
+    exe = os.path.join(ROOT, "target/release/examples/exam.exe")
     if not os.path.exists(exe):
         return {"error": "exam.exe 未构建（先跑 cargo build --release --examples）"}
     r = run([exe], timeout=600)
@@ -203,6 +241,7 @@ def run_exam(tag):
         "total": {"pass": int(tot.group(1)), "all": int(tot.group(2)), "pct": tot.group(3)} if tot else None,
         "known_defect": {"pass": int(known.group(1)), "all": int(known.group(2)),
                          "pct": known.group(3)} if known else None,
+        "failed_cases": _parse_exam_failed_cases(text),
         "candidate_lines_sha": hashlib.sha256(
             "\n".join(l.strip() for l in text.splitlines()
                       if l.strip().startswith(("[L", "实际", "总计"))).encode()).hexdigest()[:16],
@@ -210,7 +249,7 @@ def run_exam(tag):
 
 
 def run_lat_and_mem():
-    exe = os.path.join(ROOT, "engine/target/release/examples/lat_probe.exe")
+    exe = os.path.join(ROOT, "target/release/examples/lat_probe.exe")
     if not os.path.exists(exe):
         return {"error": "lat_probe.exe 未构建"}
     env = dict(os.environ, TS_MEM_REPORT="1")
@@ -245,17 +284,103 @@ def run_lat_and_mem():
     }
 
 
-def run_determinism():
-    e1 = run_exam("r1")
-    e2 = run_exam("r2")
-    if "error" in e1 or "error" in e2:
-        return {"error": "exam 不可用"}
-    return {"run1": e1["candidate_lines_sha"], "run2": e2["candidate_lines_sha"],
-            "identical": e1["candidate_lines_sha"] == e2["candidate_lines_sha"]}
+def _normalize_case_line_for_determinism(line):
+    """对单条 `CASE\\t...` 行做最小必要归一化：
+    仅把 `Source::Datetime` 候选的墙钟文本（如 `21:15:36(Datetime)`）归一为 `<DATETIME>(Datetime)`，
+    保留其槽位顺序、数量与来源标签，以及同行的全部非 Datetime 候选。
+    （墙钟输入将在 S1-5 改为 `InputEvent::Tick` 注入，此处避免秒级跳变掩盖真正的非确定性。）
+    """
+    parts = line.split("\t")
+    if len(parts) < 6 or not parts[5]:
+        return line, 0
+    cands = parts[5].split(" | ")
+    norm_count = 0
+    out_cands = []
+    for c in cands:
+        if c.endswith("(Datetime)"):
+            out_cands.append("<DATETIME>(Datetime)")
+            norm_count += 1
+        else:
+            out_cands.append(c)
+    parts[5] = " | ".join(out_cands)
+    return "\t".join(parts), norm_count
+
+
+def run_determinism(runs=2, top_n=9):
+    """跨进程确定性裁判：启动 `runs` 个独立 `exam.exe --dump-cases` 进程，
+    覆盖全部考题用例的前 `top_n` 个完整候选列表，逐进程比对完整输出哈希。
+    """
+    if runs < 2:
+        return {"error": f"determinism_runs 必须 >= 2（实得 {runs}）"}
+    exe = os.path.join(ROOT, "target/release/examples/exam.exe")
+    if not os.path.exists(exe):
+        return {"error": "exam.exe 未构建（先跑 cargo build --release -p runtime --example exam）"}
+
+    hashes = []
+    baseline_lines = None
+    first_diff = None
+    cases_covered = 0
+    datetime_slots_normalized = 0
+
+    for idx in range(1, runs + 1):
+        r = run([exe, "--dump-cases", "--top", str(top_n)], timeout=600)
+        if r["rc"] != 0:
+            return {
+                "error": f"exam --dump-cases 第 {idx}/{runs} 次退出码 {r['rc']}: {(r['err'] or r['out']).strip()[:200]}"
+            }
+        raw_lines = [l.rstrip("\r\n") for l in r["out"].splitlines() if l.startswith("CASE\t")]
+        if not raw_lines:
+            return {
+                "error": f"exam --dump-cases 第 {idx}/{runs} 次未输出任何 CASE 候选行（检查 exam.exe 是否需要重编）"
+            }
+        case_lines = []
+        run_dt_norm = 0
+        for raw_line in raw_lines:
+            norm_line, dt_n = _normalize_case_line_for_determinism(raw_line)
+            case_lines.append(norm_line)
+            run_dt_norm += dt_n
+        payload = "\n".join(case_lines)
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        hashes.append(digest)
+        if baseline_lines is None:
+            baseline_lines = case_lines
+            cases_covered = len(case_lines)
+            datetime_slots_normalized = run_dt_norm
+        elif case_lines != baseline_lines and first_diff is None:
+            diff_samples = []
+            max_len = max(len(baseline_lines), len(case_lines))
+            diff_count = 0
+            for i in range(max_len):
+                l1 = baseline_lines[i] if i < len(baseline_lines) else "<EOF>"
+                lk = case_lines[i] if i < len(case_lines) else "<EOF>"
+                if l1 != lk:
+                    diff_count += 1
+                    if len(diff_samples) < 5:
+                        diff_samples.append({"line": i + 1, "run1": l1, f"run{idx}": lk})
+            first_diff = {
+                "run": idx,
+                "diff_count": diff_count,
+                "samples": diff_samples,
+            }
+
+    unique_hashes = len(set(hashes))
+    return {
+        "mode": "full_candidate_list",
+        "runs": runs,
+        "top_n": top_n,
+        "cases_covered": cases_covered,
+        "datetime_slots_normalized": datetime_slots_normalized,
+        "run1": hashes[0][:16],
+        "run2": hashes[1][:16],
+        "unique_hashes": unique_hashes,
+        "hashes": [h[:16] for h in hashes],
+        "identical": unique_hashes == 1,
+        "first_diff": first_diff,
+    }
 
 
 def run_cargo_test():
-    r = run(["cargo", "test", "--release", "--manifest-path", "engine/Cargo.toml",
+    r = run(["cargo", "test", "--release", "-p", "runtime",
              "--", "--test-threads=1"], timeout=1800)
     text = r["out"] + r["err"]
     summary = {}
@@ -302,8 +427,8 @@ def to_md(d):
     sc = d["scale"]
     L.append("| 口径 | 文件数 | 行数 |")
     L.append("|---|---:|---:|")
-    for k, label in [("engine_src_rs", "engine/src (*.rs)"),
-                     ("engine_all_rs", "engine/** (*.rs，含 examples/tests)"),
+    for k, label in [("engine_src_rs", "crates/** (*.rs)"),
+                     ("engine_all_rs", "crates/** (*.rs，全量)"),
                      ("win_src_cpp_h", "platform/windows/src (cpp+h)"),
                      ("win_all_cpp_h", "platform/windows/** (cpp+h，含 test)")]:
         L.append(f"| {label} | {sc[k]['files']} | {sc[k]['lines']} |")
@@ -362,6 +487,12 @@ def to_md(d):
     det = d["determinism"]
     if "error" in det:
         L.append(f"未采集：{det['error']}")
+    elif det.get("mode") == "full_candidate_list":
+        L.append(
+            f"{det['runs']} 次独立进程完整候选列表比对（覆盖 {det['cases_covered']} 条用例 × 前 {det['top_n']} 候选）："
+            f"唯一哈希数 {det['unique_hashes']}（首哈希 `{det['run1']}`） → "
+            f"**{'一致' if det['identical'] else '不一致（存在非确定性）'}**"
+        )
     else:
         L.append(f"两次独立进程候选输出哈希：`{det['run1']}` / `{det['run2']}` → "
                  f"**{'一致' if det['identical'] else '不一致（存在非确定性）'}**")
@@ -384,7 +515,7 @@ def to_md(d):
     L.append("## 10. 复测方法")
     L.append("")
     L.append("```")
-    L.append("cargo build --release --examples --manifest-path engine/Cargo.toml")
+    L.append("cargo build --release -p runtime --example exam --example lat_probe")
     L.append("python tools/baseline/collect_baseline.py --out docs/baseline/v<新版本>")
     L.append("```")
     L.append("")
@@ -399,7 +530,7 @@ def resolve_input_path(path_arg):
     return rel if os.path.exists(rel) else path_arg
 
 
-def diff_baselines(old, cur, old_label, cur_label):
+def diff_baselines(old, cur, old_label, cur_label, mem_delta=3.0):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print(f"diff 模式：对比 {old_label} -> {cur_label}")
@@ -407,6 +538,7 @@ def diff_baselines(old, cur, old_label, cur_label):
 
     # 1. binaries[].deps + volume delta
     old_bins = {b["path"]: b for b in (old.get("binaries") or []) if "path" in b}
+    old_bins_by_name = {os.path.basename(p).lower(): b for p, b in old_bins.items()}
     cur_bins = {b["path"]: b for b in (cur.get("binaries") or []) if "path" in b}
     old_all_deps = set().union(*(set(b.get("deps") or []) for b in old_bins.values()))
     dep_regressions = []
@@ -414,14 +546,20 @@ def diff_baselines(old, cur, old_label, cur_label):
         if cur_b.get("missing"):
             print(f"  [SKIP] {path}: 当前基线未构建（missing）")
             continue
-        old_b = old_bins.get(path, {})
+        base_name = os.path.basename(path).lower()
+        old_b = (
+            old_bins.get(path)
+            or old_bins_by_name.get(base_name)
+            or (old_bins_by_name.get("taishen_engine.dll") if base_name == "runtime.lib" else None)
+            or {}
+        )
         old_deps = set(old_b.get("deps") or [])
         cur_deps = set(cur_b.get("deps") or [])
         added = sorted(cur_deps - old_deps)
         old_mb = old_b.get("mb")
         cur_mb = cur_b.get("mb")
         mb_delta = f" ({cur_mb - old_mb:+.2f} MB)" if old_mb is not None and cur_mb is not None else ""
-        is_server_target = os.path.basename(path).lower() == "taishen_server.exe"
+        is_server_target = base_name in ("taishen_server.exe", "runtime.lib")
         if added and is_server_target:
             truly_new = sorted(set(added) - old_all_deps)
             migrated = sorted(set(added) & old_all_deps)
@@ -466,15 +604,47 @@ def diff_baselines(old, cur, old_label, cur_label):
             op, cp = og.get("pass"), cg.get("pass")
             if op is not None and cp is not None and cp < op:
                 print(f"  [WARN] exam {g}: {cp}/{cg.get('total')} < old {op}/{og.get('total')}")
+        # S0-4 解析自洽门禁：失败明细条数必须等于 total.all - total.pass。
+        # 不等即说明 exam 输出格式漂移导致 _parse_exam_failed_cases 解析失效——
+        # 此时若继续按集合比较，会把现存失败全判成「新通过」并静默放行，故必须判红。
+        expected_failed = cur_all - cur_pass
+        parsed_failed = len(set(cur_exam.get("failed_cases") or []))
+        if expected_failed != parsed_failed:
+            print(
+                f"  [FAIL] exam 失败明细解析异常: 统计失败 {expected_failed} 条，"
+                f"解析到 {parsed_failed} 条（检查 exam 输出格式或 _parse_exam_failed_cases）"
+            )
+            failed += 1
+        # S0-4 / P1-4 逐用例门禁：只要出现基线未失败的新失败用例即判红（防止同级一升一降掩盖退化）
+        if "failed_cases" in old_exam and "failed_cases" in cur_exam:
+            old_failed = set(old_exam.get("failed_cases") or [])
+            cur_failed = set(cur_exam.get("failed_cases") or [])
+            new_failures = sorted(cur_failed - old_failed)
+            fixed_cases = sorted(old_failed - cur_failed)
+            if fixed_cases:
+                print(f"  [INFO] exam 新通过用例 ({len(fixed_cases)} 条): {', '.join(fixed_cases)}")
+            if new_failures:
+                print(f"  [FAIL] exam 新增失败用例 ({len(new_failures)} 条):")
+                for cid in new_failures:
+                    print(f"         - {cid}")
+                failed += 1
+            else:
+                print(f"  [PASS] exam 逐用例门禁: 0 条新增失败（现存 {len(cur_failed)} 条均在基线内）")
 
     # 3. determinism.identical
     cur_det = cur.get("determinism") or {}
     if "error" in cur_det or cur_det.get("identical") is not True:
         print(f"  [FAIL] determinism: identical={cur_det.get('identical')} "
-              f"({cur_det.get('run1')} / {cur_det.get('run2')}, err={cur_det.get('error')})")
+              f"(runs={cur_det.get('runs', 2)}, unique={cur_det.get('unique_hashes')}, "
+              f"{cur_det.get('run1')} / {cur_det.get('run2')}, err={cur_det.get('error')})")
         failed += 1
     else:
-        print(f"  [PASS] determinism: identical=True ({cur_det.get('run1')})")
+        detail = (
+            f"runs={cur_det['runs']}, cases={cur_det['cases_covered']}, top={cur_det['top_n']}, hash={cur_det.get('run1')}"
+            if cur_det.get("mode") == "full_candidate_list"
+            else cur_det.get("run1")
+        )
+        print(f"  [PASS] determinism: identical=True ({detail})")
 
     # 4. latency.peak_private_mb (<= 42.0 and <= old + 3.0)
     old_mem = (old.get("latency") or {}).get("peak_private_mb")
@@ -486,13 +656,13 @@ def diff_baselines(old, cur, old_label, cur_label):
     elif cur_mem is None:
         print("  [SKIP] peak_private_mb: 缺失（未安装 psutil）")
     else:
-        limit = 42.0 if old_mem is None else min(42.0, float(old_mem) + 3.0)
-        if float(cur_mem) > 42.0 or (old_mem is not None and float(cur_mem) > float(old_mem) + 3.0):
-            print(f"  [FAIL] peak_private_mb: {cur_mem} MB > 门禁 {limit:.2f} MB (old={old_mem})")
+        limit = 42.0 if old_mem is None else min(42.0, float(old_mem) + mem_delta)
+        if float(cur_mem) > 42.0 or (old_mem is not None and float(cur_mem) > float(old_mem) + mem_delta):
+            print(f"  [FAIL] peak_private_mb: {cur_mem} MB > 门禁 {limit:.2f} MB (old={old_mem}, delta<={mem_delta})")
             failed += 1
         else:
             delta = f" ({float(cur_mem) - float(old_mem):+.2f} MB)" if old_mem is not None else ""
-            print(f"  [PASS] peak_private_mb: {cur_mem} MB{delta} (门禁 <= 42.0 且 <= old+3.0)")
+            print(f"  [PASS] peak_private_mb: {cur_mem} MB{delta} (门禁 <= 42.0 且 <= old+{mem_delta})")
 
     if failed:
         print(f"[FAIL] 基线对比共 {failed} 项硬指标劣化")
@@ -507,7 +677,24 @@ def main():
     ap.add_argument("--with-tests", action="store_true")
     ap.add_argument("--diff", help="与旧 baseline.json 对比")
     ap.add_argument("--cur", help="diff 模式下的当前 baseline.json（默认 <out>/baseline.json）")
+    ap.add_argument("--mem-delta", type=float, default=3.0,
+                    help="峰值私有内存允许相对旧基线的增量上限（MB，默认 3.0）。"
+                         "CI runner 的私有内存统计比本地高约 1.1 MB（2026-12-08 实测：本地 22.08 / CI 23.20），"
+                         "CI 侧显式放宽到 4.0，本地口径不变。")
+    ap.add_argument("--determinism-runs", type=int, default=2,
+                    help="确定性独立进程比对次数（默认 2，CI 用 2，本地审计用 20）")
+    ap.add_argument("--determinism-top", type=int, default=9,
+                    help="确定性比对每条用例覆盖的前 N 个候选（默认 9）")
+    ap.add_argument("--determinism-only", action="store_true",
+                    help="仅执行确定性比对并输出 JSON 结果（不写基线目录）")
     args = ap.parse_args()
+
+    if args.determinism_only:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        det = run_determinism(runs=args.determinism_runs, top_n=args.determinism_top)
+        print(json.dumps(det, ensure_ascii=False, indent=2))
+        sys.exit(0 if det.get("identical") is True else 1)
 
     if args.diff:
         old_path = resolve_input_path(args.diff)
@@ -522,18 +709,18 @@ def main():
             old = json.load(f)
         with open(cur_path, encoding="utf-8") as f:
             cur = json.load(f)
-        sys.exit(diff_baselines(old, cur, old_path, cur_path))
+        sys.exit(diff_baselines(old, cur, old_path, cur_path, args.mem_delta))
 
     data = {
         "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "version": read_version(),
+        "version": read_version(args.out),
         "binaries": collect_binaries(),
         "v4": collect_v4_state(),
         "scale": count_scale(),
         "dicts": collect_dicts(),
         "exam": run_exam("main"),
         "latency": run_lat_and_mem(),
-        "determinism": run_determinism(),
+        "determinism": run_determinism(runs=args.determinism_runs, top_n=args.determinism_top),
     }
     if args.with_tests:
         data["cargo_test"] = run_cargo_test()
