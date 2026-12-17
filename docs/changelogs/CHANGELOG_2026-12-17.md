@@ -52,3 +52,20 @@
   的 `test_settings_dialog`）、x86 ctest 2/2，含 `F5-7` 三条断言 PASS。
 - `tools/check-structure.ps1`：PASS（含 check_alpha）。
 - 文档：`docs/bugs/BUG_2026-12-17.md`。
+
+### 独立审计回填（8dbdde1 / 7fcfb6f / bca8d66）
+
+- 双路 code-auditor 只读审计：无 P0；报告落档 `docs/audit/2026-12-17-audit-8dbdde1-bca8d66.md`。
+- 回验后修正：
+  - `tsf_contracts.cpp`：OnChange 两分支补 `m_pendingCompartmentSync = true`（外部 CONVERSION
+    变更后 OPENCLOSE 不再丢失同步）；OnInputScopeResolved 的 `RefreshLangBarItem` 改
+    `ScheduleRefreshLangBarItem`；`tsf_focus_caret.cpp` OnSetFocus 的 `appRes.ascii_changed` 同改。
+  - `ipc_render_client.h`：数字上报在 `afterDigit` 已 true 时短路（消除重复 IPC）；增
+    `IsSecure()` 早退；`ForceLog` 前向声明注释。
+  - `crates/core/src/step.rs`：`compose_chars_empty` 随 `char_first` 传 true 的注释说明
+    （审计建议恢复会令 filter 单字提权失效，主身回验后判定保持行为）。
+  - `test_render_ipc` F5-7 补幂等断言。
+- 候选质量回归补跑：`exam` 291/296（L1 101/101、L2 60/60、L3 12/14、L4 70/72、L5 59/60，
+  已知缺陷 11/11）与 `docs/baseline/latest`（12-12）逐级一致。
+- 二次验证：x64 `--clean-first` + x86 全量重编通过；x64 ctest 17/17（排除 test_settings_dialog）、
+  x86 ctest 2/2；F5-7 五条断言 PASS；`check-structure` PASS。

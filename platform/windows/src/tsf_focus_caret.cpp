@@ -496,7 +496,7 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus,
         m_pendingCompartmentSync = true;
     }
     if (appRes.ascii_changed) {
-        RefreshLangBarItem();
+        ScheduleRefreshLangBarItem();
     }
     NotifyServerFocusState(true, hasThreadFocus, hasThreadFocus);
     return S_OK;

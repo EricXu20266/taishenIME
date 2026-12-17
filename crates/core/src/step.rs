@@ -1827,6 +1827,9 @@ fn query_candidates(
         // BUG-2026-11-16-02 修复口径）。冻结一段后不能退回整词优先，否则按 1
         // 会误选整词提前结束组词，后续数字透传进正文（「附带序号」）。
         let char_first = true;
+        // Why: filter.rs 的单字提权条件是 `char_first && chars_empty`，组词每轮（含
+        // 已有冻结段之后）都要生效，故 compose_chars_empty 随 char_first 同传 true。
+        // 随之 recall_post 在组词态跳过整句召回——属有意行为（组词 = 逐字推进）。
         return decode_pinyin_candidates_with_compose(
             dict,
             memory,

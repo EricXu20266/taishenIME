@@ -24,6 +24,7 @@
 
 namespace taishen {
 
+/// 强制写日志（定义于 src/debug_log.cpp）。包含本头的翻译单元须链接 debug_log.cpp。
 void ForceLog(const std::string& msg);
 
 class CRenderIpcClient {
@@ -325,8 +326,8 @@ inline void ReportSurroundingPassthrough(EditStateCache& editState,
                                          bool ctrlDown,
                                          bool altDown)
 {
-    // 英文态（中英/中英标点）零额外 IPC
-    if (editState.IsAscii() || editState.IsAsciiPunct()) {
+    // 英文态（中英/中英标点）与安全态零额外 IPC
+    if (editState.IsAscii() || editState.IsAsciiPunct() || editState.IsSecure()) {
         return;
     }
     if (ctrlDown || altDown) {
@@ -345,6 +346,11 @@ inline void ReportSurroundingPassthrough(EditStateCache& editState,
 
     std::string before;
     if (isEmptyBuffer && (isMainDigit || isPadDigit)) {
+        // after_digit 已为真时重复上报数字不改变状态（且不影响引号奇偶）——
+        // 直接短路，避免 OnTestKeyDown + OnKeyDown 对同一键付两次同步 IPC。
+        if (editState.afterDigit) {
+            return;
+        }
         // 3.14 场景：空缓冲透传数字 → 上报数字本身，core 置 after_digit
         before = isMainDigit
                      ? std::string(1, static_cast<char>(effVk))

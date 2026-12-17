@@ -638,6 +638,10 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
     if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
         if (hasVal) {
             ApplyExternalAsciiMode(incomingVal == 0, false, false, false);
+            // 不在此回调内写 Compartment：登记待同步，由 OnKeyDown/OnSetFocus 在
+            // TSF 回调之外经 SyncCompartmentsFromState 统一回写（避免重入环路，
+            // 同时不丢失外部 CONVERSION 变更后 OPENCLOSE 的同步）。
+            m_pendingCompartmentSync = true;
             ScheduleRefreshLangBarItem();
         }
     } else if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
@@ -652,6 +656,7 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
             m_editState.SetAsciiPunct(next.asciiPunct);
             m_appCfg.ascii_punct = next.asciiPunct;
             ApplyExternalAsciiMode(next.asciiMode, false, false, false);
+            m_pendingCompartmentSync = true;
             ScheduleRefreshLangBarItem();
         }
     }
@@ -723,7 +728,8 @@ void CTextService::OnInputScopeResolved(ITfContext* pic, bool asciiRequired)
     if (prev != asciiRequired) {
         taishen::DebugLog(std::string("InputScope: asciiRequired=") +
                           (asciiRequired ? "1" : "0"));
-        RefreshLangBarItem();
+        // 不在 TSF 编辑会话/回调内同步刷语言栏：延后到通知窗消息循环执行。
+        ScheduleRefreshLangBarItem();
     }
 }
 

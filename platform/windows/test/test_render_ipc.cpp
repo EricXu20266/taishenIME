@@ -1205,6 +1205,16 @@ int main()
                                                            dotIntent.size(), dotDec) &&
                           dotDec.TextUtf8() == ".",
                       "F5-7: DLL afterDigit=true '.' -> halfwidth .");
+                // 幂等语义：数字重报不改状态；非数字透传上报才清 0。
+                // 注：OnKeyDown/ImeToAsciiEx 的调用点无自动化覆盖，靠真机 [PUNCT] 日志验证。
+                taishen::ReportSurroundingPassthrough(dllSt, client, f5Sid, '1', '1',
+                                                      false, false, false);
+                Check(dllSt.afterDigit,
+                      "F5-7: second report(1) keeps afterDigit=true (idempotent)");
+                taishen::ReportSurroundingPassthrough(dllSt, client, f5Sid, VK_SPACE, VK_SPACE,
+                                                      false, false, false);
+                Check(!dllSt.afterDigit,
+                      "F5-7: non-digit passthrough report clears afterDigit");
             }
         }
     }
