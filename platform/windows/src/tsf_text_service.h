@@ -337,7 +337,9 @@ private:
                              const char* source, bool trackLastWritten = true);
     bool IsThreadHoldingFocus() const;
     bool IsTaishenActiveKeyboardTip() const;
-    void ApplyExternalAsciiMode(bool wantAscii, bool syncOpenClose, bool syncConv);
+    void ApplyExternalAsciiMode(bool wantAscii, bool syncOpenClose, bool syncConv,
+                                bool refreshLangBar = true);
+    void ScheduleRefreshLangBarItem();
     bool IsContextKeyboardDisabled(ITfContext* pic) const;
     void QueryContextInputScope(ITfContext* pic);
     void OnInputScopeResolved(ITfContext* pic, bool asciiRequired);

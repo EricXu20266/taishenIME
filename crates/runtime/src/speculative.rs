@@ -57,6 +57,11 @@ fn predict_next_intents(state: &EditState, view: &PresentationModel) -> Vec<KeyI
     if state.lattice_active {
         return Vec::new();
     }
+    // 组词态的已冻结选中文本是 serde(skip) 字段，进 SpecFrame 序列化会丢失；
+    // 组词期间不生成投机帧，一律走权威 step_event 路径。
+    if state.in_compose || !state.compose_text.is_empty() {
+        return Vec::new();
+    }
     // 空缓冲无下一键可预测。
     if state.buffer.is_empty() {
         return Vec::new();

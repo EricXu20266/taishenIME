@@ -432,6 +432,10 @@ pub struct PunctState {
     pub after_digit: bool,
 }
 
+/// 组词已冻结前缀文本总容量（UTF-8 字节）。候选选中文本按用户所选原样保存，
+/// 不再从缓冲切片重解析 top1——上限覆盖整段 128 字符拼音对应的中文文本。
+pub const COMPOSE_TEXT_CAPACITY: usize = 512;
+
 /// 会话级极薄瞬时态（§3.10，N4 强约束 ≤ 2KB）
 ///
 /// α 完备性清单真源见 `docs/modules/classify/ALPHA.md`；`symbol_prefix`
@@ -444,6 +448,15 @@ pub struct EditState {
     pub buffer: heapless::Vec<char, BUFFER_CAPACITY>,
     pub cursor: u8,
     pub compose_stack: heapless::Vec<u8, COMPOSE_STACK_CAPACITY>,
+    /// 已冻结组词段按用户选中候选原样保存的文本（按 compose_stack 顺序拼接）。
+    /// `#[serde(skip)]`：不进 14 字段 postcard 线格式（ClassifySync/interp 共用同一
+    /// `EditState` 序列化，加字段会让 C++ 手写编码失配 → 全体 classify 退化 Pass），
+    /// 也不进 `edit_state_hash`（serde(skip) 字段进哈希会破坏 SpecFrame 自洽）。
+    #[serde(skip)]
+    pub compose_text: heapless::String<COMPOSE_TEXT_CAPACITY>,
+    /// 每个已冻结组词段的文本字符数，与 compose_stack 一一对应（用于回溯/裁剪）。
+    #[serde(skip)]
+    pub compose_text_lens: heapless::Vec<u8, COMPOSE_STACK_CAPACITY>,
     pub mode: ModeBits,
     pub special: SpecialMode,
     pub semicolon_active: bool,

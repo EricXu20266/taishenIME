@@ -14,6 +14,9 @@
 namespace {
 
 constexpr wchar_t kTsfNotifyWndClass[] = L"TaishenTsfHostNotifyWindow";
+// 延迟刷新语言栏：不能在 ITfCompartmentEventSink::OnChange 回调里同步调用 TSF 接口
+// （OnUpdate / RemoveItem / SetValue 会重入 TSF 回调链，ctfmon 会空转占满 CPU 并卡死切换）。
+constexpr UINT kMsgRefreshLangBarItem = WM_APP + 42;
 
 } // namespace
 
@@ -295,8 +298,27 @@ uint64_t CTextService::NotifyHwndValue() const
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_notifyHwnd) & 0xFFFFFFFFULL);
 }
 
+void CTextService::ScheduleRefreshLangBarItem()
+{
+    if (m_notifyHwnd != nullptr && IsWindow(m_notifyHwnd)) {
+        PostMessageW(m_notifyHwnd, kMsgRefreshLangBarItem, 0, 0);
+        return;
+    }
+    EnsureNotifyWindow();
+    if (m_notifyHwnd != nullptr && IsWindow(m_notifyHwnd)) {
+        PostMessageW(m_notifyHwnd, kMsgRefreshLangBarItem, 0, 0);
+    }
+}
+
 LRESULT CALLBACK CTextService::NotifyWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == kMsgRefreshLangBarItem) {
+        auto* self = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self != nullptr && self->m_fActive) {
+            self->RefreshLangBarItem();
+        }
+        return 0;
+    }
     if (msg == taishen::ipc::kMsgHostServerCmd) {
         auto* self = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (self != nullptr) {

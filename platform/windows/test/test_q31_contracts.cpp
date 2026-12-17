@@ -1082,8 +1082,10 @@ void TestStep2And3ComContracts()
         Check(ReadCompInt(conv) == 1025, "Initial CONVERSION == 1025");
 
         // External write CONVERSION=0 (im-select 0 -> English)
+        // OnChange 只改内部态、不回写另一 Compartment（防 TSF 回调重入 / ctfmon 空转）
         WriteCompInt(conv, 0);
-        Check(ReadCompInt(oc) == 0, "External CONVERSION=0 -> OPENCLOSE=0");
+        Check(ReadCompInt(oc) == 1,
+              "OnChange(CONVERSION) must not write back OPENCLOSE (no TSF re-entrancy)");
         ITfKeyEventSink* pKey = nullptr;
         ITfThreadMgrEventSink* pTmSink = nullptr;
         pTip->QueryInterface(IID_ITfKeyEventSink, reinterpret_cast<void**>(&pKey));
@@ -1094,7 +1096,7 @@ void TestStep2And3ComContracts()
 
         // External write CONVERSION=1025 (im-select 1025 -> Chinese)
         WriteCompInt(conv, 1025);
-        Check(ReadCompInt(oc) == 1, "External CONVERSION=1025 -> OPENCLOSE=1");
+        Check(ReadCompInt(oc) == 1, "OPENCLOSE stays 1 after external CONVERSION=1025");
 
         // Context GUID_COMPARTMENT_KEYBOARD_DISABLED=1
         MockCompartment* ctxDis = ctx->Compartment(GUID_COMPARTMENT_KEYBOARD_DISABLED);

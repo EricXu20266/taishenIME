@@ -88,6 +88,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [bugs/BUG_2026-12-17.md](bugs/BUG_2026-12-17.md) | 2026-12-17 三项：微软→泰深→微软切换后 ctfmon 空转卡死（OnChange 内回写 Compartment/刷新语言栏重入）；组词翻页选字与候选屏不一致（冻结文本重解析 top1 + 组词首位单字规则退化）；WOW 上屏附带候选序号（同组词首位退化致数字透传） |
 | [bugs/BUG_2026-12-05.md](bugs/BUG_2026-12-05.md) | 2026-12-05 两项：纯声母 `zhrmghg` 7 字词不可达（词库固定条目规避，根因未修）+ C++ 行数棘轮滞后致架构边界检查失败（三文件拆分达标，棘轮表移除） |
 | [bugs/BUG_2026-12-04_candidate_window_stale_caret_on_page_switch.md](bugs/BUG_2026-12-04_candidate_window_stale_caret_on_page_switch.md) | 2026-12-04 切页面首键候选窗闪在旧输入框位置：TSF 切页面返回旧 selection 矩形（成功但过期），最终用 UIA 焦点元素矩形判定输入框身份 + 服务端短暂按住解决（`f91ab2f`…`2863503`） |
 | [bugs/BUG_2026-12-01_sentence_abbrev_correction_and_ime_state.md](bugs/BUG_2026-12-01_sentence_abbrev_correction_and_ime_state.md) | 2026-12-01 整句混拼伪段跨字数（`zhishaowozhjuhuaquanbushi` 次选「安全不是」）、跨 IME compartment 回写、补全候选占位、小数后标点规则、多音字纠错机制（有界生成 + LM 裁决 + 保护层） |

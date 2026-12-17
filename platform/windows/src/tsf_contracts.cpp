@@ -557,7 +557,8 @@ void CTextService::SyncCompartmentsFromState(const char* source)
 
 void CTextService::ApplyExternalAsciiMode(bool wantAscii,
                                           bool syncOpenClose,
-                                          bool syncConv)
+                                          bool syncConv,
+                                          bool refreshLangBar)
 {
     if (wantAscii && (m_editState.HasBuffer() || m_editState.inCompose)) {
         if (m_pFocusContext != nullptr && m_composition.IsActive()) {
@@ -594,7 +595,9 @@ void CTextService::ApplyExternalAsciiMode(bool wantAscii,
             pMgr->Release();
         }
     }
-    RefreshLangBarItem();
+    if (refreshLangBar) {
+        RefreshLangBarItem();
+    }
 }
 
 STDMETHODIMP CTextService::OnChange(REFGUID rguid)
@@ -629,9 +632,13 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
         return S_OK;
     }
 
+    // OnChange 只更新内部状态，绝不在此回调内写 Compartment / 刷新语言栏：
+    // SetValue 与 ITfLangBarItemSink::OnUpdate 都可能在 TSF 回调链内重入，
+    // 两个 TIP 的 OnChange 互相回写时 ctfmon 会空转（CPU 狂飙）并令输入法切换卡死。
     if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
         if (hasVal) {
-            ApplyExternalAsciiMode(incomingVal == 0, false, true);
+            ApplyExternalAsciiMode(incomingVal == 0, false, false, false);
+            ScheduleRefreshLangBarItem();
         }
     } else if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
         if (hasVal) {
@@ -644,7 +651,8 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
             m_editState.SetFullWidth(next.fullWidth);
             m_editState.SetAsciiPunct(next.asciiPunct);
             m_appCfg.ascii_punct = next.asciiPunct;
-            ApplyExternalAsciiMode(next.asciiMode, true, false);
+            ApplyExternalAsciiMode(next.asciiMode, false, false, false);
+            ScheduleRefreshLangBarItem();
         }
     }
 

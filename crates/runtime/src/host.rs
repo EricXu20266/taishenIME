@@ -1937,6 +1937,8 @@ impl RuntimeHost {
                 s.state.cursor = 0;
                 s.state.in_compose = false;
                 s.state.compose_stack.clear();
+                s.state.compose_text.clear();
+                s.state.compose_text_lens.clear();
                 s.state.page_cursor = 0;
                 s.state.page_len = 0;
                 s.pinned_memory = None;

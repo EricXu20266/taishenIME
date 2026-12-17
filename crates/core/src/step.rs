@@ -20,10 +20,10 @@ use dict::{LexiconSnapshot, Sha256, sha256_trunc128};
 #[cfg(any(test, kani))]
 use protocol::KeyVerdict;
 use protocol::{
-    BUFFER_CAPACITY, Badges, COMPOSE_STACK_CAPACITY, CandidateItem, CandidateKind, CandidateOpKind,
-    EditState, GridSpec, Hash128, HostTransaction, InputEvent, InputLattice, KeyIntent,
-    MemoryDelta, ModeBits, Orientation, Preedit, PresentationModel, Provenance,
-    ROLLING_CJK_CAPACITY, SpecialMode, StepOutput,
+    BUFFER_CAPACITY, Badges, COMPOSE_STACK_CAPACITY, COMPOSE_TEXT_CAPACITY, CandidateItem,
+    CandidateKind, CandidateOpKind, EditState, GridSpec, Hash128, HostTransaction, InputEvent,
+    InputLattice, KeyIntent, MemoryDelta, ModeBits, Orientation, Preedit, PresentationModel,
+    Provenance, ROLLING_CJK_CAPACITY, SpecialMode, StepOutput,
 };
 
 #[cfg(any(test, kani))]
@@ -383,7 +383,7 @@ pub fn step(
     if next.buffer.is_empty() {
         next.lattice_active = false;
         next.in_compose = false;
-        next.compose_stack.clear();
+        clear_compose_state(&mut next);
         next.semicolon_active = false;
         next.page_cursor = 0;
         next.cursor = 0;
@@ -588,9 +588,10 @@ fn handle_key_intent(
         }
         KeyIntent::Backspace => {
             if state.in_compose && !state.compose_stack.is_empty() {
-                state.compose_stack.pop();
+                pop_compose_segment(state);
                 if state.compose_stack.is_empty() {
                     state.in_compose = false;
+                    clear_compose_state(state);
                 }
                 state.page_cursor = 0;
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
@@ -599,7 +600,7 @@ fn handle_key_intent(
                 remove_buffer_char(state, remove_idx);
                 state.cursor -= 1;
                 state.in_compose = false;
-                state.compose_stack.clear();
+                clear_compose_state(state);
                 state.page_cursor = 0;
                 if state.buffer.is_empty() {
                     *composition_boundary = true;
@@ -647,7 +648,7 @@ fn handle_key_intent(
                         state.cursor -= 1;
                     }
                     state.in_compose = false;
-                    state.compose_stack.clear();
+                    clear_compose_state(state);
                     state.page_cursor = 0;
                     if state.buffer.is_empty() {
                         *composition_boundary = true;
@@ -927,7 +928,7 @@ fn handle_char_key(
         // 若新字母进入且原先处于组词态（非溢出留存），退出组词态重算
         if ch.is_ascii_alphabetic() && state.in_compose && overflow_commit.is_none() {
             state.in_compose = false;
-            state.compose_stack.clear();
+            clear_compose_state(state);
         }
 
         let insert_pos = usize::from(state.cursor).min(state.buffer.len());
@@ -1103,13 +1104,18 @@ fn overflow_commit_leading_segment(
         return String::new();
     }
 
-    // 分支 A：组词栈已有确定的最前一段
+    // 分支 A：组词栈已有确定的最前一段（优先用用户选中的原样文本）
     if state.in_compose && !state.compose_stack.is_empty() {
         let seg_len = usize::from(state.compose_stack[0]).clamp(1, state.buffer.len());
-        let (committed, maybe_cand) =
-            resolve_prefix_top1(dict, memory, state, opts, &state.buffer[..seg_len]);
+        let (committed, maybe_cand) = match compose_segment_text(state, 0) {
+            Some(text) => (text, None),
+            None => resolve_prefix_top1(dict, memory, state, opts, &state.buffer[..seg_len]),
+        };
         if let Some(cand) = maybe_cand {
             emit_commit_memory_deltas(dict, state, &cand, memory_deltas);
+        } else if !committed.is_empty() {
+            let synthetic = synthetic_text_candidate(state, &committed);
+            emit_commit_memory_deltas(dict, state, &synthetic, memory_deltas);
         }
         append_rolling_cjk(state, &committed);
         update_punct_from_text(&mut state.punct, &committed);
@@ -1119,6 +1125,7 @@ fn overflow_commit_leading_segment(
         remove_compose_stack_head(state);
         if state.compose_stack.is_empty() {
             state.in_compose = false;
+            clear_compose_state(state);
         }
         return committed;
     }
@@ -1135,7 +1142,7 @@ fn overflow_commit_leading_segment(
     shift_left_buffer(state, consumed_len);
     state.cursor = state.cursor.saturating_sub(consumed_len as u8);
     state.in_compose = false;
-    state.compose_stack.clear();
+    clear_compose_state(state);
     committed
 }
 
@@ -1395,6 +1402,13 @@ fn resolve_compose_prefix(
     if !state.in_compose || state.compose_stack.is_empty() {
         return (String::new(), None);
     }
+    if state.compose_text_lens.len() == state.compose_stack.len() && !state.compose_text.is_empty()
+    {
+        let prefix = state.compose_text.as_str().to_string();
+        let last = compose_segment_text(state, state.compose_text_lens.len() - 1);
+        return (prefix, last);
+    }
+    // 兼容未保存文本的状态（手工构造/旧路径）：按缓冲切片重解析 top1。
     let mut non_compose = state.clone();
     non_compose.in_compose = false;
     non_compose.compose_stack.clear();
@@ -1611,8 +1625,10 @@ fn apply_candidate_selection(
             } else {
                 chars_matching_syllables(active_slice, &rem_syls[..advance])
             };
-            if seg_chars >= 1 && seg_chars < active_slice.len() {
-                let _ = state.compose_stack.push(seg_chars as u8);
+            if seg_chars >= 1
+                && seg_chars < active_slice.len()
+                && push_compose_segment(state, seg_chars as u8, &cand.text)
+            {
                 state.page_cursor = 0;
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
                 return;
@@ -1661,11 +1677,14 @@ fn apply_candidate_selection(
                     let seg_chars = advance * 2;
                     if seg_chars >= 1 && seg_chars < state.buffer.len() {
                         state.in_compose = true;
-                        state.compose_stack.clear();
-                        let _ = state.compose_stack.push(seg_chars as u8);
-                        state.page_cursor = 0;
-                        *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
-                        return;
+                        clear_compose_state(state);
+                        if push_compose_segment(state, seg_chars as u8, &cand.text) {
+                            state.page_cursor = 0;
+                            *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
+                            return;
+                        }
+                        state.in_compose = false;
+                        clear_compose_state(state);
                     }
                 }
             }
@@ -1682,11 +1701,14 @@ fn apply_candidate_selection(
                     let seg_chars = chars_matching_syllables(&state.buffer, &syls[..advance]);
                     if seg_chars >= 1 && seg_chars < state.buffer.len() {
                         state.in_compose = true;
-                        state.compose_stack.clear();
-                        let _ = state.compose_stack.push(seg_chars as u8);
-                        state.page_cursor = 0;
-                        *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
-                        return;
+                        clear_compose_state(state);
+                        if push_compose_segment(state, seg_chars as u8, &cand.text) {
+                            state.page_cursor = 0;
+                            *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
+                            return;
+                        }
+                        state.in_compose = false;
+                        clear_compose_state(state);
                     }
                 }
             }
@@ -1801,7 +1823,10 @@ fn query_candidates(
         } else {
             active_slice.to_vec()
         };
-        let char_first = frozen_chars == 0;
+        // 组词语义 = 逐字推进：每轮候选首位固定当前音节单字（对齐旧引擎
+        // BUG-2026-11-16-02 修复口径）。冻结一段后不能退回整词优先，否则按 1
+        // 会误选整词提前结束组词，后续数字透传进正文（「附带序号」）。
+        let char_first = true;
         return decode_pinyin_candidates_with_compose(
             dict,
             memory,
@@ -2601,7 +2626,7 @@ fn flatten_lattice(lattice: &InputLattice) -> String {
 fn clear_transient_buffer(state: &mut EditState) {
     state.buffer.clear();
     state.cursor = 0;
-    state.compose_stack.clear();
+    clear_compose_state(state);
     state.in_compose = false;
     state.lattice_active = false;
     state.special = SpecialMode::None;
@@ -2649,14 +2674,113 @@ fn shift_left_buffer(state: &mut EditState, count: usize) {
 }
 
 fn remove_compose_stack_head(state: &mut EditState) {
-    let stack = &mut state.compose_stack;
-    if stack.is_empty() {
+    if state.compose_stack.is_empty() {
         return;
     }
-    for i in 0..(stack.len() - 1) {
-        stack[i] = stack[i + 1];
+    {
+        let stack = &mut state.compose_stack;
+        for i in 0..(stack.len() - 1) {
+            stack[i] = stack[i + 1];
+        }
+        let _ = stack.pop();
     }
-    let _ = stack.pop();
+    if state.compose_text_lens.is_empty() {
+        state.compose_text.clear();
+        return;
+    }
+    let drop_chars = usize::from(state.compose_text_lens[0]);
+    {
+        let lens = &mut state.compose_text_lens;
+        for i in 0..(lens.len() - 1) {
+            lens[i] = lens[i + 1];
+        }
+        let _ = lens.pop();
+    }
+    let kept: String = state.compose_text.chars().skip(drop_chars).collect();
+    state.compose_text.clear();
+    let _ = state.compose_text.push_str(&kept);
+}
+
+/// 清空组词栈与其对应的已冻结文本。
+fn clear_compose_state(state: &mut EditState) {
+    state.compose_stack.clear();
+    state.compose_text.clear();
+    state.compose_text_lens.clear();
+}
+
+/// 压入一个已冻结组词段（缓冲消耗字符数 + 用户选中候选的原始文本）。
+/// 容量不足返回 false，调用方回落为整段提交（保持文本不丢）。
+fn push_compose_segment(state: &mut EditState, buf_chars: u8, text: &str) -> bool {
+    let chars = text.chars().count();
+    if buf_chars == 0
+        || chars == 0
+        || chars > usize::from(u8::MAX)
+        || state.compose_stack.len() >= COMPOSE_STACK_CAPACITY
+        || state.compose_text.len() + text.len() > COMPOSE_TEXT_CAPACITY
+    {
+        return false;
+    }
+    if state.compose_text.push_str(text).is_err() {
+        return false;
+    }
+    let _ = state.compose_stack.push(buf_chars);
+    let _ = state.compose_text_lens.push(chars as u8);
+    true
+}
+
+fn truncate_compose_text_tail(state: &mut EditState, drop_chars: usize) {
+    let total_chars = state.compose_text.chars().count();
+    let keep = total_chars.saturating_sub(drop_chars);
+    if keep == 0 {
+        state.compose_text.clear();
+        return;
+    }
+    let kept: String = state.compose_text.chars().take(keep).collect();
+    state.compose_text.clear();
+    let _ = state.compose_text.push_str(&kept);
+}
+
+fn pop_compose_segment(state: &mut EditState) {
+    let _ = state.compose_stack.pop();
+    if let Some(chars) = state.compose_text_lens.pop() {
+        truncate_compose_text_tail(state, usize::from(chars));
+    } else {
+        state.compose_text.clear();
+    }
+}
+
+/// 取第 `seg_idx` 个已冻结组词段的原样文本；未保存文本（兼容旧状态）返回 None。
+fn compose_segment_text(state: &EditState, seg_idx: usize) -> Option<String> {
+    if state.compose_text_lens.len() != state.compose_stack.len()
+        || seg_idx >= state.compose_text_lens.len()
+    {
+        return None;
+    }
+    let start: usize = state.compose_text_lens[..seg_idx]
+        .iter()
+        .map(|&n| usize::from(n))
+        .sum();
+    let take = usize::from(state.compose_text_lens[seg_idx]);
+    let text: String = state.compose_text.chars().skip(start).take(take).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+fn synthetic_text_candidate(state: &EditState, text: &str) -> PipelineCandidate {
+    PipelineCandidate {
+        text: text.to_string(),
+        raw_word: text.to_string(),
+        comment: None,
+        kind: CandidateKind::Normal,
+        source: Source::Dictionary,
+        tier: diag_tier::EXACT,
+        match_level: None,
+        form: Form::Text.rank(),
+        score: None,
+        learnable: !state.mode.contains(ModeBits::ASCII),
+        consumed_syllables: 0,
+        reasons: 0,
+        score_trace: crate::pipeline::record::ScoreTrace::default(),
+    }
 }
 
 #[inline]
