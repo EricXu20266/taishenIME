@@ -465,7 +465,12 @@ UINT WINAPI ImeToAsciiEx(UINT uVirKey, UINT /*uChar*/,
                         scheduleClearUi();
                     }
                 }
-            }        }
+            } else if (verdict == taishen::kKeyVerdictPass) {
+                // Pass 透传兜底：与 ImeProcessKey 的上报幂等，覆盖宿主未调测试阶段的路径。
+                taishen::ReportSurroundingPassthrough(g_editState, Client(), g_renderSessionId,
+                                                      effVk, rawVk, shiftDown, ctrlDown, altDown);
+            }
+        }
 
         if (needUiHide) {
             Client().SendHide(g_renderSessionId);

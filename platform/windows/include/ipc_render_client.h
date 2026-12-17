@@ -24,6 +24,8 @@
 
 namespace taishen {
 
+void ForceLog(const std::string& msg);
+
 class CRenderIpcClient {
 public:
     explicit CRenderIpcClient(std::wstring pipeName = ipc::kRenderPipeName);
@@ -356,10 +358,17 @@ inline void ReportSurroundingPassthrough(EditStateCache& editState,
 
     ipc::CandidateListResponse syncResp;
     if (client.SendSurroundingSync(sessionId, before, "", syncResp)) {
+        const bool prevAfterDigit = editState.afterDigit;
         editState.afterDigit = syncResp.afterDigit;
         editState.doubleQuoteOpen = syncResp.doubleQuoteOpen;
         editState.singleQuoteOpen = syncResp.singleQuoteOpen;
         editState.serverPostcardBytes = client.LastServerStatePostcard();
+        if (prevAfterDigit != editState.afterDigit) {
+            ForceLog(std::string("[PUNCT] afterDigit ") +
+                     (prevAfterDigit ? "1" : "0") + "->" +
+                     (editState.afterDigit ? "1" : "0") + " vk=" +
+                     std::to_string(rawVk));
+        }
     }
 }
 

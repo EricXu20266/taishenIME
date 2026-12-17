@@ -441,6 +441,9 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
     // 置于 ClassifyKey 之前：多行展开/收起是纯视图态，不改引擎状态，由宿主本地处理。
     if (effVk == VK_UP || effVk == VK_DOWN) {
         if (m_viewCache.candidates.empty()) {
+            taishen::ReportSurroundingPassthrough(m_editState, m_renderClient,
+                                                  m_renderSessionId, effVk, rawVk,
+                                                  shiftDown, ctrlDown, altDown);
             return finish(false);
         }
         m_multiRowExpanded = (effVk == VK_DOWN);
@@ -457,7 +460,14 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
         m_editState, static_cast<uint32_t>(rawVk), mods, caps,
         m_renderSessionId, &intentBytes);
     if (verdict != taishen::kKeyVerdictEatAndStep) {
-        // Eat：吞键不发 StepEvent；Pass：透传（光标前事实已由 OnTestKeyDown 经 SurroundingSync 上报）。
+        // Eat：吞键不发 StepEvent；Pass：透传。
+        // Why: 部分 TSF 宿主不调 OnTestKeyDown，Pass 键的光标前事实上报不能只依赖测试阶段——
+        // 这里做幂等兜底（同一数字重复上报仍是 after_digit=true；afterDigit 已清时不再发）。
+        if (verdict == taishen::kKeyVerdictPass) {
+            taishen::ReportSurroundingPassthrough(m_editState, m_renderClient,
+                                                  m_renderSessionId, effVk, rawVk,
+                                                  shiftDown, ctrlDown, altDown);
+        }
         return finish(verdict == taishen::kKeyVerdictEat);
     }
 
@@ -589,6 +599,10 @@ HRESULT CTextService::HandleRemoteKeyDown(ITfContext* pic, WPARAM wParam,
     }
 
     if (!resp.eaten) {
+        // 服务端未消费 → 按键将透传宿主，同样需要上报光标前事实（幂等兜底）。
+        taishen::ReportSurroundingPassthrough(m_editState, m_renderClient,
+                                              m_renderSessionId, effVk, rawVk,
+                                              shiftDown, ctrlDown, altDown);
         return finish(false);
     }
 

@@ -1186,6 +1186,26 @@ int main()
                 Check(client.SendReloadConfig() && client.RefreshClassifyGraph(100),
                       "F5-6: restore pair_punct=1 config");
             }
+
+            // 断言 7（DLL 层）：EditStateCache 空缓冲中文态 → ReportSurroundingPassthrough('1')
+            // → afterDigit=true → 本地图 ClassifyKey('.') 产出半角 '.'
+            {
+                taishen::EditStateCache dllSt;
+                taishen::ReportSurroundingPassthrough(dllSt, client, f5Sid, '1', '1',
+                                                      false, false, false);
+                Check(dllSt.afterDigit,
+                      "F5-7: DLL report(1) -> EditStateCache.afterDigit=true");
+                std::vector<uint8_t> dotIntent;
+                Check(client.ClassifyKey(dllSt, VK_OEM_PERIOD, 0, taishen::kInterpCapsLower,
+                                         f5Sid, &dotIntent) == taishen::kKeyVerdictEatAndStep,
+                      "F5-7: DLL afterDigit=true '.' eats");
+                taishen::DecodedKeyIntent dotDec;
+                Check(!dotIntent.empty() &&
+                          taishen::DecodeKeyIntentPostcard(dotIntent.data(),
+                                                           dotIntent.size(), dotDec) &&
+                          dotDec.TextUtf8() == ".",
+                      "F5-7: DLL afterDigit=true '.' -> halfwidth .");
+            }
         }
     }
 
