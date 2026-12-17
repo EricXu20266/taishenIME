@@ -4,10 +4,10 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.97+-orange.svg)](https://www.rust-lang.org)
 [![C++](https://img.shields.io/badge/C++-17-blue.svg)](https://isocpp.org)
-[![Version](https://img.shields.io/badge/version-0.2.4-blue.svg)](https://github.com/EricXu20266/taishenIME/releases)
+[![Version](https://img.shields.io/badge/version-0.2.6-blue.svg)](https://github.com/EricXu20266/taishenIME/releases)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-泰深输入法是一款从零自研的中文拼音输入法：**100% 本地离线运行、零广告、零弹窗、不上传任何输入数据**。当前版本 **0.2.4**，已发布 Windows 版。
+泰深输入法是一款从零自研的中文拼音输入法：**100% 本地离线运行、零广告、零弹窗、不上传任何输入数据**。当前版本 **0.2.6**，已发布 Windows 版。
 
 底层采用 **「超轻薄平台壳 + 独立后台服务 + 独立设置进程」** 架构：注入宿主软件的 TSF 模块仅 **~0.8 MB**（零引擎、零渲染、零网络库依赖），词库查询、**统计搭配 + 超轻量字级神经网络双层语言模型推理**与 Direct2D 全自绘界面统一由后台单一服务 `taishen_server.exe` 承载，多开软件不重复占内存，单键响应稳定在毫秒级；9 页设置中心独立为 Rust/NSH 进程 `taishen_settings.exe`。词库由独立工程 [taishen-dict](https://github.com/EricXu20266/taishen-dict) 构建与维护。
 
@@ -17,7 +17,7 @@
 
 | 项目 | 状态 |
 |---|---|
-| 当前版本 | `0.2.4`（唯一真源：根 `Cargo.toml` `[workspace.package]`） |
+| 当前版本 | `0.2.6`（唯一真源：根 `Cargo.toml` `[workspace.package]`） |
 | 全平台架构（OMNIPLATFORM） | ✅ 2026-12-16 合并入 `master`（merge commit `e3efd42`）：语义唯一真源（`crates/core` + `protocol` + `interp` + `runtime`），Windows 平台层收敛为薄壳，macOS 平台层 E2 代码收口，IPC v6 单真源 |
 | Windows 10 / 11 | ✅ 正式支持：x64 + x86（TSF 主链路 + 可选 IMM32 兼容层），覆盖 UWP / AppContainer、任务栏搜索与游戏 |
 | macOS | 🔧 平台层代码已收口并通过 CI 实编（`macos-dmg`），尚未正式发布 |
@@ -205,7 +205,7 @@ Expand-Archive dict.zip -DestinationPath resources -Force
 .\package.ps1 -SkipSign
 ```
 
-生成产物位于 `install/TaishenIME-Setup-0.2.4.exe`（约 `110 MB`），默认安装至 `C:\Program Files\TaishenIME`。无需本地编译的用户可直接前往 [Releases](https://github.com/EricXu20266/taishenIME/releases) 下载现成安装包。
+生成产物位于 `install/TaishenIME-Setup-0.2.6.exe`（约 `110 MB`），默认安装至 `C:\Program Files\TaishenIME`。无需本地编译的用户可直接前往 [Releases](https://github.com/EricXu20266/taishenIME/releases) 下载现成安装包。
 
 ### 4. 代码签名与系统顶层窗口穿透
 

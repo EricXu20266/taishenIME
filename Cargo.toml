@@ -25,7 +25,7 @@ exclude = [
 
 # 产品版本号唯一真源（S1-7 起迁入 workspace.package；各内部 crate 保持独立 patch 版本）。
 [workspace.package]
-version = "0.2.4"
+version = "0.2.6"
 
 [profile.release]
 lto = "thin"
