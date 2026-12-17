@@ -34,8 +34,8 @@
 
 ### 验证
 
-- Rust：protocol/core/runtime/compiler/dict/interp 等全量测试通过（weight_opt 长耗时语料用例
-  单次 10 分钟窗口未跑完，与改动无关）；`compiler -- classify` 穷举等价 100%（174,973,440 点）。
+- Rust：workspace 全量测试通过（含 weight_opt 26 passed，单独复跑 274.9s 全绿）；
+  `compiler -- classify` 穷举等价 100%（174,973,440 点）。
 - C++：x64 `--clean-first` + x86 全量重编通过；ctest 6/6 通过
   （`test_q31_contracts|test_punctuation|test_step_event|test_ascii_mode|test_candidate_window|test_render_ipc`）。
 - `tools/check-structure.ps1`：PASS（含 check_alpha）。
