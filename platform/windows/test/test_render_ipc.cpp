@@ -930,15 +930,16 @@ int main()
                       taishen::kKeyVerdictPass,
                   "E1: idle Esc passes through");
 
-            // E1：Shift+字母经 ClassifyKey 产出大写（CapsLock/Shift 口径修复核心）——
-            // caps=ShiftUpper → Char 大写；与 macOS shifted != caps_lock 口径一致。
+            // V0.5.10 / B-20：Shift/CapsLock 字母经 ClassifyKey 产出 CommitChar（直接上屏大写），
+            // caps=ShiftUpper/CapsLock → 大写；CapsLock+Shift → 小写。
             taishen::EditStateCache shiftSt;
             std::vector<uint8_t> shiftIntent;
             Check(client.ClassifyKey(shiftSt, 'R', taishen::kInterpModShift,
                                      taishen::kInterpCapsShiftUpper, sid, &shiftIntent) ==
                           taishen::kKeyVerdictEatAndStep &&
-                      !shiftIntent.empty(),
-                  "E1: Shift+R eats with intent");
+                      !shiftIntent.empty() &&
+                      shiftIntent[0] == taishen::keyintent::kTagCommitChar,
+                  "E1: Shift+R eats with CommitChar intent (direct output)");
             taishen::DecodedKeyIntent shiftDec;
             Check(!shiftIntent.empty() &&
                       taishen::DecodeKeyIntentPostcard(shiftIntent.data(),
@@ -1736,20 +1737,46 @@ int main()
                           send('2', 0, false) && send('D', 0, false),
                       "F4c e2e: Unicode U4e2d sequence IPC ok");
 
-                // (5b) TD-5：Shift+R / Shift+U 序列经 ClassifyKey → StepEvent 产出真实候选。
-                //      TD-5 新增 special_prefix α 字段（VAR 0x21）后，buffer 单字符 R/U/c 时
-                //      数字键被规则 22 吞为字符，打通 NumberUpper/Unicode 入口（旧死锁：
-                //      buffer="R" len=1 special=None，数字键判 Pass 无法入缓冲）。
-                //      R12.5 → 大写金额候选（壹拾贰 / 壹拾贰元伍角）；U4e2d → 中。
-                Check(send('R', kShift, true) && send('1', 0, false) && send('2', 0, false) &&
+                // (5b) V0.5.10 / B-20：中文模式 Shift+字母直接上屏大写（不再入拼音缓冲）。
+                Check(send('R', kShift, true) && resp.eaten && resp.committed == "R" &&
+                          resp.pinyin.empty(),
+                      "V0.5.10 e2e: Shift+R directly commits uppercase R");
+                Check(send('U', kShift, true) && resp.eaten && resp.committed == "U" &&
+                          resp.pinyin.empty(),
+                      "V0.5.10 e2e: Shift+U directly commits uppercase U");
+
+                // (5c) TD-5 特殊模式入口（R12.5 / U4e2d）：Shift+字母已改为直出大写，
+                //      这里显式送 Char('R')/Char('U') intent（postcard: tag 0 + len 1 + byte）
+                //      覆盖 special_prefix（VAR 0x21）数字放行链。
+                auto sendExplicitIntent = [&](const std::vector<uint8_t>& intent) -> bool {
+                    taishen::ipc::KeyInputRequest req;
+                    req.seq = seq++;
+                    req.sessionId = sid;
+                    req.hostPid = GetCurrentProcessId();
+                    req.vk = 0;
+                    req.rawVk = 0;
+                    req.fresh = true;
+                    req.asciiMode = false;
+                    req.intentB64 = taishen::Base64Encode(intent.data(), intent.size());
+                    const bool ok = c.SendKeyInput(req, resp, 200);
+                    if (ok && !resp.stateB64.empty()) {
+                        state = resp.stateB64;
+                    }
+                    return ok;
+                };
+                Check(sendExplicitIntent({taishen::keyintent::kTagChar, 1,
+                                          static_cast<uint8_t>('R')}) &&
+                          send('1', 0, false) && send('2', 0, false) &&
                           send(VK_OEM_PERIOD, 0, false) && send('5', 0, false),
-                      "TD-5 e2e: Shift+R 12.5 sequence IPC ok");
+                      "TD-5 e2e: R12.5 sequence IPC ok");
                 Check(std::any_of(resp.candidates.begin(), resp.candidates.end(),
                                   [](const auto& c) { return c.text == "壹拾贰元伍角"; }),
                       "TD-5 e2e: R12.5 produces uppercase amount candidate 壹拾贰元伍角");
-                Check(send('U', kShift, true) && send('4', 0, false) && send('E', 0, false) &&
+                Check(sendExplicitIntent({taishen::keyintent::kTagChar, 1,
+                                          static_cast<uint8_t>('U')}) &&
+                          send('4', 0, false) && send('E', 0, false) &&
                           send('2', 0, false) && send('D', 0, false),
-                      "TD-5 e2e: Shift+U 4e2d sequence IPC ok");
+                      "TD-5 e2e: U4e2d sequence IPC ok");
                 // Unicode 候选 DisplayText 带注释：text="中" + comment="U+4E2D" → "中\tU+4E2D"
                 Check(!resp.candidates.empty() && resp.candidates[0].text == "中\tU+4E2D",
                       "TD-5 e2e: U4e2d produces candidate 中 (U+4E2D)");

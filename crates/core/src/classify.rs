@@ -511,13 +511,23 @@ pub(crate) fn classify_ref_impl(
     }
 
     // 18. chinese_letter_eat (tsf_keyevent.cpp:351)
+    // V0.5.10 / B-20 口径：中文模式下 Shift / CapsLock 字母直接上屏（有候选先上屏默认候选），
+    // CapsLock+Shift 反相输出小写；其余无修饰字母进拼音缓冲。
     if let LogicalKey::Alpha(ch @ b'A'..=b'Z') = key {
         if !ctrl && !alt {
-            let out_ch = match event.caps {
-                CapsMode::Lower => ch.to_ascii_lowercase() as char,
-                CapsMode::ShiftUpper | CapsMode::CapsLock => ch as char,
-            };
-            return (KeyVerdict::EatAndStep, Some(KeyIntent::Char(out_ch)));
+            let direct = event.caps != CapsMode::Lower || shift;
+            if direct {
+                let out_ch = if event.caps == CapsMode::Lower {
+                    ch.to_ascii_lowercase() as char
+                } else {
+                    ch as char
+                };
+                return (KeyVerdict::EatAndStep, Some(KeyIntent::CommitChar(out_ch)));
+            }
+            return (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::Char(ch.to_ascii_lowercase() as char)),
+            );
         }
         return (KeyVerdict::Pass, None);
     }
@@ -1442,6 +1452,56 @@ mod tests {
         assert_eq!(
             classify_ref(&cfg_pair, &st_cn_again, ev(LogicalKey::Period, false)),
             (KeyVerdict::EatAndStep, Some(KeyIntent::Char('。')))
+        );
+    }
+
+    /// V0.5.10 / B-20 回归：中文模式 Shift / CapsLock 字母直出（CommitChar），
+    /// CapsLock+Shift 反相小写；无修饰字母仍走 Char 进拼音缓冲；英文模式始终透传。
+    #[test]
+    fn caps_lock_and_shift_letters_commit_directly() {
+        let cfg = ClassifyConfig::default();
+        let idle = EditState::default();
+        let evc = |mods: u16, caps: CapsMode| ClassifyKeyEvent {
+            key: LogicalKey::Alpha(b'A'),
+            mods: Mods(mods),
+            caps,
+        };
+
+        // 中文无修饰：进缓冲的小写 Char
+        assert_eq!(
+            classify_ref(&cfg, &idle, evc(0, CapsMode::Lower)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('a')))
+        );
+        // Shift 单独：大写直出
+        assert_eq!(
+            classify_ref(&cfg, &idle, evc(Mods::SHIFT, CapsMode::ShiftUpper)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::CommitChar('A')))
+        );
+        // CapsLock：大写直出
+        assert_eq!(
+            classify_ref(&cfg, &idle, evc(0, CapsMode::CapsLock)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::CommitChar('A')))
+        );
+        // CapsLock + Shift（反相）：小写直出
+        assert_eq!(
+            classify_ref(&cfg, &idle, evc(Mods::SHIFT, CapsMode::Lower)),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::CommitChar('a')))
+        );
+        // 英文模式：Shift / CapsLock 均透传宿主
+        let mut ascii = EditState::default();
+        ascii.mode.set(ModeBits::ASCII, true);
+        assert_eq!(
+            classify_ref(&cfg, &ascii, evc(Mods::SHIFT, CapsMode::ShiftUpper)),
+            (KeyVerdict::Pass, None)
+        );
+        assert_eq!(
+            classify_ref(&cfg, &ascii, evc(0, CapsMode::CapsLock)),
+            (KeyVerdict::Pass, None)
+        );
+        // Ctrl 组合仍透传
+        assert_eq!(
+            classify_ref(&cfg, &idle, evc(Mods::CTRL, CapsMode::Lower)),
+            (KeyVerdict::Pass, None)
         );
     }
 }

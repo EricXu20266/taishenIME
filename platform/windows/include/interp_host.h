@@ -511,7 +511,7 @@ struct DecodedKeyIntent {
 };
 
 /// 零堆分配解码 `protocol::KeyIntent` postcard 字节流：
-/// - Char(0) / PunctPair(23) 解码为文本输出意图；
+/// - Char(0) / CommitChar(27) / PunctPair(23) 解码为文本输出意图；
 /// - 其余已知控制意图（1..kKeyIntentCount-1）归为 Kind::Other 并返回 true；
 /// - 未知 tag（>= kKeyIntentCount，例如旧 DLL 遇到新 server 追加变体）显式返回 false，
 ///   同时在 `out.variant` 保留原始 tag 供调用方记录日志。
@@ -528,6 +528,15 @@ inline bool DecodeKeyIntentPostcard(const uint8_t* data, size_t len, DecodedKeyI
     }
     out.variant = static_cast<uint32_t>(tag <= 0xFFFFFFFFULL ? tag : 0xFFFFFFFFu);
     if (tag == keyintent::kTagChar) {
+        if (!detail::ReadPostcardCharUtf8(data, len, pos, out.openUtf8, out.openLen)) {
+            out = DecodedKeyIntent{};
+            out.variant = static_cast<uint32_t>(tag);
+            return false;
+        }
+        out.kind = DecodedKeyIntent::Kind::Char;
+        return true;
+    }
+    if (tag == keyintent::kTagCommitChar) {
         if (!detail::ReadPostcardCharUtf8(data, len, pos, out.openUtf8, out.openLen)) {
             out = DecodedKeyIntent{};
             out.variant = static_cast<uint32_t>(tag);

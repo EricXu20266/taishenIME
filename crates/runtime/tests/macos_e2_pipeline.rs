@@ -77,8 +77,6 @@ const KEY_C: u32 = 0x08;
 const KEY_E: u32 = 0x0E;
 const KEY_N: u32 = 0x2D;
 const KEY_I: u32 = 0x22;
-const KEY_R: u32 = 0x0F;
-const KEY_U: u32 = 0x20;
 const KEY_0: u32 = 0x1D;
 const KEY_1: u32 = 0x12;
 const KEY_2: u32 = 0x13;
@@ -402,11 +400,17 @@ fn td5_special_modes() {
     let cfg = ClassifyConfig::default();
     let g = graph(&cfg);
 
-    // Shift+R 进入数字大写模式，输入 12.5 → 壹拾贰元伍角
+    // R 进入数字大写模式（V0.5.10 后 Shift+R 已改为直接上屏大写字母，入口用 Char intent 验证），
+    // 输入 12.5 → 壹拾贰元伍角
     {
         let sid = host.create_session();
         host.reset(sid);
-        press(host, &g, sid, KEY_R, SHIFT, CapsMode::ShiftUpper);
+        host.step_event(
+            sid,
+            InputEvent::Key {
+                intent: KeyIntent::Char('R'),
+            },
+        );
         type_chars(host, &g, sid, &[KEY_1, KEY_2, KEY_PERIOD, KEY_5]);
         let cands: Vec<String> = host
             .session_all_candidates(sid)
@@ -420,11 +424,16 @@ fn td5_special_modes() {
         host.destroy_session(sid);
     }
 
-    // Shift+U 进入 Unicode 模式，输入 4e2d → 中
+    // U 进入 Unicode 模式，输入 4e2d → 中
     {
         let sid = host.create_session();
         host.reset(sid);
-        press(host, &g, sid, KEY_U, SHIFT, CapsMode::ShiftUpper);
+        host.step_event(
+            sid,
+            InputEvent::Key {
+                intent: KeyIntent::Char('U'),
+            },
+        );
         type_chars(host, &g, sid, &[KEY_4, KEY_E, KEY_2, KEY_D]);
         let cands: Vec<String> = host
             .session_all_candidates(sid)
@@ -466,13 +475,32 @@ fn orchestration_edit_keys() {
     let g = graph(&cfg);
     let sid = host.create_session();
 
-    // CapsLock+Shift+A → 'a'（build_caps_mode: CapsLock && Shift → Lower）
+    // V0.5.10 / B-20：Shift+A / CapsLock+A 直出大写，CapsLock+Shift+A 反相直出小写。
+    host.reset(sid);
+    let (_, intent_shift, reply_shift) = press(host, &g, sid, KEY_A, SHIFT, CapsMode::ShiftUpper);
+    assert_eq!(
+        intent_shift,
+        Some(KeyIntent::CommitChar('A')),
+        "Shift+A 应产出 CommitChar('A')"
+    );
+    assert_eq!(
+        reply_shift.and_then(|r| r.committed_text),
+        Some("A".to_string()),
+        "Shift+A 应直接上屏 A"
+    );
+    host.reset(sid);
+    let (_, intent_caps, _) = press(host, &g, sid, KEY_A, Mods::NONE, CapsMode::CapsLock);
+    assert_eq!(
+        intent_caps,
+        Some(KeyIntent::CommitChar('A')),
+        "CapsLock+A 应产出 CommitChar('A')"
+    );
     host.reset(sid);
     let (_, intent, _) = press(host, &g, sid, KEY_A, SHIFT, CapsMode::Lower);
     assert_eq!(
         intent,
-        Some(KeyIntent::Char('a')),
-        "CapsLock+Shift+A 应产出小写 'a'"
+        Some(KeyIntent::CommitChar('a')),
+        "CapsLock+Shift+A 应产出 CommitChar('a')"
     );
 
     // 输入 ni 后 Backspace 删一个字符

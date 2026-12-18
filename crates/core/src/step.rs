@@ -549,7 +549,7 @@ fn handle_key_intent(
                 }
                 return;
             }
-            KeyIntent::Char(_) => {
+            KeyIntent::Char(_) | KeyIntent::CommitChar(_) => {
                 clear_transient_buffer(state);
             }
             _ => {}
@@ -558,6 +558,18 @@ fn handle_key_intent(
     match intent {
         KeyIntent::Char(ch) => {
             handle_char_key(
+                dict,
+                memory,
+                state,
+                opts,
+                ch,
+                host_tx,
+                memory_deltas,
+                composition_boundary,
+            );
+        }
+        KeyIntent::CommitChar(ch) => {
+            handle_commit_char_key(
                 dict,
                 memory,
                 state,
@@ -980,6 +992,55 @@ fn handle_char_key(
         delete_before_caret: 0,
         commit_text: Some(committed),
         preedit: if had_buf {
+            Some(Preedit {
+                text: String::new(),
+                caret_grapheme: 0,
+            })
+        } else {
+            None
+        },
+        caret_delta: 0,
+    });
+}
+
+/// 中文模式 Shift / CapsLock 字母直出（V0.5.10 / B-20 口径）：
+/// 先上屏当前待定文本（组词态取已选前缀；普通态取首位候选并学习；无候选则丢弃未完成拼音），
+/// 再直接提交该字母字符，不进入拼音缓冲。
+#[allow(clippy::too_many_arguments)]
+fn handle_commit_char_key(
+    dict: &dyn LexiconSnapshot,
+    memory: &dyn MemoryView,
+    state: &mut EditState,
+    opts: &DecodeOptions,
+    ch: char,
+    host_tx: &mut Option<HostTransaction>,
+    memory_deltas: &mut Vec<MemoryDelta>,
+    composition_boundary: &mut bool,
+) {
+    let had_input = !state.buffer.is_empty() || state.in_compose;
+    let mut committed = String::new();
+    if state.in_compose && !state.compose_stack.is_empty() {
+        let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
+        committed.push_str(&frozen_prefix);
+    } else if !state.buffer.is_empty() {
+        let cands = query_candidates(dict, memory, state, opts);
+        if let Some(first) = cands.first() {
+            committed.push_str(&first.text);
+            emit_commit_memory_deltas(dict, state, first, memory_deltas);
+            append_rolling_cjk(state, &first.text);
+        }
+    }
+    clear_transient_buffer(state);
+    committed.push(ch);
+    update_punct_from_text(&mut state.punct, &committed);
+    if is_sentence_end_punct(ch) {
+        state.rolling_cjk.clear();
+    }
+    *composition_boundary = true;
+    *host_tx = Some(HostTransaction {
+        delete_before_caret: 0,
+        commit_text: Some(committed),
+        preedit: if had_input {
             Some(Preedit {
                 text: String::new(),
                 caret_grapheme: 0,
@@ -4067,5 +4128,75 @@ mod tests {
                 .any(|d| matches!(d, MemoryDelta::LearnWord { word, .. } if word == "你好")),
             "组合外应发射 LearnWord 增量"
         );
+    }
+
+    /// V0.5.10 / B-20：CommitChar 提交当前候选后直接上屏字母。
+    #[test]
+    fn commit_char_commits_pending_then_letter() {
+        let (lex, mem) = step_fixture();
+
+        // 空缓冲：直接上屏字母，不进入拼音缓冲。
+        let out = step(
+            &lex,
+            &mem,
+            &EditState::default(),
+            InputEvent::Key {
+                intent: KeyIntent::CommitChar('A'),
+            },
+        );
+        let tx = out.host_tx.as_ref().expect("CommitChar 必须产生宿主事务");
+        assert_eq!(tx.commit_text.as_deref(), Some("A"));
+        assert!(out.next_state.buffer.is_empty());
+        assert_eq!(out.next_state.page_len, 0);
+
+        // 有拼音缓冲 + 候选："ni" + CommitChar('A') → 默认候选「你」+ A，缓冲清空。
+        let mut st = EditState::default();
+        for ch in "ni".chars() {
+            let _ = st.buffer.push(ch);
+        }
+        st.cursor = 2;
+        st.page_len = 1;
+        let out = step(
+            &lex,
+            &mem,
+            &st,
+            InputEvent::Key {
+                intent: KeyIntent::CommitChar('A'),
+            },
+        );
+        let tx = out.host_tx.as_ref().expect("CommitChar 必须产生宿主事务");
+        let committed = tx.commit_text.as_deref().unwrap_or("");
+        assert!(
+            committed.ends_with('A') && committed.chars().count() >= 2,
+            "应有候选 + 'A'，实际 {committed:?}"
+        );
+        assert!(out.next_state.buffer.is_empty());
+        assert_eq!(out.next_state.page_len, 0);
+
+        // 组词态：只提交已选前缀 + 字母，不消费剩余拼音候选。
+        let mut compose = EditState::default();
+        for ch in "nihao".chars() {
+            let _ = compose.buffer.push(ch);
+        }
+        compose.cursor = 5;
+        compose.in_compose = true;
+        let _ = compose.compose_stack.push(2);
+        let _ = compose.compose_text.push_str("你");
+        let _ = compose.compose_text_lens.push(1);
+        let out = step(
+            &lex,
+            &mem,
+            &compose,
+            InputEvent::Key {
+                intent: KeyIntent::CommitChar('B'),
+            },
+        );
+        let tx = out
+            .host_tx
+            .as_ref()
+            .expect("组词态 CommitChar 必须产生宿主事务");
+        assert_eq!(tx.commit_text.as_deref(), Some("你B"));
+        assert!(!out.next_state.in_compose);
+        assert!(out.next_state.buffer.is_empty());
     }
 }

@@ -130,6 +130,9 @@ pub enum KeyIntent {
     MoveSyllableLeft,
     /// F4c 第二刀：Tab / Ctrl+→ 按拼音音节边界右移光标。
     MoveSyllableRight,
+    /// 中文模式 Shift / CapsLock 字母直出（V0.5.10 / B-20 口径）：
+    /// 提交当前候选/组词前缀（如有）后直接上屏字符，不进入拼音缓冲。
+    CommitChar(char),
 }
 
 /// 吞键裁决

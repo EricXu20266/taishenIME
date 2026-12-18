@@ -32,7 +32,8 @@ constexpr uint32_t kTagPunctPair = 23;
 constexpr uint32_t kTagBackspaceSyllable = 24;
 constexpr uint32_t kTagMoveSyllableLeft = 25;
 constexpr uint32_t kTagMoveSyllableRight = 26;
+constexpr uint32_t kTagCommitChar = 27;
 
-constexpr uint32_t kKeyIntentCount = 27;
+constexpr uint32_t kKeyIntentCount = 28;
 
 } // namespace taishen::keyintent

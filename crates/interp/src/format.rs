@@ -104,6 +104,7 @@ pub(crate) const INTENT_NONE: u32 = 0;
 /// - `0x0000_0001..=0x0000_0018`：24 个无参枚举变体（落入 u16，可直接用于 `IN_RANGE`）
 /// - `0x0000_0100..=0x0000_01FF`：`SelectDigit(d)`（落入 u16，可直接用于 `IN_RANGE`）
 /// - `0x0100_0000..=0x0110_FFFF`：`Char(c)`（低 24 位为合法 Unicode 标量值）
+/// - `0x0200_0000..=0x0210_FFFF`：`CommitChar(c)`（低 24 位为合法 Unicode 标量值）
 #[cfg(test)]
 pub(crate) const fn encode_intent(intent: KeyIntent) -> u32 {
     match intent {
@@ -133,6 +134,7 @@ pub(crate) const fn encode_intent(intent: KeyIntent) -> u32 {
         KeyIntent::MoveSyllableRight => 0x0018,
         KeyIntent::SelectDigit(d) => 0x0100 | (d as u32),
         KeyIntent::Char(c) => 0x0100_0000 | (c as u32),
+        KeyIntent::CommitChar(c) => 0x0200_0000 | (c as u32),
         // KeyIntent 为 #[non_exhaustive]，但本分支仅覆盖当前 protocol 变体
         _ => 0,
     }
@@ -168,6 +170,10 @@ pub(crate) const fn decode_intent(raw: u32) -> Option<KeyIntent> {
         0x0100..=0x01FF => Some(KeyIntent::SelectDigit((raw & 0xFF) as u8)),
         0x0100_0000..=0x0110_FFFF => match char::from_u32(raw & 0x00FF_FFFF) {
             Some(c) => Some(KeyIntent::Char(c)),
+            None => None,
+        },
+        0x0200_0000..=0x0210_FFFF => match char::from_u32(raw & 0x00FF_FFFF) {
+            Some(c) => Some(KeyIntent::CommitChar(c)),
             None => None,
         },
         _ => None,

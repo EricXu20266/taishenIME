@@ -261,6 +261,8 @@ mod tests {
             KeyIntent::Confirm,
             KeyIntent::SelectDigit(3),
             KeyIntent::Char('中'),
+            KeyIntent::CommitChar('A'),
+            KeyIntent::CommitChar('a'),
         ];
         for intent in cases {
             let raw = encode_intent(intent);
@@ -272,6 +274,7 @@ mod tests {
         assert_eq!(encode_intent(KeyIntent::BackspaceSyllable), 0x0016);
         assert_eq!(encode_intent(KeyIntent::MoveSyllableLeft), 0x0017);
         assert_eq!(encode_intent(KeyIntent::MoveSyllableRight), 0x0018);
+        assert_eq!(encode_intent(KeyIntent::CommitChar('A')), 0x0200_0041);
     }
 
     #[test]

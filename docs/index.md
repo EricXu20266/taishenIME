@@ -71,6 +71,8 @@
 
 | 文件 | 日期 |
 |------|------|
+| [changelogs/CHANGELOG_2026-12-18.md](changelogs/CHANGELOG_2026-12-18.md) | 2026-12-18 微软输入法卡死真因修正（微软拼音 UDP 临时文件耗尽）+ CapsLock/Shift 字母直出大写（`KeyIntent::CommitChar`） |
+| [changelogs/CHANGELOG_2026-12-17.md](changelogs/CHANGELOG_2026-12-17.md) | 2026-12-17 切换输入法卡死（OnChange 隔离）、组词选字一致性与游戏内数字修复、数字后小数点保半角 |
 | [changelogs/CHANGELOG_2026-12-14.md](changelogs/CHANGELOG_2026-12-14.md) | 2026-12-14 F5 标点语义下沉 + 审计修复 + F8 门禁升级·协议收口与全量发布矩阵（2026-12-15 补记） |
 | [changelogs/CHANGELOG_2026-12-13.md](changelogs/CHANGELOG_2026-12-13.md) | 2026-12-13 全平台修复 §零 + F0–F3 + F4a/F4b：α 完备性门禁、IPC 版本 6、数字选词意图修正、翻页进组词归位、digit_slots 接线、StepEvent 能力 + intent 驱动（提交 `df07310`…`face4a7`/`0a65fc5`/`0dfbd3f`） |
 | [changelogs/CHANGELOG_2026-12-05.md](changelogs/CHANGELOG_2026-12-05.md) | 2026-12-05 C++ 单文件行数棘轮清账：taishen_server 2523→813、settings_window 1820→782、imm32_ime 1461→957，棘轮表移除 |
@@ -89,6 +91,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [bugs/BUG_2026-12-18.md](bugs/BUG_2026-12-18.md) | 2026-12-18 两项：微软输入法切换卡死真因（微软拼音 UDP 临时文件占满 65535 个槽位空转，非泰深 TSF 代码）；中文模式 CapsLock/Shift 字母未直出大写（新增 `KeyIntent::CommitChar` 恢复 V0.5.10 / B-20 口径） |
 | [bugs/BUG_2026-12-17.md](bugs/BUG_2026-12-17.md) | 2026-12-17 三项：微软→泰深→微软切换后 ctfmon 空转卡死（OnChange 内回写 Compartment/刷新语言栏重入）；组词翻页选字与候选屏不一致（冻结文本重解析 top1 + 组词首位单字规则退化）；WOW 上屏附带候选序号（同组词首位退化致数字透传） |
 | [bugs/BUG_2026-12-05.md](bugs/BUG_2026-12-05.md) | 2026-12-05 两项：纯声母 `zhrmghg` 7 字词不可达（词库固定条目规避，根因未修）+ C++ 行数棘轮滞后致架构边界检查失败（三文件拆分达标，棘轮表移除） |
 | [bugs/BUG_2026-12-04_candidate_window_stale_caret_on_page_switch.md](bugs/BUG_2026-12-04_candidate_window_stale_caret_on_page_switch.md) | 2026-12-04 切页面首键候选窗闪在旧输入框位置：TSF 切页面返回旧 selection 矩形（成功但过期），最终用 UIA 焦点元素矩形判定输入框身份 + 服务端短暂按住解决（`f91ab2f`…`2863503`） |

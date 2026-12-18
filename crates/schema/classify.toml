@@ -136,7 +136,7 @@ verdict = "Pass"
 
 [[rule]]
 id = "chinese_letter_eat"
-desc = "tsf_keyevent.cpp:351 中文模式无 Ctrl/Alt 修饰字母吞键"
+desc = "tsf_keyevent.cpp:351 中文模式无 Ctrl/Alt 修饰字母吞键；Shift/CapsLock（caps != Lower，含 CapsLock+Shift 反相）→ CommitChar 直接上屏字母，其余 → Char 进拼音缓冲"
 when = "key in AlphaA..AlphaZ && !mods.ctrl && !mods.alt"
 verdict = "EatAndStep"
 

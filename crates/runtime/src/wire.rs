@@ -1121,12 +1121,20 @@ mod tests {
         for (idx, (_, val)) in tag_consts.iter().enumerate() {
             assert_eq!(*val, idx as u32, "KeyIntent kTag* 判别值必须连续对齐 0..N");
         }
-        // F4c 第二刀：末尾追加 3 个音节变体，末位为 MoveSyllableRight（26），
-        // 线判别值与 postcard 一致。
+        // 末尾追加的变体线判别值与 postcard 一致：MoveSyllableRight=26 → CommitChar=27。
         let move_right_wire = postcard::to_allocvec(&protocol::KeyIntent::MoveSyllableRight)
             .expect("encode MoveSyllableRight");
+        let commit_char_wire = postcard::to_allocvec(&protocol::KeyIntent::CommitChar('A'))
+            .expect("encode CommitChar");
         assert_eq!(
             tag_consts.last().cloned(),
+            Some(("kTagCommitChar".to_string(), u32::from(commit_char_wire[0])))
+        );
+        assert_eq!(
+            tag_consts
+                .iter()
+                .find(|(n, _)| n == "kTagMoveSyllableRight")
+                .cloned(),
             Some((
                 "kTagMoveSyllableRight".to_string(),
                 u32::from(move_right_wire[0])

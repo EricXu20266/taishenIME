@@ -204,19 +204,32 @@ pub fn build_rule_dag(
     }
 
     // ── Rules 17 & 18: ascii_mode_letter_pass + chinese_letter_eat (tsf_keyevent.cpp:344-358) ──
+    //      中文模式 Shift / CapsLock 字母 → CommitChar 直出（大写；CapsLock+Shift 反相小写）；
+    //      其余无修饰字母 → Char(小写) 进拼音缓冲。
     {
         let mut lower_dispatch = pass;
-        let mut upper_dispatch = pass;
+        let mut direct_upper_dispatch = pass;
+        let mut direct_lower_dispatch = pass;
         let mut all_alpha_codes = Vec::with_capacity(26);
         for b in (b'A'..=b'Z').rev() {
             let codes = codes_for(keys, LogicalKey::Alpha(b));
-            let lo_leaf = dag.ret_eat_step(Some(KeyIntent::Char(b.to_ascii_lowercase() as char)));
-            let hi_leaf = dag.ret_eat_step(Some(KeyIntent::Char(b as char)));
+            let lo = b.to_ascii_lowercase() as char;
+            let lo_leaf = dag.ret_eat_step(Some(KeyIntent::Char(lo)));
+            let direct_lo_leaf = dag.ret_eat_step(Some(KeyIntent::CommitChar(lo)));
+            let direct_hi_leaf = dag.ret_eat_step(Some(KeyIntent::CommitChar(b as char)));
             lower_dispatch = dag.match_codes(&codes, lo_leaf, lower_dispatch);
-            upper_dispatch = dag.match_codes(&codes, hi_leaf, upper_dispatch);
+            direct_lower_dispatch = dag.match_codes(&codes, direct_lo_leaf, direct_lower_dispatch);
+            direct_upper_dispatch = dag.match_codes(&codes, direct_hi_leaf, direct_upper_dispatch);
             all_alpha_codes.extend(codes);
         }
-        let by_caps = dag.eq(VAR_CAPS, 0, lower_dispatch, upper_dispatch);
+        // caps==Lower 时若 Shift 按下（CapsLock+Shift 反相）→ 直出小写，否则正常进缓冲。
+        let lower_branch = dag.bit_all(
+            VAR_MODS,
+            u32::from(Mods::SHIFT),
+            direct_lower_dispatch,
+            lower_dispatch,
+        );
+        let by_caps = dag.eq(VAR_CAPS, 0, lower_branch, direct_upper_dispatch);
         let no_ctrl_alt = dag.bit_none(VAR_MODS, u32::from(Mods::CTRL | Mods::ALT), by_caps, pass);
         let alpha_body = dag.eq(VAR_MODE_ASCII, 1, pass, no_ctrl_alt);
         cur = dag.match_codes(&all_alpha_codes, alpha_body, cur);

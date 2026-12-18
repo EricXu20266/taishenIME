@@ -93,6 +93,7 @@ pub const fn encode_intent(intent: KeyIntent) -> u32 {
         KeyIntent::MoveSyllableRight => 0x0018,
         KeyIntent::SelectDigit(d) => 0x0100 | (d as u32),
         KeyIntent::Char(c) => 0x0100_0000 | (c as u32),
+        KeyIntent::CommitChar(c) => 0x0200_0000 | (c as u32),
         _ => 0,
     }
 }
