@@ -970,7 +970,12 @@ fn handle_char_key(
     }
     let mut committed = String::new();
     let had_buf = !state.buffer.is_empty();
-    if had_buf {
+    if state.in_compose {
+        // 组词态按标点：提交已选前缀 + 本标点并结束组词，不消费候选（旧版 B-22 口径）。
+        let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
+        committed.push_str(&frozen_prefix);
+        clear_transient_buffer(state);
+    } else if had_buf {
         let cands = query_candidates(dict, memory, state, opts);
         if let Some(first) = cands.first() {
             committed.push_str(&first.text);
@@ -1073,7 +1078,12 @@ fn handle_punct_pair_key(
 ) {
     let mut committed = String::new();
     let had_buf = !state.buffer.is_empty();
-    if had_buf {
+    if state.in_compose {
+        // 组词态按配对符：提交已选前缀 + 配对符并结束组词，不消费候选（旧版 B-22 口径）。
+        let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
+        committed.push_str(&frozen_prefix);
+        clear_transient_buffer(state);
+    } else if had_buf {
         let cands = query_candidates(dict, memory, state, opts);
         if let Some(first) = cands.first() {
             committed.push_str(&first.text);
@@ -4198,5 +4208,50 @@ mod tests {
         assert_eq!(tx.commit_text.as_deref(), Some("你B"));
         assert!(!out.next_state.in_compose);
         assert!(out.next_state.buffer.is_empty());
+    }
+
+    /// 组词态按标点/配对符：提交已选前缀 + 标点并结束组词，不消费剩余音节候选（旧版 B-22）。
+    #[test]
+    fn compose_punctuation_commits_frozen_prefix() {
+        let (lex, mem) = step_fixture();
+        let mut compose = EditState::default();
+        for ch in "nihao".chars() {
+            let _ = compose.buffer.push(ch);
+        }
+        compose.cursor = 5;
+        compose.in_compose = true;
+        let _ = compose.compose_stack.push(2);
+        let _ = compose.compose_text.push_str("你");
+        let _ = compose.compose_text_lens.push(1);
+
+        let out = step(
+            &lex,
+            &mem,
+            &compose,
+            InputEvent::Key {
+                intent: KeyIntent::Char('，'),
+            },
+        );
+        let tx = out.host_tx.as_ref().expect("组词态标点必须产生宿主事务");
+        assert_eq!(tx.commit_text.as_deref(), Some("你，"));
+        assert!(!out.next_state.in_compose);
+        assert!(out.next_state.buffer.is_empty());
+
+        let out2 = step(
+            &lex,
+            &mem,
+            &compose,
+            InputEvent::Key {
+                intent: KeyIntent::PunctPair {
+                    open: '（',
+                    close: '）',
+                    caret_delta: -1,
+                },
+            },
+        );
+        let tx2 = out2.host_tx.as_ref().expect("组词态配对符必须产生宿主事务");
+        assert_eq!(tx2.commit_text.as_deref(), Some("你（）"));
+        assert_eq!(tx2.caret_delta, -1);
+        assert!(!out2.next_state.in_compose);
     }
 }

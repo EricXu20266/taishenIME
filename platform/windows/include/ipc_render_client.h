@@ -312,10 +312,11 @@ private:
 ///
 /// TSF `OnTestKeyDown` 与 IMM32 `ImeProcessKey` 的 `!eat`（Pass）分支共用本函数，
 /// 标点语义决策权唯一在 `core::step`：DLL 侧不做本地语义计算，仅经回包覆盖镜像。
-/// 触发条件（仅中文标点态，英文态零额外 IPC）：
+/// 触发条件（与旧版 `UpdateDigitFollowOnPassthrough` 同口径：不看中英/中英标点态）：
 ///   ① 空缓冲 + 透传数字（主键盘 !shift 0..9 或小键盘 VK_NUMPAD0..9）→ before = "<digit>"；
 ///   ② afterDigit 已置 + 任意非纯修饰键（字母/空格/回车/退格/方向键等）→ before = " "，
 ///      让 core::step 清零 after_digit（纯修饰键 VK_SHIFT/VK_CONTROL/VK_MENU/VK_CAPITAL 豁免）。
+/// 安全态零额外 IPC（N11）。afterDigit=false 且非数字时早退，英文态日常按键零 IPC。
 /// 回包成功时覆盖 afterDigit / doubleQuoteOpen / singleQuoteOpen / serverPostcardBytes。
 inline void ReportSurroundingPassthrough(EditStateCache& editState,
                                          CRenderIpcClient& client,
@@ -326,8 +327,8 @@ inline void ReportSurroundingPassthrough(EditStateCache& editState,
                                          bool ctrlDown,
                                          bool altDown)
 {
-    // 英文态（中英/中英标点）与安全态零额外 IPC
-    if (editState.IsAscii() || editState.IsAsciiPunct() || editState.IsSecure()) {
+    // 安全态零额外 IPC
+    if (editState.IsSecure()) {
         return;
     }
     if (ctrlDown || altDown) {

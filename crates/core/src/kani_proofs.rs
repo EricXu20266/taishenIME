@@ -45,6 +45,7 @@ fn any_config() -> ClassifyConfig {
         page_brackets: kani::any(),
         page_numpad: kani::any(),
         pair_punct: kani::any(),
+        shuangpin: kani::any(),
     }
 }
 

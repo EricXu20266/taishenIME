@@ -55,6 +55,7 @@ mod tests {
                 page_brackets: true,
                 page_numpad: true,
                 pair_punct: false,
+                shuangpin: false,
             },
             ClassifyConfig {
                 key_toggle_ascii_ctrl_space: false,
@@ -67,6 +68,7 @@ mod tests {
                 page_brackets: false,
                 page_numpad: false,
                 pair_punct: true,
+                shuangpin: true,
             },
         ];
 

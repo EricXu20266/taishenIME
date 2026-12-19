@@ -102,8 +102,8 @@ verdict = "EatAndStep"
 
 [[rule]]
 id = "pinyin_apostrophe_separator"
-desc = "tsf_keyevent.cpp:326 全拼显式隔音符"
-when = "key == Apostrophe && !mods.shift && !mods.ctrl && !mods.alt && !mode.ascii && !in_compose && special == None && !buffer_empty"
+desc = "tsf_keyevent.cpp:326 全拼显式隔音符（双拼无隔音符：setting.shuangpin == true 时跳过，落中文标点 Mealy）"
+when = "key == Apostrophe && !mods.shift && !mods.ctrl && !mods.alt && !mode.ascii && !in_compose && special == None && !buffer_empty && setting.shuangpin == false"
 verdict = "EatAndStep"
 
 # A2（d698029 回归修复）：-/=/[/] 翻页/以词定字规则前移至标点规则之前，
@@ -166,8 +166,8 @@ verdict = "EatAndStep"
 
 [[rule]]
 id = "digit_select_candidate"
-desc = "F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit（0 键映射槽 9 恒越界 → core 吞键无操作，已定决策 2）"
-when = "!keypad && key in Digit0..Digit9 && page_len > 0"
+desc = "F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit（0 键映射槽 9 恒越界 → core 吞键无操作，已定决策 2）；兜底：输入进行中（in_compose || !buffer_empty）的小键盘数字 → SelectDigit(0) 吞键无操作（不选词，对齐旧 tsf_keyevent.cpp:380-382, 931-935）"
+when = "(!keypad && key in Digit0..Digit9 && page_len > 0) || (key in NumpadDigit0..NumpadDigit9 && (in_compose || !buffer_empty))"
 verdict = "EatAndStep"
 
 [[rule]]

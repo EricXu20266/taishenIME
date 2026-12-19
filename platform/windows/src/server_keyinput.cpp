@@ -201,6 +201,7 @@ taishen::rt::ClassifyConfigWire BuildServerClassifyConfig(const taishen::ImeConf
     out.pageBrackets = cfg.keys.page_brackets;
     out.pageNumpad = cfg.keys.page_numpad;
     out.pairPunct = cfg.pair_punct;
+    out.shuangpin = cfg.shuangpin_mode;
     return out;
 }
 

@@ -32,6 +32,8 @@ pub struct ClassifyConfig {
     pub page_numpad: bool,
     /// `pair_punct`：编译期特化 10 组全角配对符号（默认 `true`）
     pub pair_punct: bool,
+    /// `shuangpin`：双拼模式（默认 `false`）——双拼下 `'` 不作全拼隔音符
+    pub shuangpin: bool,
 }
 
 impl Default for ClassifyConfig {
@@ -47,6 +49,7 @@ impl Default for ClassifyConfig {
             page_brackets: false,
             page_numpad: false,
             pair_punct: true,
+            shuangpin: false,
         }
     }
 }
@@ -444,7 +447,10 @@ pub(crate) fn classify_ref_impl(
     }
 
     // 13. pinyin_apostrophe_separator (tsf_keyevent.cpp:326)
+    // 双拼模式无隔音符概念（对齐旧 HandleKeyDown 的 `engine_get_shuangpin() == 0` 守卫）：
+    // 双拼下 `'` 落规则 16 中文标点 Mealy（‘’ / “”）。
     if key == LogicalKey::Quote
+        && !cfg.shuangpin
         && !shift
         && !ctrl
         && !alt
@@ -597,6 +603,13 @@ pub(crate) fn classify_ref_impl(
         && a.page_len > 0
     {
         return (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(d)));
+    }
+
+    // 23b. 输入进行中的小键盘数字兜底吞键（对齐旧 tsf_keyevent.cpp:380-382, 931-935）：
+    //      小键盘数字不参与选词但必须吞键（否则透传进宿主正文）；
+    //      意图用 SelectDigit(0) 映射槽 9 恒越界 → 吞键无操作。
+    if matches!(key, LogicalKey::NumpadDigit(0..=9)) && (!a.buffer_empty || a.in_compose) {
+        return (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(0)));
     }
 
     // 24. page_nav_keys (tsf_keyevent.cpp:386-391)
@@ -1501,6 +1514,72 @@ mod tests {
         // Ctrl 组合仍透传
         assert_eq!(
             classify_ref(&cfg, &idle, evc(Mods::CTRL, CapsMode::Lower)),
+            (KeyVerdict::Pass, None)
+        );
+    }
+
+    /// 双拼模式无隔音符：Quote 落规则 16 中文标点 Mealy（‘’），全拼仍走隔音符 Char('\'')。
+    #[test]
+    fn shuangpin_quote_falls_to_chinese_punct() {
+        let mut st = EditState::default();
+        st.buffer.push('n').unwrap();
+        st.cursor = 1;
+        let cfg_sp = ClassifyConfig {
+            shuangpin: true,
+            ..ClassifyConfig::default()
+        };
+        assert_eq!(
+            classify_ref(&cfg_sp, &st, ev(LogicalKey::Quote, false)),
+            (
+                KeyVerdict::EatAndStep,
+                Some(KeyIntent::PunctPair {
+                    open: '‘',
+                    close: '’',
+                    caret_delta: -1,
+                })
+            )
+        );
+        assert_eq!(
+            classify_ref(
+                &ClassifyConfig::default(),
+                &st,
+                ev(LogicalKey::Quote, false)
+            ),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::Char('\'')))
+        );
+    }
+
+    /// 输入进行中的小键盘数字兜底吞键：不选词但吞键（SelectDigit(0) → 槽 9 越界 = no-op）。
+    #[test]
+    fn keypad_digit_noop_swallow() {
+        let cfg = ClassifyConfig::default();
+        let mut st = EditState::default();
+        st.buffer.push('n').unwrap();
+        st.cursor = 1;
+        st.page_len = 5;
+        assert_eq!(
+            classify_ref(
+                &cfg,
+                &st,
+                ClassifyKeyEvent {
+                    key: LogicalKey::NumpadDigit(3),
+                    mods: Mods(Mods::KEYPAD),
+                    caps: CapsMode::Lower,
+                }
+            ),
+            (KeyVerdict::EatAndStep, Some(KeyIntent::SelectDigit(0)))
+        );
+        // 空闲态小键盘数字仍透传宿主（直接输出数字）
+        assert_eq!(
+            classify_ref(
+                &cfg,
+                &EditState::default(),
+                ClassifyKeyEvent {
+                    key: LogicalKey::NumpadDigit(3),
+                    mods: Mods(Mods::KEYPAD),
+                    caps: CapsMode::Lower,
+                }
+            ),
             (KeyVerdict::Pass, None)
         );
     }

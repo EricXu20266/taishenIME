@@ -302,6 +302,7 @@ fn ffi_step_classify_graph_and_sync_fallback() {
         page_brackets: false,
         page_numpad: false,
         pair_punct: true,
+        shuangpin: false,
     };
 
     let graph = match call_step(

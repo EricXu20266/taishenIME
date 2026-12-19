@@ -1180,6 +1180,7 @@ impl RuntimeHost {
             // B1/F5：透传 core 宿主事务的光标相对偏移（配对符 -1 / 普通 0）
             let caret_delta = out.host_tx.as_ref().map_or(0, |tx| tx.caret_delta);
             let now_empty = out.next_state.buffer.is_empty();
+            let prev_page_cursor = session.state.page_cursor;
             session.state = out.next_state;
             if now_empty {
                 session.pinned_memory = None;
@@ -1212,9 +1213,18 @@ impl RuntimeHost {
                 self.refresh_session_locked(session);
             }
 
-            let consumed = out.host_tx.is_some()
-                || !session.state.buffer.is_empty()
-                || committed_text.is_some();
+            // 翻页键在边界（首/末页）无可翻时回退为不消费（对齐旧 HandleKeyDown：engine_page
+            // 返回 0 时不吞键，主键盘 -/= 落回标点、PgUp/PgDn 与小键盘透传）。
+            let page_boundary_noop = matches!(
+                &event,
+                InputEvent::Key {
+                    intent: KeyIntent::PagePrev | KeyIntent::PageNext
+                }
+            ) && session.state.page_cursor == prev_page_cursor;
+            let consumed = !page_boundary_noop
+                && (out.host_tx.is_some()
+                    || !session.state.buffer.is_empty()
+                    || committed_text.is_some());
             let snap_view_holder: UserMemoryView;
             let snap_mem_ref: &UserMemoryView = if let Some(ref pinned) = session.pinned_memory {
                 pinned.view()
@@ -1372,6 +1382,7 @@ impl RuntimeHost {
             // B1/F5：透传 core 宿主事务的光标相对偏移（配对符 -1 / 普通 0）
             let caret_delta = out.host_tx.as_ref().map_or(0, |tx| tx.caret_delta);
             let now_empty = out.next_state.buffer.is_empty();
+            let prev_page_cursor = session.state.page_cursor;
             session.state = out.next_state;
             if now_empty {
                 session.pinned_memory = None;
@@ -1419,9 +1430,12 @@ impl RuntimeHost {
                 &mut predict,
             );
 
-            let consumed = out.host_tx.is_some()
-                || !session.state.buffer.is_empty()
-                || committed_text.is_some();
+            let page_boundary_noop = matches!(intent, KeyIntent::PagePrev | KeyIntent::PageNext)
+                && session.state.page_cursor == prev_page_cursor;
+            let consumed = !page_boundary_noop
+                && (out.host_tx.is_some()
+                    || !session.state.buffer.is_empty()
+                    || committed_text.is_some());
             let snapshot = self.build_snapshot_with(session, lex.as_ref(), post_mem_ref);
             StepReply {
                 committed_text,
@@ -3187,6 +3201,51 @@ mod speculative_wiring_tests {
         match resp {
             RuntimeResponse::Step(r) => assert!(!r.consumed),
             other => panic!("expected Step response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn page_intent_at_boundary_is_not_consumed() {
+        let host = RuntimeHost::new_without_event_log();
+        let sid = host.create_session();
+        let _ = type_prefix(&host, sid, "shi");
+        let before = host.session_edit_state(sid);
+        assert!(before.page_len > 0, "输入 shi 后应有候选");
+        // 首面 PagePrev 无可翻 → consumed=false（key 回退给宿主），page_cursor 不变
+        let r = host.step_event(
+            sid,
+            InputEvent::Key {
+                intent: KeyIntent::PagePrev,
+            },
+        );
+        assert!(!r.consumed, "首面 PagePrev 应回退不消费");
+        assert_eq!(host.session_edit_state(sid).page_cursor, 0);
+        // 有下一页时 PageNext 照常消费
+        let r2 = host.step_event(
+            sid,
+            InputEvent::Key {
+                intent: KeyIntent::PageNext,
+            },
+        );
+        if r2.snapshot.total_pages > 1 {
+            assert!(r2.consumed, "可翻页时 PageNext 必须消费");
+            assert_eq!(host.session_edit_state(sid).page_cursor, 1);
+        }
+        // 末页继续 PageNext → consumed=false
+        let _ = host.step_event(
+            sid,
+            InputEvent::Key {
+                intent: KeyIntent::PageNext,
+            },
+        );
+        let r_end = host.step_event(
+            sid,
+            InputEvent::Key {
+                intent: KeyIntent::PageNext,
+            },
+        );
+        if r_end.snapshot.total_pages <= 2 {
+            assert!(!r_end.consumed, "末页 PageNext 应回退不消费");
         }
     }
 }

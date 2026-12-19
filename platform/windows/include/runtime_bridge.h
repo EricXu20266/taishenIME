@@ -205,6 +205,7 @@ struct ClassifyConfigWire {
     bool pageBrackets = false;
     bool pageNumpad = false;
     bool pairPunct = true;
+    bool shuangpin = false;
 };
 
 struct ExplicitEditStateWire {

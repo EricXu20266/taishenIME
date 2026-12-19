@@ -76,6 +76,8 @@ pub struct ClassifyConfigWire {
     pub page_brackets: bool,
     pub page_numpad: bool,
     pub pair_punct: bool,
+    /// 双拼模式（决定规则 13 隔音符是否生效）。
+    pub shuangpin: bool,
 }
 
 impl From<ClassifyConfigWire> for ClassifyConfig {
@@ -91,6 +93,7 @@ impl From<ClassifyConfigWire> for ClassifyConfig {
             page_brackets: w.page_brackets,
             page_numpad: w.page_numpad,
             pair_punct: w.pair_punct,
+            shuangpin: w.shuangpin,
         }
     }
 }

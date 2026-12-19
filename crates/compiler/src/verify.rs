@@ -413,6 +413,7 @@ pub fn standard_config_profiles() -> Vec<(&'static str, ClassifyConfig)> {
                 page_brackets: true,
                 page_numpad: true,
                 pair_punct: false,
+                shuangpin: false,
             },
         ),
         (
@@ -428,6 +429,7 @@ pub fn standard_config_profiles() -> Vec<(&'static str, ClassifyConfig)> {
                 page_brackets: false,
                 page_numpad: false,
                 pair_punct: true,
+                shuangpin: true,
             },
         ),
     ]

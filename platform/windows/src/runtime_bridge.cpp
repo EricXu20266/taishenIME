@@ -142,6 +142,7 @@ void EncodeClassifyConfig(postcard::Encoder& enc, const ClassifyConfigWire& cfg)
     enc.WriteBool(cfg.pageBrackets);
     enc.WriteBool(cfg.pageNumpad);
     enc.WriteBool(cfg.pairPunct);
+    enc.WriteBool(cfg.shuangpin);
 }
 
 StepReply CallExpectStep(const postcard::Encoder& enc)

@@ -119,6 +119,19 @@ pub fn build_rule_dag(
         cur = dag.gt(VAR_PAGE_LEN, 0, body, cur);
     }
 
+    // ── Rule 23b: 输入进行中的小键盘数字兜底吞键（对齐旧 tsf_keyevent.cpp:380-382, 931-935）──
+    //     小键盘数字不参与选词但必须吞键；意图用 SelectDigit(0) 映射槽 9 恒越界 → 吞键无操作。
+    {
+        let noop = dag.ret_eat_step(Some(KeyIntent::SelectDigit(0)));
+        let mut digits = cur;
+        for d in (0u8..=9).rev() {
+            let codes = codes_for(keys, LogicalKey::NumpadDigit(d));
+            digits = dag.match_codes(&codes, noop, digits);
+        }
+        let if_in_compose = dag.eq(VAR_IN_COMPOSE, 1, digits, cur);
+        cur = dag.eq(VAR_BUFFER_EMPTY, 0, digits, if_in_compose);
+    }
+
     // ── Rule 23: digit_select_candidate → F1：page_len > 0 时非小键盘 0..9 一律 SelectDigit ──
     //     `0` 键映射槽 9 恒越界，由 core select_page_candidate 吞键无操作（已定决策 2）。
     {
@@ -335,7 +348,9 @@ pub fn build_rule_dag(
     }
 
     // ── Rule 13: pinyin_apostrophe_separator (tsf_keyevent.cpp:326-333) ──
-    {
+    //     双拼模式无隔音符（对齐旧 HandleKeyDown `engine_get_shuangpin() == 0` 守卫）：跳过本规则，
+    //     让 Quote 落入规则 16 中文标点 Mealy。
+    if !cfg.shuangpin {
         let apo = dag.ret_eat_step(Some(KeyIntent::Char('\'')));
         let n = dag.eq(VAR_BUFFER_EMPTY, 0, apo, cur);
         let n = dag.eq(VAR_SPECIAL, 0, n, cur);

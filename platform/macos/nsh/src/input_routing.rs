@@ -119,6 +119,7 @@ fn current_classify_config() -> ClassifyConfig {
         page_numpad: enabled(Id::PageKeypad),
         // Why: 未授 AX 权限时 insert_pair 无法回移光标，回落 punct_fst.toml 奇偶闭合引号。
         pair_punct: enabled(Id::PairPunctuation) && unsafe { taishen_system_ax_trusted() },
+        shuangpin: enabled(Id::Shuangpin),
     }
 }
 
