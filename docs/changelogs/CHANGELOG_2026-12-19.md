@@ -38,3 +38,12 @@
 - `npx biome check .`：无错误（仅既有 biome.json 配置告警）。
 - C++：x64/x86 `--clean-first` 全量重编通过；x64 ctest 17/17
   （排除需交互桌面的 `test_settings_dialog`）、x86 ctest 2/2。
+
+### 独立审计（code-auditor）后修正
+
+- 确认并修复 2 项：组词态标点/配对符补 `append_rolling_cjk(frozen_prefix)`；
+  `in_compose && compose_stack.is_empty()` 时回落 `had_buf` 路径避免静默丢缓冲。
+- 更新 `docs/modules/punct/SPEC.md` Rule 13 描述（补 `!setting.shuangpin`）。
+- 判为误报 1 项：翻页边界 `consumed=false` 已由 TSF `OnTestKeyDown` → `OnKeyDown`
+  `finish(false)` 放行宿主（旧版同机制）。
+- 记录既有缺口 1 项：IMM32 未同步 secure 到镜像（非本次引入）。

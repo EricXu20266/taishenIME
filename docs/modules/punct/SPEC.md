@@ -124,7 +124,7 @@ Rule  9: special_mode_digits           (Calculator/NumberUpper/Unicode 优先吞
 Rule 10: special_calculator_ops        (Calculator 优先吞 + - * / = . ' \ 与小键盘运算符)
 Rule 11: page_comma_period             (page_len > 0 && setting.page_comma_period && !shift && !keypad -> PagePrev/PageNext)
 Rule 12: shuangpin_semicolon           (semicolon_active && !shift && Semicolon -> Char(';'))
-Rule 13: pinyin_apostrophe_separator   (!buffer_empty && !in_compose && special==None && !mode.ascii && !shift/ctrl/alt && Quote -> Char('\''))
+Rule 13: pinyin_apostrophe_separator   (!buffer_empty && !in_compose && special==None && !mode.ascii && !shift/ctrl/alt && !setting.shuangpin && Quote -> Char('\''))
 Rule 14: chinese_fullwidth_punct       (!mode.ascii && !mode.ascii_punct && key in PunctSet -> EXEC_MEALY)
 ```
 

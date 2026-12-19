@@ -970,11 +970,14 @@ fn handle_char_key(
     }
     let mut committed = String::new();
     let had_buf = !state.buffer.is_empty();
-    if state.in_compose {
+    if state.in_compose && !state.compose_stack.is_empty() {
         // 组词态按标点：提交已选前缀 + 本标点并结束组词，不消费候选（旧版 B-22 口径）。
         let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
         committed.push_str(&frozen_prefix);
         clear_transient_buffer(state);
+        if !frozen_prefix.is_empty() {
+            append_rolling_cjk(state, &frozen_prefix);
+        }
     } else if had_buf {
         let cands = query_candidates(dict, memory, state, opts);
         if let Some(first) = cands.first() {
@@ -1078,11 +1081,14 @@ fn handle_punct_pair_key(
 ) {
     let mut committed = String::new();
     let had_buf = !state.buffer.is_empty();
-    if state.in_compose {
+    if state.in_compose && !state.compose_stack.is_empty() {
         // 组词态按配对符：提交已选前缀 + 配对符并结束组词，不消费候选（旧版 B-22 口径）。
         let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
         committed.push_str(&frozen_prefix);
         clear_transient_buffer(state);
+        if !frozen_prefix.is_empty() {
+            append_rolling_cjk(state, &frozen_prefix);
+        }
     } else if had_buf {
         let cands = query_candidates(dict, memory, state, opts);
         if let Some(first) = cands.first() {
