@@ -99,10 +99,19 @@ pub fn step(
     event: InputEvent,
 ) -> StepOutput {
     let mut next = state.clone();
-    // 防御性钳制输入光标，保证状态转移永不越界。
+    // 防御性钳制输入光标与组词边界，保证状态转移永不越界。
     let initial_buf_len = next.buffer.len() as u8;
     if next.cursor > initial_buf_len {
         next.cursor = initial_buf_len;
+    }
+    if next.in_compose {
+        let raw_frozen: usize = next.compose_stack.iter().map(|&n| usize::from(n)).sum();
+        if raw_frozen > next.buffer.len() {
+            next.in_compose = false;
+            clear_compose_state(&mut next);
+        } else if usize::from(next.cursor) < raw_frozen {
+            next.cursor = raw_frozen as u8;
+        }
     }
 
     let mut host_tx: Option<HostTransaction> = None;
@@ -183,7 +192,8 @@ pub fn step(
             if rev != state.view_rev || is_secure {
                 bump_view_rev = false;
             } else {
-                let clamped = usize::from(grapheme_index).min(next.buffer.len()) as u8;
+                let min_cur = compose_frozen_chars(&next);
+                let clamped = usize::from(grapheme_index).clamp(min_cur, next.buffer.len()) as u8;
                 next.cursor = clamped;
                 if !next.buffer.is_empty() {
                     host_tx = Some(current_preedit_tx(dict, memory, &next, &opts));
@@ -605,6 +615,7 @@ fn handle_key_intent(
                     state.in_compose = false;
                     clear_compose_state(state);
                 }
+                state.cursor = state.buffer.len() as u8;
                 state.page_cursor = 0;
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             } else if state.cursor > 0 && !state.buffer.is_empty() {
@@ -670,9 +681,24 @@ fn handle_key_intent(
             }
         }
         KeyIntent::Delete => {
+            let min_cur = compose_frozen_chars(state);
             let idx = usize::from(state.cursor);
-            if idx < state.buffer.len() {
+            if idx >= min_cur && idx < state.buffer.len() {
                 remove_buffer_char(state, idx);
+                if state.in_compose {
+                    while !state.compose_stack.is_empty()
+                        && compose_frozen_chars(state) >= state.buffer.len()
+                    {
+                        pop_compose_segment(state);
+                    }
+                    if state.compose_stack.is_empty() {
+                        state.in_compose = false;
+                        clear_compose_state(state);
+                    }
+                    let new_min = compose_frozen_chars(state);
+                    state.cursor =
+                        usize::from(state.cursor).clamp(new_min, state.buffer.len()) as u8;
+                }
                 state.page_cursor = 0;
                 if state.buffer.is_empty() {
                     *composition_boundary = true;
@@ -681,22 +707,22 @@ fn handle_key_intent(
             }
         }
         KeyIntent::MoveLeft => {
-            state.cursor = state.cursor.saturating_sub(1);
+            let min_cur = compose_frozen_chars(state) as u8;
+            state.cursor = state.cursor.saturating_sub(1).max(min_cur);
             if !state.buffer.is_empty() {
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
         KeyIntent::MoveRight => {
+            let min_cur = compose_frozen_chars(state) as u8;
             let max_cur = state.buffer.len() as u8;
-            if state.cursor < max_cur {
-                state.cursor += 1;
-            }
+            state.cursor = state.cursor.saturating_add(1).clamp(min_cur, max_cur);
             if !state.buffer.is_empty() {
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
         KeyIntent::MoveHome => {
-            state.cursor = 0;
+            state.cursor = compose_frozen_chars(state) as u8;
             if !state.buffer.is_empty() {
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
@@ -707,33 +733,32 @@ fn handle_key_intent(
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
-        // F4c 第二刀：Shift+Tab / Ctrl+← 按拼音音节边界左移光标。
-        // 对齐 runtime host.move_cursor(-1)：取小于当前光标的最大音节边界（无则 0）。
         KeyIntent::MoveSyllableLeft => {
+            let min_cur = compose_frozen_chars(state);
             let (_, bounds) = compute_syllable_display_and_boundaries(dict, memory, state, opts);
             let cur = usize::from(state.cursor);
             let target = bounds
                 .iter()
                 .map(|&b| usize::from(b))
-                .filter(|&b| b < cur)
+                .filter(|&b| b >= min_cur && b < cur)
                 .max()
-                .unwrap_or(0);
+                .unwrap_or(min_cur);
             state.cursor = target as u8;
             if !state.buffer.is_empty() {
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
             }
         }
-        // F4c 第二刀：Tab / Ctrl+→ 按拼音音节边界右移光标。
-        // 对齐 runtime host.move_cursor(+1)：取大于当前光标的最小音节边界（无则末尾）。
         KeyIntent::MoveSyllableRight => {
+            let min_cur = compose_frozen_chars(state);
             let (_, bounds) = compute_syllable_display_and_boundaries(dict, memory, state, opts);
-            let cur = usize::from(state.cursor);
+            let cur = usize::from(state.cursor).max(min_cur);
             let len = state.buffer.len();
             let target = bounds
                 .iter()
                 .map(|&b| usize::from(b))
                 .find(|&b| b > cur)
-                .unwrap_or(len);
+                .unwrap_or(len)
+                .clamp(min_cur, len);
             state.cursor = target as u8;
             if !state.buffer.is_empty() {
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
@@ -790,7 +815,12 @@ fn handle_key_intent(
                     first_cand.text.chars().next_back()
                 };
                 if let Some(ch) = picked {
-                    let committed = ch.to_string();
+                    let mut committed = String::new();
+                    if state.in_compose && !state.compose_stack.is_empty() {
+                        let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
+                        committed.push_str(&frozen_prefix);
+                    }
+                    committed.push(ch);
                     clear_transient_buffer(state);
                     append_rolling_cjk(state, &committed);
                     update_punct_from_text(&mut state.punct, &committed);
@@ -1030,6 +1060,9 @@ fn handle_commit_char_key(
     if state.in_compose && !state.compose_stack.is_empty() {
         let (frozen_prefix, _) = resolve_compose_prefix(dict, memory, state, opts);
         committed.push_str(&frozen_prefix);
+        if !frozen_prefix.is_empty() {
+            append_rolling_cjk(state, &frozen_prefix);
+        }
     } else if !state.buffer.is_empty() {
         let cands = query_candidates(dict, memory, state, opts);
         if let Some(first) = cands.first() {
@@ -1706,6 +1739,7 @@ fn apply_candidate_selection(
                 && seg_chars < active_slice.len()
                 && push_compose_segment(state, seg_chars as u8, &cand.text)
             {
+                state.cursor = state.buffer.len() as u8;
                 state.page_cursor = 0;
                 *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
                 return;
@@ -1756,6 +1790,7 @@ fn apply_candidate_selection(
                         state.in_compose = true;
                         clear_compose_state(state);
                         if push_compose_segment(state, seg_chars as u8, &cand.text) {
+                            state.cursor = state.buffer.len() as u8;
                             state.page_cursor = 0;
                             *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
                             return;
@@ -1780,6 +1815,7 @@ fn apply_candidate_selection(
                         state.in_compose = true;
                         clear_compose_state(state);
                         if push_compose_segment(state, seg_chars as u8, &cand.text) {
+                            state.cursor = state.buffer.len() as u8;
                             state.page_cursor = 0;
                             *host_tx = Some(current_preedit_tx(dict, memory, state, opts));
                             return;
@@ -1896,7 +1932,11 @@ fn query_candidates(
         };
         let cfg = DecodeConfig::from_options(opts);
         let rem_joined: Vec<char> = if opts.shuangpin_mode {
-            rem_syls.concat().chars().collect()
+            if rem_syls.iter().all(|s| crate::pinyin::is_valid_syllable(s)) {
+                rem_syls.join("'").chars().collect()
+            } else {
+                rem_syls.concat().chars().collect()
+            }
         } else {
             active_slice.to_vec()
         };
@@ -2130,6 +2170,13 @@ fn build_step_metadata(
         })
         .collect();
 
+    let learn_pinyins = if opts.shuangpin_mode && !state.lattice_active && !state.buffer.is_empty()
+    {
+        shuangpin_learn_pinyins(&state.buffer, opts)
+    } else {
+        Vec::new()
+    };
+
     StepMetadata {
         pinyin,
         preedit: preedit_str,
@@ -2141,8 +2188,43 @@ fn build_step_metadata(
         total_pages,
         input_mode,
         symbol_prefix,
+        learn_pinyins,
         all_candidates,
     }
+}
+
+fn shuangpin_learn_pinyins(buf: &[char], opts: &DecodeOptions) -> Vec<String> {
+    let lower: String = buf
+        .iter()
+        .filter(|c| c.is_ascii())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if lower.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = lower.chars().collect();
+    let pairs_len = chars.len() / 2 * 2;
+    let tail_prefix =
+        (chars.len() > pairs_len).then(|| shuangpin::initial_key_to_prefix(chars[pairs_len]));
+    if pairs_len == 0 {
+        return tail_prefix.into_iter().collect();
+    }
+    let head: String = chars[..pairs_len].iter().collect();
+    let scheme = shuangpin::scheme_by_index(opts.shuangpin_scheme);
+    let Some(lat) = scheme.decode_lattice(&head) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (joined, _, _) in lat.expand_paths(8) {
+        let mut py = joined;
+        if let Some(ref tp) = tail_prefix {
+            py.push_str(tp);
+        }
+        if !out.iter().any(|existing| existing == &py) {
+            out.push(py);
+        }
+    }
+    out
 }
 
 fn compute_syllable_display_and_boundaries(
@@ -4259,5 +4341,228 @@ mod tests {
         assert_eq!(tx2.commit_text.as_deref(), Some("你（）"));
         assert_eq!(tx2.caret_delta, -1);
         assert!(!out2.next_state.in_compose);
+    }
+
+    #[test]
+    fn prop_in_compose_state_machine_invariants_hold_under_random_key_sequences() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn pick(&mut self, n: usize) -> usize {
+                (self.next_u64() % (n as u64)) as usize
+            }
+        }
+
+        let mut lex = MockLexicon::new().with_full_dict_ready();
+        for i in 0..35u32 {
+            let ch = char::from_u32(0x4E00 + i).unwrap().to_string();
+            lex.add_sys("you", &ch, 4000 - i * 10);
+        }
+        for i in 0..20u32 {
+            let ch = char::from_u32(0x5000 + i).unwrap().to_string();
+            lex.add_sys("qian", &ch, 3900 - i * 10);
+            let ch2 = char::from_u32(0x5100 + i).unwrap().to_string();
+            lex.add_sys("ji", &ch2, 3800 - i * 10);
+            let ch3 = char::from_u32(0x5200 + i).unwrap().to_string();
+            lex.add_sys("shen", &ch3, 3700 - i * 10);
+        }
+        lex.add_sys("youqian", "有钱", 3500);
+        lex.add_sys("jishen", "跻身", 3400);
+        let mem = MockMemory::new();
+
+        let assert_state_invariants = |st: &EditState, trial: usize, step_idx: usize| {
+            assert!(
+                usize::from(st.cursor) <= st.buffer.len(),
+                "trial={trial} step={step_idx}: cursor 越界 {} > {}",
+                st.cursor,
+                st.buffer.len()
+            );
+            assert_eq!(
+                st.compose_text_lens.len(),
+                st.compose_stack.len(),
+                "trial={trial} step={step_idx}: compose_text_lens 与 compose_stack 长度不一致"
+            );
+            let lens_sum: usize = st.compose_text_lens.iter().map(|&n| usize::from(n)).sum();
+            assert_eq!(
+                st.compose_text.chars().count(),
+                lens_sum,
+                "trial={trial} step={step_idx}: compose_text 字符数与 compose_text_lens 之和不一致"
+            );
+            if st.in_compose {
+                let frozen: usize = st.compose_stack.iter().map(|&n| usize::from(n)).sum();
+                assert!(
+                    frozen <= st.buffer.len(),
+                    "trial={trial} step={step_idx}: frozen={frozen} > buf_len={}",
+                    st.buffer.len()
+                );
+                assert!(
+                    usize::from(st.cursor) >= frozen,
+                    "trial={trial} step={step_idx}: 组词态 cursor={} 侵入已冻结前缀 frozen={frozen}",
+                    st.cursor
+                );
+                if !st.compose_stack.is_empty() {
+                    assert!(
+                        frozen < st.buffer.len(),
+                        "trial={trial} step={step_idx}: 组词态不应残留空后缀 frozen={frozen} == buf_len={}",
+                        st.buffer.len()
+                    );
+                }
+            } else {
+                assert!(
+                    st.compose_stack.is_empty()
+                        && st.compose_text.is_empty()
+                        && st.compose_text_lens.is_empty(),
+                    "trial={trial} step={step_idx}: 非组词态必须清空组词栈与文本"
+                );
+            }
+        };
+
+        let mut lcg = Lcg(0x5A17_2026_1225);
+        for trial in 0..150 {
+            let mut st = EditState::default();
+            for ch in "youqianjishen".chars() {
+                let out = step(
+                    &lex,
+                    &mem,
+                    &st,
+                    InputEvent::Key {
+                        intent: KeyIntent::Char(ch),
+                    },
+                );
+                st = out.next_state;
+            }
+            // 通过部分选段进入组词态（选第 1 页或第 2 页的单字）
+            let pages = lcg.pick(4);
+            for _ in 0..pages {
+                st = step(
+                    &lex,
+                    &mem,
+                    &st,
+                    InputEvent::Key {
+                        intent: KeyIntent::PageNext,
+                    },
+                )
+                .next_state;
+            }
+            let slot = (lcg.pick(usize::from(st.page_len.max(1))) + 1) as u8;
+            st = step(
+                &lex,
+                &mem,
+                &st,
+                InputEvent::Key {
+                    intent: KeyIntent::SelectDigit(slot),
+                },
+            )
+            .next_state;
+            assert_state_invariants(&st, trial, 0);
+
+            for step_idx in 1..=25 {
+                let prev_compose = st.in_compose;
+                let prev_prefix = st.compose_text.as_str().to_string();
+                let intent_kind = lcg.pick(18);
+                let event = match intent_kind {
+                    0 => InputEvent::Key {
+                        intent: KeyIntent::MoveLeft,
+                    },
+                    1 => InputEvent::Key {
+                        intent: KeyIntent::MoveRight,
+                    },
+                    2 => InputEvent::Key {
+                        intent: KeyIntent::MoveHome,
+                    },
+                    3 => InputEvent::Key {
+                        intent: KeyIntent::MoveEnd,
+                    },
+                    4 => InputEvent::Key {
+                        intent: KeyIntent::MoveSyllableLeft,
+                    },
+                    5 => InputEvent::Key {
+                        intent: KeyIntent::MoveSyllableRight,
+                    },
+                    6 => InputEvent::PreeditTap {
+                        rev: st.view_rev,
+                        grapheme_index: lcg.pick(st.buffer.len() + 2) as u16,
+                    },
+                    7 => InputEvent::Key {
+                        intent: KeyIntent::Delete,
+                    },
+                    8 => InputEvent::Key {
+                        intent: KeyIntent::Backspace,
+                    },
+                    9 => InputEvent::Key {
+                        intent: KeyIntent::BackspaceSyllable,
+                    },
+                    10 => InputEvent::Key {
+                        intent: KeyIntent::PageNext,
+                    },
+                    11 => InputEvent::Key {
+                        intent: KeyIntent::PagePrev,
+                    },
+                    12 => InputEvent::Key {
+                        intent: KeyIntent::SelectDigit((lcg.pick(7) + 1) as u8),
+                    },
+                    13 => InputEvent::Key {
+                        intent: KeyIntent::Char('a'),
+                    },
+                    14 => InputEvent::Key {
+                        intent: KeyIntent::CommitChar('X'),
+                    },
+                    15 => InputEvent::Key {
+                        intent: KeyIntent::SelectEdgeLeft,
+                    },
+                    16 => InputEvent::Key {
+                        intent: KeyIntent::SelectEdgeRight,
+                    },
+                    _ => InputEvent::Key {
+                        intent: KeyIntent::CommitRaw,
+                    },
+                };
+                let out = step(&lex, &mem, &st, event.clone());
+                if prev_compose && !prev_prefix.is_empty() {
+                    match event {
+                        InputEvent::Key {
+                            intent: KeyIntent::CommitChar('X'),
+                        } => {
+                            let committed = out
+                                .host_tx
+                                .as_ref()
+                                .and_then(|tx| tx.commit_text.as_deref())
+                                .unwrap_or("");
+                            assert_eq!(
+                                committed,
+                                format!("{prev_prefix}X"),
+                                "trial={trial} step={step_idx}: CommitChar 必须保留已冻结前缀"
+                            );
+                        }
+                        InputEvent::Key {
+                            intent: KeyIntent::SelectEdgeLeft | KeyIntent::SelectEdgeRight,
+                        } => {
+                            if let Some(committed) = out
+                                .host_tx
+                                .as_ref()
+                                .and_then(|tx| tx.commit_text.as_deref())
+                            {
+                                assert!(
+                                    committed.starts_with(&prev_prefix),
+                                    "trial={trial} step={step_idx}: SelectEdge 不得丢弃已冻结前缀 {prev_prefix:?}，实际={committed:?}"
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                st = out.next_state;
+                assert_state_invariants(&st, trial, step_idx);
+                if st.buffer.is_empty() {
+                    break;
+                }
+            }
+        }
     }
 }

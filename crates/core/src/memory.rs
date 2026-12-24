@@ -199,6 +199,7 @@ pub struct StepMetadata {
     /// 0=拼音, 1=计算器c, 2=数字大写R, 3=Unicode U, 4=符号v, 5=拆字u
     pub input_mode: u8,
     pub symbol_prefix: bool,
+    pub learn_pinyins: Vec<String>,
     pub all_candidates: Vec<CandidateDiag>,
 }
 

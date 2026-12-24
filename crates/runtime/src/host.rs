@@ -233,10 +233,29 @@ pub struct SessionSettings {
 
 /// S4-2c-1：投机帧元数据侧表项（host 私有；控制器不感知 `StepMetadata`）。
 pub(crate) struct SpecMetaEntry {
-    /// 基座态缓冲（`Consumed` 命中后 `apply_memory_deltas` 的学习提示）。
-    prev_input: String,
+    /// 基座态学习候选拼音串（`Consumed` 命中后 `apply_memory_deltas` 的学习提示）。
+    prev_learn_pinyins: Vec<String>,
     /// 帧生成时预测器捕获的单步元数据（命中后回填 `last_meta`，保证快照与真实路径一致）。
     meta: Option<StepMetadata>,
+}
+
+fn learn_pinyins_for_state(
+    state: &EditState,
+    opts: &DecodeOptions,
+    last_meta: Option<&StepMetadata>,
+) -> Vec<String> {
+    if opts.shuangpin_mode
+        && let Some(meta) = last_meta
+        && !meta.learn_pinyins.is_empty()
+    {
+        return meta.learn_pinyins.clone();
+    }
+    let raw: String = state.buffer.iter().collect();
+    if raw.is_empty() {
+        Vec::new()
+    } else {
+        vec![raw]
+    }
 }
 
 /// 运行时会话（由 `SessionMap` 持有，单会话串行推进 `EditState`）。
@@ -1094,18 +1113,14 @@ impl RuntimeHost {
                 session.pinned_memory =
                     Some(CompositionEpochGuard::pin_on_start(mem, &mut session.state));
             }
-            let prev_input_for_learn = if let InputEvent::CommitWord { pinyin, .. } = &event {
-                // F6：外部词条提交的学习拼音来自事件参数（与旧 commit_word(pinyin_str, word) 同口径）
-                pinyin.clone()
-            } else if session.opts.shuangpin_mode {
-                session
-                    .last_meta
-                    .as_ref()
-                    .map(|m| m.pinyin.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| session.state.buffer.iter().collect())
+            let prev_learn_pinyins = if let InputEvent::CommitWord { pinyin, .. } = &event {
+                if pinyin.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![pinyin.clone()]
+                }
             } else {
-                session.state.buffer.iter().collect()
+                learn_pinyins_for_state(&session.state, &session.opts, session.last_meta.as_ref())
             };
 
             let state_before_hash = if log_active {
@@ -1172,7 +1187,7 @@ impl RuntimeHost {
                 } else {
                     unix_now_secs()
                 };
-                self.apply_memory_deltas(&prev_input_for_learn, &out.memory, at_secs);
+                self.apply_memory_deltas(&prev_learn_pinyins, &out.memory, at_secs);
             }
 
             // 检查组合边界：空缓冲 → 释放钉住并推进 `memory_epoch`；非空缓冲 → 确保已钉住
@@ -1247,15 +1262,22 @@ impl RuntimeHost {
             } else {
                 session.spec_meta.clear();
                 let opts = session.opts;
+                let base_learn_pinyins =
+                    learn_pinyins_for_state(&session.state, &opts, session.last_meta.as_ref());
                 let mut predict = |st: &EditState, intent: KeyIntent| -> StepOutput {
                     let view =
                         SessionMemoryView::new(snap_mem_ref, profile, opts, true, &self.span_cache);
                     let out = step(lex.as_ref(), &view, st, InputEvent::Key { intent });
                     let meta = view.take_meta();
+                    let prev_learn_pinyins = if st.buffer == session.state.buffer {
+                        base_learn_pinyins.clone()
+                    } else {
+                        learn_pinyins_for_state(st, &opts, None)
+                    };
                     session.spec_meta.insert(
                         (edit_state_hash(st), intent),
                         SpecMetaEntry {
-                            prev_input: st.buffer.iter().collect(),
+                            prev_learn_pinyins,
                             meta,
                         },
                     );
@@ -1365,16 +1387,16 @@ impl RuntimeHost {
 
             // 学习写回（N11 安全模式严格丢弃全部增量）。
             if !is_secure && !out.memory.is_empty() {
-                let prev_input = side
+                let prev_learn_pinyins = side
                     .as_ref()
-                    .map(|s| s.prev_input.clone())
+                    .map(|s| s.prev_learn_pinyins.clone())
                     .unwrap_or_default();
                 let at_secs = if out.next_state.last_ts_ms > 0 {
                     (out.next_state.last_ts_ms / 1000) as i64
                 } else {
                     unix_now_secs()
                 };
-                self.apply_memory_deltas(&prev_input, &out.memory, at_secs);
+                self.apply_memory_deltas(&prev_learn_pinyins, &out.memory, at_secs);
             }
 
             // 组合边界钉住管理（与 `step_event` 逐位一致）。
@@ -1409,15 +1431,22 @@ impl RuntimeHost {
                 &post_holder
             };
             let opts = session.opts;
+            let base_learn_pinyins =
+                learn_pinyins_for_state(&session.state, &opts, session.last_meta.as_ref());
             let mut predict = |st: &EditState, ki: KeyIntent| -> StepOutput {
                 let view =
                     SessionMemoryView::new(post_mem_ref, profile, opts, true, &self.span_cache);
                 let o = step(lex.as_ref(), &view, st, InputEvent::Key { intent: ki });
                 let meta = view.take_meta();
+                let prev_learn_pinyins = if st.buffer == session.state.buffer {
+                    base_learn_pinyins.clone()
+                } else {
+                    learn_pinyins_for_state(st, &opts, None)
+                };
                 session.spec_meta.insert(
                     (edit_state_hash(st), ki),
                     SpecMetaEntry {
-                        prev_input: st.buffer.iter().collect(),
+                        prev_learn_pinyins,
                         meta,
                     },
                 );
@@ -1486,14 +1515,17 @@ impl RuntimeHost {
         session.last_provenance = out.provenance;
     }
 
-    fn apply_memory_deltas(&self, input_pinyin: &str, deltas: &[MemoryDelta], at_secs: i64) {
+    fn apply_memory_deltas(&self, learn_pinyins: &[String], deltas: &[MemoryDelta], at_secs: i64) {
         let mem = self.store.memory();
         let t = tuning::tuning();
         let mut ops: Vec<MemoryOp> = Vec::with_capacity(deltas.len());
         for d in deltas {
             match d {
                 MemoryDelta::LearnWord { word, weight } => {
-                    if let Some(resolved_py) = self.store.resolve_learn_pinyin(input_pinyin, word) {
+                    if let Some(resolved_py) = self
+                        .store
+                        .resolve_learn_pinyin_candidates(learn_pinyins, word)
+                    {
                         ops.push(MemoryOp::LearnWord {
                             pinyin: resolved_py,
                             word: word.clone(),

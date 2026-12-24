@@ -1910,6 +1910,35 @@ impl LexiconStore {
         3
     }
 
+    /// 从多候选拼音串（如双拼多分支解码结果）中解析最优规范学习键。
+    pub fn resolve_learn_pinyin_candidates(
+        &self,
+        candidates: &[String],
+        word: &str,
+    ) -> Option<String> {
+        if candidates.len() <= 1 {
+            return candidates
+                .first()
+                .and_then(|py| self.resolve_learn_pinyin(py, word));
+        }
+        for raw in candidates {
+            if raw.is_empty() || !raw.is_ascii() {
+                continue;
+            }
+            let (stripped, _) = pinyin::parse_delimited(raw);
+            let key = pinyin::normalize_v(&stripped.to_lowercase());
+            if pinyin::is_complete_pinyin(&key) && self.pinyin_matches_word(&key, word) {
+                return Some(key);
+            }
+        }
+        for raw in candidates {
+            if let Some(resolved) = self.resolve_learn_pinyin(raw, word) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
     /// 为一次选词解析应写入用户词库的规范学习键。
     pub fn resolve_learn_pinyin(&self, input_pinyin: &str, word: &str) -> Option<String> {
         // 学习键只接受 ASCII 拼音串：语音/外部词条提交时 buffer 可能是中文文本，

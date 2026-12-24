@@ -953,7 +953,9 @@ pub(crate) fn append_prefix_compose_records(
         let s0_arc: Arc<str> = Arc::from(s0);
         let s0_is_initial =
             matches!(s0, "zh" | "ch" | "sh") || (s0.len() == 1 && !matches!(s0, "a" | "o" | "e"));
-        let char_take = if in_compose { 120usize } else { 6usize };
+        // Why: F2 废除翻页进组词后，非组词态首段单字是用户翻页选字进组词的唯一入口，不能限死 6 条。
+        const PREFIX_CHAR_TAKE: usize = 160;
+        let char_take = PREFIX_CHAR_TAKE;
         let mut added_chars = 0usize;
         if s0_is_initial {
             for e in recall::query_short_meta(dict, memory, now_secs, s0) {

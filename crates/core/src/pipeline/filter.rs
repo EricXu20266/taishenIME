@@ -132,6 +132,15 @@ pub(crate) fn sort_records_by_score_trace(records: &mut [CandidateRecord]) {
     }
 }
 
+#[inline]
+fn is_paging_exempt_single_char(r: &CandidateRecord) -> bool {
+    !r.score_trace.demoted
+        && r.length.total_chars == 1
+        && r.length.hanzi_chars == 1
+        && ((r.evidence.reasons & reason::PREFIX_CHAR) != 0
+            || (r.source == Source::Dictionary && r.score_trace.match_level == Match::Exact))
+}
+
 /// 步骤 2：同簇坑位限额 + 总页数容量截断（保留最多 `cap / 2` 条降权尾项并打标 `DEMOTED_TAIL`）。
 pub(crate) fn apply_quotas_and_cap(
     records: &mut Vec<CandidateRecord>,
@@ -156,16 +165,27 @@ pub(crate) fn apply_quotas_and_cap(
     let cap = page_size.saturating_mul(max_pages);
     if truncate_to_cap && records.len() > cap {
         let mut demoted_tail: Vec<CandidateRecord> = Vec::new();
-        let mut normal_head: Vec<CandidateRecord> = Vec::with_capacity(cap);
+        let mut normal_all: Vec<CandidateRecord> = Vec::with_capacity(records.len());
         for r in records.drain(..) {
             if r.score_trace.demoted {
                 demoted_tail.push(r);
             } else {
-                normal_head.push(r);
+                normal_all.push(r);
             }
         }
         let keep_demoted = demoted_tail.len().min(cap / 2);
-        normal_head.truncate(cap.saturating_sub(keep_demoted));
+        let normal_cap = cap.saturating_sub(keep_demoted);
+        let mut non_exempt_kept = 0usize;
+        let mut normal_head: Vec<CandidateRecord> =
+            Vec::with_capacity(normal_all.len().min(cap.saturating_mul(2)));
+        for r in normal_all {
+            if is_paging_exempt_single_char(&r) {
+                normal_head.push(r);
+            } else if non_exempt_kept < normal_cap {
+                non_exempt_kept += 1;
+                normal_head.push(r);
+            }
+        }
         for mut d in demoted_tail.into_iter().take(keep_demoted) {
             d.score_trace.page_guard.moves.set(GuardMoves::DEMOTED_TAIL);
             normal_head.push(d);
@@ -687,5 +707,154 @@ mod tests {
             1
         );
         assert_eq!(model.candidates[0].score_trace.page_guard.rank_final, 0);
+    }
+
+    #[test]
+    fn prop_apply_quotas_and_cap_preserves_all_exempt_single_chars_and_n10_order() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn usize_in(&mut self, lo: usize, hi: usize) -> usize {
+                let span = (hi - lo + 1) as u64;
+                lo + (self.next_u64() % span) as usize
+            }
+        }
+
+        let mut lcg = Lcg(0xC0DE_2026_1225);
+        for trial in 0..200 {
+            let page_size = lcg.usize_in(1, 9);
+            let max_pages = lcg.usize_in(1, 8);
+            let cap = page_size * max_pages;
+            let multi_count = lcg.usize_in(0, 90);
+            let tail_foreign_count = lcg.usize_in(0, 20);
+            let prefix_single_count = lcg.usize_in(1, 70);
+            let exact_single_count = lcg.usize_in(0, 70);
+            let demoted_count = lcg.usize_in(0, 16);
+            let has_pin = (lcg.next_u64() & 1) == 1;
+
+            let mut records: Vec<CandidateRecord> = Vec::new();
+            let mut expected_exempt: Vec<String> = Vec::new();
+
+            if has_pin {
+                let mut pin = make_scored_record("置顶词", Source::Dictionary, 1, 100);
+                pin.score_trace.explicit_rank = ranking::explicit::PINNED;
+                records.push(pin);
+            }
+            for i in 0..multi_count {
+                let text = alloc::format!("多词{i:03}");
+                let mut r = make_scored_record(
+                    &text,
+                    Source::Dictionary,
+                    5,
+                    5000u32.saturating_sub(i as u32),
+                );
+                r.score_trace.match_level = Match::Extension;
+                records.push(r);
+            }
+            for i in 0..tail_foreign_count {
+                let text = alloc::format!("tail{i:02}");
+                let mut r =
+                    make_scored_record(&text, Source::English, 9, 1000u32.saturating_sub(i as u32));
+                r.score_trace.match_level = Match::Foreign;
+                records.push(r);
+            }
+            for i in 0..prefix_single_count {
+                let ch = char::from_u32(0x4E00 + (i as u32)).unwrap();
+                let text = ch.to_string();
+                let mut r = make_scored_record(
+                    &text,
+                    Source::Dictionary,
+                    8,
+                    3000u32.saturating_sub(i as u32),
+                );
+                r.score_trace.match_level = Match::Truncation;
+                r.evidence.reasons |= reason::PREFIX_CHAR;
+                expected_exempt.push(text);
+                records.push(r);
+            }
+            for i in 0..exact_single_count {
+                let ch = char::from_u32(0x5000 + (i as u32)).unwrap();
+                let text = ch.to_string();
+                let r = make_scored_record(
+                    &text,
+                    Source::Dictionary,
+                    2,
+                    4000u32.saturating_sub(i as u32),
+                );
+                expected_exempt.push(text);
+                records.push(r);
+            }
+            for i in 0..demoted_count {
+                let text = if i % 2 == 0 {
+                    char::from_u32(0x5200 + (i as u32)).unwrap().to_string()
+                } else {
+                    alloc::format!("降权{i:02}")
+                };
+                let mut r = make_scored_record(&text, Source::Dictionary, 1, 9000);
+                r.score_trace.demoted = true;
+                if i % 2 == 0 {
+                    r.evidence.reasons |= reason::PREFIX_CHAR;
+                }
+                records.push(r);
+            }
+
+            let total_non_exempt_normal = records
+                .iter()
+                .filter(|r| !r.score_trace.demoted && !is_paging_exempt_single_char(r))
+                .count();
+            let expected_normal_cap = if records.len() > cap {
+                cap.saturating_sub(demoted_count.min(cap / 2))
+            } else {
+                total_non_exempt_normal
+            };
+
+            sort_records_by_score_trace(&mut records);
+            apply_quotas_and_cap(&mut records, 2, page_size, max_pages, true);
+
+            for ex in &expected_exempt {
+                assert!(
+                    records.iter().any(|r| &r.text == ex),
+                    "trial={trial} cap={cap}: 单字候选 {ex} 被截断丢失"
+                );
+            }
+            if has_pin {
+                assert_eq!(
+                    records[0].text, "置顶词",
+                    "trial={trial}: pinned 候选必须保持首位"
+                );
+            }
+            let first_demoted = records.iter().position(|r| r.score_trace.demoted);
+            if let Some(fd) = first_demoted {
+                assert!(
+                    records[fd..].iter().all(|r| r.score_trace.demoted),
+                    "trial={trial}: 所有非 demoted 候选必须严格排在 demoted 之前"
+                );
+            }
+            let non_demoted_slice = match first_demoted {
+                Some(fd) => &records[..fd],
+                None => &records[..],
+            };
+            for pair in non_demoted_slice.windows(2) {
+                assert!(
+                    pair[0].score_trace.to_rank_key() <= pair[1].score_trace.to_rank_key(),
+                    "trial={trial}: 非降权段必须保持 RankKey 单调序"
+                );
+            }
+            let non_exempt_normal = non_demoted_slice
+                .iter()
+                .filter(|r| !is_paging_exempt_single_char(r))
+                .count();
+            assert_eq!(
+                non_exempt_normal,
+                total_non_exempt_normal.min(expected_normal_cap),
+                "trial={trial}: 豁免单字不得挤占非单字普通候选的 normal_cap 配额"
+            );
+        }
     }
 }
