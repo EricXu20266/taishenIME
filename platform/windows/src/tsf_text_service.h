@@ -340,6 +340,14 @@ private:
     void ApplyExternalAsciiMode(bool wantAscii, bool syncOpenClose, bool syncConv,
                                 bool refreshLangBar = true);
     void ScheduleRefreshLangBarItem();
+    /// 延迟同步 Compartment（PostMessage 到通知窗，不在 TSF 回调链内执行）：
+    /// OnChange 后不能同步写 Compartment（会重入 ctfmon），但切换输入法时也无按键/焦点
+    /// 回调可兜底，必须把 pending 同步落到消息循环，否则 OPENCLOSE/CONVERSION 失配残留给
+    /// 下一个输入法（切回微软拼音后进入非常规模式）。
+    void ScheduleCompartmentSync();
+    bool ResetCompartmentIfValue(ITfCompartmentMgr* pMgr, REFGUID rguid, LONG expected,
+                                 const char* source);
+    void MarkLastWritten(REFGUID rguid, LONG val);
     bool IsContextKeyboardDisabled(ITfContext* pic) const;
     void QueryContextInputScope(ITfContext* pic);
     void OnInputScopeResolved(ITfContext* pic, bool asciiRequired);

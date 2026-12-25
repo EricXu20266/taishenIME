@@ -1526,6 +1526,127 @@ void TestStep5CandidateUia()
     std::printf("STEP5 UIA Provider OK\n");
 }
 
+// ---------------------------------------------------------------------------
+// STEP6：微软输入法 → 泰深 → 微软输入法 切换回归（P0-2 / accb077 回归锁）
+//
+// 背景：2026-12-01（accb077）修过「切回其他输入法后进入特殊输入状态」；
+// 2026-12-17（8dbdde1）为修 ctfmon 空转把 OnChange 的同步回写去掉、改为 pending，
+// 但 pending 只在按键/焦点回调落地 —— 切换输入法时两者都没有，失配状态
+// （OPENCLOSE=0 / CONVERSION=1）留在该线程，被下一个激活的输入法继承。
+// ---------------------------------------------------------------------------
+
+void PumpMessagesFor(DWORD ms)
+{
+    const ULONGLONG deadline = GetTickCount64() + ms;
+    MSG msg;
+    while (GetTickCount64() < deadline) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Sleep(5);
+    }
+}
+
+void TestStep6SwitchRoundTripCompartments()
+{
+    HMODULE hDll = LoadLibraryW(L"taishen_ime.dll");
+    Check(hDll != nullptr, "STEP6 LoadLibraryW(taishen_ime.dll)");
+    if (!hDll) return;
+    using FnGetClass = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
+    auto pGetClass = reinterpret_cast<FnGetClass>(GetProcAddress(hDll, "DllGetClassObject"));
+    IClassFactory* pFactory = nullptr;
+    if (pGetClass != nullptr) {
+        pGetClass(CLSID_TAISHEN_IME, IID_IClassFactory, reinterpret_cast<void**>(&pFactory));
+    }
+    Check(pFactory != nullptr, "STEP6 DllGetClassObject(CLSID_TAISHEN_IME)");
+    if (pFactory == nullptr) {
+        FreeLibrary(hDll);
+        return;
+    }
+
+    // 场景 A：激活前线程上是微软中文状态（OPENCLOSE=1 / CONVERSION=1041）
+    //   → 泰深激活 → 切换外部只写 OPENCLOSE=0 → 延迟同步（消息循环）把 CONV 也拉成 0
+    //   → Deactivate 恢复激活前快照 1 / 1041
+    {
+        ITfTextInputProcessorEx* pTip = nullptr;
+        Check(SUCCEEDED(pFactory->CreateInstance(nullptr, IID_ITfTextInputProcessorEx,
+                                                 reinterpret_cast<void**>(&pTip))) && pTip,
+              "STEP6A CreateInstance");
+        auto* tm = new MockThreadMgr();
+        auto* ctx = new MockContext(IS_DEFAULT);
+        auto* doc = new MockDocumentMgr(ctx);
+        tm->SetDocMgr(doc);
+
+        MockCompartment* oc = tm->Compartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE);
+        MockCompartment* conv = tm->Compartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION);
+        WriteCompInt(oc, 1);
+        WriteCompInt(conv, 1041);
+
+        Check(SUCCEEDED(pTip->ActivateEx(tm, 11, 0)), "STEP6A ActivateEx");
+        Check(ReadCompInt(oc) == 1, "STEP6A 初始 OPENCLOSE 保持 1");
+        Check(ReadCompInt(conv) == 1025, "STEP6A 激活后 CONV 规范化为 1025");
+
+        // 模拟切换输入法时系统/另一 TIP 只写了一半状态（实机 [IMESTATE] 日志的 0 / 1）
+        WriteCompInt(oc, 0);
+        // 12-17 约束：OnChange 回调内不得同步回写（防 ctfmon 重入）
+        Check(ReadCompInt(conv) == 1025,
+              "STEP6A OnChange 回调内不得同步回写 CONV");
+
+        // 消息循环里落地延迟同步：两个 Compartment 必须一致
+        PumpMessagesFor(150);
+        Check(ReadCompInt(oc) == 0 && ReadCompInt(conv) == 0,
+              "STEP6A 延迟同步后 OPENCLOSE/CONV 一致（0/0 英文）");
+
+        // 切回微软：Deactivate 必须恢复激活前快照，不把残留给下一个输入法
+        Check(SUCCEEDED(pTip->Deactivate()), "STEP6A Deactivate");
+        Check(ReadCompInt(oc) == 1, "STEP6A Deactivate 恢复 OPENCLOSE 快照 1");
+        Check(ReadCompInt(conv) == 1041, "STEP6A Deactivate 恢复 CONV 快照 1041");
+
+        doc->Release();
+        ctx->Release();
+        tm->Release();
+        pTip->Release();
+    }
+
+    // 场景 B：首次激活无快照（Compartment 原值为空）→ 泰深切英文 → Deactivate 清回空
+    {
+        ITfTextInputProcessorEx* pTip = nullptr;
+        Check(SUCCEEDED(pFactory->CreateInstance(nullptr, IID_ITfTextInputProcessorEx,
+                                                 reinterpret_cast<void**>(&pTip))) && pTip,
+              "STEP6B CreateInstance");
+        auto* tm = new MockThreadMgr();
+        auto* ctx = new MockContext(IS_DEFAULT);
+        auto* doc = new MockDocumentMgr(ctx);
+        tm->SetDocMgr(doc);
+
+        MockCompartment* oc = tm->Compartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE);
+        MockCompartment* conv = tm->Compartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION);
+
+        Check(SUCCEEDED(pTip->ActivateEx(tm, 12, 0)), "STEP6B ActivateEx");
+        Check(ReadCompInt(oc) == 1 && ReadCompInt(conv) == 1025,
+              "STEP6B 首次激活写入中文态 1/1025");
+
+        WriteCompInt(oc, 0);
+        PumpMessagesFor(150);
+        Check(ReadCompInt(oc) == 0 && ReadCompInt(conv) == 0,
+              "STEP6B 切英文后 OPENCLOSE/CONV 同步为 0/0");
+
+        Check(SUCCEEDED(pTip->Deactivate()), "STEP6B Deactivate");
+        Check(ReadCompInt(oc, -1) == -1, "STEP6B 无快照 Deactivate 清空 OPENCLOSE");
+        Check(ReadCompInt(conv, -1) == -1, "STEP6B 无快照 Deactivate 清空 CONV");
+
+        doc->Release();
+        ctx->Release();
+        tm->Release();
+        pTip->Release();
+    }
+
+    pFactory->Release();
+    FreeLibrary(hDll);
+    std::printf("STEP6 Switch Round-Trip Compartments OK\n");
+}
+
 } // namespace
 
 int wmain()
@@ -1535,6 +1656,7 @@ int wmain()
     TestStep2And3ComContracts();
     TestStep4EngineAndIpc();
     TestStep5CandidateUia();
+    TestStep6SwitchRoundTripCompartments();
     CoUninitialize();
     if (g_fails == 0) {
         std::printf("ALL TESTS PASSED\n");

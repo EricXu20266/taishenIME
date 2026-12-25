@@ -71,6 +71,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [changelogs/CHANGELOG_2026-12-26.md](changelogs/CHANGELOG_2026-12-26.md) | 2026-12-26 切回微软输入法进入非常规模式（P0-2 回归）：OnChange 延迟同步消息兜底 + lastWritten 登记补齐 + 无快照清空恢复 + STEP6 切换回归测试 |
 | [changelogs/CHANGELOG_2026-12-18.md](changelogs/CHANGELOG_2026-12-18.md) | 2026-12-18 微软输入法卡死真因修正（微软拼音 UDP 临时文件耗尽）+ CapsLock/Shift 字母直出大写（`KeyIntent::CommitChar`） |
 | [changelogs/CHANGELOG_2026-12-17.md](changelogs/CHANGELOG_2026-12-17.md) | 2026-12-17 切换输入法卡死（OnChange 隔离）、组词选字一致性与游戏内数字修复、数字后小数点保半角 |
 | [changelogs/CHANGELOG_2026-12-14.md](changelogs/CHANGELOG_2026-12-14.md) | 2026-12-14 F5 标点语义下沉 + 审计修复 + F8 门禁升级·协议收口与全量发布矩阵（2026-12-15 补记） |
@@ -91,6 +92,7 @@
 
 | 文件 | 日期 |
 |------|------|
+| [bugs/BUG_2026-12-26.md](bugs/BUG_2026-12-26.md) | 2026-12-26 切回微软输入法进入非常规模式（P0-2 / `accb077` 回归）：12-17 OnChange 去回写后 pending 同步在切换路径无落地点（无按键/无焦点回调），OPENCLOSE/CONVERSION 失配残留；`WriteCompartmentInt` 值相等未记 lastWritten 导致 Deactivate 跳过恢复；首次激活无快照不恢复。修：PostMessage 延迟同步 + lastWritten 补齐 + 无快照清回 VT_EMPTY + STEP6 回归测试 |
 | [bugs/BUG_2026-12-25.md](bugs/BUG_2026-12-25.md) | 2026-12-25 四项：多音节组词翻页首字截断与单字容量截断回归（`youqianjishen`/`fule`/`ji`）、双拼自学习写入原始键码、双拼组词丢失音节边界 `'`、`in_compose` 状态机光标/删除/定字不变量缺口；补齐 5 条端到端回归 + 2 条属性测试并固化宪法红线 |
 | [bugs/BUG_2026-12-18.md](bugs/BUG_2026-12-18.md) | 2026-12-18 两项：微软输入法切换卡死真因（微软拼音 UDP 临时文件占满 65535 个槽位空转，非泰深 TSF 代码）；中文模式 CapsLock/Shift 字母未直出大写（新增 `KeyIntent::CommitChar` 恢复 V0.5.10 / B-20 口径） |
 | [bugs/BUG_2026-12-17.md](bugs/BUG_2026-12-17.md) | 2026-12-17 三项：微软→泰深→微软切换后 ctfmon 空转卡死（OnChange 内回写 Compartment/刷新语言栏重入）；组词翻页选字与候选屏不一致（冻结文本重解析 top1 + 组词首位单字规则退化）；WOW 上屏附带候选序号（同组词首位退化致数字透传） |

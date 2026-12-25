@@ -364,6 +364,12 @@ bool CTextService::WriteCompartmentInt(ITfCompartmentMgr* pMgr,
     VariantClear(&cur);
     if (hasOld && oldVal == val) {
         pComp->Release();
+        // 值已相等（如 OnChange 已先收到外部写入）也必须登记 lastWritten：
+        // 否则 Deactivate 快照恢复会因「从未写入」而跳过该 Compartment，
+        // 把外部写下的值（如 OPENCLOSE=0）原样留给下一个输入法。
+        if (trackLastWritten) {
+            MarkLastWritten(rguid, val);
+        }
         return true;
     }
     VARIANT next;
@@ -374,13 +380,7 @@ bool CTextService::WriteCompartmentInt(ITfCompartmentMgr* pMgr,
     VariantClear(&next);
     pComp->Release();
     if (SUCCEEDED(hrSet) && trackLastWritten) {
-        if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
-            m_hasLastWrittenOpenClose = true;
-            m_lastWrittenOpenClose = val;
-        } else if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
-            m_hasLastWrittenConvMode = true;
-            m_lastWrittenConvMode = val;
-        }
+        MarkLastWritten(rguid, val);
     }
     if (ShouldEmitImeStateLog()) {
         taishen::ForceLog(
@@ -393,6 +393,58 @@ bool CTextService::WriteCompartmentInt(ITfCompartmentMgr* pMgr,
             " guid=" + CompartmentGuidTag(rguid) +
             " val=" + (hasOld ? std::to_string(oldVal) : std::string("empty")) +
             "->" + std::to_string(val) +
+            " hr=" + FormatHrHex(hrSet));
+    }
+    return SUCCEEDED(hrSet);
+}
+
+void CTextService::MarkLastWritten(REFGUID rguid, LONG val)
+{
+    if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
+        m_hasLastWrittenOpenClose = true;
+        m_lastWrittenOpenClose = val;
+    } else if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
+        m_hasLastWrittenConvMode = true;
+        m_lastWrittenConvMode = val;
+    }
+}
+
+bool CTextService::ResetCompartmentIfValue(ITfCompartmentMgr* pMgr,
+                                           REFGUID rguid,
+                                           LONG expected,
+                                           const char* source)
+{
+    if (pMgr == nullptr) {
+        return false;
+    }
+    ITfCompartment* pComp = nullptr;
+    if (FAILED(pMgr->GetCompartment(rguid, &pComp)) || pComp == nullptr) {
+        return false;
+    }
+    VARIANT cur;
+    VariantInit(&cur);
+    const HRESULT hrGet = pComp->GetValue(&cur);
+    const bool matches = SUCCEEDED(hrGet) && cur.vt == VT_I4 && cur.lVal == expected;
+    VariantClear(&cur);
+    if (!matches) {
+        // 值已被其他输入法/宿主改写，不覆盖
+        pComp->Release();
+        return false;
+    }
+    VARIANT empty;
+    VariantInit(&empty);
+    const HRESULT hrSet = pComp->SetValue(m_tid, &empty);
+    pComp->Release();
+    if (ShouldEmitImeStateLog()) {
+        taishen::ForceLog(
+            std::string("[IMESTATE] write src=") +
+            (source != nullptr ? source : "unknown") +
+            " pid=" + std::to_string(GetCurrentProcessId()) +
+            " tid=" + std::to_string(GetCurrentThreadId()) +
+            " focus=" + (IsThreadHoldingFocus() ? "1" : "0") +
+            " fg=" + FormatFgOwner() +
+            " guid=" + CompartmentGuidTag(rguid) +
+            " val=" + std::to_string(expected) + "->empty" +
             " hr=" + FormatHrHex(hrSet));
     }
     return SUCCEEDED(hrSet);
@@ -499,26 +551,39 @@ void CTextService::UninitCompartments()
                                 m_dwConvModeSinkCookie);
         // D4：仅当当前 compartment 值仍等于泰深最后一次写入值且异于快照时恢复原值；
         // 若不等于最后写入值说明已被其他输入法/宿主改写，绝不覆盖。
+        // 首次激活无快照（原值 VT_EMPTY）时：把泰深写入的值清回空，否则泰深最后的状态
+        // （如英文 0/0、全角）会留在该线程，被下一个激活的输入法继承（切回微软拼音即进
+        // 入非常规模式）。
         ScopedBoolFlag guard(m_updatingCompartments);
-        if (m_hasOpenCloseSnapshot && m_hasLastWrittenOpenClose) {
-            LONG cur = 0;
-            if (GetCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, cur) &&
-                cur == m_lastWrittenOpenClose && cur != m_openCloseSnapshot) {
-                WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-                                    m_openCloseSnapshot, "DeactivateRestore",
-                                    false);
+        if (m_hasOpenCloseSnapshot) {
+            if (m_hasLastWrittenOpenClose) {
+                LONG cur = 0;
+                if (GetCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, cur) &&
+                    cur == m_lastWrittenOpenClose && cur != m_openCloseSnapshot) {
+                    WriteCompartmentInt(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+                                        m_openCloseSnapshot, "DeactivateRestore",
+                                        false);
+                }
             }
+        } else if (m_hasLastWrittenOpenClose) {
+            ResetCompartmentIfValue(pMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+                                    m_lastWrittenOpenClose, "DeactivateReset");
         }
-        if (m_hasConvModeSnapshot && m_hasLastWrittenConvMode) {
-            LONG cur = 0;
-            if (GetCompartmentInt(pMgr,
-                                  GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-                                  cur) &&
-                cur == m_lastWrittenConvMode && cur != m_convModeSnapshot) {
-                WriteCompartmentInt(
-                    pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-                    m_convModeSnapshot, "DeactivateRestore", false);
+        if (m_hasConvModeSnapshot) {
+            if (m_hasLastWrittenConvMode) {
+                LONG cur = 0;
+                if (GetCompartmentInt(pMgr,
+                                      GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                                      cur) &&
+                    cur == m_lastWrittenConvMode && cur != m_convModeSnapshot) {
+                    WriteCompartmentInt(
+                        pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                        m_convModeSnapshot, "DeactivateRestore", false);
+                }
             }
+        } else if (m_hasLastWrittenConvMode) {
+            ResetCompartmentIfValue(pMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                                    m_lastWrittenConvMode, "DeactivateReset");
         }
         pMgr->Release();
     } else {
@@ -638,10 +703,12 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
     if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
         if (hasVal) {
             ApplyExternalAsciiMode(incomingVal == 0, false, false, false);
-            // 不在此回调内写 Compartment：登记待同步，由 OnKeyDown/OnSetFocus 在
-            // TSF 回调之外经 SyncCompartmentsFromState 统一回写（避免重入环路，
-            // 同时不丢失外部 CONVERSION 变更后 OPENCLOSE 的同步）。
+            // 不在此回调内写 Compartment：登记待同步，由通知窗消息（PostMessage，
+            // TSF 回调链之外）执行 SyncCompartmentsFromState 回写；OnKeyDown/OnSetFocus
+            // 仍作为双保险提前落地。切换输入法时没有按键/焦点回调，必须靠消息循环兜底，
+            // 否则 OPENCLOSE/CONVERSION 失配（如 0/1）会残留给下一个输入法。
             m_pendingCompartmentSync = true;
+            ScheduleCompartmentSync();
             ScheduleRefreshLangBarItem();
         }
     } else if (IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
@@ -657,6 +724,7 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid)
             m_appCfg.ascii_punct = next.asciiPunct;
             ApplyExternalAsciiMode(next.asciiMode, false, false, false);
             m_pendingCompartmentSync = true;
+            ScheduleCompartmentSync();
             ScheduleRefreshLangBarItem();
         }
     }

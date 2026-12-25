@@ -17,6 +17,9 @@ constexpr wchar_t kTsfNotifyWndClass[] = L"TaishenTsfHostNotifyWindow";
 // 延迟刷新语言栏：不能在 ITfCompartmentEventSink::OnChange 回调里同步调用 TSF 接口
 // （OnUpdate / RemoveItem / SetValue 会重入 TSF 回调链，ctfmon 会空转占满 CPU 并卡死切换）。
 constexpr UINT kMsgRefreshLangBarItem = WM_APP + 42;
+// 延迟同步 Compartment：与语言栏刷新同理，不能在 OnChange（TSF 回调链）内写 SetValue，
+// 但切换输入法时没有按键/焦点回调可落地 pending，改由消息循环在回调链之外执行。
+constexpr UINT kMsgSyncCompartments = WM_APP + 43;
 
 } // namespace
 
@@ -310,12 +313,32 @@ void CTextService::ScheduleRefreshLangBarItem()
     }
 }
 
+void CTextService::ScheduleCompartmentSync()
+{
+    if (m_notifyHwnd != nullptr && IsWindow(m_notifyHwnd)) {
+        PostMessageW(m_notifyHwnd, kMsgSyncCompartments, 0, 0);
+        return;
+    }
+    EnsureNotifyWindow();
+    if (m_notifyHwnd != nullptr && IsWindow(m_notifyHwnd)) {
+        PostMessageW(m_notifyHwnd, kMsgSyncCompartments, 0, 0);
+    }
+}
+
 LRESULT CALLBACK CTextService::NotifyWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == kMsgRefreshLangBarItem) {
         auto* self = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (self != nullptr && self->m_fActive) {
             self->RefreshLangBarItem();
+        }
+        return 0;
+    }
+    if (msg == kMsgSyncCompartments) {
+        auto* self = reinterpret_cast<CTextService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self != nullptr && self->m_fActive && self->m_pendingCompartmentSync) {
+            self->m_pendingCompartmentSync = false;
+            self->SyncCompartmentsFromState("OnChangeDeferred");
         }
         return 0;
     }
