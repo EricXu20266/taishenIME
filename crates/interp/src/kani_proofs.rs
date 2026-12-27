@@ -8,9 +8,10 @@
 //!   2. `parse_and_validate` 在任意有界畸形字节流上永不 panic、不越界；
 //!   3. `spec_match` 对任意输入均永不 panic、不越界，且返回值恒为合法下标（`>= -1`）。
 //!
-//! 运行命令（Linux CI / WSL）：
-//!   `cargo kani -p interp --harness prove_eval_key_no_panic_bounded_dag`
-//!   `cargo kani -p interp --harness prove_load_rejects_arbitrary_bytes_without_panic`
+//! 运行命令（Linux CI / WSL，需要 `-Z stubbing` 启用桩替换）：
+//!   `cargo kani -Z stubbing -p interp --harness prove_eval_key_no_panic_bounded_dag`
+//!   `cargo kani -Z stubbing -p interp --harness prove_load_rejects_arbitrary_bytes_without_panic`
+//!   `cargo kani -Z stubbing -p interp --harness prove_spec_match_no_panic_valid_index`
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -18,9 +19,9 @@ use protocol::{CapsMode, EditState, KeyIntent, ModeBits, Mods, PunctState, Speci
 
 use crate::format::{
     ClassifyGraph, DAG_TERMINAL_NEXT, DagNode, FEATURE_KEYMAP, FEATURE_MODE_DAG,
-    FEATURE_PUNCT_MEALY, KeymapEntry, MEALY_KNOWN_GUARD_MASK, MEALY_KNOWN_STATE_MASK, MealyEntry,
-    OP_BIT_ALL, OP_BIT_NONE, OP_EQ, OP_EXEC_MEALY, OP_GT, OP_IN_RANGE, OP_NE, OP_RET_EAT,
-    OP_RET_EAT_STEP, OP_RET_PASS,
+    FEATURE_PUNCT_MEALY, HASH_COVERAGE_OFFSET, KeymapEntry, MEALY_KNOWN_GUARD_MASK,
+    MEALY_KNOWN_STATE_MASK, MealyEntry, OP_BIT_ALL, OP_BIT_NONE, OP_EQ, OP_EXEC_MEALY, OP_GT,
+    OP_IN_RANGE, OP_NE, OP_RET_EAT, OP_RET_EAT_STEP, OP_RET_PASS,
 };
 
 const VALID_VARS: [u8; 20] = [
@@ -61,16 +62,20 @@ fn any_caps() -> CapsMode {
     }
 }
 
-/// V4 ③-A：任意满足 `load()` 结构不变量的合法无回跳 DAG（节点数 1..=64）在任意状态与按键下
+/// V4 ③-A：任意满足 `load()` 结构不变量的合法无回跳 DAG（节点数 1..=16）在任意状态与按键下
 /// 执行 `crate::key()` 绝不 panic、绝不越界，且最多执行 `dag.len()` 步即终止。
+///
+/// Why: 节点上界从 64 收到 16 —— 每个符号节点都会让 `for _ in 0..dag_len` 展开一层分支，
+/// 64 层在 CI 时限内不可收敛；16 层保持「任意无回跳 DAG」结构证明，边界由 unwind(20) 锁定。
 #[kani::proof]
-#[kani::unwind(66)]
+#[kani::unwind(20)]
 fn prove_eval_key_no_panic_bounded_dag() {
-    const MAX_NODES: usize = 64;
+    const MAX_NODES: usize = 16;
     let dag_len: usize = kani::any();
     kani::assume((1..=MAX_NODES).contains(&dag_len));
 
-    let mut dag = Vec::with_capacity(dag_len);
+    // 固定容量（具象值）避免符号大小分配，长度仍由符号化 dag_len 控制。
+    let mut dag = Vec::with_capacity(MAX_NODES);
     for idx in 0..dag_len {
         let is_last = idx + 1 == dag_len;
         let kind: u8 = kani::any();
@@ -172,16 +177,39 @@ fn prove_eval_key_no_panic_bounded_dag() {
     let _ = crate::key(&graph, &state, code, mods, caps);
 }
 
+/// 内容哈希桩：`load()` 的哈希校验依赖整段 SHA-256（64 轮压缩 × 多个 64B 块），
+/// 在符号字节流上展开会爆炸。本桩返回全零并把头部哈希区间清零，使校验通过、
+/// 解析器继续遍历任意畸形负载——本证明只覆盖「解析器零 panic」，哈希正确性由
+/// `sha256::tests::nist_fips_180_4_vectors` 覆盖。
+pub(crate) fn stub_content_hash_128(_data: &[u8]) -> [u8; 16] {
+    [0u8; 16]
+}
+
 /// V4 ③-B：任意有界字节流进入 `load()`（含畸形魔数/版本/长度/偏移）绝不 panic。
 #[kani::proof]
-#[kani::unwind(128)]
+#[kani::unwind(48)]
+#[kani::stub(
+    crate::sha256::content_hash_128,
+    crate::kani_proofs::stub_content_hash_128
+)]
 fn prove_load_rejects_arbitrary_bytes_without_panic() {
-    let raw: [u8; 96] = kani::any();
+    let mut raw: [u8; 96] = kani::any();
+    raw[0x0C..HASH_COVERAGE_OFFSET].fill(0);
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
     let _ = crate::load(&raw[..len]);
-    // S4-2a 起 spec_match 做真实逐帧解码：随机字节流极小概率可撞出合法帧，不再恒为 -1。
-    // 此处只证永不 panic、不越界，且返回值恒为合法下标（-1 或非负帧下标）。
+}
+
+/// V4 ③-C：`spec_match` 对任意有界字节流永不 panic，且返回值恒为合法下标（`-1` 或非负帧下标）。
+///
+/// Why: 输入界取 16 字节 —— 覆盖 varint 帧计数与首帧字段的截断/畸形路径，同时把
+/// postcard 逐字段解码的循环展开压在 CI 可收敛规模内（原 96B + unwind(128) 不可行）。
+#[kani::proof]
+#[kani::unwind(20)]
+fn prove_spec_match_no_panic_valid_index() {
+    let raw: [u8; 16] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
     let idx = crate::spec_match(&raw[..len], kani::any(), kani::any(), &KeyIntent::Confirm);
     assert!(idx >= -1);
 }

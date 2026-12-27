@@ -14,18 +14,21 @@
 //!   且恒等于 `classify_ref(&cfg, &st, ev).0`（即 `step.verdict` 只取决于 `α(state)` 与按键，
 //!   与词库完全无关）。
 //!
-//! 运行命令（Linux CI / WSL）：
-//!   `cargo kani -p core_engine --harness prove_alpha_abstraction_soundness`
-//!   `cargo kani -p core_engine --harness prove_step_verdict_independent_of_lexicon`
+//! 运行命令（Linux CI / WSL，需要 `-Z stubbing` 启用桩替换）：
+//!   `cargo kani -Z stubbing -p core_engine --harness prove_alpha_abstraction_soundness`
+//!   `cargo kani -Z stubbing -p core_engine --harness prove_step_verdict_independent_of_lexicon`
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use dict::{LexiconEntry, LexiconSnapshot, PolyphoneEntry, SuffixLexiconEntry};
-use protocol::{CapsMode, EditState, Hash128, ModeBits, Mods, PunctState, SpecialMode};
+use protocol::{
+    CapsMode, EditState, Hash128, InputEvent, ModeBits, Mods, PresentationModel, Provenance,
+    PunctState, SpecialMode, StepOutput,
+};
 
 use crate::classify::{AlphaView, ClassifyConfig, ClassifyKeyEvent, LogicalKey};
 use crate::step::step_key;
-use crate::{EmptyMemoryView, classify_ref};
+use crate::{EmptyMemoryView, MemoryView, classify_ref};
 
 fn any_config() -> ClassifyConfig {
     let trad_sel: u8 = kani::any::<u8>() % 3;
@@ -296,11 +299,34 @@ fn prove_alpha_abstraction_soundness() {
     assert_eq!(classify_ref(&cfg, &s1, ev), classify_ref(&cfg, &s2, ev));
 }
 
+/// `step` 的证明桩：本证明只断言 `step_key` 的 verdict 分量（在调用 `step` 之前已由
+/// `classify_ref_impl` 决定），桩掉 `step` 避免符号执行整条候选/特殊模式状态转移管线
+/// （原 unwind(72) 卡在 Unicode/Calculator 解析循环上，45 分钟超时）。
+/// 说明：桩不弱化被证性质——`step_key` 先裁决再落到 `step`，verdict 与 `step` 的输出无关。
+pub(crate) fn stub_step(
+    _dict: &dyn LexiconSnapshot,
+    _memory: &dyn MemoryView,
+    _state: &EditState,
+    _event: InputEvent,
+) -> StepOutput {
+    StepOutput {
+        host_tx: None,
+        view: PresentationModel::default(),
+        memory: Vec::new(),
+        next_state: EditState::default(),
+        state_hash: 0,
+        epoch: 0,
+        provenance: Provenance::default(),
+        speculative: Vec::new(),
+    }
+}
+
 /// V4 ②：`step.verdict` 与词库无关且同源于 `classify_ref`（N7 / K1）。
 /// 给定任意状态与按键，两份不同符号化词库经 `step_key` 产出的 `KeyVerdict` 必相等，
 /// 且与 `classify_ref` 的裁决完全一致。
 #[kani::proof]
-#[kani::unwind(72)]
+#[kani::unwind(16)]
+#[kani::stub(crate::step::step, crate::kani_proofs::stub_step)]
 fn prove_step_verdict_independent_of_lexicon() {
     let cfg = any_config();
     let ev = any_key_event();

@@ -4,6 +4,9 @@ name: kani-verify
 # - ①②项（S1-5 门禁）：crates/core α 抽象可靠性 & step.verdict 与词库无关
 # - ③项（S0.5 门禁）：crates/interp 零 panic、无越界、结构终止
 # 对应 docs/IMPLEMENTATION-PLAN-OMNIPLATFORM.md §五 V4。
+#
+# 每个 harness 独立成 matrix job：单 harness 超时不再拖死同包其它证明，
+# 失败也能直接定位到具体 harness。
 "on":
   schedule:
     # 每日 UTC 03:30 夜间执行
@@ -25,9 +28,24 @@ permissions:
   contents: read
 
 jobs:
-  kani-interp:
+  kani:
+    name: kani (${{ matrix.pkg }} · ${{ matrix.harness }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: interp
+            harness: prove_eval_key_no_panic_bounded_dag
+          - pkg: interp
+            harness: prove_load_rejects_arbitrary_bytes_without_panic
+          - pkg: interp
+            harness: prove_spec_match_no_panic_valid_index
+          - pkg: core_engine
+            harness: prove_alpha_abstraction_soundness
+          - pkg: core_engine
+            harness: prove_step_verdict_independent_of_lexicon
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -51,34 +69,5 @@ jobs:
           fi
           cargo kani setup
 
-      - name: Run V4 #3 Kani proofs on crates/interp
-        run: cargo kani -p interp
-
-  kani-core:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Kani toolchain
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.kani
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-          key: kani-${{ runner.os }}-v1
-
-      - name: Install and setup Kani
-        run: |
-          if ! command -v cargo-kani >/dev/null 2>&1; then
-            cargo install --locked kani-verifier
-          fi
-          cargo kani setup
-
-      - name: Run V4 #1 & #2 Kani proofs on crates/core
-        run: cargo kani -p core_engine
+      - name: Run Kani proof
+        run: cargo kani -Z stubbing -p ${{ matrix.pkg }} --harness ${{ matrix.harness }}
