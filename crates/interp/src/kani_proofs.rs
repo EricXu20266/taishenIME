@@ -12,6 +12,7 @@
 //!   `cargo kani -Z stubbing -p interp --harness prove_eval_key_no_panic_bounded_dag`
 //!   `cargo kani -Z stubbing -p interp --harness prove_load_rejects_arbitrary_bytes_without_panic`
 //!   `cargo kani -Z stubbing -p interp --harness prove_spec_match_no_panic_valid_index`
+//!   `cargo kani -Z stubbing -p interp --harness prove_decode_spec_frame_no_panic_short`
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -196,8 +197,12 @@ pub(crate) fn stub_from_utf8(bytes: &[u8]) -> Result<&str, core::str::Utf8Error>
 }
 
 /// V4 ③-B：任意有界字节流进入 `load()`（含畸形魔数/版本/长度/偏移）绝不 panic。
+///
+/// Why: `unwind(48)` 会把 keymap/dag 的 `chunks_exact` 循环无条件展开 48 次，符号求解不收敛；
+/// 96B 输入下实际迭代上界只有 4（payload 仅 36B，每个 chunk ≥12B），`memcmp` 比较 16B 哈希
+/// 需要 17 次展开，故取 `unwind(24)` 作为最小可行界。
 #[kani::proof]
-#[kani::unwind(48)]
+#[kani::unwind(24)]
 #[kani::stub(
     crate::sha256::content_hash_128,
     crate::kani_proofs::stub_content_hash_128
@@ -211,17 +216,55 @@ fn prove_load_rejects_arbitrary_bytes_without_panic() {
     let _ = crate::load(&raw[..len]);
 }
 
-/// V4 ③-C：`spec_match` 对任意有界字节流永不 panic，且返回值恒为合法下标（`-1` 或非负帧下标）。
-///
-/// Why: 输入界取 16 字节 —— 覆盖 varint 帧计数与首帧字段的截断/畸形路径，同时把
-/// postcard 逐字段解码的循环展开压在 CI 可收敛规模内（原 96B + unwind(128) 不可行）。
+/// 帧解码桩：`spec_match` 的控制流证明只关心「帧数上限、epoch 校验、首个命中下标」，
+/// 逐帧 postcard 解码在 `spec_match` 的 `count` 循环里被展开（16×20 嵌套）导致求解爆炸。
+/// 该桩返回符号化的 None/Some，保留对 `spec_match` 自身循环与下标运算的完整符号覆盖；
+/// `decode_spec_frame` 的真实解码零 panic 由下一条短输入 harness 独立覆盖。
+pub(crate) fn stub_decode_spec_frame(input: &[u8]) -> Option<(crate::DecodedFrame, &[u8])> {
+    if !kani::any::<bool>() {
+        return None;
+    }
+    let intent = if kani::any::<bool>() {
+        KeyIntent::Confirm
+    } else {
+        KeyIntent::Char('a')
+    };
+    let rem: usize = kani::any();
+    kani::assume(rem <= input.len());
+    Some((
+        crate::DecodedFrame {
+            base_hash: kani::any(),
+            epoch: kani::any(),
+            intent,
+        },
+        &input[..rem],
+    ))
+}
+
+/// V4 ③-C：`spec_match` 帧循环控制流（帧数上限、epoch 整批作废、首个命中下标）永不 panic，
+/// 返回值恒为合法下标（`-1` 或非负帧下标）。
 #[kani::proof]
 #[kani::unwind(20)]
-#[kani::stub(core::str::from_utf8, crate::kani_proofs::stub_from_utf8)]
+#[kani::stub(crate::decode_spec_frame, crate::kani_proofs::stub_decode_spec_frame)]
 fn prove_spec_match_no_panic_valid_index() {
     let raw: [u8; 16] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
     let idx = crate::spec_match(&raw[..len], kani::any(), kani::any(), &KeyIntent::Confirm);
     assert!(idx >= -1);
+}
+
+/// V4 ③-D：真实 postcard 逐帧解码（`decode_spec_frame`）在短有界字节流上永不 panic。
+///
+/// Why: 直接调 `decode_spec_frame` 避免外层 `count` 循环再乘以 varint 展开；
+/// 8B 输入覆盖 varint 长度前缀与首字段的截断/畸形路径，`unwind(12)` 覆盖 ≤8B 的
+/// varint 循环次数，把公式压在 CI 可收敛规模内。
+#[kani::proof]
+#[kani::unwind(12)]
+#[kani::stub(core::str::from_utf8, crate::kani_proofs::stub_from_utf8)]
+fn prove_decode_spec_frame_no_panic_short() {
+    let raw: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let _ = crate::decode_spec_frame(&raw[..len]);
 }

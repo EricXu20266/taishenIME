@@ -42,6 +42,8 @@ jobs:
             harness: prove_load_rejects_arbitrary_bytes_without_panic
           - pkg: interp
             harness: prove_spec_match_no_panic_valid_index
+          - pkg: interp
+            harness: prove_decode_spec_frame_no_panic_short
           - pkg: core_engine
             harness: prove_alpha_abstraction_soundness
           - pkg: core_engine
