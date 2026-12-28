@@ -363,7 +363,7 @@ pub(crate) fn parse_and_validate(bytes: &[u8]) -> Option<ClassifyGraph> {
     expected_hash.copy_from_slice(hash_slice);
 
     let covered = bytes.get(HASH_COVERAGE_OFFSET..)?;
-    if content_hash_128(covered) != expected_hash {
+    if u128::from_le_bytes(content_hash_128(covered)) != u128::from_le_bytes(expected_hash) {
         return None;
     }
 

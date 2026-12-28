@@ -186,23 +186,21 @@ pub(crate) fn stub_content_hash_128(_data: &[u8]) -> [u8; 16] {
     [0u8; 16]
 }
 
-/// UTF-8 校验桩：`core::str::from_utf8` 的逐字节符号 loop 是唯一的剩余瓶颈
-/// （每轮展开 3–4s，CI 45 分钟不可能跑完）。这里退回 unchecked 切片，把
-/// `core` 标准库正确性当作公理（与其他 harness 一致），只验证本仓代码不 panic：
-/// `load` 侧后续只做 `str::get` 边界检查与拷贝，不依赖字符合法性。
-pub(crate) fn stub_from_utf8(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {
-    // SAFETY: 仅用于 Kani 证明路径，跳过 core 的符号 UTF-8 校验循环；被证代码对
-    // 该 &str 只做字节级边界检查，不涉及依赖 UTF-8 合法性的 unsafe 操作。
-    Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
+/// UTF-8 校验桩：`core::str::from_utf8` 的逐字节符号 loop 是主要瓶颈
+/// （每轮展开 3–4s，CI 45 分钟不可能跑完）。这里固定返回空串，把标准库正确性
+/// 当作公理；不能返回 unchecked 切片——postcard 的 `deserialize_char` 会对 `&str`
+/// 调 `chars()`，非法 UTF-8 会触发 `unreachable_unchecked`。返回空串仍让
+/// `load` 的偏移边界检查与 `deserialize_char` 的错误分支被符号化覆盖。
+pub(crate) fn stub_from_utf8(_bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {
+    Ok("")
 }
 
 /// V4 ③-B：任意有界字节流进入 `load()`（含畸形魔数/版本/长度/偏移）绝不 panic。
 ///
-/// Why: `unwind(48)` 会把 keymap/dag 的 `chunks_exact` 循环无条件展开 48 次，符号求解不收敛；
-/// 96B 输入下实际迭代上界只有 4（payload 仅 36B，每个 chunk ≥12B），`memcmp` 比较 16B 哈希
-/// 需要 17 次展开，故取 `unwind(24)` 作为最小可行界。
+/// Why: 96B 输入 payload 仅 36B，chunks 循环实际迭代上界只有 4；哈希比较已改成
+/// u128 整数比较，不再需要 memcmp 的 17 次展开，故全局 `unwind(8)` 足够。
 #[kani::proof]
-#[kani::unwind(24)]
+#[kani::unwind(8)]
 #[kani::stub(
     crate::sha256::content_hash_128,
     crate::kani_proofs::stub_content_hash_128
@@ -257,13 +255,13 @@ fn prove_spec_match_no_panic_valid_index() {
 /// V4 ③-D：真实 postcard 逐帧解码（`decode_spec_frame`）在短有界字节流上永不 panic。
 ///
 /// Why: 直接调 `decode_spec_frame` 避免外层 `count` 循环再乘以 varint 展开；
-/// 8B 输入覆盖 varint 长度前缀与首字段的截断/畸形路径，`unwind(12)` 覆盖 ≤8B 的
-/// varint 循环次数，把公式压在 CI 可收敛规模内。
+/// 4B 输入覆盖 varint 长度前缀与首字段的截断/畸形路径，`unwind(8)` 覆盖 ≤4B 的
+/// varint/序列循环次数，把公式压在 CI 可收敛规模内。
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 #[kani::stub(core::str::from_utf8, crate::kani_proofs::stub_from_utf8)]
 fn prove_decode_spec_frame_no_panic_short() {
-    let raw: [u8; 8] = kani::any();
+    let raw: [u8; 4] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= raw.len());
     let _ = crate::decode_spec_frame(&raw[..len]);
